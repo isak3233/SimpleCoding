@@ -48,6 +48,7 @@ pub fn task_card(t: &Task, expanded: bool) -> TaskCard {
     TaskCard {
         provider: t.provider.label().into(),
         prompt: t.prompt.as_str().into(),
+        status_id: t.status.id().into(),
         status: t.status.label().into(),
         result: t.result.as_str().into(),
         log: t.log.as_str().into(),

@@ -1,6 +1,15 @@
 # STATUS
 
-Pågår: M1 (lokal Claude-chat). Senast uppdaterad 2026-12-18.
+Pågår: M1–M3 verifiering. Senast uppdaterad 2026-12-18 ~16:55.
+
+## Läge vid kvotpaus (Claude 97 %, åter 17:30)
+- Commit f5ab7df pushad (allt byggt, fmt/clippy/test gröna lokalt). CI-körning väntar på resultat.
+- Verifierat på riktigt: Claude (haiku) som ledare delegerade via `simplecoding mcp` till Codex,
+  fick svaret och uppgiften sparades (test `real_leader_delegates_to_helper`, `--ignored`).
+- Codex (bakgrund, codex3) bygger headless skärmdump: `SIMPLECODING_SCREENSHOT=<dir> cargo run -p simplecoding`.
+  Svar i scratchpad/codex3.svar. Granska `git diff --stat`, titta på PNG:erna, committa.
+- Nästa: kolla CI; M2-test med Codex som ledare (SC_LEADER=codex SC_HELPER=claude) och agy med
+  Claude-modell; M6 till Codex; README + SPEC-bockar; tagg v0.2.0 när CI och release-bygget är gröna.
 
 ## Plan och utförare
 

@@ -28,6 +28,7 @@ export struct SideRow {
 export struct TaskCard {
     provider: string,
     prompt: string,
+    status-id: string,
     status: string,
     result: string,
     log: string,
@@ -112,11 +113,11 @@ component Bubble inherits Rectangle {
             Rectangle { horizontal-stretch: 1; }
         }
         if item.role == "error": Text {
-            text: "⚠ " + item.title;
+            text: "⚠ " + (item.title == "" ? "Fel" : item.title);
             font-weight: 700;
             color: #ef4444;
         }
-        if !is-tool || item.expanded: VerticalLayout {
+        if item.role != "info" && (!is-tool || item.expanded): VerticalLayout {
             spacing: 4px;
             for b in item.blocks: Block { block: b; }
         }
@@ -161,7 +162,7 @@ component TaskView inherits Rectangle {
         spacing: 4px;
         HorizontalLayout {
             spacing: 6px;
-            StatusDot { status: task.status; y: (parent.height - self.height) / 2; }
+            StatusDot { status: task.status-id; y: (parent.height - self.height) / 2; }
             Text { text: "Uppgift → " + task.provider; font-weight: 700; }
             Text { text: task.status; color: Palette.foreground.with-alpha(0.6); }
             Rectangle { horizontal-stretch: 1; }
@@ -331,7 +332,7 @@ export component MainWindow inherits Window {
 
     property <bool> adding-project;
 
-    function open-switcher() {
+    public function open-switcher() {
         root.switcher-open = true;
         switcher-input.text = "";
         root.switcher-query("");
@@ -510,10 +511,17 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     Rectangle {
-                        min-height: 44px;
-                        max-height: 200px;
+                        height: clamp(measure.preferred-height + 20px, 44px, 200px);
+                        measure := Text {
+                            visible: false;
+                            width: parent.width - 30px;
+                            text: input.text + "\u{200b}";
+                            wrap: word-wrap;
+                        }
                         horizontal-stretch: 1;
                         FocusScope {
+                            width: parent.width;
+                            height: parent.height;
                             capture-key-pressed(event) => {
                                 if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
                                     if input.text != "" && !root.running {
@@ -525,6 +533,8 @@ export component MainWindow inherits Window {
                                 reject
                             }
                             input := TextEdit {
+                                width: parent.width;
+                                height: parent.height;
                                 placeholder-text: "Skriv en uppgift… (Enter skickar, Shift+Enter ny rad)";
                                 wrap: word-wrap;
                             }

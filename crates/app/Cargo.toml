@@ -11,7 +11,10 @@ sc-store.workspace = true
 sc-mcp.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
-slint.workspace = true
+slint = { workspace = true, features = ["renderer-software"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+fontdb = "0.24"
 tungstenite.workspace = true
 ureq.workspace = true
 uuid.workspace = true

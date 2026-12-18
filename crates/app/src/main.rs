@@ -8,6 +8,7 @@ mod desktop;
 mod markdown;
 mod remote;
 mod remote_control;
+mod screenshot;
 mod settings;
 mod sync;
 mod ui;
@@ -25,6 +26,9 @@ fn main() -> anyhow::Result<()> {
     // Ledaren startar oss som MCP-server: `simplecoding mcp`.
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         return sc_mcp::serve_stdio();
+    }
+    if let Some(dir) = std::env::var_os("SIMPLECODING_SCREENSHOT") {
+        return screenshot::run(std::path::Path::new(&dir));
     }
     let store_path = delegation::db_path();
     let store = sc_store::Store::open(&store_path)

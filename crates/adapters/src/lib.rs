@@ -104,6 +104,10 @@ fn codex_mcp_args(m: &McpServer) -> Vec<String> {
         format!("mcp_servers.{MCP_NAME}.args=[{list}]"),
         "-c".into(),
         format!("mcp_servers.{MCP_NAME}.env={{ {env} }}"),
+        // `codex exec` kan inte fråga användaren; utan detta avbryts varje MCP-anrop.
+        // Hjälpagenten ärver ändå bara sessionens YOLO-läge.
+        "-c".into(),
+        format!("mcp_servers.{MCP_NAME}.default_tools_approval_mode=\"approve\""),
     ]
 }
 
