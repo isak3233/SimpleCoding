@@ -1,4 +1,15 @@
-# STATUS
+KLART
+
+# Slutrapport
+
+SimpleCoding v0.2.0 är släppt (https://github.com/isak3233/SimpleCoding/releases/tag/v0.2.0).
+M1–M6 är byggda; CI och release-bygget (Windows, macOS arm64/x64, Linux, VM x64/arm64) är gröna.
+Den släppta ARM-VM-binären startades här: daemon och server svarar, token krävs.
+
+Det som återstår kan inte verifieras på en headless server utan användarens medverkan; se
+"Ej verifierat" nedan. Viktigast för användaren: kör `claude remote-control` en gång i en
+terminal och svara y för att Remote Control ska fungera, och `agy mcp add simplecoding
+<sökväg till simplecoding> mcp` om Antigravity ska kunna delegera som ledare.
 
 Läge: v0.2.0 taggad (M1–M6 byggda). Senast uppdaterad 2026-12-18 ~18:00.
 
