@@ -1,0 +1,6 @@
+/target
+*.db
+*.db-*
+config.toml
+.DS_Store
+.env

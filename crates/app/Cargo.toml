@@ -1,0 +1,13 @@
+[package]
+name = "simplecoding"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sc-core.workspace = true
+sc-adapters.workspace = true
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

@@ -1,0 +1,87 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Switch } from "std-widgets.slint";
+
+export struct ChatMessage { from-user: bool, author: string, text: string }
+
+export component MainWindow inherits Window {
+    title: "SimpleCoding";
+    preferred-width: 1000px;
+    preferred-height: 680px;
+    min-width: 760px;
+    min-height: 480px;
+
+    in property <[string]> chats;
+    in property <[string]> providers;
+    in property <[string]> targets;
+    in property <[ChatMessage]> messages;
+    out property <int> provider-index <=> leader.current-index;
+    out property <int> target-index <=> target.current-index;
+    out property <bool> yolo <=> yolo-switch.checked;
+    out property <bool> remote-control <=> rc.checked;
+    callback send(string);
+
+    HorizontalLayout {
+        Rectangle {
+            width: 220px;
+            background: #80808018;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                alignment: start;
+                Text { text: "Chattar"; font-weight: 700; }
+                for chat in root.chats: Text { text: chat; height: 28px; vertical-alignment: center; overflow: elide; }
+            }
+        }
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Ledare"; vertical-alignment: center; }
+                leader := ComboBox { model: root.providers; current-index: 0; }
+                Text { text: "Kör på"; vertical-alignment: center; }
+                target := ComboBox { model: root.targets; current-index: 0; }
+                rc := CheckBox { text: "Remote Control"; }
+                Rectangle { horizontal-stretch: 1; }
+                yolo-switch := Switch { text: "Gör vad du vill"; }
+            }
+
+            if yolo-switch.checked: Rectangle {
+                height: 28px;
+                background: #b3261e;
+                border-radius: 4px;
+                Text { text: "⚠ Alla godkännanden hoppas över i denna session"; color: white; }
+            }
+
+            ListView {
+                for message in root.messages: VerticalLayout {
+                    padding: 4px;
+                    Rectangle {
+                        background: message.from-user ? #3b82f630 : #80808020;
+                        border-radius: 8px;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+                            Text { text: message.author; font-weight: 700; }
+                            Text { text: message.text; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                input := LineEdit {
+                    placeholder-text: "Skriv en uppgift…";
+                    accepted => { root.send(self.text); self.text = ""; }
+                }
+                Button {
+                    text: "Skicka";
+                    primary: true;
+                    clicked => { root.send(input.text); input.text = ""; }
+                }
+            }
+        }
+    }
+}

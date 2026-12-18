@@ -1,0 +1,12 @@
+[package]
+name = "simplecoding-daemon"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sc-core.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+tokio.workspace = true
+sc-adapters.workspace = true

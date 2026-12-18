@@ -1,0 +1,9 @@
+[package]
+name = "sc-store"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sc-core.workspace = true
+rusqlite.workspace = true
