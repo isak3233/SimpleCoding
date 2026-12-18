@@ -66,7 +66,7 @@ trait AgentAdapter {
 }
 ```
 
-Flaggor kontrollerade mot Claude Code 2.1.352, codex-cli 0.172.0 och agy 1.5.30.
+Flaggor kontrollerade mot Claude Code 2.1.329, codex-cli 0.179.0 och agy 1.6.0.
 
 | | Claude | Codex | Antigravity |
 |---|---|---|---|
@@ -74,7 +74,7 @@ Flaggor kontrollerade mot Claude Code 2.1.352, codex-cli 0.172.0 och agy 1.5.30.
 | Fortsätt | `--resume ID` | `codex exec resume … -- ID PROMPT` | `--conversation ID` |
 | Modell | `--model` | `--model` | `--model` |
 | Fria händer | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
-| Remote Control | `claude --remote-control NAMN` | `codex remote-control start` | `agy --remote-control` |
+| Remote Control | `claude remote-control --name NAMN` (separat process) | `codex remote-control start` | `agy remote-control start` |
 
 Att bygga:
 - Tolka JSON-raderna till gemensamma händelser: text, verktygsanrop,
@@ -116,15 +116,16 @@ produktionsnycklar. Stopp-knappen måste döda hela processträdet.
 
 - Mål: sessionen syns och kan styras i leverantörens app (Claude-appen, ChatGPT/Codex,
   Antigravity). Appens egen historik visar alltid allt oavsett ledare.
-- **Öppen fråga:** Claudes `--remote-control` startar en *interaktiv* session.
-  Det är inte verifierat att det går att kombinera med `-p`/stream-json. Testa
-  först i M6. Alternativ: kör sessionen interaktivt i en PTY, eller
-  `claude remote-control` som separat process.
+- **Resultat:** testat 2026-12-18 med Claude Code 2.1.329: `--remote-control` ignoreras
+  tyst tillsammans med `-p` (ingen fjärrsession skapas). Vald lösning: separat
+  `claude remote-control`-process per chat i projektmappen. Den kräver
+  engångsgodkännande i terminal och betrodd mapp. Att visa appens egen
+  `-p`-konversation i telefonen (`claude remote-control --session-id`) är inte
+  verifierat (stoppades av godkännandefrågan).
 - Codex fjärrstyrning är en daemon för hela maskinen (`remote-control pair` för
   parkoppling). YOLO styrs då av Codex egen config.
 - `agy` har även `agy remote-control start|status|stop`.
-- Chattar som startas från telefonen behöver importeras till den lokala
-  databasen; format per leverantör måste utredas.
+- Import av chattar startade från telefonen är inte byggt.
 
 ## 9. Daemon-protokoll
 
@@ -189,12 +190,25 @@ och VM-paket (Linux x64/arm64) → GitHub Release. Ingen signering.
 
 ## 13. Milstolpar
 
-| # | Innehåll | Klart när |
-|---|---|---|
-| M0 | Skelett, CI, release | ✅ |
-| M1 | Lokal Claude-chat med strömning, projektmapp, sparad historik | Du kan jobba i ett repo en hel dag |
-| M2 | Codex och Antigravity som ledare, YOLO, stopp-knapp | Alla tre fungerar |
-| M3 | MCP-delegering med uppgiftskort | Opus delegerar till Codex och får svar |
-| M4 | Daemon och VM över SSH | Stäng appen, öppna, körningen lever |
-| M5 | Server-sync | Samma historik på två datorer |
-| M6 | Remote Control, tray, global genväg, notiser | Chatten syns i telefonen |
+| # | Innehåll | Klart när | Läge |
+|---|---|---|---|
+| M0 | Skelett, CI, release | ✅ | ✅ |
+| M1 | Lokal Claude-chat med strömning, projektmapp, sparad historik | Du kan jobba i ett repo en hel dag | ✅ Logik testad, riktig Claude-körning testad. Utseende kontrollerat via headless-skärmdumpar, inte på riktig skärm. |
+| M2 | Codex och Antigravity som ledare, YOLO, stopp-knapp | Alla tre fungerar | ✅ Codex och Claude verifierade som ledare mot riktiga CLI:er. agy-tolken testad mot riktig agy-utdata. Stopp testat (processträd dödas). |
+| M3 | MCP-delegering med uppgiftskort | Opus delegerar till Codex och får svar | ✅ Verifierat: Claude delegerade till Codex och Codex till Claude och fick svar. Ej verifierat: agy som ledare med delegering. |
+| M4 | Daemon och VM över SSH | Stäng appen, öppna, körningen lever | Daemon + attach testat med falsk agent. Appens SSH-tunnel ej verifierad. |
+| M5 | Server-sync | Samma historik på två datorer | Sync testad med två databaser mot riktig server över HTTP. Ej verifierat mellan två riktiga datorer. |
+| M6 | Remote Control, tray, global genväg, notiser | Chatten syns i telefonen | Byggt. Ej verifierat: tray/genväg/notiser på riktig skärm, Windows/macOS-specifik kod, Remote Control i telefonen. |
+
+## 14. Beslut under bygget
+
+- En process per tur, med leverantörens konversations-id.
+- Projekt bär target.
+- MCP-servern är appens egen binär.
+- Codex får `mcp_servers.simplecoding.default_tools_approval_mode="approve"`,
+  eftersom `codex exec` annars avbryter MCP-anrop.
+- Hjälpagenter ligger i ledarens processgrupp så att stopp dödar dem.
+- MCP-verktyg svarar inom 50 s (Codex tidsgräns är 60 s) och ger annars `task_id`.
+- Högst 3 samtidiga hjälpagenter, 30 min tidsgräns.
+- Sync: servern lagrar rader generiskt (tabell, id, updated_at, data, rev).
+  Meddelanden är append-only, övrigt vinner senaste `updated_at`.

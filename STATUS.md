@@ -1,15 +1,20 @@
 # STATUS
 
-Pågår: M1–M3 verifiering. Senast uppdaterad 2026-12-18 ~16:55.
+Läge: v0.2.0 taggad (M1–M6 byggda). Senast uppdaterad 2026-12-18 ~18:00.
 
-## Läge vid kvotpaus (Claude 97 %, åter 17:30)
-- Commit f5ab7df pushad (allt byggt, fmt/clippy/test gröna lokalt). CI-körning väntar på resultat.
-- Verifierat på riktigt: Claude (haiku) som ledare delegerade via `simplecoding mcp` till Codex,
-  fick svaret och uppgiften sparades (test `real_leader_delegates_to_helper`, `--ignored`).
-- Codex (bakgrund, codex3) bygger headless skärmdump: `SIMPLECODING_SCREENSHOT=<dir> cargo run -p simplecoding`.
-  Svar i scratchpad/codex3.svar. Granska `git diff --stat`, titta på PNG:erna, committa.
-- Nästa: kolla CI; M2-test med Codex som ledare (SC_LEADER=codex SC_HELPER=claude) och agy med
-  Claude-modell; M6 till Codex; README + SPEC-bockar; tagg v0.2.0 när CI och release-bygget är gröna.
+## Gjort och verifierat
+- fmt, clippy -D warnings och alla tester gröna lokalt och i CI.
+- Riktiga körningar: Claude→Codex och Codex→Claude delegering via `simplecoding mcp` (ignored-test
+  `real_leader_delegates_to_helper`). agy-tolken mot verklig agy-utdata.
+- UI kontrollerat via headless-skärmdumpar (`SIMPLECODING_SCREENSHOT=<dir>`), inte på riktig skärm.
+- Daemon (start/attach/cancel/token) testad med falsk agent; server-sync över HTTP med två databaser.
+
+## Ej verifierat
+- Windows/macOS-specifik kod (tray, CREATE_NO_WINDOW, taskkill) förutom att release-bygget kompilerar.
+- Appens SSH-tunnel mot en riktig VM; sync mellan två riktiga datorer.
+- agy som ledare med delegering (kräver `agy mcp add`, ändrar global agy-config; inte gjort här).
+- Remote Control i telefonen: kräver engångsgodkännande i terminal (svarade inte ja åt användaren).
+- Global genväg, notiser och tray på riktig skärm.
 
 ## Plan och utförare
 
