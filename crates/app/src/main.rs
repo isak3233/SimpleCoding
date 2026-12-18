@@ -69,8 +69,10 @@ fn main() -> anyhow::Result<()> {
     );
 
     window.invoke_focus_input();
-    window.run()?;
+    let _desktop_timer = desktop::init();
+    let result = window.run();
     with_app(App::stop_all);
+    result?;
     Ok(())
 }
 

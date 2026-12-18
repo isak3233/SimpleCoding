@@ -68,7 +68,8 @@ pub struct App {
     expanded_tasks: Vec<Uuid>,
     search_hits: Option<Vec<Uuid>>,
     pub remote: crate::remote::Remotes,
-    pub _tray: Option<crate::desktop::Desktop>,
+    pub desktop: crate::desktop::Desktop,
+    pub controls: crate::remote_control::Controls,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -114,7 +115,8 @@ impl App {
             expanded_tasks: Vec::new(),
             search_hits: None,
             remote: Default::default(),
-            _tray: None,
+            desktop: Default::default(),
+            controls: Default::default(),
         };
         app.refresh_targets();
         app.reload();
@@ -144,6 +146,7 @@ impl App {
         match (self.store.projects(), self.store.sessions()) {
             (Ok(p), Ok(s)) => {
                 self.projects = p;
+                self.controls.reconcile(&s);
                 self.sessions = s;
             }
             (Err(e), _) | (_, Err(e)) => self.status(format!("Databasfel: {e}")),
@@ -326,6 +329,7 @@ impl App {
             self.status(format!("Kunde inte ta bort: {e}"));
             return;
         }
+        self.controls.stop(id);
         self.transcripts.remove(&id);
         self.sessions.retain(|s| s.id != id);
         if self.current == Some(id) {
@@ -362,14 +366,14 @@ impl App {
         self.refresh_sidebar();
     }
 
-    fn show_toolbar(&self) {
+    pub(crate) fn show_toolbar(&self) {
         let w = &self.window;
         match self.current_session() {
             Some(s) => {
                 w.set_leader_index(s.leader.index() as i32);
                 w.set_model_text(s.model.clone().unwrap_or_default().into());
                 w.set_yolo(s.yolo);
-                w.set_remote_control(s.remote_control);
+                w.set_remote_control(self.controls.active(s));
                 let project = self
                     .projects
                     .iter()
@@ -462,7 +466,7 @@ impl App {
         self.show_tasks();
     }
 
-    fn info(&mut self, id: Uuid, text: &str) {
+    pub(crate) fn info(&mut self, id: Uuid, text: &str) {
         let m = self.transcript(id).add(Role::Info, "", text);
         self.persist(&[m]);
         if self.current == Some(id) {
@@ -483,6 +487,7 @@ impl App {
             self.show_toolbar();
             return;
         }
+        self.controls.stop(id);
         let had_conversation = self
             .session(id)
             .is_some_and(|s| s.conversation_id.is_some());
@@ -530,10 +535,11 @@ impl App {
 
     pub fn remote_control_toggled(&mut self, on: bool) {
         let Some(id) = self.current else { return };
-        let Some(s) = self.update_session(id, |s| s.remote_control = on) else {
+        let Some(s) = self.session(id).cloned() else {
             return;
         };
         let message = crate::remote_control::toggle(self, &s, on);
+        self.show_toolbar();
         self.info(id, &message);
     }
 
@@ -646,7 +652,7 @@ impl App {
                 let run = self.runs.remove(&id);
                 self.update_session(id, |s| s.status = status);
                 let long = run.is_some_and(|r| r.started.elapsed().as_secs() >= 30);
-                let focused = self.current == Some(id) && crate::desktop::window_focused(self);
+                let focused = crate::desktop::window_focused(self);
                 if long && !focused {
                     let title = self
                         .session(id)
@@ -674,6 +680,7 @@ impl App {
     }
 
     pub fn stop_all(&mut self) {
+        self.controls.stop_all();
         for run in self.runs.values() {
             run.ctl.cancel();
         }
@@ -719,12 +726,12 @@ impl App {
             Ok(()) => {
                 self.config = c;
                 self.refresh_targets();
-                crate::desktop::apply_hotkey(self);
                 let path = sc_core::config::path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                 self.window
                     .set_settings_message(format!("Sparat i {path}").into());
+                crate::desktop::apply_hotkey(self);
             }
             Err(e) => w.set_settings_message(format!("Kunde inte spara: {e}").into()),
         }
