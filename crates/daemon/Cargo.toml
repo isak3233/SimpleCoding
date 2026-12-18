@@ -4,9 +4,21 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[lib]
+name = "simplecoding_daemon"
+path = "src/lib.rs"
+
 [dependencies]
 sc-core.workspace = true
-anyhow.workspace = true
-axum.workspace = true
-tokio.workspace = true
 sc-adapters.workspace = true
+sc-store.workspace = true
+sc-mcp.workspace = true
+anyhow.workspace = true
+axum = { workspace = true, features = ["ws"] }
+rusqlite.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+
+[dev-dependencies]
+tungstenite.workspace = true

@@ -1,112 +1,519 @@
-//! Lokal SQLite-lagring. Varje rad har `updated_at` och `rev` för kommande sync.
+//! Lokal SQLite-lagring. Alla id:n är UUID och varje rad har `updated_at` (ms) och
+//! `dirty` (ändrad sedan senaste sync). Radering markeras med `deleted_at`.
 
-use rusqlite::{Connection, Result, params};
-use sc_core::{Role, Session};
+pub mod sync;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use sc_core::{Message, Project, Provider, Role, RunStatus, Session, Target, Task};
 use std::path::Path;
+use uuid::Uuid;
+
+pub use rusqlite::Error;
+pub type Result<T> = rusqlite::Result<T>;
+
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT 'local',
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER,
+    dirty INTEGER NOT NULL DEFAULT 1
+);
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
     title TEXT NOT NULL,
     leader TEXT NOT NULL,
     model TEXT,
     workdir TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT 'local',
     yolo INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    rev INTEGER NOT NULL DEFAULT 1
+    remote_control INTEGER NOT NULL DEFAULT 0,
+    conversation_id TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER,
+    dirty INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY,
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
     role TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL,
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    rev INTEGER NOT NULL DEFAULT 1
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    dirty INTEGER NOT NULL DEFAULT 1
 );
-PRAGMA user_version = 1;
+CREATE INDEX IF NOT EXISTS messages_by_session ON messages(session_id, created_at);
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    provider TEXT NOT NULL,
+    model TEXT,
+    prompt TEXT NOT NULL,
+    workdir TEXT NOT NULL,
+    worktree TEXT,
+    status TEXT NOT NULL,
+    result TEXT NOT NULL DEFAULT '',
+    log TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    dirty INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS tasks_by_session ON tasks(session_id, created_at);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
-pub struct Store(Connection);
+pub struct Store(pub(crate) Connection);
+
+fn uuid_col(row: &Row, i: usize) -> Result<Uuid> {
+    let s: String = row.get(i)?;
+    Uuid::parse_str(&s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn provider_col(row: &Row, i: usize) -> Result<Provider> {
+    let s: String = row.get(i)?;
+    Ok(Provider::from_id(&s).unwrap_or(Provider::Claude))
+}
+
+const SESSION_COLS: &str = "id, project_id, title, leader, model, workdir, target, yolo, \
+     remote_control, conversation_id, status, updated_at";
+
+fn session_row(row: &Row) -> Result<Session> {
+    Ok(Session {
+        id: uuid_col(row, 0)?,
+        project_id: uuid_col(row, 1)?,
+        title: row.get(2)?,
+        leader: provider_col(row, 3)?,
+        model: row.get(4)?,
+        workdir: row.get(5)?,
+        target: Target::from_key(&row.get::<_, String>(6)?),
+        yolo: row.get(7)?,
+        remote_control: row.get(8)?,
+        conversation_id: row.get(9)?,
+        status: RunStatus::from_id(&row.get::<_, String>(10)?),
+        updated_at: row.get(11)?,
+    })
+}
+
+const PROJECT_COLS: &str = "id, name, path, target, updated_at";
+
+fn project_row(row: &Row) -> Result<Project> {
+    Ok(Project {
+        id: uuid_col(row, 0)?,
+        name: row.get(1)?,
+        path: row.get(2)?,
+        target: Target::from_key(&row.get::<_, String>(3)?),
+        updated_at: row.get(4)?,
+    })
+}
+
+const MESSAGE_COLS: &str = "id, session_id, role, title, body, detail, created_at";
+
+fn message_row(row: &Row) -> Result<Message> {
+    Ok(Message {
+        id: uuid_col(row, 0)?,
+        session_id: uuid_col(row, 1)?,
+        role: Role::from_id(&row.get::<_, String>(2)?),
+        title: row.get(3)?,
+        body: row.get(4)?,
+        detail: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+const TASK_COLS: &str = "id, session_id, provider, model, prompt, workdir, worktree, status, \
+     result, log, created_at, updated_at";
+
+fn task_row(row: &Row) -> Result<Task> {
+    Ok(Task {
+        id: uuid_col(row, 0)?,
+        session_id: uuid_col(row, 1)?,
+        provider: provider_col(row, 2)?,
+        model: row.get(3)?,
+        prompt: row.get(4)?,
+        workdir: row.get(5)?,
+        worktree: row.get(6)?,
+        status: RunStatus::from_id(&row.get::<_, String>(7)?),
+        result: row.get(8)?,
+        log: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+/// Strikt stigande tid i ms även om klockan står still mellan två anrop.
+fn stamp(previous: i64) -> i64 {
+    sc_core::now_millis().max(previous + 1)
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let c = Connection::open(path)?;
+        c.busy_timeout(std::time::Duration::from_secs(10))?;
+        c.pragma_update(None, "journal_mode", "WAL")?;
+        Self::init(c)
     }
 
     pub fn in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(connection: Connection) -> Result<Self> {
-        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
-        connection.execute_batch(SCHEMA)?;
-        Ok(Store(connection))
+    fn init(c: Connection) -> Result<Self> {
+        c.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < SCHEMA_VERSION {
+            // Version 1 (skelettet) skrev aldrig riktig data; börja om.
+            c.execute_batch("DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS sessions;")?;
+        }
+        c.execute_batch(SCHEMA)?;
+        c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(Store(c))
     }
 
-    pub fn create_session(&self, s: &Session) -> Result<()> {
+    // ---- Projekt ----
+
+    pub fn upsert_project(&self, p: &Project) -> Result<()> {
         self.0.execute(
-            "INSERT INTO sessions (id, title, leader, model, workdir, yolo) VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO projects (id, name, path, target, updated_at, dirty) VALUES (?1,?2,?3,?4,?5,1)
+             ON CONFLICT(id) DO UPDATE SET name=?2, path=?3, target=?4, updated_at=?5,
+                 deleted_at=NULL, dirty=1",
+            params![p.id.to_string(), p.name, p.path, p.target.key(), p.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        let mut q = self.0.prepare(&format!(
+            "SELECT {PROJECT_COLS} FROM projects WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE"
+        ))?;
+        q.query_map([], project_row)?.collect()
+    }
+
+    pub fn project(&self, id: Uuid) -> Result<Option<Project>> {
+        self.0
+            .query_row(
+                &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
+                [id.to_string()],
+                project_row,
+            )
+            .optional()
+    }
+
+    /// Markerar projektet och dess chattar som raderade.
+    pub fn delete_project(&self, id: Uuid) -> Result<()> {
+        let now = sc_core::now_millis();
+        self.0.execute(
+            "UPDATE projects SET deleted_at=?2, updated_at=?2, dirty=1 WHERE id=?1",
+            params![id.to_string(), now],
+        )?;
+        self.0.execute(
+            "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE project_id=?1",
+            params![id.to_string(), now],
+        )?;
+        Ok(())
+    }
+
+    // ---- Sessioner ----
+
+    pub fn upsert_session(&self, s: &Session) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
+                 remote_control, conversation_id, status, updated_at, dirty)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1)
+             ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
+                 workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
+                 status=?11, updated_at=?12, deleted_at=NULL, dirty=1",
             params![
                 s.id.to_string(),
+                s.project_id.to_string(),
                 s.title,
                 s.leader.id(),
                 s.model,
-                s.workdir.to_string_lossy(),
-                s.yolo
+                s.workdir,
+                s.target.key(),
+                s.yolo,
+                s.remote_control,
+                s.conversation_id,
+                s.status.id(),
+                s.updated_at,
             ],
         )?;
         Ok(())
     }
 
-    pub fn add_message(&self, session_id: &str, role: Role, body: &str) -> Result<()> {
-        let role = match role {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
-        };
+    /// Ändrar sessionen och sätter ny `updated_at`. Returnerar den sparade sessionen.
+    pub fn update_session(&self, id: Uuid, change: impl FnOnce(&mut Session)) -> Result<Session> {
+        let mut s = self
+            .session(id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        change(&mut s);
+        s.updated_at = stamp(s.updated_at);
+        self.upsert_session(&s)?;
+        Ok(s)
+    }
+
+    /// Senast ändrade först.
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        let mut q = self.0.prepare(&format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC"
+        ))?;
+        q.query_map([], session_row)?.collect()
+    }
+
+    pub fn session(&self, id: Uuid) -> Result<Option<Session>> {
+        self.0
+            .query_row(
+                &format!(
+                    "SELECT {SESSION_COLS} FROM sessions WHERE id = ?1 AND deleted_at IS NULL"
+                ),
+                [id.to_string()],
+                session_row,
+            )
+            .optional()
+    }
+
+    pub fn delete_session(&self, id: Uuid) -> Result<()> {
         self.0.execute(
-            "INSERT INTO messages (session_id, role, body) VALUES (?1,?2,?3)",
-            params![session_id, role, body],
+            "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE id=?1",
+            params![id.to_string(), sc_core::now_millis()],
         )?;
         Ok(())
     }
 
-    /// (roll, text) i den ordning de skrevs.
-    pub fn messages(&self, session_id: &str) -> Result<Vec<(String, String)>> {
-        let mut query = self
-            .0
-            .prepare("SELECT role, body FROM messages WHERE session_id = ?1 ORDER BY id")?;
-        query
-            .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+    /// Sessioner som stod som "kör" när appen stängdes.
+    pub fn reset_running(&self) -> Result<usize> {
+        self.0.execute(
+            "UPDATE sessions SET status='cancelled', dirty=1 WHERE status='running' AND target='local'",
+            [],
+        )
+    }
+
+    // ---- Meddelanden ----
+
+    /// Läggs bara till; samma id två gånger ignoreras.
+    pub fn add_message(&self, m: &Message) -> Result<()> {
+        self.0.execute(
+            "INSERT OR IGNORE INTO messages (id, session_id, role, title, body, detail, created_at, dirty)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,1)",
+            params![
+                m.id.to_string(),
+                m.session_id.to_string(),
+                m.role.id(),
+                m.title,
+                m.body,
+                m.detail,
+                m.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// I den ordning de skrevs.
+    pub fn messages(&self, session_id: Uuid) -> Result<Vec<Message>> {
+        let mut q = self.0.prepare(&format!(
+            "SELECT {MESSAGE_COLS} FROM messages WHERE session_id = ?1 ORDER BY created_at, rowid"
+        ))?;
+        q.query_map([session_id.to_string()], message_row)?
             .collect()
+    }
+
+    /// Sessioner vars titel eller meddelanden innehåller `needle` (skiftlägesokänsligt).
+    pub fn search(&self, needle: &str) -> Result<Vec<Uuid>> {
+        let pattern = format!(
+            "%{}%",
+            needle
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let mut q = self.0.prepare(
+            "SELECT id FROM sessions WHERE deleted_at IS NULL AND (title LIKE ?1 ESCAPE '\\'
+                OR id IN (SELECT session_id FROM messages WHERE body LIKE ?1 ESCAPE '\\'))
+             ORDER BY updated_at DESC",
+        )?;
+        q.query_map([pattern], |r| uuid_col(r, 0))?.collect()
+    }
+
+    // ---- Uppgifter ----
+
+    pub fn upsert_task(&self, t: &Task) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO tasks (id, session_id, provider, model, prompt, workdir, worktree, status,
+                 result, log, created_at, updated_at, dirty)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1)
+             ON CONFLICT(id) DO UPDATE SET status=?8, result=?9, log=?10, worktree=?7,
+                 updated_at=?12, dirty=1",
+            params![
+                t.id.to_string(),
+                t.session_id.to_string(),
+                t.provider.id(),
+                t.model,
+                t.prompt,
+                t.workdir,
+                t.worktree,
+                t.status.id(),
+                t.result,
+                t.log,
+                t.created_at,
+                t.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn task(&self, id: Uuid) -> Result<Option<Task>> {
+        self.0
+            .query_row(
+                &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
+                [id.to_string()],
+                task_row,
+            )
+            .optional()
+    }
+
+    pub fn tasks(&self, session_id: Uuid) -> Result<Vec<Task>> {
+        let mut q = self.0.prepare(&format!(
+            "SELECT {TASK_COLS} FROM tasks WHERE session_id = ?1 ORDER BY created_at"
+        ))?;
+        q.query_map([session_id.to_string()], task_row)?.collect()
+    }
+
+    /// Uppgifter som stod som "kör" när ingen process längre äger dem.
+    pub fn fail_running_tasks(&self, session_id: Uuid, reason: &str) -> Result<usize> {
+        self.0.execute(
+            "UPDATE tasks SET status='cancelled', result=CASE WHEN result='' THEN ?2 ELSE result END,
+                 updated_at=?3, dirty=1
+             WHERE session_id=?1 AND status='running'",
+            params![session_id.to_string(), reason, sc_core::now_millis()],
+        )
+    }
+
+    // ---- Meta ----
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        self.0
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO meta (key, value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+            params![key, value],
+        )?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use sc_core::{Provider, Target};
+
+    pub fn sample(store: &Store) -> (Project, Session) {
+        let project = Project::new("/tmp/repo", Target::Local);
+        store.upsert_project(&project).unwrap();
+        let session = Session::new(&project, Provider::Claude);
+        store.upsert_session(&session).unwrap();
+        (project, session)
+    }
 
     #[test]
     fn messages_round_trip_and_require_a_session() {
         let store = Store::in_memory().unwrap();
-        let session = Session {
-            id: Default::default(),
-            title: "test".into(),
-            leader: Provider::Claude,
+        let (_, session) = sample(&store);
+        let m = Message::new(session.id, Role::User, "", "hej");
+        store.add_message(&m).unwrap();
+        store.add_message(&m).unwrap();
+        assert_eq!(store.messages(session.id).unwrap(), [m]);
+        let orphan = Message::new(Uuid::new_v4(), Role::User, "", "x");
+        assert!(store.add_message(&orphan).is_err());
+    }
+
+    #[test]
+    fn sessions_are_listed_latest_first_and_can_be_deleted() {
+        let store = Store::in_memory().unwrap();
+        let (project, first) = sample(&store);
+        let mut second = Session::new(&project, Provider::Codex);
+        second.updated_at = first.updated_at + 1;
+        store.upsert_session(&second).unwrap();
+        let ids: Vec<_> = store.sessions().unwrap().iter().map(|s| s.id).collect();
+        assert_eq!(ids, [second.id, first.id]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let updated = store
+            .update_session(first.id, |s| s.conversation_id = Some("abc".into()))
+            .unwrap();
+        assert!(updated.updated_at > first.updated_at);
+        assert_eq!(store.sessions().unwrap()[0].id, first.id);
+        store.delete_session(first.id).unwrap();
+        assert_eq!(store.sessions().unwrap().len(), 1);
+        assert!(store.session(first.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn search_finds_title_and_message_text() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        store
+            .add_message(&Message::new(
+                session.id,
+                Role::User,
+                "",
+                "fixa 100% av buggen",
+            ))
+            .unwrap();
+        assert_eq!(store.search("100%").unwrap(), [session.id]);
+        assert_eq!(store.search("ny chat").unwrap(), [session.id]);
+        assert!(store.search("finns_inte").unwrap().is_empty());
+    }
+
+    #[test]
+    fn tasks_round_trip() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        let mut task = Task {
+            id: Uuid::new_v4(),
+            session_id: session.id,
+            provider: Provider::Codex,
             model: None,
-            workdir: ".".into(),
-            target: Target::Local,
-            yolo: false,
-            remote_control: false,
+            prompt: "skriv tester".into(),
+            workdir: "/tmp/repo".into(),
+            worktree: None,
+            status: RunStatus::Running,
+            result: String::new(),
+            log: String::new(),
+            created_at: 1,
+            updated_at: 1,
         };
-        store.create_session(&session).unwrap();
-        let id = session.id.to_string();
-        store.add_message(&id, Role::User, "hej").unwrap();
-        assert_eq!(
-            store.messages(&id).unwrap(),
-            [("user".to_string(), "hej".to_string())]
-        );
-        assert!(store.add_message("finns-inte", Role::User, "x").is_err());
+        store.upsert_task(&task).unwrap();
+        task.status = RunStatus::Done;
+        task.result = "klart".into();
+        store.upsert_task(&task).unwrap();
+        assert_eq!(store.task(task.id).unwrap().unwrap(), task);
+        assert_eq!(store.tasks(session.id).unwrap(), [task]);
+    }
+
+    #[test]
+    fn file_database_reopens_with_data() {
+        let dir = std::env::temp_dir().join(format!("sc-store-{}", Uuid::new_v4()));
+        let path = dir.join("data.db");
+        let id = {
+            let store = Store::open(&path).unwrap();
+            sample(&store).1.id
+        };
+        let store = Store::open(&path).unwrap();
+        assert!(store.session(id).unwrap().is_some());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

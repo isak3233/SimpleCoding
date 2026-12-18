@@ -1,69 +1,138 @@
 // Inget konsolfönster på Windows i release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use sc_core::{Provider, RunRequest};
-use slint::{ModelRc, SharedString, VecModel};
-use std::rc::Rc;
+mod app;
+mod chat;
+mod delegation;
+mod desktop;
+mod markdown;
+mod remote;
+mod remote_control;
+mod settings;
+mod sync;
+mod ui;
+
+use app::{App, with_app};
+use uuid::Uuid;
 
 slint::include_modules!();
 
-fn strings(items: &[&str]) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        items
-            .iter()
-            .map(|s| SharedString::from(*s))
-            .collect::<Vec<_>>(),
-    ))
+fn uuid(s: &str) -> Option<Uuid> {
+    Uuid::parse_str(s).ok()
 }
 
-fn message(from_user: bool, author: &str, text: &str) -> ChatMessage {
-    ChatMessage {
-        from_user,
-        author: author.into(),
-        text: text.into(),
+fn main() -> anyhow::Result<()> {
+    // Ledaren startar oss som MCP-server: `simplecoding mcp`.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return sc_mcp::serve_stdio();
     }
+    let store_path = delegation::db_path();
+    let store = sc_store::Store::open(&store_path)
+        .map_err(|e| anyhow::anyhow!("kunde inte öppna {}: {e}", store_path.display()))?;
+    let _ = store.reset_running();
+    let (config, config_error) = match sc_core::config::load() {
+        Ok(c) => (c, None),
+        Err(e) => (Default::default(), Some(format!("{e:#}"))),
+    };
+
+    let window = MainWindow::new()?;
+    wire(&window);
+    let app = App::new(window.clone_strong(), store, config);
+    if let Some(e) = config_error {
+        app.status(format!("Fel i config: {e}"));
+    }
+    app::install(app);
+    with_app(remote::reattach);
+
+    let tasks_timer = slint::Timer::default();
+    tasks_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(1),
+        || {
+            with_app(App::poll_tasks);
+        },
+    );
+
+    // Sync var femte minut och direkt vid start, om en server är inställd.
+    with_app(|a| sync::start_with(a, true));
+    let sync_timer = slint::Timer::default();
+    sync_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(300),
+        || {
+            with_app(|a| sync::start_with(a, true));
+        },
+    );
+
+    window.invoke_focus_input();
+    window.run()?;
+    with_app(App::stop_all);
+    Ok(())
 }
 
-fn main() -> Result<(), slint::PlatformError> {
-    let window = MainWindow::new()?;
-    window.set_chats(strings(&["Ny chat"]));
-    window.set_providers(strings(&Provider::ALL.map(Provider::label)));
-    window.set_targets(strings(&["Lokalt", "VM (inte konfigurerad)"]));
-
-    let messages = Rc::new(VecModel::from(vec![message(
-        false,
-        "SimpleCoding",
-        "Skelettläge: inget skickas till någon AI än. Skicka något för att se vilket kommando som skulle köras.",
-    )]));
-    window.set_messages(messages.clone().into());
-
-    let weak = window.as_weak();
-    window.on_send(move |text| {
-        let text = text.trim().to_string();
-        let Some(window) = weak.upgrade() else { return };
-        if text.is_empty() {
-            return;
-        }
-        let provider = Provider::ALL[window.get_provider_index().clamp(0, 2) as usize];
-        let yolo = window.get_yolo();
-        let adapter = sc_adapters::adapter(provider);
-        let request = RunRequest {
-            prompt: text.clone(),
-            yolo,
-            ..Default::default()
-        };
-        let mut specs = vec![adapter.run_command(&request)];
-        if window.get_remote_control() {
-            specs.extend(adapter.remote_control_command("SimpleCoding", yolo));
-        }
-        let commands: Vec<String> = specs
-            .iter()
-            .map(|c| format!("{} {}", c.program, c.args.join(" ")))
-            .collect();
-        messages.push(message(true, "Du", &text));
-        let reply = format!("Skulle kört:\n{}", commands.join("\n"));
-        messages.push(message(false, provider.label(), &reply));
+/// Kopplar UI:ts callbacks till appen.
+fn wire(w: &MainWindow) {
+    w.on_search_changed(|t| {
+        with_app(|a| a.search(&t));
     });
-
-    window.run()
+    w.on_select_chat(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.select_chat(id));
+        }
+    });
+    w.on_select_project(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.select_project(id));
+        }
+    });
+    w.on_new_chat(|project| {
+        with_app(|a| a.new_chat(uuid(&project)));
+    });
+    w.on_delete_chat(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.delete_chat(id));
+        }
+    });
+    w.on_add_project(|path, target| {
+        with_app(|a| a.add_project(&path, target.max(0) as usize));
+    });
+    w.on_toggle_item(|i| {
+        with_app(|a| a.toggle_item(i.max(0) as usize));
+    });
+    w.on_toggle_task(|i| {
+        with_app(|a| a.toggle_task(i.max(0) as usize));
+    });
+    w.on_send(|text| {
+        with_app(|a| a.send(&text));
+    });
+    w.on_stop(|| {
+        with_app(App::stop);
+    });
+    w.on_leader_changed(|i| {
+        with_app(|a| a.leader_changed(i.max(0) as usize));
+    });
+    w.on_model_edited(|t| {
+        with_app(|a| a.model_edited(&t));
+    });
+    w.on_yolo_toggled(|on| {
+        with_app(|a| a.yolo_toggled(on));
+    });
+    w.on_remote_control_toggled(|on| {
+        with_app(|a| a.remote_control_toggled(on));
+    });
+    w.on_switcher_query(|t| {
+        with_app(|a| a.switcher_query(&t));
+    });
+    w.on_open_settings(|| {
+        with_app(App::open_settings);
+    });
+    w.on_save_settings(|| {
+        with_app(App::save_settings);
+    });
+    w.on_refresh_cli(|| {
+        with_app(|a| a.refresh_cli());
+    });
+    w.on_sync_now(|| {
+        with_app(App::sync_now);
+    });
 }

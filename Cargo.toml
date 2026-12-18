@@ -11,7 +11,9 @@ publish = false
 sc-core = { path = "crates/core" }
 sc-adapters = { path = "crates/adapters" }
 sc-store = { path = "crates/store" }
+sc-mcp = { path = "crates/mcp", package = "simplecoding-mcp" }
 anyhow = "1"
+libc = "0.2"
 axum = "0.8"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +22,8 @@ slint = "1.19"
 slint-build = "1.19"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 toml = "1"
+tungstenite = "0.27"
+ureq = { version = "3", default-features = false, features = ["json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [profile.release]

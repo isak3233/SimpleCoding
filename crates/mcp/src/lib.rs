@@ -1,0 +1,562 @@
+//! MCP-server över stdio (en JSON-RPC-rad per meddelande) som ger ledaren
+//! verktyg för att delegera till andra agenter. Startas av appen eller daemonen
+//! som `simplecoding mcp` / `simplecoding-daemon mcp` / `simplecoding-mcp`.
+//!
+//! Sessionen beskrivs med miljövariabler (se [`Context`]). Uppgifterna sparas i
+//! samma SQLite-databas som appen läser, så att de syns som kort i chatten.
+
+use anyhow::Result;
+use sc_core::protocol::RunSpec;
+use sc_core::{AgentEvent, McpServer, Provider, RunStatus, Task};
+use sc_store::Store;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub const ENV_DB: &str = "SIMPLECODING_DB";
+pub const ENV_SESSION: &str = "SIMPLECODING_SESSION";
+pub const ENV_WORKDIR: &str = "SIMPLECODING_WORKDIR";
+pub const ENV_YOLO: &str = "SIMPLECODING_YOLO";
+pub const ENV_DEPTH: &str = "SIMPLECODING_DEPTH";
+
+/// Högst så många hjälpagenter samtidigt per ledare.
+pub const MAX_CONCURRENT: usize = 3;
+/// Codex avbryter MCP-anrop efter 60 s, så vi svarar alltid inom 50 s.
+const DEFAULT_WAIT_SECS: u64 = 50;
+const MAX_WAIT_SECS: u64 = 50;
+
+/// Sessionen som MCP-servern arbetar åt.
+#[derive(Debug, Clone)]
+pub struct Context {
+    pub db: PathBuf,
+    pub session_id: Uuid,
+    pub workdir: String,
+    /// Ärvs från sessionen. Hjälpagenter får aldrig mer än ledaren.
+    pub yolo: bool,
+    /// 0 för ledarens MCP-server. Hjälpagenter får ingen MCP-server alls.
+    pub depth: u32,
+    /// Längsta tid en hjälpagent får köra.
+    pub timeout: Duration,
+}
+
+impl Context {
+    pub fn from_env() -> Result<Context> {
+        let var = |k: &str| std::env::var(k).map_err(|_| anyhow::anyhow!("{k} saknas"));
+        Ok(Context {
+            db: var(ENV_DB)?.into(),
+            session_id: Uuid::parse_str(&var(ENV_SESSION)?)?,
+            workdir: var(ENV_WORKDIR)?,
+            yolo: std::env::var(ENV_YOLO).is_ok_and(|v| v == "1"),
+            depth: std::env::var(ENV_DEPTH)
+                .ok()
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(0),
+            timeout: Duration::from_secs(
+                std::env::var("SIMPLECODING_TASK_TIMEOUT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(30 * 60),
+            ),
+        })
+    }
+
+    /// Miljön som ledaren ska ge MCP-servern.
+    pub fn env(&self) -> Vec<(String, String)> {
+        vec![
+            (ENV_DB.into(), self.db.display().to_string()),
+            (ENV_SESSION.into(), self.session_id.to_string()),
+            (ENV_WORKDIR.into(), self.workdir.clone()),
+            (ENV_YOLO.into(), if self.yolo { "1" } else { "0" }.into()),
+            (ENV_DEPTH.into(), self.depth.to_string()),
+        ]
+    }
+}
+
+/// Bygger MCP-serverkonfigurationen för en tur och skriver Claudes JSON-fil.
+pub fn server_for(run: &RunSpec, exe: &Path, exe_args: &[&str], db: &Path) -> Result<McpServer> {
+    let ctx = Context {
+        db: db.to_path_buf(),
+        session_id: run.session_id,
+        workdir: run.workdir.clone(),
+        yolo: run.yolo,
+        depth: 0,
+        timeout: Duration::ZERO,
+    };
+    let mut server = McpServer {
+        command: exe.display().to_string(),
+        args: exe_args.iter().map(|s| s.to_string()).collect(),
+        env: ctx.env(),
+        config_file: None,
+    };
+    let dir = sc_core::data_dir().join("mcp");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(format!("{}.json", run.session_id));
+    std::fs::write(&file, server.claude_config_json())?;
+    server.config_file = Some(file);
+    Ok(server)
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Pågående hjälpagenter: task-id → handtag.
+    running: HashMap<Uuid, sc_adapters::process::RunHandle>,
+    /// Uppgifter vars slutstatus är sparad.
+    finished: std::collections::HashSet<Uuid>,
+}
+
+/// Tillståndet för en MCP-server.
+pub struct Server {
+    ctx: Context,
+    shared: Arc<(Mutex<Shared>, Condvar)>,
+}
+
+fn text_result(text: impl Into<String>, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text.into()}], "isError": is_error})
+}
+
+fn tools() -> Value {
+    let mut tools: Vec<Value> = Provider::ALL
+        .iter()
+        .map(|p| {
+            json!({
+                "name": format!("delegate_to_{}", p.id()),
+                "description": format!(
+                    "Ge en avgränsad deluppgift till {}. Den ser inte din konversation, så \
+                     skriv all kontext i `task`. Svarar med resultatet om det blir klart \
+                     inom `wait_seconds` (högst 50), annars med ett task_id som du hämtar \
+                     med get_task_result. Skrivande uppgifter i ett git-repo körs i ett \
+                     eget git worktree på en egen gren som du sedan granskar och slår ihop.",
+                    p.label()
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task": {"type": "string", "description": "Uppgiften, med all nödvändig kontext"},
+                        "model": {"type": "string", "description": "Valfri modell"},
+                        "workdir": {"type": "string", "description": "Mapp att arbeta i (standard: projektets)"},
+                        "readonly": {"type": "boolean", "description": "Sant om uppgiften bara läser (inget eget worktree)"},
+                        "wait_seconds": {"type": "integer", "description": "Hur länge svaret väntas in, 0–50"}
+                    },
+                    "required": ["task"]
+                }
+            })
+        })
+        .collect();
+    tools.push(json!({
+        "name": "list_agents",
+        "description": "Lista agenter som kan ta uppgifter, och dina pågående uppgifter",
+        "inputSchema": {"type": "object", "properties": {}}
+    }));
+    tools.push(json!({
+        "name": "get_task_result",
+        "description": "Hämta status och resultat för en delegerad uppgift. Väntar upp till wait_seconds (högst 50) om den fortfarande kör.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "wait_seconds": {"type": "integer"}
+            },
+            "required": ["task_id"]
+        }
+    }));
+    json!({ "tools": tools })
+}
+
+/// Kör `git` och returnerar stdout om det lyckas.
+fn git(dir: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    sc_adapters::process::hide_console(&mut cmd);
+    let out = cmd.output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Skapar ett eget worktree på grenen `simplecoding/<kort id>` om `dir` är ett git-repo.
+pub fn create_worktree(dir: &str, task_id: Uuid) -> Option<(String, String)> {
+    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+    // Ett repo utan commits kan inte få ett worktree.
+    git(&top, &["rev-parse", "--verify", "HEAD"])?;
+    let short = &task_id.simple().to_string()[..8];
+    let branch = format!("simplecoding/{short}");
+    let path = sc_core::data_dir().join("worktrees").join(short);
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let path_s = path.display().to_string();
+    git(&top, &["worktree", "add", "-b", &branch, &path_s, "HEAD"])?;
+    Some((path_s, branch))
+}
+
+fn clamp_wait(v: &Value) -> Duration {
+    Duration::from_secs(v.as_u64().unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS))
+}
+
+fn describe(t: &Task) -> String {
+    let mut s = format!(
+        "task_id: {}\nagent: {}\nstatus: {}",
+        t.id,
+        t.provider.label(),
+        t.status.id()
+    );
+    if let Some(w) = &t.worktree {
+        s.push_str(&format!("\nworktree: {w}"));
+    }
+    if !t.result.is_empty() {
+        s.push_str(&format!("\n\nresultat:\n{}", t.result));
+    } else if t.status == RunStatus::Running {
+        s.push_str("\n\nKör fortfarande. Anropa get_task_result igen senare.");
+    }
+    s
+}
+
+impl Server {
+    pub fn new(ctx: Context) -> Server {
+        Server {
+            ctx,
+            shared: Arc::new((Mutex::new(Shared::default()), Condvar::new())),
+        }
+    }
+
+    fn store(&self) -> Result<Store> {
+        Ok(Store::open(&self.ctx.db)?)
+    }
+
+    /// Svarar på ett JSON-RPC-anrop. `None` för notifieringar.
+    pub fn handle(&self, request: &Value) -> Option<Value> {
+        let id = request.get("id")?;
+        let params = &request["params"];
+        let result = match request["method"].as_str().unwrap_or_default() {
+            "initialize" => json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "simplecoding", "version": env!("CARGO_PKG_VERSION")}
+            }),
+            "ping" => json!({}),
+            "tools/list" => tools(),
+            "tools/call" => self.call(
+                params["name"].as_str().unwrap_or_default(),
+                &params["arguments"],
+            ),
+            _ => {
+                return Some(json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32601, "message": "method not found"}}));
+            }
+        };
+        Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }
+
+    fn call(&self, name: &str, args: &Value) -> Value {
+        let outcome = if let Some(p) = name
+            .strip_prefix("delegate_to_")
+            .and_then(Provider::from_id)
+        {
+            self.delegate(p, args)
+        } else {
+            match name {
+                "list_agents" => self.list_agents(),
+                "get_task_result" => self.get_task_result(args),
+                _ => Err(anyhow::anyhow!("okänt verktyg {name}")),
+            }
+        };
+        match outcome {
+            Ok(text) => text_result(text, false),
+            Err(e) => text_result(format!("{e:#}"), true),
+        }
+    }
+
+    fn list_agents(&self) -> Result<String> {
+        let mut lines = Vec::new();
+        for p in Provider::ALL {
+            let found = sc_adapters::discover::find(p.program()).is_some();
+            lines.push(format!(
+                "{} (delegate_to_{}): {}",
+                p.label(),
+                p.id(),
+                if found { "installerad" } else { "saknas" }
+            ));
+        }
+        let tasks = self.store()?.tasks(self.ctx.session_id)?;
+        let running: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.status == RunStatus::Running)
+            .map(|t| {
+                format!(
+                    "{} {} – {}",
+                    t.id,
+                    t.provider.label(),
+                    first_line(&t.prompt)
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "\nPågående uppgifter ({}/{MAX_CONCURRENT}):{}",
+            running.len(),
+            if running.is_empty() {
+                " inga".to_string()
+            } else {
+                format!("\n{}", running.join("\n"))
+            }
+        ));
+        Ok(lines.join("\n"))
+    }
+
+    fn delegate(&self, provider: Provider, args: &Value) -> Result<String> {
+        if self.ctx.depth > 0 {
+            anyhow::bail!("Hjälpagenter får inte delegera vidare.");
+        }
+        let task_text = args["task"].as_str().unwrap_or_default().trim();
+        if task_text.is_empty() {
+            anyhow::bail!("`task` saknas.");
+        }
+        {
+            let shared = self.shared.0.lock().unwrap();
+            if shared.running.len() >= MAX_CONCURRENT {
+                anyhow::bail!(
+                    "Redan {MAX_CONCURRENT} hjälpagenter igång. Vänta på något resultat först."
+                );
+            }
+        }
+        let workdir = args["workdir"]
+            .as_str()
+            .filter(|w| !w.trim().is_empty())
+            .unwrap_or(&self.ctx.workdir)
+            .to_string();
+        let task_id = Uuid::new_v4();
+        let readonly = args["readonly"].as_bool().unwrap_or(false);
+        let worktree = if readonly {
+            None
+        } else {
+            create_worktree(&workdir, task_id)
+        };
+        let run_dir = worktree
+            .as_ref()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| workdir.clone());
+        let model = args["model"]
+            .as_str()
+            .map(str::to_string)
+            .filter(|m| !m.trim().is_empty());
+        let now = sc_core::now_millis();
+        let mut task = Task {
+            id: task_id,
+            session_id: self.ctx.session_id,
+            provider,
+            model: model.clone(),
+            prompt: task_text.to_string(),
+            workdir: workdir.clone(),
+            worktree: worktree.as_ref().map(|(p, b)| format!("{p} (gren {b})")),
+            status: RunStatus::Running,
+            result: String::new(),
+            log: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.store()?.upsert_task(&task)?;
+
+        let mut prompt = task_text.to_string();
+        if let Some((path, branch)) = &worktree {
+            prompt.push_str(&format!(
+                "\n\n(Du arbetar i ett eget git worktree: {path}, gren {branch}. \
+                 Committa dina ändringar där när du är klar.)"
+            ));
+        }
+        let spec = RunSpec {
+            session_id: self.ctx.session_id,
+            provider,
+            model,
+            workdir: run_dir,
+            prompt,
+            resume: None,
+            yolo: self.ctx.yolo,
+            delegation: false,
+        };
+        let (cmd, parser) = match sc_adapters::prepare_with(&spec, None, false) {
+            Ok(x) => x,
+            Err(e) => {
+                task.status = RunStatus::Error;
+                task.result = e.clone();
+                task.updated_at = sc_core::now_millis();
+                self.store()?.upsert_task(&task)?;
+                anyhow::bail!(e);
+            }
+        };
+
+        let db = self.ctx.db.clone();
+        let shared = self.shared.clone();
+        let state = Arc::new(Mutex::new(task.clone()));
+        let text = Arc::new(Mutex::new(String::new()));
+        let (st, tx) = (state.clone(), text.clone());
+        let handle = sc_adapters::process::spawn(cmd, parser, move |out| {
+            use sc_adapters::process::RunOutput;
+            let mut t = st.lock().unwrap();
+            let mut save = false;
+            match out {
+                RunOutput::Event(AgentEvent::TextDelta { text }) => {
+                    tx.lock().unwrap().push_str(&text)
+                }
+                RunOutput::Event(AgentEvent::Text { text }) => *tx.lock().unwrap() = text,
+                RunOutput::Event(AgentEvent::ToolCall { name, input, .. }) => {
+                    t.log
+                        .push_str(&format!("→ {name} {}\n", first_line(&input)));
+                    tx.lock().unwrap().clear();
+                    save = true;
+                }
+                RunOutput::Event(AgentEvent::Error { message, .. }) => {
+                    t.log.push_str(&format!("✗ {}\n", first_line(&message)));
+                    if t.result.is_empty() {
+                        t.result = message;
+                    }
+                    save = true;
+                }
+                RunOutput::Event(_) => {}
+                RunOutput::Exit(status) => {
+                    t.status = status;
+                    let final_text = tx.lock().unwrap().trim().to_string();
+                    if !final_text.is_empty() {
+                        t.result = final_text;
+                    } else if t.result.is_empty() {
+                        t.result = format!("(inget svar, status {})", status.id());
+                    }
+                    save = true;
+                }
+            }
+            if save {
+                t.updated_at = sc_core::now_millis();
+                if let Ok(store) = Store::open(&db) {
+                    let _ = store.upsert_task(&t);
+                }
+            }
+            // Först när slutstatusen är sparad får väntande anrop veta att den är klar.
+            if t.status != RunStatus::Running {
+                let id = t.id;
+                drop(t);
+                let (lock, cvar) = &*shared;
+                let mut s = lock.lock().unwrap();
+                s.running.remove(&id);
+                s.finished.insert(id);
+                cvar.notify_all();
+            }
+        })?;
+        {
+            let (lock, _) = &*self.shared;
+            let mut s = lock.lock().unwrap();
+            // Processen kan redan vara klar; lägg bara till den om den fortfarande kör.
+            if !s.finished.contains(&task_id) {
+                s.running.insert(task_id, handle.clone());
+            }
+        }
+        // Tidsgräns.
+        let timeout = self.ctx.timeout;
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*shared;
+            let guard = lock.lock().unwrap();
+            let (guard, result) = cvar
+                .wait_timeout_while(guard, timeout, |s| s.running.contains_key(&task_id))
+                .unwrap();
+            drop(guard);
+            if result.timed_out() {
+                handle.cancel();
+            }
+        });
+        self.wait_for(task_id, clamp_wait(&args["wait_seconds"]))
+    }
+
+    fn get_task_result(&self, args: &Value) -> Result<String> {
+        let id = Uuid::parse_str(args["task_id"].as_str().unwrap_or_default())
+            .map_err(|_| anyhow::anyhow!("ogiltigt task_id"))?;
+        self.wait_for(id, clamp_wait(&args["wait_seconds"]))
+    }
+
+    /// Väntar tills uppgiften är klar eller tiden gått, och beskriver läget.
+    fn wait_for(&self, id: Uuid, wait: Duration) -> Result<String> {
+        let deadline = Instant::now() + wait;
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap();
+        while guard.running.contains_key(&id) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            guard = cvar.wait_timeout(guard, left).unwrap().0;
+        }
+        drop(guard);
+        let task = self
+            .store()?
+            .task(id)?
+            .filter(|t| t.session_id == self.ctx.session_id)
+            .ok_or_else(|| anyhow::anyhow!("hittar ingen uppgift {id} i den här chatten"))?;
+        Ok(describe(&task))
+    }
+
+    /// Stoppar alla hjälpagenter (när ledaren avslutas).
+    pub fn shutdown(&self) {
+        let running: Vec<_> = {
+            let (lock, _) = &*self.shared;
+            lock.lock().unwrap().running.values().cloned().collect()
+        };
+        for h in &running {
+            h.cancel();
+        }
+        // Låt `Exit` hinna sparas.
+        let (lock, cvar) = &*self.shared;
+        let guard = lock.lock().unwrap();
+        let _ = cvar
+            .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.running.is_empty())
+            .unwrap();
+    }
+}
+
+fn first_line(s: &str) -> String {
+    let line = s.lines().next().unwrap_or_default();
+    line.chars().take(120).collect()
+}
+
+/// Läser JSON-RPC från stdin och svarar på stdout. Varje verktygsanrop körs i en
+/// egen tråd så att ledaren kan vänta på flera hjälpagenter samtidigt.
+pub fn serve_stdio() -> Result<()> {
+    let ctx = Context::from_env()?;
+    let server = Arc::new(Server::new(ctx));
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let write = |out: &Mutex<std::io::Stdout>, v: Value| {
+        let mut o = out.lock().unwrap();
+        let _ = writeln!(o, "{v}");
+        let _ = o.flush();
+    };
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request = match serde_json::from_str::<Value>(&line) {
+            Ok(r) => r,
+            Err(_) => {
+                write(
+                    &out,
+                    json!({"jsonrpc": "2.0", "id": null,
+                    "error": {"code": -32700, "message": "parse error"}}),
+                );
+                continue;
+            }
+        };
+        if request["method"] == "tools/call" {
+            let (server, out) = (server.clone(), out.clone());
+            std::thread::spawn(move || {
+                if let Some(r) = server.handle(&request) {
+                    write(&out, r);
+                }
+            });
+        } else if let Some(r) = server.handle(&request) {
+            write(&out, r);
+        }
+    }
+    server.shutdown();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

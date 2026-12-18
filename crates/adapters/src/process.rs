@@ -1,0 +1,336 @@
+//! Kör en agent som barnprocess, strömmar händelser och kan döda hela processträdet.
+
+use crate::discover::Program;
+use sc_core::{AgentEvent, CommandSpec, EventParser, RunStatus};
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+
+/// Det köraren skickar: händelser och till sist en slutstatus.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunOutput {
+    Event(AgentEvent),
+    Exit(RunStatus),
+}
+
+/// Stoppar processen (och alla dess barn) när `cancel` anropas.
+#[derive(Clone)]
+pub struct RunHandle {
+    child: Arc<Mutex<Option<Child>>>,
+    cancelled: Arc<AtomicBool>,
+    pid: u32,
+}
+
+impl RunHandle {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        kill_tree(self.pid);
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Inget konsolfönster för barnprocesser på Windows.
+pub fn hide_console(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Egen processgrupp så att hela trädet kan dödas.
+fn own_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// Dödar processen och alla dess barn.
+pub fn kill_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        // Processgruppen har samma id som ledarprocessen (se `own_process_group`).
+        // SIGTERM först så att CLI:t hinner städa, sedan SIGKILL.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_console(&mut cmd);
+        let _ = cmd.status();
+    }
+}
+
+/// Bygger kommandot. `program` är den upplösta sökvägen till `spec.program`.
+/// Processen får en egen processgrupp så att stopp dödar hela trädet.
+pub fn command(program: &Program, spec: &CommandSpec, workdir: &Path) -> Command {
+    let mut cmd = command_in_parent_group(program, spec, workdir);
+    own_process_group(&mut cmd);
+    cmd
+}
+
+/// Som `command`, men processen stannar i förälderns processgrupp. Används för
+/// hjälpagenter: när ledarens grupp dödas dör de också.
+pub fn command_in_parent_group(program: &Program, spec: &CommandSpec, workdir: &Path) -> Command {
+    let mut cmd = Command::new(&program.path);
+    cmd.args(&program.prefix_args)
+        .args(&spec.args)
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Om appen startats inifrån en Claude Code-session ska agenten inte tro att den är nästlad.
+    cmd.env_remove("CLAUDECODE");
+    hide_console(&mut cmd);
+    cmd
+}
+
+/// Startar processen och skickar `RunOutput` till `sink` från en bakgrundstråd.
+/// Sista anropet är alltid `RunOutput::Exit`.
+pub fn spawn(
+    mut cmd: Command,
+    mut parser: Box<dyn EventParser>,
+    sink: impl FnMut(RunOutput) + Send + 'static,
+) -> std::io::Result<RunHandle> {
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let child = Arc::new(Mutex::new(Some(child)));
+    let handle = RunHandle {
+        child: child.clone(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        pid,
+    };
+
+    enum Line {
+        Out(String),
+        Err(String),
+    }
+    let (tx, rx) = mpsc::channel::<Line>();
+    let readers: Vec<_> = [
+        stdout.map(|s| Box::new(s) as Box<dyn Read + Send>),
+        stderr.map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(i, stream)| {
+        let stream = stream?;
+        let tx = tx.clone();
+        Some(std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let msg = if i == 0 {
+                    Line::Out(line)
+                } else {
+                    Line::Err(line)
+                };
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        }))
+    })
+    .collect();
+    drop(tx);
+
+    let h = handle.clone();
+    let mut sink = sink;
+    std::thread::spawn(move || {
+        let mut finished: Option<bool> = None;
+        let mut had_error = false;
+        let mut stderr_tail: Vec<String> = Vec::new();
+        // Barnbarn (t.ex. en dev-server som agenten startat) kan hålla stdout öppen efter
+        // att agenten avslutats; därför väntar vi på processen, inte på att strömmen stängs.
+        let mut exited_at: Option<std::time::Instant> = None;
+        loop {
+            let line = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(at) = exited_at {
+                        if at.elapsed() > std::time::Duration::from_millis(500) {
+                            break;
+                        }
+                    } else if child
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+                    {
+                        exited_at = Some(std::time::Instant::now());
+                    }
+                    continue;
+                }
+            };
+            let events = match line {
+                Line::Out(l) if l.trim().is_empty() => continue,
+                Line::Out(l) => parser.parse_line(&l),
+                Line::Err(l) => {
+                    stderr_tail.push(l.clone());
+                    if stderr_tail.len() > 20 {
+                        stderr_tail.remove(0);
+                    }
+                    parser.parse_stderr(&l)
+                }
+            };
+            for e in events {
+                match &e {
+                    AgentEvent::Finished { ok } => finished = Some(*ok),
+                    AgentEvent::Error { .. } => had_error = true,
+                    _ => {}
+                }
+                sink(RunOutput::Event(e));
+            }
+        }
+        drop(readers);
+        let exit = child.lock().unwrap().take().map(|mut c| c.wait());
+        let exit_ok = matches!(&exit, Some(Ok(s)) if s.success());
+        let status = if h.is_cancelled() {
+            RunStatus::Cancelled
+        } else if (finished == Some(true) && !had_error) || (finished.is_none() && exit_ok) {
+            RunStatus::Done
+        } else {
+            if !had_error {
+                let code = match exit {
+                    Some(Ok(s)) => s.to_string(),
+                    Some(Err(e)) => e.to_string(),
+                    None => "okänd".into(),
+                };
+                let tail = stderr_tail.join("\n");
+                let message = if tail.trim().is_empty() {
+                    format!("Processen avslutades ({code})")
+                } else {
+                    format!("Processen avslutades ({code}):\n{tail}")
+                };
+                sink(RunOutput::Event(AgentEvent::Error {
+                    quota: sc_core::event::looks_like_quota_error(&tail),
+                    message,
+                }));
+            }
+            RunStatus::Error
+        };
+        sink(RunOutput::Exit(status));
+    });
+    Ok(handle)
+}
+
+/// Kör synkront och samlar allt. För tester och MCP-hjälpagenter.
+pub fn run_to_end(
+    cmd: Command,
+    parser: Box<dyn EventParser>,
+) -> std::io::Result<(Vec<AgentEvent>, RunStatus)> {
+    let (tx, rx) = mpsc::channel();
+    spawn(cmd, parser, move |o| {
+        let _ = tx.send(o);
+    })?;
+    let mut events = Vec::new();
+    for o in rx {
+        match o {
+            RunOutput::Event(e) => events.push(e),
+            RunOutput::Exit(s) => return Ok((events, s)),
+        }
+    }
+    Ok((events, RunStatus::Error))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::parse::ClaudeParser;
+    use std::time::{Duration, Instant};
+
+    fn sh(script: &str) -> Command {
+        let program = Program {
+            path: "/bin/sh".into(),
+            prefix_args: vec![],
+        };
+        let spec = CommandSpec::new("sh", vec!["-c".into(), script.into()]);
+        command(&program, &spec, Path::new("/"))
+    }
+
+    #[test]
+    fn streams_events_and_reports_done() {
+        let (events, status) = run_to_end(
+            sh(r#"echo '{"type":"system","subtype":"init","session_id":"s1"}'; echo '{"type":"result","is_error":false,"usage":{}}'"#),
+            Box::new(ClaudeParser::default()),
+        )
+        .unwrap();
+        assert_eq!(status, RunStatus::Done);
+        assert_eq!(
+            events[0],
+            AgentEvent::Started {
+                conversation_id: "s1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn failing_process_reports_stderr() {
+        let (events, status) = run_to_end(
+            sh("echo 'trasigt' >&2; exit 3"),
+            Box::new(ClaudeParser::default()),
+        )
+        .unwrap();
+        assert_eq!(status, RunStatus::Error);
+        assert!(events.iter().any(
+            |e| matches!(e, AgentEvent::Error { message, .. } if message.contains("trasigt"))
+        ));
+    }
+
+    #[test]
+    fn cancel_kills_the_whole_process_tree() {
+        let marker = std::env::temp_dir().join(format!("sc-kill-{}", uuid::Uuid::new_v4()));
+        // Barnprocessen skulle skriva markören efter 3 s om den överlevde.
+        let script = format!("(sleep 3; touch {}) & sleep 30", marker.display());
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn(sh(&script), Box::new(ClaudeParser::default()), move |o| {
+            let _ = tx.send(o);
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        handle.cancel();
+        let status = loop {
+            if let RunOutput::Exit(s) = rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                break s;
+            }
+        };
+        assert_eq!(status, RunStatus::Cancelled);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!marker.exists(), "barnprocessen överlevde stopp");
+    }
+}

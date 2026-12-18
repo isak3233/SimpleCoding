@@ -1,85 +1,653 @@
-import { Button, CheckBox, ComboBox, LineEdit, ListView, Switch } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView, Switch, TextEdit, Palette } from "std-widgets.slint";
 
-export struct ChatMessage { from-user: bool, author: string, text: string }
+// Ett block i ett inlägg. kind: p, h, li, quote, code, add, del, ctx
+export struct MdBlock { kind: string, text: string, styled: styled-text }
+
+// role: user, assistant, tool, error, info
+export struct ChatItem {
+    role: string,
+    title: string,
+    blocks: [MdBlock],
+    detail: string,
+    open: bool,
+    expanded: bool,
+}
+
+// kind: project eller chat. status: idle, running, done, error, cancelled
+export struct SideRow {
+    kind: string,
+    id: string,
+    title: string,
+    subtitle: string,
+    leader: string,
+    target: string,
+    status: string,
+    selected: bool,
+}
+
+export struct TaskCard {
+    provider: string,
+    prompt: string,
+    status: string,
+    result: string,
+    log: string,
+    worktree: string,
+    expanded: bool,
+}
+
+export struct CliRow { name: string, detail: string, ok: bool }
+
+component StatusDot inherits Rectangle {
+    in property <string> status;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: status == "running" ? #3b82f6
+        : status == "done" ? #22c55e
+        : status == "error" ? #ef4444
+        : status == "cancelled" ? #f59e0b
+        : #9ca3af;
+}
+
+component Block inherits Rectangle {
+    in property <MdBlock> block;
+    property <bool> mono: block.kind == "code" || block.kind == "add" || block.kind == "del" || block.kind == "ctx";
+    background: block.kind == "code" ? #80808022
+        : block.kind == "add" ? #22c55e26
+        : block.kind == "del" ? #ef444426
+        : transparent;
+    border-radius: block.kind == "code" ? 6px : 0px;
+    VerticalLayout {
+        padding-left: block.kind == "quote" ? 10px : (mono ? 8px : 0px);
+        padding-right: mono ? 8px : 0px;
+        padding-top: block.kind == "code" ? 6px : 1px;
+        padding-bottom: block.kind == "code" ? 6px : 1px;
+        if block.kind == "p" || block.kind == "li" || block.kind == "quote": StyledText {
+            text: block.styled;
+            default-color: block.kind == "quote" ? Palette.foreground.with-alpha(0.7) : Palette.foreground;
+            selectable: true;
+            link-color: #3b82f6;
+        }
+        if block.kind == "h": Text {
+            text: block.text;
+            font-weight: 700;
+            font-size: 16px;
+            wrap: word-wrap;
+        }
+        if mono: TextInput {
+            text: block.text;
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+            font-family: "monospace";
+            font-size: 12px;
+        }
+    }
+}
+
+component Bubble inherits Rectangle {
+    in property <ChatItem> item;
+    callback toggle();
+    property <bool> is-tool: item.role == "tool";
+    background: item.role == "user" ? #3b82f61f
+        : item.role == "error" ? #ef44441f
+        : is-tool ? #80808012
+        : transparent;
+    border-radius: 8px;
+    border-width: is-tool ? 1px : 0px;
+    border-color: #80808030;
+
+    VerticalLayout {
+        padding: item.role == "info" ? 2px : 10px;
+        spacing: 4px;
+
+        if is-tool: HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: (item.expanded ? "▾ " : "▸ ") + item.title;
+                font-weight: 600;
+                color: Palette.foreground.with-alpha(0.8);
+            }
+            if item.open: Text { text: "kör…"; color: #3b82f6; font-size: 12px; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if item.role == "error": Text {
+            text: "⚠ " + item.title;
+            font-weight: 700;
+            color: #ef4444;
+        }
+        if !is-tool || item.expanded: VerticalLayout {
+            spacing: 4px;
+            for b in item.blocks: Block { block: b; }
+        }
+        if is-tool && item.expanded && item.detail != "": Rectangle {
+            background: #80808018;
+            border-radius: 6px;
+            VerticalLayout {
+                padding: 8px;
+                TextInput {
+                    text: item.detail;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    font-family: "monospace";
+                    font-size: 12px;
+                }
+            }
+        }
+        if item.role == "info": Text {
+            text: item.blocks.length > 0 ? item.blocks[0].text : "";
+            font-size: 11px;
+            color: Palette.foreground.with-alpha(0.55);
+        }
+    }
+    if is-tool: TouchArea {
+        y: 0;
+        height: 30px;
+        mouse-cursor: pointer;
+        clicked => { root.toggle(); }
+    }
+}
+
+component TaskView inherits Rectangle {
+    in property <TaskCard> task;
+    callback toggle();
+    background: #8b5cf614;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: #8b5cf640;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 6px;
+            StatusDot { status: task.status; y: (parent.height - self.height) / 2; }
+            Text { text: "Uppgift → " + task.provider; font-weight: 700; }
+            Text { text: task.status; color: Palette.foreground.with-alpha(0.6); }
+            Rectangle { horizontal-stretch: 1; }
+            Text { text: task.expanded ? "▾" : "▸"; }
+        }
+        Text {
+            text: task.prompt;
+            wrap: word-wrap;
+            max-height: task.expanded ? 100000px : 40px;
+            overflow: elide;
+        }
+        if task.worktree != "": Text {
+            text: "Worktree: " + task.worktree;
+            font-size: 11px;
+            color: Palette.foreground.with-alpha(0.6);
+        }
+        if task.expanded && task.log != "": TextInput {
+            text: task.log;
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+            font-family: "monospace";
+            font-size: 11px;
+        }
+        if task.expanded && task.result != "": TextInput {
+            text: task.result;
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+        }
+    }
+    TouchArea {
+        height: 28px;
+        y: 0;
+        clicked => { root.toggle(); }
+    }
+}
+
+component SideItem inherits Rectangle {
+    in property <SideRow> entry;
+    callback clicked();
+    callback new-chat();
+    callback remove();
+    height: entry.kind == "project" ? 34px : 44px;
+    background: entry.selected ? #3b82f630 : area.has-hover ? #80808018 : transparent;
+    border-radius: 6px;
+    area := TouchArea { clicked => { root.clicked(); } }
+    if entry.kind == "project": HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 4px;
+        spacing: 4px;
+        Text {
+            text: entry.title;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: entry.target;
+            font-size: 11px;
+            vertical-alignment: center;
+            color: Palette.foreground.with-alpha(0.55);
+        }
+        Rectangle {
+            width: 22px;
+            Text { text: "+"; font-size: 16px; }
+            TouchArea { clicked => { root.new-chat(); } }
+        }
+    }
+    if entry.kind == "chat": HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 4px;
+        spacing: 6px;
+        StatusDot { status: entry.status; y: (parent.height - self.height) / 2; }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: entry.title; overflow: elide; }
+            Text {
+                text: entry.leader + " · " + entry.subtitle;
+                font-size: 11px;
+                overflow: elide;
+                color: Palette.foreground.with-alpha(0.55);
+            }
+        }
+        if area.has-hover: Rectangle {
+            width: 20px;
+            Text { text: "×"; color: Palette.foreground.with-alpha(0.6); }
+            TouchArea { clicked => { root.remove(); } }
+        }
+    }
+}
 
 export component MainWindow inherits Window {
     title: "SimpleCoding";
-    preferred-width: 1000px;
-    preferred-height: 680px;
+    preferred-width: 1100px;
+    preferred-height: 720px;
     min-width: 760px;
     min-height: 480px;
+    background: Palette.background;
 
-    in property <[string]> chats;
-    in property <[string]> providers;
+    // Sidopanel
+    in property <[SideRow]> side-rows;
+    in-out property <string> search-text;
+    callback search-changed(string);
+    callback select-chat(string);
+    callback new-chat(string);
+    callback delete-chat(string);
+    callback select-project(string);
     in property <[string]> targets;
-    in property <[ChatMessage]> messages;
-    out property <int> provider-index <=> leader.current-index;
-    out property <int> target-index <=> target.current-index;
-    out property <bool> yolo <=> yolo-switch.checked;
-    out property <bool> remote-control <=> rc.checked;
-    callback send(string);
+    callback add-project(string, int);
+    in property <string> add-project-error;
 
-    HorizontalLayout {
-        Rectangle {
-            width: 220px;
-            background: #80808018;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-                alignment: start;
-                Text { text: "Chattar"; font-weight: 700; }
-                for chat in root.chats: Text { text: chat; height: 28px; vertical-alignment: center; overflow: elide; }
+    // Chat
+    in property <bool> has-chat;
+    in property <string> chat-title;
+    in property <[ChatItem]> messages;
+    in property <[TaskCard]> tasks;
+    callback toggle-item(int);
+    callback toggle-task(int);
+    in property <bool> running;
+    in property <string> status-text;
+    callback send(string);
+    callback stop();
+
+    // Toppfält
+    in property <[string]> providers;
+    in-out property <int> leader-index;
+    callback leader-changed(int);
+    in-out property <string> model-text;
+    callback model-edited(string);
+    in property <string> target-label;
+    in-out property <bool> remote-control;
+    callback remote-control-toggled(bool);
+    in-out property <bool> yolo;
+    callback yolo-toggled(bool);
+
+    // Cmd/Ctrl+K
+    in-out property <bool> switcher-open;
+    in property <[SideRow]> switcher-rows;
+    callback switcher-query(string);
+
+    // Inställningar
+    in-out property <bool> settings-open;
+    in-out property <string> server-url;
+    in-out property <string> token;
+    in-out property <string> targets-text;
+    in-out property <string> hotkey;
+    in-out property <int> default-leader-index;
+    in property <[CliRow]> cli-rows;
+    in property <string> settings-message;
+    callback save-settings();
+    callback refresh-cli();
+    callback sync-now();
+    callback open-settings();
+
+    callback hide-window();
+
+    public function scroll-to-bottom() {
+        chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
+    }
+
+    public function focus-input() {
+        input.focus();
+    }
+
+    property <bool> adding-project;
+
+    function open-switcher() {
+        root.switcher-open = true;
+        switcher-input.text = "";
+        root.switcher-query("");
+        switcher-input.focus();
+    }
+
+    keys := FocusScope {
+        capture-key-pressed(event) => {
+            if (event.modifiers.control || event.modifiers.meta) && (event.text == "k" || event.text == "K") {
+                root.open-switcher();
+                return accept;
             }
+            if (event.modifiers.control || event.modifiers.meta) && (event.text == "n" || event.text == "N") {
+                root.new-chat("");
+                input.focus();
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.meta) && event.text == "," {
+                root.open-settings();
+                return accept;
+            }
+            if event.text == Key.Escape {
+                if root.switcher-open { root.switcher-open = false; input.focus(); return accept; }
+                if root.settings-open { root.settings-open = false; return accept; }
+            }
+            reject
         }
 
-        VerticalLayout {
-            padding: 10px;
-            spacing: 8px;
-
-            HorizontalLayout {
-                spacing: 8px;
-                Text { text: "Ledare"; vertical-alignment: center; }
-                leader := ComboBox { model: root.providers; current-index: 0; }
-                Text { text: "Kör på"; vertical-alignment: center; }
-                target := ComboBox { model: root.targets; current-index: 0; }
-                rc := CheckBox { text: "Remote Control"; }
-                Rectangle { horizontal-stretch: 1; }
-                yolo-switch := Switch { text: "Gör vad du vill"; }
-            }
-
-            if yolo-switch.checked: Rectangle {
-                height: 28px;
-                background: #b3261e;
-                border-radius: 4px;
-                Text { text: "⚠ Alla godkännanden hoppas över i denna session"; color: white; }
-            }
-
-            ListView {
-                for message in root.messages: VerticalLayout {
-                    padding: 4px;
-                    Rectangle {
-                        background: message.from-user ? #3b82f630 : #80808020;
-                        border-radius: 8px;
-                        VerticalLayout {
-                            padding: 10px;
+        HorizontalLayout {
+            // ---- Sidopanel ----
+            Rectangle {
+                width: 250px;
+                background: Palette.alternate-background;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "SimpleCoding"; font-weight: 800; font-size: 15px; vertical-alignment: center; horizontal-stretch: 1; }
+                        Button { text: "⚙"; clicked => { root.open-settings(); } }
+                    }
+                    LineEdit {
+                        placeholder-text: "Sök chattar…";
+                        text <=> root.search-text;
+                        edited(t) => { root.search-changed(t); }
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for row in root.side-rows: SideItem {
+                            entry: row;
+                            clicked => {
+                                if row.kind == "chat" { root.select-chat(row.id); input.focus(); }
+                                else { root.select-project(row.id); }
+                            }
+                            new-chat => { root.new-chat(row.id); input.focus(); }
+                            remove => { root.delete-chat(row.id); }
+                        }
+                    }
+                    if !root.adding-project: Button {
+                        text: "+ Lägg till projekt";
+                        clicked => { root.adding-project = true; }
+                    }
+                    if root.adding-project: VerticalLayout {
+                        spacing: 4px;
+                        project-path := LineEdit { placeholder-text: "Sökväg till mappen"; }
+                        project-target := ComboBox { model: root.targets; current-index: 0; }
+                        if root.add-project-error != "": Text {
+                            text: root.add-project-error;
+                            color: #ef4444;
+                            wrap: word-wrap;
+                            font-size: 11px;
+                        }
+                        HorizontalLayout {
                             spacing: 4px;
-                            Text { text: message.author; font-weight: 700; }
-                            Text { text: message.text; wrap: word-wrap; }
+                            Button {
+                                text: "Lägg till";
+                                primary: true;
+                                clicked => {
+                                    root.add-project(project-path.text, project-target.current-index);
+                                    if root.add-project-error == "" { root.adding-project = false; }
+                                }
+                            }
+                            Button { text: "Avbryt"; clicked => { root.adding-project = false; } }
                         }
                     }
                 }
             }
 
-            HorizontalLayout {
+            // ---- Chatt ----
+            VerticalLayout {
+                padding: 10px;
                 spacing: 8px;
-                input := LineEdit {
-                    placeholder-text: "Skriv en uppgift…";
-                    accepted => { root.send(self.text); self.text = ""; }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Ledare"; vertical-alignment: center; }
+                    ComboBox {
+                        model: root.providers;
+                        current-index <=> root.leader-index;
+                        selected => { root.leader-changed(self.current-index); }
+                    }
+                    LineEdit {
+                        width: 150px;
+                        placeholder-text: "Modell (standard)";
+                        text <=> root.model-text;
+                        edited(t) => { root.model-edited(t); }
+                    }
+                    Text { text: root.target-label; vertical-alignment: center; color: Palette.foreground.with-alpha(0.7); }
+                    CheckBox {
+                        text: "Remote Control";
+                        checked <=> root.remote-control;
+                        toggled => { root.remote-control-toggled(self.checked); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Switch {
+                        text: "Gör vad du vill";
+                        checked <=> root.yolo;
+                        toggled => { root.yolo-toggled(self.checked); }
+                    }
                 }
-                Button {
-                    text: "Skicka";
-                    primary: true;
-                    clicked => { root.send(input.text); input.text = ""; }
+
+                if root.yolo: Rectangle {
+                    height: 28px;
+                    background: #b3261e;
+                    border-radius: 4px;
+                    Text {
+                        text: "⚠ Gör vad du vill: agenten får radera filer, pusha och läsa hemligheter utan att fråga";
+                        color: white;
+                        font-weight: 600;
+                    }
+                }
+
+                if !root.has-chat: Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        Text {
+                            text: "Välj en chat eller lägg till ett projekt.";
+                            horizontal-alignment: center;
+                            font-size: 16px;
+                        }
+                        Text {
+                            text: "Ctrl/Cmd+N ny chat · Ctrl/Cmd+K byt chat · Ctrl/Cmd+, inställningar";
+                            horizontal-alignment: center;
+                            color: Palette.foreground.with-alpha(0.6);
+                        }
+                    }
+                }
+
+                chat-list := ListView {
+                    visible: root.has-chat;
+                    vertical-stretch: 1;
+                    for index in (root.messages.length + root.tasks.length): VerticalLayout {
+                        padding-top: 3px;
+                        padding-bottom: 3px;
+                        padding-right: 12px;
+                        if index < root.messages.length: Bubble {
+                            item: root.messages[index];
+                            toggle => { root.toggle-item(index); }
+                        }
+                        if index >= root.messages.length: TaskView {
+                            task: root.tasks[index - root.messages.length];
+                            toggle => { root.toggle-task(index - root.messages.length); }
+                        }
+                    }
+                }
+
+                if root.status-text != "": Text {
+                    text: root.status-text;
+                    font-size: 12px;
+                    color: Palette.foreground.with-alpha(0.65);
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        min-height: 44px;
+                        max-height: 200px;
+                        horizontal-stretch: 1;
+                        FocusScope {
+                            capture-key-pressed(event) => {
+                                if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
+                                    if input.text != "" && !root.running {
+                                        root.send(input.text);
+                                        input.text = "";
+                                    }
+                                    return accept;
+                                }
+                                reject
+                            }
+                            input := TextEdit {
+                                placeholder-text: "Skriv en uppgift… (Enter skickar, Shift+Enter ny rad)";
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: end;
+                        if !root.running: Button {
+                            text: "Skicka";
+                            primary: true;
+                            enabled: input.text != "";
+                            clicked => { root.send(input.text); input.text = ""; input.focus(); }
+                        }
+                        if root.running: Button {
+                            text: "■ Stopp";
+                            clicked => { root.stop(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Cmd/Ctrl+K ----
+    Rectangle {
+        visible: root.switcher-open;
+        background: #00000060;
+        TouchArea { clicked => { root.switcher-open = false; } }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 60px;
+            width: min(520px, parent.width - 40px);
+            height: min(420px, parent.height - 100px);
+            background: Palette.background;
+            border-radius: 10px;
+            drop-shadow-blur: 20px;
+            drop-shadow-color: #00000060;
+            TouchArea { }
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                switcher-input := LineEdit {
+                    placeholder-text: "Byt chat…";
+                    edited(t) => { root.switcher-query(t); }
+                    accepted => {
+                        if root.switcher-rows.length > 0 {
+                            root.select-chat(root.switcher-rows[0].id);
+                        }
+                        root.switcher-open = false;
+                        input.focus();
+                    }
+                }
+                ListView {
+                    for row in root.switcher-rows: SideItem {
+                        entry: row;
+                        clicked => {
+                            root.select-chat(row.id);
+                            root.switcher-open = false;
+                            input.focus();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Inställningar ----
+    if root.settings-open: Rectangle {
+        background: #00000060;
+        TouchArea { }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 30px;
+            width: min(640px, parent.width - 40px);
+            height: parent.height - 60px;
+            background: Palette.background;
+            border-radius: 10px;
+            ScrollView {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 8px;
+                    alignment: start;
+                    Text { text: "Inställningar"; font-size: 18px; font-weight: 800; }
+
+                    Text { text: "Standardledare för nya chattar"; font-weight: 600; }
+                    ComboBox { model: root.providers; current-index <=> root.default-leader-index; }
+
+                    Text { text: "Server (sync)"; font-weight: 600; }
+                    LineEdit { placeholder-text: "http://127.0.0.1:7878 (via SSH-tunnel)"; text <=> root.server-url; }
+                    LineEdit { placeholder-text: "Token"; text <=> root.token; input-type: password; }
+
+                    Text { text: "VM-targets, en per rad: namn ssh-värd [daemonport]"; font-weight: 600; }
+                    TextEdit {
+                        height: 80px;
+                        text <=> root.targets-text;
+                        font-size: 12px;
+                    }
+
+                    Text { text: "Global genväg"; font-weight: 600; }
+                    LineEdit { placeholder-text: "CmdOrCtrl+Shift+Space"; text <=> root.hotkey; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button { text: "Spara"; primary: true; clicked => { root.save-settings(); } }
+                        Button { text: "Synka nu"; clicked => { root.sync-now(); } }
+                        Button { text: "Stäng"; clicked => { root.settings-open = false; } }
+                    }
+                    if root.settings-message != "": Text {
+                        text: root.settings-message;
+                        wrap: word-wrap;
+                        color: Palette.foreground.with-alpha(0.75);
+                    }
+
+                    HorizontalLayout {
+                        Text { text: "Agenter på den här datorn"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                        Button { text: "Kontrollera"; clicked => { root.refresh-cli(); } }
+                    }
+                    for cli in root.cli-rows: HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: cli.ok ? "✓" : "✗"; color: cli.ok ? #22c55e : #ef4444; width: 16px; }
+                        Text { text: cli.name; font-weight: 600; width: 110px; }
+                        Text { text: cli.detail; wrap: word-wrap; horizontal-stretch: 1; }
+                    }
                 }
             }
         }

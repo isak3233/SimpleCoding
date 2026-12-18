@@ -1,7 +1,14 @@
-//! Översätter en `RunRequest` till respektive CLI:s kommandorad.
-//! Prompten skickas alltid som ett eget argument, aldrig via ett skal.
+//! Översätter en `RunRequest` till respektive CLI:s kommandorad, tolkar utdata
+//! och kör processerna. Prompten skickas alltid som ett eget argument, aldrig via ett skal.
 
-use sc_core::{AgentAdapter, CommandSpec, Provider, RunRequest};
+pub mod discover;
+pub mod parse;
+pub mod process;
+
+use sc_core::protocol::RunSpec;
+use sc_core::{AgentAdapter, CommandSpec, EventParser, McpServer, Provider, RunRequest};
+use std::path::Path;
+use std::process::Command;
 
 pub struct Claude;
 pub struct Codex;
@@ -20,11 +27,14 @@ fn args(list: &[&str]) -> Vec<String> {
 }
 
 fn push_option(args: &mut Vec<String>, flag: &str, value: &Option<String>) {
-    if let Some(v) = value {
+    if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         args.push(flag.into());
-        args.push(v.clone());
+        args.push(v.to_string());
     }
 }
+
+/// Namnet på MCP-servern som ger ledaren delegeringsverktygen.
+pub const MCP_NAME: &str = "simplecoding";
 
 impl AgentAdapter for Claude {
     fn provider(&self) -> Provider {
@@ -32,35 +42,87 @@ impl AgentAdapter for Claude {
     }
 
     fn run_command(&self, r: &RunRequest) -> CommandSpec {
-        let mut a = args(&["-p", "--output-format", "stream-json", "--verbose"]);
+        let mut a = args(&[
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]);
         push_option(&mut a, "--model", &r.model);
         push_option(&mut a, "--resume", &r.resume);
         if r.yolo {
             a.push("--dangerously-skip-permissions".into());
         }
-        if let Some(path) = &r.mcp_config {
+        if let Some(path) = r.mcp.as_ref().and_then(|m| m.config_file.as_ref()) {
             a.push("--mcp-config".into());
             a.push(path.display().to_string());
+            // Delegeringsverktygen får alltid köras; hjälpagenten ärver ändå bara sessionens YOLO.
+            a.push("--allowedTools".into());
+            a.push(format!("mcp__{MCP_NAME}"));
         }
         // `--` krävs: --mcp-config tar flera värden och prompten kan börja med '-'.
         a.push("--".into());
         a.push(r.prompt.clone());
-        CommandSpec {
-            program: "claude",
-            args: a,
-        }
+        CommandSpec::new("claude", a)
     }
 
+    /// Obs: `--remote-control` ignoreras tyst tillsammans med `-p` (testat i 2.1.329),
+    /// så fjärrstyrning körs som en egen process. Se SPEC avsnitt 8.
     fn remote_control_command(&self, name: &str, yolo: bool) -> Option<CommandSpec> {
-        let mut a = args(&["--remote-control", name]);
+        let mut a = args(&["remote-control", "--name", name]);
         if yolo {
-            a.push("--dangerously-skip-permissions".into());
+            a.extend(args(&["--permission-mode", "bypassPermissions"]));
         }
-        Some(CommandSpec {
-            program: "claude",
-            args: a,
-        })
+        Some(CommandSpec::new("claude", a))
     }
+
+    fn parser(&self) -> Box<dyn EventParser> {
+        Box::new(parse::ClaudeParser::default())
+    }
+}
+
+/// Codex tar MCP-servrar som `-c mcp_servers.<namn>.<nyckel>=<TOML-värde>`.
+fn codex_mcp_args(m: &McpServer) -> Vec<String> {
+    let toml_str = |s: &str| toml_string(s);
+    let list = m
+        .args
+        .iter()
+        .map(|a| toml_str(a))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let env = m
+        .env
+        .iter()
+        .map(|(k, v)| format!("{k} = {}", toml_str(v)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        "-c".into(),
+        format!("mcp_servers.{MCP_NAME}.command={}", toml_str(&m.command)),
+        "-c".into(),
+        format!("mcp_servers.{MCP_NAME}.args=[{list}]"),
+        "-c".into(),
+        format!("mcp_servers.{MCP_NAME}.env={{ {env} }}"),
+    ]
+}
+
+/// TOML-sträng med citattecken och escapes.
+fn toml_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 impl AgentAdapter for Codex {
@@ -70,7 +132,8 @@ impl AgentAdapter for Codex {
 
     fn run_command(&self, r: &RunRequest) -> CommandSpec {
         let mut a = args(&["exec"]);
-        if r.resume.is_some() {
+        let resume = r.resume.as_deref().filter(|id| !id.is_empty());
+        if resume.is_some() {
             a.push("resume".into());
         }
         a.extend(args(&["--json", "--skip-git-repo-check"]));
@@ -78,23 +141,27 @@ impl AgentAdapter for Codex {
         if r.yolo {
             a.push("--dangerously-bypass-approvals-and-sandbox".into());
         }
+        if let Some(m) = &r.mcp {
+            a.extend(codex_mcp_args(m));
+        }
         a.push("--".into());
-        if let Some(id) = &r.resume {
-            a.push(id.clone());
+        if let Some(id) = resume {
+            a.push(id.into());
         }
         a.push(r.prompt.clone());
-        CommandSpec {
-            program: "codex",
-            args: a,
-        }
+        CommandSpec::new("codex", a)
     }
 
     /// Codex fjärrstyrning är en bakgrundsdaemon, inte bunden till en session.
     fn remote_control_command(&self, _name: &str, _yolo: bool) -> Option<CommandSpec> {
-        Some(CommandSpec {
-            program: "codex",
-            args: args(&["remote-control", "start"]),
-        })
+        Some(CommandSpec::new(
+            "codex",
+            args(&["remote-control", "start"]),
+        ))
+    }
+
+    fn parser(&self) -> Box<dyn EventParser> {
+        Box::new(parse::CodexParser)
     }
 }
 
@@ -110,25 +177,80 @@ impl AgentAdapter for Antigravity {
         if r.yolo {
             a.push("--dangerously-skip-permissions".into());
         }
-        // `-p` tar prompten som sitt värde.
+        let mut spec_env = Vec::new();
+        if let Some(m) = &r.mcp {
+            // agy läser MCP-servrar från sin globala config (`agy mcp add`). Servern registreras
+            // utan sessionsdata; den ärver i stället miljön från agy-processen. `--no-server`
+            // gör att MCP-processen blir vårt barn och därmed ärver miljön (och dödas av stopp).
+            a.push("--no-server".into());
+            spec_env.extend(m.env.iter().cloned());
+        }
+        // `-p` tar prompten som sitt värde, även om den börjar med '-'.
         a.push("-p".into());
         a.push(r.prompt.clone());
-        CommandSpec {
-            program: "agy",
-            args: a,
-        }
+        let mut spec = CommandSpec::new("agy", a);
+        spec.env = spec_env;
+        spec
     }
 
-    fn remote_control_command(&self, _name: &str, yolo: bool) -> Option<CommandSpec> {
-        let mut a = args(&["--remote-control"]);
-        if yolo {
-            a.push("--dangerously-skip-permissions".into());
-        }
-        Some(CommandSpec {
-            program: "agy",
-            args: a,
-        })
+    fn remote_control_command(&self, _name: &str, _yolo: bool) -> Option<CommandSpec> {
+        Some(CommandSpec::new("agy", args(&["remote-control", "start"])))
     }
+
+    fn parser(&self) -> Box<dyn EventParser> {
+        Box::new(parse::AgyParser::default())
+    }
+}
+
+/// Bygger processen för en tur: hittar CLI:t, kontrollerar mappen och sätter flaggor.
+pub fn prepare(
+    run: &RunSpec,
+    mcp: Option<McpServer>,
+) -> Result<(Command, Box<dyn EventParser>), String> {
+    prepare_with(run, mcp, true)
+}
+
+/// `own_group = false` för hjälpagenter som ska dö med ledaren.
+pub fn prepare_with(
+    run: &RunSpec,
+    mcp: Option<McpServer>,
+    own_group: bool,
+) -> Result<(Command, Box<dyn EventParser>), String> {
+    let adapter = adapter(run.provider);
+    let name = run.provider.program();
+    let program = discover::find(name).ok_or_else(|| {
+        format!(
+            "Hittar inte `{name}`. Installera {} och logga in, eller ange sökvägen med \
+             miljövariabeln SIMPLECODING_{}_PATH.",
+            run.provider.label(),
+            name.to_uppercase()
+        )
+    })?;
+    let workdir = Path::new(&run.workdir);
+    if !workdir.is_dir() {
+        return Err(format!("Projektmappen finns inte: {}", run.workdir));
+    }
+    let request = RunRequest {
+        prompt: run.prompt.clone(),
+        model: run.model.clone(),
+        resume: run.resume.clone(),
+        yolo: run.yolo,
+        mcp,
+    };
+    let spec = adapter.run_command(&request);
+    let cmd = if own_group {
+        process::command(&program, &spec, workdir)
+    } else {
+        process::command_in_parent_group(&program, &spec, workdir)
+    };
+    Ok((cmd, adapter.parser()))
+}
+
+/// Kommandot som registrerar vår MCP-server hos agy (globalt, en gång).
+pub fn agy_mcp_add_command(mcp_command: &str, mcp_args: &[String]) -> CommandSpec {
+    let mut a = args(&["mcp", "add", MCP_NAME, mcp_command]);
+    a.extend(mcp_args.iter().cloned());
+    CommandSpec::new("agy", a)
 }
 
 #[cfg(test)]
@@ -163,11 +285,26 @@ mod tests {
         for p in Provider::ALL {
             let r = RunRequest {
                 prompt: "--help".into(),
+                mcp: Some(McpServer {
+                    command: "mcp".into(),
+                    config_file: Some("/tmp/m.json".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
             let spec = adapter(p).run_command(&r);
             assert_eq!(spec.args.last().unwrap(), "--help", "{p:?}");
         }
+    }
+
+    #[test]
+    fn empty_model_is_not_passed() {
+        let r = RunRequest {
+            prompt: "x".into(),
+            model: Some("  ".into()),
+            ..Default::default()
+        };
+        assert!(!Claude.run_command(&r).args.contains(&"--model".into()));
     }
 
     #[test]
@@ -183,5 +320,47 @@ mod tests {
             spec.args
                 .ends_with(&["--".into(), "abc".into(), "mer".into()])
         );
+    }
+
+    #[test]
+    fn codex_mcp_overrides_are_valid_toml() {
+        let m = McpServer {
+            command: r"C:\a b\mcp.exe".into(),
+            args: vec!["mcp".into()],
+            env: vec![("SIMPLECODING_SESSION".into(), "x\"y".into())],
+            config_file: None,
+        };
+        let a = codex_mcp_args(&m);
+        for pair in a.chunks(2) {
+            assert_eq!(pair[0], "-c");
+            let (key, value) = pair[1].split_once('=').unwrap();
+            let doc = format!("v = {value}");
+            let parsed: toml::Value = toml::from_str(&doc).unwrap_or_else(|e| panic!("{key}: {e}"));
+            if key.ends_with(".command") {
+                assert_eq!(parsed["v"].as_str().unwrap(), r"C:\a b\mcp.exe");
+            }
+            if key.ends_with(".env") {
+                assert_eq!(
+                    parsed["v"]["SIMPLECODING_SESSION"].as_str().unwrap(),
+                    "x\"y"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_mcp_allows_only_our_server() {
+        let r = RunRequest {
+            prompt: "x".into(),
+            mcp: Some(McpServer {
+                config_file: Some("/tmp/m.json".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let a = Claude.run_command(&r).args;
+        let i = a.iter().position(|x| x == "--allowedTools").unwrap();
+        assert_eq!(a[i + 1], "mcp__simplecoding");
+        assert!(!has_skip_flag(&Claude.run_command(&r)));
     }
 }

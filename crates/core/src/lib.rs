@@ -1,13 +1,17 @@
 //! Delade typer för app, daemon, server och MCP.
 
 pub mod config;
+pub mod event;
+pub mod protocol;
+
+pub use event::AgentEvent;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
 /// En AI-leverantör vars CLI vi kör. Vilken som helst kan vara ledare.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Claude,
@@ -33,32 +37,169 @@ impl Provider {
             Provider::Antigravity => "Antigravity",
         }
     }
+
+    /// Programmet som körs (`claude`, `codex`, `agy`).
+    pub fn program(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+            Provider::Antigravity => "agy",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Provider> {
+        Provider::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    pub fn index(self) -> usize {
+        Provider::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    }
 }
 
 /// Var en session körs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Target {
+    #[default]
     Local,
-    /// VM med `simplecoding-daemon`, nådd via SSH-tunnel.
-    Remote {
-        name: String,
-        ssh_host: String,
-        port: u16,
-    },
+    /// VM med `simplecoding-daemon`, nådd via SSH-tunnel. Namnet pekar på en
+    /// `[[targets]]`-post i config.toml.
+    Remote { name: String },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Target {
+    /// Kort form för databasen: `local` eller `remote:<namn>`.
+    pub fn key(&self) -> String {
+        match self {
+            Target::Local => "local".into(),
+            Target::Remote { name } => format!("remote:{name}"),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Target {
+        match key.strip_prefix("remote:") {
+            Some(name) => Target::Remote { name: name.into() },
+            None => Target::Local,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Target::Local => "Lokalt".into(),
+            Target::Remote { name } => format!("VM: {name}"),
+        }
+    }
+}
+
+/// En chat med en ledare. Sparas i `sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub id: Uuid,
+    pub project_id: Uuid,
     pub title: String,
     pub leader: Provider,
     pub model: Option<String>,
-    pub workdir: PathBuf,
+    /// Arbetsmapp på target-maskinen.
+    pub workdir: String,
     pub target: Target,
     /// "Gör vad du vill": hoppar över alla godkännanden. Av som standard.
     pub yolo: bool,
     pub remote_control: bool,
+    /// Ledarens eget konversations-id, för `--resume`.
+    pub conversation_id: Option<String>,
+    pub status: RunStatus,
+    pub updated_at: i64,
+}
+
+impl Session {
+    pub fn new(project: &Project, leader: Provider) -> Session {
+        Session {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            title: "Ny chat".into(),
+            leader,
+            model: None,
+            workdir: project.path.clone(),
+            target: project.target.clone(),
+            yolo: false,
+            remote_control: false,
+            conversation_id: None,
+            status: RunStatus::Idle,
+            updated_at: now_millis(),
+        }
+    }
+}
+
+/// En arbetsmapp (oftast ett git-repo) med dess chattar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: Uuid,
+    pub name: String,
+    /// Sökväg på target-maskinen.
+    pub path: String,
+    pub target: Target,
+    pub updated_at: i64,
+}
+
+impl Project {
+    pub fn new(path: &str, target: Target) -> Project {
+        let trimmed = path.trim().trim_end_matches(['/', '\\']);
+        let name = trimmed
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_string();
+        Project {
+            id: Uuid::new_v4(),
+            name: if name.is_empty() { path.into() } else { name },
+            path: path.trim().to_string(),
+            target,
+            updated_at: now_millis(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RunStatus {
+    #[default]
+    Idle,
+    Running,
+    Done,
+    Error,
+    Cancelled,
+}
+
+impl RunStatus {
+    pub fn id(self) -> &'static str {
+        match self {
+            RunStatus::Idle => "idle",
+            RunStatus::Running => "running",
+            RunStatus::Done => "done",
+            RunStatus::Error => "error",
+            RunStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_id(id: &str) -> RunStatus {
+        match id {
+            "running" => RunStatus::Running,
+            "done" => RunStatus::Done,
+            "error" => RunStatus::Error,
+            "cancelled" => RunStatus::Cancelled,
+            _ => RunStatus::Idle,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RunStatus::Idle => "väntar",
+            RunStatus::Running => "kör",
+            RunStatus::Done => "klar",
+            RunStatus::Error => "fel",
+            RunStatus::Cancelled => "avbruten",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +208,79 @@ pub enum Role {
     User,
     Assistant,
     Tool,
+    /// Fel och kvotmeddelanden.
+    Error,
+    /// Information från appen själv.
+    Info,
+}
+
+impl Role {
+    pub fn id(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+            Role::Error => "error",
+            Role::Info => "info",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Role {
+        match id {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "tool" => Role::Tool,
+            "error" => Role::Error,
+            _ => Role::Info,
+        }
+    }
+}
+
+/// Ett sparat inlägg i en chat. Läggs bara till, ändras aldrig.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub role: Role,
+    /// Rubrik, t.ex. verktygets namn. Tom för vanlig text.
+    pub title: String,
+    pub body: String,
+    /// Verktygets utdata (bara för `Role::Tool`).
+    pub detail: String,
+    pub created_at: i64,
+}
+
+impl Message {
+    pub fn new(session_id: Uuid, role: Role, title: &str, body: &str) -> Message {
+        Message {
+            id: Uuid::new_v4(),
+            session_id,
+            role,
+            title: title.into(),
+            body: body.into(),
+            detail: String::new(),
+            created_at: now_millis(),
+        }
+    }
+}
+
+/// Delegerad deluppgift (milstolpe M3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub provider: Provider,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub workdir: String,
+    /// Eget git worktree, om ett skapades.
+    pub worktree: Option<String>,
+    pub status: RunStatus,
+    pub result: String,
+    /// Kort logg: verktygsanrop och fel, en rad per händelse.
+    pub log: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// Allt en adapter behöver för att köra en prompt.
@@ -77,20 +291,167 @@ pub struct RunRequest {
     /// Leverantörens eget konversations-id, för att fortsätta en chat.
     pub resume: Option<String>,
     pub yolo: bool,
-    /// MCP-konfiguration som ger ledaren `delegate_*`-verktygen (Claude).
-    pub mcp_config: Option<PathBuf>,
+    /// MCP-server som ger ledaren `delegate_*`-verktygen.
+    pub mcp: Option<McpServer>,
+}
+
+/// En stdio-MCP-server som ledaren ska starta.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// Färdig JSON-fil för Claude `--mcp-config`. Skapas av anroparen.
+    pub config_file: Option<PathBuf>,
+}
+
+impl McpServer {
+    /// Innehåll för Claudes `--mcp-config`.
+    pub fn claude_config_json(&self) -> String {
+        let env: serde_json::Map<String, serde_json::Value> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
+        serde_json::json!({
+            "mcpServers": {
+                "simplecoding": {
+                    "type": "stdio",
+                    "command": self.command,
+                    "args": self.args,
+                    "env": env,
+                }
+            }
+        })
+        .to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
     pub program: &'static str,
     pub args: Vec<String>,
+    /// Extra miljövariabler för processen.
+    pub env: Vec<(String, String)>,
 }
 
-pub trait AgentAdapter {
+impl CommandSpec {
+    pub fn new(program: &'static str, args: Vec<String>) -> CommandSpec {
+        CommandSpec {
+            program,
+            args,
+            env: Vec::new(),
+        }
+    }
+
+    /// För visning. Inte för att köras i ett skal.
+    pub fn display(&self) -> String {
+        let quoted: Vec<String> = self
+            .args
+            .iter()
+            .map(|a| {
+                if a.is_empty() || a.contains(char::is_whitespace) {
+                    format!("{a:?}")
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
+        format!("{} {}", self.program, quoted.join(" "))
+    }
+}
+
+/// Tolkar en CLI:s utdata, rad för rad, till gemensamma händelser.
+pub trait EventParser: Send {
+    fn parse_line(&mut self, line: &str) -> Vec<AgentEvent>;
+    /// En rad från stderr. Standard: kvotfel blir `Error`, resten loggas.
+    fn parse_stderr(&mut self, line: &str) -> Vec<AgentEvent> {
+        if event::looks_like_quota_error(line) {
+            vec![AgentEvent::Error {
+                message: line.trim().to_string(),
+                quota: true,
+            }]
+        } else {
+            vec![AgentEvent::Log {
+                line: line.to_string(),
+            }]
+        }
+    }
+}
+
+pub trait AgentAdapter: Send + Sync {
     fn provider(&self) -> Provider;
     /// Icke-interaktiv körning med JSON-strömmad utdata.
     fn run_command(&self, request: &RunRequest) -> CommandSpec;
     /// Startar leverantörens fjärrstyrning, om den har en.
     fn remote_control_command(&self, session_name: &str, yolo: bool) -> Option<CommandSpec>;
+    fn parser(&self) -> Box<dyn EventParser>;
+}
+
+pub fn now() -> i64 {
+    now_millis() / 1000
+}
+
+pub fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Var appen sparar sin data: `~/.local/share/simplecoding` (Linux),
+/// `~/Library/Application Support/simplecoding` (Mac), `%APPDATA%\simplecoding` (Windows).
+/// `SIMPLECODING_DATA_DIR` går före.
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SIMPLECODING_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = config::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or(home)
+            .join("simplecoding")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/simplecoding")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("simplecoding")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_name_is_last_path_component() {
+        assert_eq!(Project::new("/home/a/repo/", Target::Local).name, "repo");
+        assert_eq!(Project::new(r"C:\kod\app", Target::Local).name, "app");
+    }
+
+    #[test]
+    fn target_key_round_trips() {
+        for t in [
+            Target::Local,
+            Target::Remote {
+                name: "oracle".into(),
+            },
+        ] {
+            assert_eq!(Target::from_key(&t.key()), t);
+        }
+    }
+
+    #[test]
+    fn mcp_config_json_is_valid() {
+        let server = McpServer {
+            command: "/x/simplecoding-mcp".into(),
+            env: vec![("A".into(), "b".into())],
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::from_str(&server.claude_config_json()).unwrap();
+        assert_eq!(v["mcpServers"]["simplecoding"]["env"]["A"], "b");
+    }
 }

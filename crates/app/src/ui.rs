@@ -1,0 +1,180 @@
+//! Omvandling från appens data till Slint-modellerna.
+
+use crate::chat::Item;
+use crate::markdown::{self, Kind};
+use crate::{ChatItem, MdBlock, SideRow, TaskCard};
+use sc_core::{Project, Role, Session, Task};
+use slint::{ModelRc, SharedString, StyledText, VecModel};
+
+fn styled(text: &str) -> StyledText {
+    StyledText::from_markdown(text).unwrap_or_else(|_| StyledText::from_plain_text(text))
+}
+
+pub fn blocks(text: &str) -> Vec<MdBlock> {
+    markdown::parse(text)
+        .into_iter()
+        .map(|b| MdBlock {
+            kind: b.kind.id().into(),
+            styled: match b.kind {
+                Kind::Paragraph | Kind::Bullet | Kind::Quote => styled(&b.text),
+                _ => StyledText::default(),
+            },
+            text: b.text.into(),
+        })
+        .collect()
+}
+
+pub fn chat_item(item: &Item) -> ChatItem {
+    let m = &item.msg;
+    let blocks = match m.role {
+        Role::Info => vec![MdBlock {
+            kind: "p".into(),
+            text: m.body.as_str().into(),
+            styled: StyledText::from_plain_text(&m.body),
+        }],
+        _ => blocks(&m.body),
+    };
+    ChatItem {
+        role: m.role.id().into(),
+        title: m.title.as_str().into(),
+        blocks: ModelRc::new(VecModel::from(blocks)),
+        detail: m.detail.as_str().into(),
+        open: item.open,
+        expanded: item.expanded,
+    }
+}
+
+pub fn task_card(t: &Task, expanded: bool) -> TaskCard {
+    TaskCard {
+        provider: t.provider.label().into(),
+        prompt: t.prompt.as_str().into(),
+        status: t.status.label().into(),
+        result: t.result.as_str().into(),
+        log: t.log.as_str().into(),
+        worktree: t.worktree.clone().unwrap_or_default().into(),
+        expanded,
+    }
+}
+
+fn leader_short(s: &Session) -> &'static str {
+    s.leader.label()
+}
+
+pub fn chat_row(s: &Session, selected: bool, project_name: Option<&str>) -> SideRow {
+    let mut subtitle = s.status.label().to_string();
+    if let Some(p) = project_name {
+        subtitle = format!("{p} · {subtitle}");
+    }
+    if s.yolo {
+        subtitle.push_str(" · YOLO");
+    }
+    SideRow {
+        kind: "chat".into(),
+        id: s.id.to_string().into(),
+        title: s.title.as_str().into(),
+        subtitle: subtitle.into(),
+        leader: leader_short(s).into(),
+        target: s.target.label().into(),
+        status: s.status.id().into(),
+        selected,
+    }
+}
+
+pub fn project_row(p: &Project) -> SideRow {
+    SideRow {
+        kind: "project".into(),
+        id: p.id.to_string().into(),
+        title: p.name.as_str().into(),
+        subtitle: p.path.as_str().into(),
+        leader: SharedString::new(),
+        target: match &p.target {
+            sc_core::Target::Local => SharedString::new(),
+            t => t.label().into(),
+        },
+        status: SharedString::new(),
+        selected: false,
+    }
+}
+
+/// Sessioner grupperade per projekt; projekt med senast ändrade chat först.
+pub fn sidebar(
+    projects: &[Project],
+    sessions: &[Session],
+    current: Option<uuid::Uuid>,
+    filter: Option<&[uuid::Uuid]>,
+) -> Vec<SideRow> {
+    let latest = |p: &Project| {
+        sessions
+            .iter()
+            .filter(|s| s.project_id == p.id)
+            .map(|s| s.updated_at)
+            .max()
+            .unwrap_or(p.updated_at)
+    };
+    let mut ordered: Vec<&Project> = projects.iter().collect();
+    ordered.sort_by_key(|p| std::cmp::Reverse(latest(p)));
+    let mut rows = Vec::new();
+    for p in ordered {
+        let chats: Vec<&Session> = sessions
+            .iter()
+            .filter(|s| s.project_id == p.id)
+            .filter(|s| filter.is_none_or(|f| f.contains(&s.id)))
+            .collect();
+        if filter.is_some() && chats.is_empty() {
+            continue;
+        }
+        rows.push(project_row(p));
+        rows.extend(
+            chats
+                .into_iter()
+                .map(|s| chat_row(s, Some(s.id) == current, None)),
+        );
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_core::{Provider, Target};
+
+    #[test]
+    fn sidebar_groups_chats_under_projects_latest_first() {
+        let old = Project::new("/a", Target::Local);
+        let new = Project::new("/b", Target::Local);
+        let mut s1 = Session::new(&old, Provider::Claude);
+        s1.updated_at = 1;
+        let mut s2 = Session::new(&new, Provider::Codex);
+        s2.updated_at = 2;
+        let rows = sidebar(
+            &[old.clone(), new.clone()],
+            &[s2.clone(), s1.clone()],
+            Some(s1.id),
+            None,
+        );
+        let kinds: Vec<_> = rows
+            .iter()
+            .map(|r| (r.kind.to_string(), r.title.to_string()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("project".into(), "b".into()),
+                ("chat".into(), "Ny chat".into()),
+                ("project".into(), "a".into()),
+                ("chat".into(), "Ny chat".into())
+            ]
+        );
+        assert!(rows[3].selected);
+        let filtered = sidebar(&[old, new], &[s2, s1.clone()], None, Some(&[s1.id]));
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[1].id, s1.id.to_string());
+    }
+
+    #[test]
+    fn plain_text_with_angle_brackets_still_renders() {
+        let b = blocks("Vec<String> är <okänd> tagg");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].kind, "p");
+    }
+}

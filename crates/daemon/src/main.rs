@@ -1,21 +1,29 @@
 //! Körs på VM:en. Lyssnar bara på localhost; nås via SSH-tunnel.
-//! Skelett: endast `/health`. WebSocket-protokollet byggs i milstolpe M4.
-
-use axum::{Router, routing::get};
-use sc_core::Provider;
+//! `simplecoding-daemon mcp` startar MCP-servern som ledaren använder för att delegera.
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return sc_mcp::serve_stdio();
+    }
+    let config = sc_core::config::load()?;
+    let token = config
+        .token
+        .ok_or_else(|| anyhow::anyhow!("sätt SIMPLECODING_TOKEN eller token i config.toml"))?;
+    let data = sc_core::data_dir().join("daemon");
+    let daemon = simplecoding_daemon::Daemon::new(&data, std::env::current_exe().ok())?;
+    let app = simplecoding_daemon::router(daemon.clone(), &token);
     let address = std::env::var("SIMPLECODING_LISTEN").unwrap_or_else(|_| "127.0.0.1:7879".into());
-    let agents = Provider::ALL
-        .map(|p| sc_adapters::adapter(p).provider().id())
-        .join(",");
-    let app = Router::new().route(
-        "/health",
-        get(move || async move { format!("ok {agents}") }),
-    );
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    println!("simplecoding-daemon lyssnar på {address}");
-    axum::serve(listener, app).await?;
+    println!(
+        "simplecoding-daemon lyssnar på {address} (data i {})",
+        data.display()
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    daemon.stop_all();
     Ok(())
 }

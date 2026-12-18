@@ -4,7 +4,18 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[lib]
+name = "sc_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "simplecoding-mcp"
+path = "src/main.rs"
+
 [dependencies]
 sc-core.workspace = true
+sc-adapters.workspace = true
+sc-store.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+uuid.workspace = true

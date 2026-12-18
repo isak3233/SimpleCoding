@@ -1,0 +1,378 @@
+//! `simplecoding-daemon`: kör agenter på en VM åt appen.
+//!
+//! WebSocket på `127.0.0.1:7879/ws` med `Authorization: Bearer <token>` (SPEC avsnitt 9).
+//! Daemonen äger processerna och sparar varje händelse med ett löpnummer per session,
+//! så att appen kan stängas och sedan fortsätta med `attach`.
+
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header::AUTHORIZATION};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::{Router, routing::get};
+use rusqlite::{Connection, params};
+use sc_adapters::process::{RunHandle, RunOutput};
+use sc_core::protocol::{ClientMsg, RunSpec, ServerMsg};
+use sc_core::{AgentEvent, Project, RunStatus, Session, Target};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+/// Jämför utan att avbryta vid första avvikande byte.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+pub fn authorized(header: Option<&str>, token: &str) -> bool {
+    header
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .is_some_and(|given| same(given.as_bytes(), token.as_bytes()))
+}
+
+/// Händelselogg i SQLite: (session, seq) → JSON.
+struct EventLog(Connection);
+
+impl EventLog {
+    fn open(path: &Path) -> rusqlite::Result<EventLog> {
+        let c = Connection::open(path)?;
+        c.busy_timeout(std::time::Duration::from_secs(10))?;
+        c.pragma_update(None, "journal_mode", "WAL")?;
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                json TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq)
+            );",
+        )?;
+        Ok(EventLog(c))
+    }
+
+    fn last_seq(&self, session: Uuid) -> u64 {
+        self.0
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+                [session.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64
+    }
+
+    fn append(&self, session: Uuid, seq: u64, msg: &ServerMsg) {
+        let _ = self.0.execute(
+            "INSERT OR REPLACE INTO events (session_id, seq, json) VALUES (?1, ?2, ?3)",
+            params![
+                session.to_string(),
+                seq as i64,
+                serde_json::to_string(msg).unwrap_or_default()
+            ],
+        );
+    }
+
+    fn after(&self, session: Uuid, after: u64) -> Vec<ServerMsg> {
+        let Ok(mut q) = self
+            .0
+            .prepare("SELECT json FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq")
+        else {
+            return Vec::new();
+        };
+        q.query_map(params![session.to_string(), after as i64], |r| {
+            r.get::<_, String>(0)
+        })
+        .map(|rows| {
+            rows.filter_map(|r| r.ok())
+                .filter_map(|j| serde_json::from_str(&j).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+}
+
+struct Run {
+    handle: RunHandle,
+}
+
+pub struct Daemon {
+    log: Mutex<EventLog>,
+    /// Appens databasformat, så att MCP-servern kan spara uppgifter här.
+    db_path: PathBuf,
+    runs: Mutex<HashMap<Uuid, Run>>,
+    seqs: Mutex<HashMap<Uuid, u64>>,
+    tx: broadcast::Sender<ServerMsg>,
+    /// Programmet som startas som MCP-server (`<exe> mcp`). `None` = ingen delegering.
+    mcp_exe: Option<PathBuf>,
+}
+
+impl Daemon {
+    pub fn new(data_dir: &Path, mcp_exe: Option<PathBuf>) -> anyhow::Result<Arc<Daemon>> {
+        std::fs::create_dir_all(data_dir)?;
+        let (tx, _) = broadcast::channel(4096);
+        Ok(Arc::new(Daemon {
+            log: Mutex::new(EventLog::open(&data_dir.join("events.db"))?),
+            db_path: data_dir.join("simplecoding.db"),
+            runs: Mutex::new(HashMap::new()),
+            seqs: Mutex::new(HashMap::new()),
+            tx,
+            mcp_exe,
+        }))
+    }
+
+    fn next_seq(&self, session: Uuid) -> u64 {
+        let mut seqs = self.seqs.lock().unwrap();
+        let seq = seqs
+            .entry(session)
+            .or_insert_with(|| self.log.lock().unwrap().last_seq(session));
+        *seq += 1;
+        *seq
+    }
+
+    /// Sparar och sänder ett meddelande med nästa löpnummer.
+    fn emit(&self, session: Uuid, make: impl FnOnce(u64) -> ServerMsg) {
+        let seq = self.next_seq(session);
+        let msg = make(seq);
+        self.log.lock().unwrap().append(session, seq, &msg);
+        let _ = self.tx.send(msg);
+    }
+
+    pub fn running(&self) -> Vec<Uuid> {
+        self.runs.lock().unwrap().keys().copied().collect()
+    }
+
+    /// Ser till att sessionen finns i daemonens databas (uppgifter refererar till den).
+    fn ensure_session(&self, run: &RunSpec) -> anyhow::Result<()> {
+        let store = sc_store::Store::open(&self.db_path)?;
+        if store.session(run.session_id)?.is_some() {
+            return Ok(());
+        }
+        let mut project = Project::new(&run.workdir, Target::Local);
+        project.id = Uuid::new_v5(&Uuid::NAMESPACE_URL, run.workdir.as_bytes());
+        store.upsert_project(&project)?;
+        let mut session = Session::new(&project, run.provider);
+        session.id = run.session_id;
+        store.upsert_session(&session)?;
+        Ok(())
+    }
+
+    pub fn start(self: &Arc<Self>, run: RunSpec) -> Result<(), String> {
+        let id = run.session_id;
+        if self.runs.lock().unwrap().contains_key(&id) {
+            return Err("Sessionen kör redan.".into());
+        }
+        let mcp = match (&self.mcp_exe, run.delegation) {
+            (Some(exe), true) => {
+                self.ensure_session(&run).map_err(|e| e.to_string())?;
+                sc_mcp::server_for(&run, exe, &["mcp"], &self.db_path).ok()
+            }
+            _ => None,
+        };
+        let (cmd, parser) = sc_adapters::prepare(&run, mcp)?;
+        let me = self.clone();
+        let handle = sc_adapters::process::spawn(cmd, parser, move |out| match out {
+            RunOutput::Event(event) => me.emit(id, |seq| ServerMsg::Event {
+                session_id: id,
+                seq,
+                event,
+            }),
+            RunOutput::Exit(status) => {
+                me.runs.lock().unwrap().remove(&id);
+                me.emit(id, |seq| ServerMsg::Done {
+                    session_id: id,
+                    seq,
+                    status,
+                });
+            }
+        })
+        .map_err(|e| format!("Kunde inte starta {}: {e}", run.provider.program()))?;
+        self.runs.lock().unwrap().insert(id, Run { handle });
+        Ok(())
+    }
+
+    pub fn cancel(&self, session: Uuid) {
+        if let Some(run) = self.runs.lock().unwrap().get(&session) {
+            run.handle.cancel();
+        }
+    }
+
+    /// Uppgifter för en session (för uppgiftskorten i appen).
+    fn tasks(&self, session: Uuid) -> Vec<sc_core::Task> {
+        sc_store::Store::open(&self.db_path)
+            .and_then(|s| s.tasks(session))
+            .unwrap_or_default()
+    }
+
+    pub fn stop_all(&self) {
+        for run in self.runs.lock().unwrap().values() {
+            run.handle.cancel();
+        }
+    }
+}
+
+/// Ett fel som börjar körningen men aldrig startar processen visas som händelse + done.
+fn start_failed(daemon: &Daemon, session: Uuid, message: String) {
+    daemon.emit(session, |seq| ServerMsg::Event {
+        session_id: session,
+        seq,
+        event: AgentEvent::Error {
+            quota: false,
+            message,
+        },
+    });
+    daemon.emit(session, |seq| ServerMsg::Done {
+        session_id: session,
+        seq,
+        status: RunStatus::Error,
+    });
+}
+
+fn session_of(msg: &ServerMsg) -> Option<(Uuid, u64)> {
+    match msg {
+        ServerMsg::Event {
+            session_id, seq, ..
+        }
+        | ServerMsg::Done {
+            session_id, seq, ..
+        } => Some((*session_id, *seq)),
+        _ => None,
+    }
+}
+
+async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> bool {
+    let text = serde_json::to_string(msg).unwrap_or_default();
+    socket.send(WsMessage::Text(text.into())).await.is_ok()
+}
+
+async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
+    let mut rx = daemon.tx.subscribe();
+    // Sessioner som klienten följer, med senast skickade seq.
+    let mut following: HashMap<Uuid, u64> = HashMap::new();
+    let mut task_timer = tokio::time::interval(std::time::Duration::from_secs(2));
+    let mut sent_tasks: HashMap<Uuid, i64> = HashMap::new();
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                let Some(Ok(frame)) = incoming else { break };
+                let text = match frame {
+                    WsMessage::Text(t) => t.to_string(),
+                    WsMessage::Close(_) => break,
+                    _ => continue,
+                };
+                let msg: ClientMsg = match serde_json::from_str(&text) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        send(&mut socket, &ServerMsg::Error { message: format!("ogiltigt meddelande: {e}") }).await;
+                        continue;
+                    }
+                };
+                match msg {
+                    ClientMsg::Start { run } => {
+                        let id = run.session_id;
+                        let last = daemon.log.lock().unwrap().last_seq(id);
+                        following.insert(id, last);
+                        if let Err(e) = daemon.start(run) {
+                            start_failed(&daemon, id, e);
+                        }
+                    }
+                    ClientMsg::Cancel { session_id } => daemon.cancel(session_id),
+                    ClientMsg::Attach { session_id, after_seq } => {
+                        let replay = daemon.log.lock().unwrap().after(session_id, after_seq);
+                        let mut last = after_seq;
+                        for m in &replay {
+                            if let Some((_, seq)) = session_of(m) { last = seq; }
+                            if !send(&mut socket, m).await { return; }
+                        }
+                        following.insert(session_id, last);
+                    }
+                    ClientMsg::List => {
+                        let sessions = daemon.running();
+                        if !send(&mut socket, &ServerMsg::Running { sessions }).await { break; }
+                    }
+                }
+            }
+            live = rx.recv() => {
+                let msg = match live {
+                    Ok(m) => m,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Hämta det missade från loggen.
+                        let ids: Vec<(Uuid, u64)> = following.iter().map(|(k, v)| (*k, *v)).collect();
+                        for (id, after) in ids {
+                            let replay = daemon.log.lock().unwrap().after(id, after);
+                            for m in &replay {
+                                if let Some((_, seq)) = session_of(m) { following.insert(id, seq); }
+                                if !send(&mut socket, m).await { return; }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let Some((id, seq)) = session_of(&msg) else { continue };
+                match following.get(&id) {
+                    Some(last) if seq > *last => {
+                        following.insert(id, seq);
+                        if !send(&mut socket, &msg).await { break; }
+                    }
+                    _ => {}
+                }
+            }
+            _ = task_timer.tick() => {
+                let ids: Vec<Uuid> = following.keys().copied().collect();
+                for id in ids {
+                    for task in daemon.tasks(id) {
+                        if sent_tasks.get(&task.id) != Some(&task.updated_at) {
+                            sent_tasks.insert(task.id, task.updated_at);
+                            if !send(&mut socket, &ServerMsg::Task { task }).await { return; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    let daemon = state.daemon.clone();
+    ws.on_upgrade(move |socket| connection(socket, daemon))
+}
+
+#[derive(Clone)]
+struct AppState {
+    daemon: Arc<Daemon>,
+    token: Arc<str>,
+}
+
+async fn require_token(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let header = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if authorized(header, &state.token) {
+        Ok(next.run(request).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
+    let state = AppState {
+        daemon,
+        token: token.into(),
+    };
+    let agents = sc_core::Provider::ALL.map(|p| p.id()).join(",");
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
+        .route(
+            "/health",
+            get(move || async move { format!("ok {agents}") }),
+        )
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests;
