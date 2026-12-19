@@ -1,6 +1,32 @@
-KLART
+# SimpleCoding v0.3.0: UX-omtag (pågår)
 
-# Slutrapport
+Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
+
+## Checklista v0.3.0
+| # | Krav | Fas | Utförare | Läge |
+|---|---|---|---|---|
+| 1 | All UI-text på engelska (.slint + .rs, notiser, tray) | A | Codex | |
+| 2 | Tooltip-komponent på alla kontroller + hjälptext i inställningar | A | Codex | |
+| 4 | Lucide SVG-ikoner (`@image-url`), licens i repot, ingen tofu | A | Codex | |
+| 5 | App-ikon: Window.icon, tray, Windows-exe (.ico via build.rs) | A | Codex | |
+| 3 | Browse…-knapp (rfd), projektnamn = mappnamn, fjärrmappväljare för VM | B | Codex | |
+| 6 | Add VM-dialog, ssh-config Hosts, nyckelfil, Test connection, edit/delete, Install on VM, migrering | B | Codex | |
+| 7 | Agents-sektion: status + Install + login-terminal för claude/codex/agy, lokalt och VM | C | Codex | |
+| 8 | Modell-combobox per leverantör (Default, kända, Custom…) | C | Codex | |
+| 9 | Visuell genomgång, tomma lägen, teman, skärmdumpar av nya dialoger, UX-granskning | D | Codex + Antigravity granskar | |
+| – | README, fmt/clippy/test, push, tagg v0.3.0, release grön | E | Opus | |
+
+## Val
+- Faserna körs i följd (samma filer: main.slint, app.rs), en Codex-uppgift per fas.
+- Granskning: Antigravity (Claude/GPT-kvot; Gemini-kvoten är 0 % till 2026-12-20).
+
+## Logg
+
+---
+
+# v0.2.0
+
+## Slutrapport v0.2.0
 
 SimpleCoding v0.2.0 är släppt (https://github.com/isak3233/SimpleCoding/releases/tag/v0.2.0).
 M1–M6 är byggda; CI och release-bygget (Windows, macOS arm64/x64, Linux, VM x64/arm64) är gröna.
