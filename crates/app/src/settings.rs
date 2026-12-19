@@ -38,6 +38,8 @@ fn persist(app: &mut App, index: i32, target: Option<RemoteTarget>) -> Result<()
     config::save(&c).map_err(|e| format!("Could not save VM settings: {e}"))?;
     app.config = c;
     app.refresh_targets();
+    app.window.set_agent_target(0);
+    app.refresh_cli();
     refresh(app);
     app.window.set_settings_message("VM settings saved.".into());
     app.window.set_editing(false);

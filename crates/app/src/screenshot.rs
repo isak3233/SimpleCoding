@@ -26,6 +26,7 @@ fn seed(store: &Store) -> Result<Uuid> {
     other.title = "Plan search".into();
     store.upsert_session(&other)?;
     let mut chat = Session::new(&project, Provider::Codex);
+    chat.model = Some("gpt-6.3-astra".into());
     chat.title = "Title for empty chats".into();
     store.upsert_session(&chat)?;
     let id = chat.id;
@@ -133,8 +134,10 @@ pub fn run(dir: &Path) -> Result<()> {
         Provider::ALL
             .map(|p| CliRow {
                 name: p.label().into(),
-                detail: "Demo".into(),
-                ok: true,
+                detail: ["Installed v2.1.0", "Not logged in", "Not installed"][p.index()].into(),
+                ok: p == Provider::Claude,
+                login: p == Provider::Codex,
+                missing: p == Provider::Antigravity,
             })
             .as_slice()
             .into(),

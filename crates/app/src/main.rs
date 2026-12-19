@@ -1,6 +1,7 @@
 // Inget konsolfönster på Windows i release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agents;
 mod app;
 mod chat;
 mod delegation;
@@ -47,6 +48,7 @@ fn main() -> anyhow::Result<()> {
         app.status(format!("Configuration error: {e}"));
     }
     app::install(app);
+    agents::fetch_models();
     with_app(remote::reattach);
 
     let tasks_timer = slint::Timer::default();
@@ -118,6 +120,24 @@ fn wire(w: &MainWindow) {
     });
     w.on_leader_changed(|i| {
         with_app(|a| a.leader_changed(i.max(0) as usize));
+    });
+    w.on_install_agent(|i| {
+        with_app(|a| agents::refresh(a, Some(sc_core::Provider::ALL[i as usize])));
+    });
+    w.on_agent_login(|i, copy| {
+        with_app(|a| agents::action(a, i, copy));
+    });
+    w.on_pick_model(|i| {
+        with_app(|a| {
+            let list = agents::models(
+                sc_core::Provider::ALL[a.window.get_leader_index() as usize],
+                &a.agy_models,
+            );
+            let id = list.get((i - 1) as usize).map_or("", |(id, _)| id);
+            a.window.set_custom_model(i as usize > list.len());
+            a.window.set_model_text(id.into());
+            a.model_edited(id);
+        });
     });
     w.on_model_edited(|t| {
         with_app(|a| a.model_edited(&t));

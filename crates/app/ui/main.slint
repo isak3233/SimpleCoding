@@ -36,7 +36,7 @@ export struct TaskCard {
     expanded: bool,
 }
 
-export struct CliRow { name: string, detail: string, ok: bool }
+export struct CliRow { name: string, detail: string, ok: bool, missing: bool, login: bool }
 
 component Glyph inherits Image {
     width: 16px;
@@ -386,6 +386,16 @@ export component MainWindow inherits Window {
 
     in-out property <string> hotkey;
     in-out property <int> default-leader-index;
+    in-out property <int> agent-target: 0;
+    in property <bool> needs-node;
+    in property <bool> agent-busy;
+    in property <string> agent-message;
+    callback install-agent(int);
+    callback agent-login(int,bool);
+    in property <[string]> model-names;
+    in-out property <int> model-index;
+    in property <bool> custom-model;
+    callback pick-model(int);
     in property <[CliRow]> cli-rows;
     in property <string> settings-message;
     callback save-settings();
@@ -541,13 +551,16 @@ export component MainWindow inherits Window {
                             selected => { root.leader-changed(self.current-index); }
                         }
                     }
-                    LineEdit {
-                        width: 150px;
-                        placeholder-text: "Model (default)";
-                        text <=> root.model-text;
-                        edited(t) => { root.model-edited(t); }
+                    Tooltip {
+                        width: 165px;
+                        hint: "Choose the model for this chat. Default lets the CLI decide.";
+                        ComboBox {
+                            model: root.model-names;
+                            current-index <=> root.model-index;
+                            selected => { root.pick-model(self.current-index); }
+                        }
                     }
-                    Text { text: root.target-label; vertical-alignment: center; color: Palette.foreground.with-alpha(0.7); }
+                    Text { text: root.target-label; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; color: Palette.foreground.with-alpha(0.7); }
                     Tooltip {
                         hint: "Request remote access to the agent. Turning it off may leave the machine service running.";
                         CheckBox {
@@ -567,6 +580,14 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                if root.custom-model: Tooltip {
+                    hint: "Enter the exact model ID to pass to this agent.";
+                    LineEdit {
+                        placeholder-text: "Custom model ID";
+                        text <=> root.model-text;
+                        edited(t) => { root.model-edited(t); }
+                    }
+                }
                 if root.yolo: Rectangle {
                     height: 28px;
                     background: #b3261e;
@@ -744,6 +765,47 @@ export component MainWindow inherits Window {
                     alignment: start;
                     Text { text: "Settings"; font-size: 18px; font-weight: 800; }
 
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "Agents"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                        Tooltip {
+                            hint: "Choose where to check, install or sign in to agents.";
+                            ComboBox {
+                                enabled: !root.agent-busy;
+                                model: root.targets;
+                                current-index <=> root.agent-target;
+                                selected => { root.refresh-cli(); }
+                            }
+                        }
+                        Tooltip {
+                            hint: "Refresh versions and sign-in status on the selected computer.";
+                            Button { text: "Check again"; enabled: !root.agent-busy; clicked => { root.refresh-cli(); } }
+                        }
+                    }
+                    for cli[i] in root.cli-rows: HorizontalLayout {
+                        spacing: 8px;
+                        min-height: 32px;
+                        Rectangle { width: 16px; Glyph { source: cli.ok ? @image-url("icons/check.svg") : @image-url("icons/x.svg"); colorize: cli.ok ? #22c55e : #ef4444; } }
+                        Text { text: cli.name; font-weight: 600; width: 110px; vertical-alignment: center; }
+                        Text { text: cli.detail; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                        if cli.missing: Tooltip {
+                            hint: "Run the official installer on the selected computer.";
+                            Button { text: "Install"; clicked => { root.install-agent(i); } }
+                        }
+                        if cli.login: Tooltip {
+                            hint: "Open a terminal to complete sign-in yourself.";
+                            Button { text: "Log in"; clicked => { root.agent-login(i,false); } }
+                        }
+                        if cli.login: Tooltip {
+                            hint: "Copy the login command to run in your own terminal.";
+                            Button { text: "Copy command"; clicked => { root.agent-login(i,true); } }
+                        }
+                    }
+                    if root.agent-message != "": Help { text: root.agent-message; }
+                    if root.needs-node: Tooltip {
+                        hint: "Open the official Node.js download site in your browser.";
+                        Button { text: "Get Node.js and npm"; clicked => { Platform.open-url("https://nodejs.org"); } }
+                    }
                     Text { text: "Default leader for new chats"; font-weight: 600; }
                     Tooltip {
                         hint: "Choose the initial agent for new chats. Existing chats keep their leader.";
@@ -801,19 +863,7 @@ export component MainWindow inherits Window {
                         color: Palette.foreground.with-alpha(0.75);
                     }
 
-                    HorizontalLayout {
-                        Text { text: "Agents on this computer"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                        Tooltip {
-                            hint: "Check installed agent versions and sign-in status again.";
-                            Button { text: "Check again"; clicked => { root.refresh-cli(); } }
-                        }
-                    }
-                    for cli in root.cli-rows: HorizontalLayout {
-                        spacing: 8px;
-                        Glyph { source: cli.ok ? @image-url("icons/check.svg") : @image-url("icons/x.svg"); colorize: cli.ok ? #22c55e : #ef4444; }
-                        Text { text: cli.name; font-weight: 600; width: 110px; }
-                        Text { text: cli.detail; wrap: word-wrap; horizontal-stretch: 1; }
-                    }
+
                 }
             }
         }

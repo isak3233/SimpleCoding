@@ -1,7 +1,7 @@
 //! Appens tillstånd på UI-tråden: projekt, chattar, körningar.
 
 use crate::chat::{self, Transcript};
-use crate::{CliRow, MainWindow, ui};
+use crate::{MainWindow, ui};
 use sc_adapters::process::{RunHandle, RunOutput};
 use sc_core::config::Config;
 use sc_core::protocol::RunSpec;
@@ -54,6 +54,7 @@ struct Running {
 }
 
 pub struct App {
+    pub agy_models: crate::agents::Models,
     pub window: MainWindow,
     pub store: Store,
     pub config: Config,
@@ -104,6 +105,7 @@ impl App {
             window,
             store,
             config,
+            agy_models: vec![],
             projects: Vec::new(),
             sessions: Vec::new(),
             current: None,
@@ -371,7 +373,7 @@ impl App {
         match self.current_session() {
             Some(s) => {
                 w.set_leader_index(s.leader.index() as i32);
-                w.set_model_text(s.model.clone().unwrap_or_default().into());
+                crate::agents::toolbar(self, s.leader, s.model.as_deref().unwrap_or_default());
                 w.set_yolo(s.yolo);
                 w.set_remote_control(self.controls.active(s));
                 let project = self
@@ -384,6 +386,7 @@ impl App {
             }
             None => {
                 w.set_leader_index(default_leader(&self.config).index() as i32);
+                crate::agents::toolbar(self, default_leader(&self.config), "");
                 w.set_yolo(false);
                 w.set_remote_control(false);
                 w.set_target_label("".into());
@@ -730,36 +733,8 @@ impl App {
     }
 
     pub fn refresh_cli(&self) {
-        self.window.set_cli_rows(ModelRc::new(VecModel::from(
-            Provider::ALL
-                .iter()
-                .map(|p| CliRow {
-                    name: p.label().into(),
-                    detail: "checking...".into(),
-                    ok: true,
-                })
-                .collect::<Vec<_>>(),
-        )));
-        for (i, p) in Provider::ALL.into_iter().enumerate() {
-            std::thread::spawn(move || {
-                let (ok, detail) = sc_adapters::discover::status(p);
-                post(move |app| {
-                    let rows = app.window.get_cli_rows();
-                    if i < rows.row_count() {
-                        rows.set_row_data(
-                            i,
-                            CliRow {
-                                name: p.label().into(),
-                                detail: detail.into(),
-                                ok,
-                            },
-                        );
-                    }
-                });
-            });
-        }
+        crate::agents::refresh(self, None)
     }
-
     pub fn sync_now(&mut self) {
         crate::sync::start(self);
     }

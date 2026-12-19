@@ -78,6 +78,7 @@ pub fn extra_dirs(home: Option<&Path>) -> Vec<PathBuf> {
             "AppData/Roaming/npm",
             "AppData/Local/Programs/claude",
             "AppData/Local/Programs/agy",
+            "AppData/Local/agy/bin",
             "scoop/shims",
         ] {
             dirs.push(h.join(d));
