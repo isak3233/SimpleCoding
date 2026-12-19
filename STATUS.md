@@ -5,10 +5,10 @@ Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
 ## Checklista v0.3.0
 | # | Krav | Fas | Utförare | Läge |
 |---|---|---|---|---|
-| 1 | All UI-text på engelska (.slint + .rs, notiser, tray) | A | Codex | |
-| 2 | Tooltip-komponent på alla kontroller + hjälptext i inställningar | A | Codex | |
-| 4 | Lucide SVG-ikoner (`@image-url`), licens i repot, ingen tofu | A | Codex | |
-| 5 | App-ikon: Window.icon, tray, Windows-exe (.ico via build.rs) | A | Codex | |
+| 1 | All UI-text på engelska (.slint + .rs, notiser, tray) | A | Codex | ✅ 00bd46d |
+| 2 | Tooltip-komponent på alla kontroller + hjälptext i inställningar | A | Codex | ✅ 00bd46d |
+| 4 | Lucide SVG-ikoner (`@image-url`), licens i repot, ingen tofu | A | Codex | ✅ 00bd46d |
+| 5 | App-ikon: Window.icon, tray, Windows-exe (.ico via build.rs) | A | Codex | ✅ 00bd46d (ingen .icns) |
 | 3 | Browse…-knapp (rfd), projektnamn = mappnamn, fjärrmappväljare för VM | B | Codex | |
 | 6 | Add VM-dialog, ssh-config Hosts, nyckelfil, Test connection, edit/delete, Install on VM, migrering | B | Codex | |
 | 7 | Agents-sektion: status + Install + login-terminal för claude/codex/agy, lokalt och VM | C | Codex | |
