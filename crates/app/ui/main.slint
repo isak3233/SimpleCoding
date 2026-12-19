@@ -803,7 +803,7 @@ export component MainWindow inherits Window {
                         width: 192px;
                         hint: root.running ? root.locked : "Allow commands, file deletion and pushes without approval. Trust this folder first.";
                         Toggle {
-                            label: "Auto-approve all actions";
+                            label: "Full access (YOLO)";
                             checked: root.yolo;
                             danger: true;
                             enabled: !root.running;
