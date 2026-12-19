@@ -20,7 +20,7 @@ Ej verifierat:
 - "Install SimpleCoding on VM" mot en riktig VM (testat med falsk ssh, för att inte röra daemonen som kör här).
 - Agents → Install/Log in på riktigt (inget installerades eller loggades in här). Inloggningsstatus
   bygger på att credential-filer finns, så ett utgånget konto kan visas som inloggat.
-- Kodex-modellistan är inbyggd (slugs från codex models-cache 2026-12-19) och kan bli inaktuell.
+- Codex-modellistan är inbyggd (slugs från codex models-cache 2026-12-19) och kan bli inaktuell.
 - Ingen .icns för macOS (frivilligt).
 
 Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
