@@ -114,7 +114,7 @@ impl EventParser for ClaudeParser {
                         message = content_text(&v["errors"]);
                     }
                     if message.is_empty() {
-                        message = format!("Claude avslutade med {}", str_of(&v["subtype"]));
+                        message = format!("Claude exited with {}", str_of(&v["subtype"]));
                     }
                     out.push(error(message));
                 }
@@ -180,7 +180,7 @@ impl EventParser for CodexParser {
                         .collect();
                     out.push(AgentEvent::ToolCall {
                         id: id.clone(),
-                        name: "Ändrade filer".into(),
+                        name: "Changed files".into(),
                         input: files.join("\n"),
                     });
                     out.push(AgentEvent::ToolResult {
@@ -191,7 +191,7 @@ impl EventParser for CodexParser {
                 }
                 "web_search" => out.push(AgentEvent::ToolCall {
                     id,
-                    name: "Webbsökning".into(),
+                    name: "Web search".into(),
                     input: str_of(&item["query"]),
                 }),
                 "error" => out.push(error(str_of(&item["message"]))),
@@ -278,7 +278,7 @@ impl EventParser for AgyParser {
                 if !ok {
                     let mut message = str_of(&r["error"]);
                     if message.is_empty() {
-                        message = format!("agy avslutade med {}", str_of(&r["status"]));
+                        message = format!("agy exited with {}", str_of(&r["status"]));
                     }
                     out.push(error(message));
                 }

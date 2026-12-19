@@ -158,7 +158,7 @@ impl Daemon {
     pub fn start(self: &Arc<Self>, run: RunSpec) -> Result<(), String> {
         let id = run.session_id;
         if self.runs.lock().unwrap().contains_key(&id) {
-            return Err("Sessionen kör redan.".into());
+            return Err("Session is already running.".into());
         }
         let mcp = match (&self.mcp_exe, run.delegation) {
             (Some(exe), true) => {
@@ -184,7 +184,7 @@ impl Daemon {
                 });
             }
         })
-        .map_err(|e| format!("Kunde inte starta {}: {e}", run.provider.program()))?;
+        .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))?;
         self.runs.lock().unwrap().insert(id, Run { handle });
         Ok(())
     }
@@ -261,7 +261,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                 let msg: ClientMsg = match serde_json::from_str(&text) {
                     Ok(m) => m,
                     Err(e) => {
-                        send(&mut socket, &ServerMsg::Error { message: format!("ogiltigt meddelande: {e}") }).await;
+                        send(&mut socket, &ServerMsg::Error { message: format!("invalid message: {e}") }).await;
                         continue;
                     }
                 };

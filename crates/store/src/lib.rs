@@ -473,7 +473,7 @@ pub(crate) mod tests {
             ))
             .unwrap();
         assert_eq!(store.search("100%").unwrap(), [session.id]);
-        assert_eq!(store.search("ny chat").unwrap(), [session.id]);
+        assert_eq!(store.search("new chat").unwrap(), [session.id]);
         assert!(store.search("finns_inte").unwrap().is_empty());
     }
 

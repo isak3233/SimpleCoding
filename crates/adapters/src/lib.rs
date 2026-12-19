@@ -224,15 +224,15 @@ pub fn prepare_with(
     let name = run.provider.program();
     let program = discover::find(name).ok_or_else(|| {
         format!(
-            "Hittar inte `{name}`. Installera {} och logga in, eller ange sökvägen med \
-             miljövariabeln SIMPLECODING_{}_PATH.",
+            "Cannot find `{name}`. Install {} and sign in, or set the path with \
+             the environment variable SIMPLECODING_{}_PATH.",
             run.provider.label(),
             name.to_uppercase()
         )
     })?;
     let workdir = Path::new(&run.workdir);
     if !workdir.is_dir() {
-        return Err(format!("Projektmappen finns inte: {}", run.workdir));
+        return Err(format!("Project folder does not exist: {}", run.workdir));
     }
     let request = RunRequest {
         prompt: run.prompt.clone(),

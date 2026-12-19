@@ -34,16 +34,16 @@ pub fn notify(title: &str, status: RunStatus) {
     let title = title.to_owned();
     std::thread::spawn(move || {
         let body = match status {
-            RunStatus::Error => "Körningen misslyckades",
-            RunStatus::Cancelled => "Körningen avbröts",
-            _ => "Körningen är klar",
+            RunStatus::Error => "Run failed",
+            RunStatus::Cancelled => "Run cancelled",
+            _ => "Run complete",
         };
         if let Err(e) = notify_rust::Notification::new()
             .summary(&title)
             .body(body)
             .show()
         {
-            eprintln!("Kunde inte visa notis: {e}");
+            eprintln!("Could not show notification: {e}");
         }
     });
 }
@@ -54,7 +54,7 @@ fn register(desktop: &mut Desktop, name: &str) -> anyhow::Result<()> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
         || std::env::var("DISPLAY").unwrap_or_default().is_empty()
     {
-        anyhow::bail!("kräver X11");
+        anyhow::bail!("requires X11");
     }
     if let Some((manager, old)) = &mut desktop.shortcut {
         if *old != key {
@@ -76,7 +76,7 @@ fn register(desktop: &mut Desktop, name: &str) -> anyhow::Result<()> {
 pub fn apply_hotkey(app: &mut App) {
     let name = app.config.hotkey.as_deref().unwrap_or(DEFAULT);
     if let Err(e) = register(&mut app.desktop, name) {
-        let message = format!("Kunde inte registrera genvägen {name}: {e}");
+        let message = format!("Could not register shortcut {name}: {e}");
         app.status(message.clone());
         app.window.set_settings_message(message.into());
     }
@@ -88,7 +88,7 @@ pub fn init() -> Timer {
             #[cfg(any(windows, target_os = "macos"))]
             match tray() {
                 Ok(icon) => app.desktop.tray = Some(icon),
-                Err(e) => app.status(format!("Kunde inte skapa tray-ikon: {e}")),
+                Err(e) => app.status(format!("Could not create tray icon: {e}")),
             }
             apply_hotkey(app);
         });
@@ -133,26 +133,14 @@ fn tray() -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
         menu::{Menu, MenuItem},
     };
     let menu = Menu::new();
-    for (id, label) in [("show", "Visa"), ("new", "Ny chat"), ("quit", "Avsluta")] {
+    for (id, label) in [("show", "Show"), ("new", "New chat"), ("quit", "Quit")] {
         menu.append(&MenuItem::with_id(id, label, true, None))?;
     }
-    // Terminalsymbol i 16 × 16 pixlar.
-    let mut pixels = Vec::new();
-    for y in 0i32..16 {
-        for x in 0..16 {
-            let mark =
-                (4..=10).contains(&y) && x == 7 - (y - 7).abs() || y == 11 && (8..=12).contains(&x);
-            pixels.extend(if mark {
-                [255, 255, 255, 255]
-            } else {
-                [42, 85, 180, 255]
-            });
-        }
-    }
+    let icon = image::load_from_memory(include_bytes!("../ui/app-32.png"))?.into_rgba8();
     Ok(TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("SimpleCoding")
-        .with_icon(Icon::from_rgba(pixels, 16, 16)?)
+        .with_icon(Icon::from_rgba(icon.into_raw(), 32, 32)?)
         .build()?)
 }
 

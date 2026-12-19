@@ -33,7 +33,7 @@ impl Http {
 
 fn explain(e: ureq::Error) -> anyhow::Error {
     match e {
-        ureq::Error::StatusCode(401) => anyhow::anyhow!("servern nekade token (401)"),
+        ureq::Error::StatusCode(401) => anyhow::anyhow!("server rejected token (401)"),
         e => anyhow::anyhow!("{e}"),
     }
 }
@@ -69,7 +69,7 @@ pub fn start_with(app: &mut App, quiet: bool) {
     let (Some(url), Some(token)) = (app.config.server_url.clone(), app.config.token.clone()) else {
         if !quiet {
             app.window
-                .set_settings_message("Ange server-URL och token och spara först.".into());
+                .set_settings_message("Enter and save the server URL and token first.".into());
         }
         return;
     };
@@ -77,7 +77,7 @@ pub fn start_with(app: &mut App, quiet: bool) {
         return;
     }
     if !quiet {
-        app.window.set_settings_message("Synkar…".into());
+        app.window.set_settings_message("Syncing...".into());
     }
     let db = crate::delegation::db_path();
     std::thread::spawn(move || {
@@ -92,12 +92,12 @@ pub fn start_with(app: &mut App, quiet: bool) {
                 }
                 if !quiet {
                     app.window.set_settings_message(
-                        format!("Synkat: {} skickade, {} hämtade.", r.pushed, r.pulled).into(),
+                        format!("Synced: {} uploaded, {} downloaded.", r.pushed, r.pulled).into(),
                     );
                 }
             }
             Err(e) => {
-                let text = format!("Sync misslyckades: {e:#}");
+                let text = format!("Sync failed: {e:#}");
                 app.window.set_settings_message(text.clone().into());
                 if quiet {
                     app.status(text);

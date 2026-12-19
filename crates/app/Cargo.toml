@@ -26,3 +26,4 @@ tray-icon = "0.21"
 
 [build-dependencies]
 slint-build.workspace = true
+winresource = "0.1"

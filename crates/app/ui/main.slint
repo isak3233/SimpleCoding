@@ -38,6 +38,43 @@ export struct TaskCard {
 
 export struct CliRow { name: string, detail: string, ok: bool }
 
+component Glyph inherits Image {
+    width: 16px;
+    height: 16px;
+    colorize: Palette.foreground;
+}
+
+component Help inherits Text {
+    font-size: 12px;
+    color: Palette.foreground.with-alpha(0.7);
+    wrap: word-wrap;
+}
+
+global Tip {
+    in-out property <string> message;
+    in-out property <length> left;
+    in-out property <length> top;
+    in-out property <length> bottom;
+}
+
+component Tooltip inherits TouchArea {
+    in property <string> hint;
+    VerticalLayout { @children }
+    changed has-hover => {
+        if !self.has-hover && Tip.message == self.hint { Tip.message = ""; }
+    }
+    Timer {
+        interval: 500ms;
+        running: root.has-hover && Tip.message != root.hint;
+        triggered => {
+            Tip.left = root.absolute-position.x;
+            Tip.top = root.absolute-position.y;
+            Tip.bottom = Tip.top + root.height;
+            Tip.message = root.hint;
+        }
+    }
+}
+
 component StatusDot inherits Rectangle {
     in property <string> status;
     width: 8px;
@@ -104,18 +141,23 @@ component Bubble inherits Rectangle {
 
         if is-tool: HorizontalLayout {
             spacing: 6px;
+            Glyph { source: item.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); }
             Text {
-                text: (item.expanded ? "▾ " : "▸ ") + item.title;
+                text: item.title;
                 font-weight: 600;
                 color: Palette.foreground.with-alpha(0.8);
             }
-            if item.open: Text { text: "kör…"; color: #3b82f6; font-size: 12px; }
+            if item.open: Text { text: "running..."; color: #3b82f6; font-size: 12px; }
             Rectangle { horizontal-stretch: 1; }
         }
-        if item.role == "error": Text {
-            text: "⚠ " + (item.title == "" ? "Fel" : item.title);
-            font-weight: 700;
-            color: #ef4444;
+        if item.role == "error": HorizontalLayout {
+            spacing: 6px;
+            Glyph { source: @image-url("icons/triangle-alert.svg"); colorize: #ef4444; }
+            Text {
+                text: item.title == "" ? "Error" : item.title;
+                font-weight: 700;
+                color: #ef4444; horizontal-stretch: 1;
+            }
         }
         if item.role != "info" && (!is-tool || item.expanded): VerticalLayout {
             spacing: 4px;
@@ -142,7 +184,7 @@ component Bubble inherits Rectangle {
             color: Palette.foreground.with-alpha(0.55);
         }
     }
-    if is-tool: TouchArea {
+    if is-tool: Tooltip { hint: "Show or hide the tool output.";
         y: 0;
         height: 30px;
         mouse-cursor: pointer;
@@ -163,10 +205,10 @@ component TaskView inherits Rectangle {
         HorizontalLayout {
             spacing: 6px;
             StatusDot { status: task.status-id; y: (parent.height - self.height) / 2; }
-            Text { text: "Uppgift → " + task.provider; font-weight: 700; }
+            Text { text: "Task for " + task.provider; font-weight: 700; }
             Text { text: task.status; color: Palette.foreground.with-alpha(0.6); }
             Rectangle { horizontal-stretch: 1; }
-            Text { text: task.expanded ? "▾" : "▸"; }
+            Glyph { source: task.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); }
         }
         Text {
             text: task.prompt;
@@ -194,7 +236,7 @@ component TaskView inherits Rectangle {
             wrap: word-wrap;
         }
     }
-    TouchArea {
+    Tooltip { hint: "Show or hide the task log and result.";
         height: 28px;
         y: 0;
         clicked => { root.toggle(); }
@@ -229,8 +271,8 @@ component SideItem inherits Rectangle {
         }
         Rectangle {
             width: 22px;
-            Text { text: "+"; font-size: 16px; }
-            TouchArea { clicked => { root.new-chat(); } }
+            Glyph { source: @image-url("icons/plus.svg"); }
+            Tooltip { hint: "Start a new chat in this project."; clicked => { root.new-chat(); } }
         }
     }
     if entry.kind == "chat": HorizontalLayout {
@@ -251,14 +293,21 @@ component SideItem inherits Rectangle {
         }
         if area.has-hover: Rectangle {
             width: 20px;
-            Text { text: "×"; color: Palette.foreground.with-alpha(0.6); }
-            TouchArea { clicked => { root.remove(); } }
+            Glyph { source: @image-url("icons/x.svg"); }
+            Tooltip { hint: "Stop any active run and delete this chat and its history."; clicked => { Tip.message = ""; root.remove(); } }
         }
     }
 }
 
 export component MainWindow inherits Window {
     title: "SimpleCoding";
+    public function set-dark(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    icon: @image-url("app-256.png");
+    // A conditional control can disappear before receiving a pointer exit.
+    changed settings-open => { Tip.message = ""; }
+    changed adding-project => { Tip.message = ""; }
+    changed running => { Tip.message = ""; }
+    changed switcher-open => { Tip.message = ""; }
     preferred-width: 1100px;
     preferred-height: 720px;
     min-width: 760px;
@@ -306,7 +355,7 @@ export component MainWindow inherits Window {
     in property <[SideRow]> switcher-rows;
     callback switcher-query(string);
 
-    // Inställningar
+    // Settings
     in-out property <bool> settings-open;
     in-out property <string> server-url;
     in-out property <string> token;
@@ -372,10 +421,18 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         Text { text: "SimpleCoding"; font-weight: 800; font-size: 15px; vertical-alignment: center; horizontal-stretch: 1; }
-                        Button { text: "⚙"; clicked => { root.open-settings(); } }
+                        Tooltip {
+                            hint: "Open settings to configure agents, sync and shortcuts.";
+                            Button {
+                                accessible-label: "Settings";
+                                icon: @image-url("icons/settings.svg");
+                                colorize-icon: true;
+                                clicked => { root.open-settings(); }
+                            }
+                        }
                     }
                     LineEdit {
-                        placeholder-text: "Sök chattar…";
+                        placeholder-text: "Search chats...";
                         text <=> root.search-text;
                         edited(t) => { root.search-changed(t); }
                     }
@@ -391,14 +448,22 @@ export component MainWindow inherits Window {
                             remove => { root.delete-chat(row.id); }
                         }
                     }
-                    if !root.adding-project: Button {
-                        text: "+ Lägg till projekt";
-                        clicked => { root.adding-project = true; }
+                    if !root.adding-project: Tooltip {
+                        hint: "Show the form to add a project folder.";
+                        Button {
+                            text: "Add project";
+                            icon: @image-url("icons/plus.svg");
+                            colorize-icon: true;
+                            clicked => { root.adding-project = true; }
+                        }
                     }
                     if root.adding-project: VerticalLayout {
                         spacing: 4px;
-                        project-path := LineEdit { placeholder-text: "Sökväg till mappen"; }
-                        project-target := ComboBox { model: root.targets; current-index: 0; }
+                        project-path := LineEdit { placeholder-text: "Folder path"; }
+                        Tooltip {
+                            hint: "Choose where the folder lives and commands will run.";
+                            project-target := ComboBox { model: root.targets; current-index: 0; }
+                        }
                         if root.add-project-error != "": Text {
                             text: root.add-project-error;
                             color: #ef4444;
@@ -407,15 +472,21 @@ export component MainWindow inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 4px;
-                            Button {
-                                text: "Lägg till";
-                                primary: true;
-                                clicked => {
-                                    root.add-project(project-path.text, project-target.current-index);
-                                    if root.add-project-error == "" { root.adding-project = false; }
+                            Tooltip {
+                                hint: "Add this folder to the project list.";
+                                Button {
+                                    text: "Add";
+                                    primary: true;
+                                    clicked => {
+                                        root.add-project(project-path.text, project-target.current-index);
+                                        if root.add-project-error == "" { root.adding-project = false; }
+                                    }
                                 }
                             }
-                            Button { text: "Avbryt"; clicked => { root.adding-project = false; } }
+                            Tooltip {
+                                hint: "Close the form without adding a project.";
+                                Button { text: "Cancel"; clicked => { root.adding-project = false; } }
+                            }
                         }
                     }
                 }
@@ -428,29 +499,38 @@ export component MainWindow inherits Window {
 
                 HorizontalLayout {
                     spacing: 8px;
-                    Text { text: "Ledare"; vertical-alignment: center; }
-                    ComboBox {
-                        model: root.providers;
-                        current-index <=> root.leader-index;
-                        selected => { root.leader-changed(self.current-index); }
+                    Text { text: "Leader"; vertical-alignment: center; }
+                    Tooltip {
+                        hint: "Change the agent for this chat. The next message includes chat history.";
+                        ComboBox {
+                            model: root.providers;
+                            current-index <=> root.leader-index;
+                            selected => { root.leader-changed(self.current-index); }
+                        }
                     }
                     LineEdit {
                         width: 150px;
-                        placeholder-text: "Modell (standard)";
+                        placeholder-text: "Model (default)";
                         text <=> root.model-text;
                         edited(t) => { root.model-edited(t); }
                     }
                     Text { text: root.target-label; vertical-alignment: center; color: Palette.foreground.with-alpha(0.7); }
-                    CheckBox {
-                        text: "Remote Control";
-                        checked <=> root.remote-control;
-                        toggled => { root.remote-control-toggled(self.checked); }
+                    Tooltip {
+                        hint: "Request remote access to the agent. Turning it off may leave the machine service running.";
+                        CheckBox {
+                            text: "Remote Control";
+                            checked <=> root.remote-control;
+                            toggled => { root.remote-control-toggled(self.checked); }
+                        }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    Switch {
-                        text: "Gör vad du vill";
-                        checked <=> root.yolo;
-                        toggled => { root.yolo-toggled(self.checked); }
+                    Tooltip {
+                        hint: "Let the agent run commands, edit/delete files and push without asking for approval. Only use in folders you trust.";
+                        Switch {
+                            text: "Full access (YOLO)";
+                            checked <=> root.yolo;
+                            toggled => { root.yolo-toggled(self.checked); }
+                        }
                     }
                 }
 
@@ -458,10 +538,14 @@ export component MainWindow inherits Window {
                     height: 28px;
                     background: #b3261e;
                     border-radius: 4px;
-                    Text {
-                        text: "⚠ Gör vad du vill: agenten får radera filer, pusha och läsa hemligheter utan att fråga";
-                        color: white;
-                        font-weight: 600;
+                    HorizontalLayout {
+                        padding-left: 8px; spacing: 6px;
+                        Glyph { source: @image-url("icons/triangle-alert.svg"); colorize: white; }
+                        Text { horizontal-stretch: 1; vertical-alignment: center;
+                            text: "Full access (YOLO): The agent can delete files, push and read secrets without approval.";
+                            color: white;
+                            font-weight: 600;
+                        }
                     }
                 }
 
@@ -471,12 +555,12 @@ export component MainWindow inherits Window {
                         alignment: center;
                         spacing: 8px;
                         Text {
-                            text: "Välj en chat eller lägg till ett projekt.";
+                            text: "Select a chat or add a project.";
                             horizontal-alignment: center;
                             font-size: 16px;
                         }
                         Text {
-                            text: "Ctrl/Cmd+N ny chat · Ctrl/Cmd+K byt chat · Ctrl/Cmd+, inställningar";
+                            text: "Ctrl/Cmd+N new chat · Ctrl/Cmd+K switch chats · Ctrl/Cmd+, settings";
                             horizontal-alignment: center;
                             color: Palette.foreground.with-alpha(0.6);
                         }
@@ -535,22 +619,30 @@ export component MainWindow inherits Window {
                             input := TextEdit {
                                 width: parent.width;
                                 height: parent.height;
-                                placeholder-text: "Skriv en uppgift… (Enter skickar, Shift+Enter ny rad)";
+                                placeholder-text: "Enter a task... (Enter to send, Shift+Enter for a new line)";
                                 wrap: word-wrap;
                             }
                         }
                     }
                     VerticalLayout {
                         alignment: end;
-                        if !root.running: Button {
-                            text: "Skicka";
-                            primary: true;
-                            enabled: input.text != "";
-                            clicked => { root.send(input.text); input.text = ""; input.focus(); }
+                        if !root.running: Tooltip {
+                            hint: "Send the message and start the agent.";
+                            Button {
+                                text: "Send";
+                                primary: true;
+                                enabled: input.text != "";
+                                clicked => { root.send(input.text); input.text = ""; input.focus(); }
+                            }
                         }
-                        if root.running: Button {
-                            text: "■ Stopp";
-                            clicked => { root.stop(); }
+                        if root.running: Tooltip {
+                            hint: "Request cancellation. Changes already made will remain.";
+                            Button {
+                                text: "Stop";
+                                icon: @image-url("icons/square.svg");
+                                colorize-icon: true;
+                                clicked => { root.stop(); }
+                            }
                         }
                     }
                 }
@@ -577,7 +669,7 @@ export component MainWindow inherits Window {
                 padding: 10px;
                 spacing: 6px;
                 switcher-input := LineEdit {
-                    placeholder-text: "Byt chat…";
+                    placeholder-text: "Switch chats...";
                     edited(t) => { root.switcher-query(t); }
                     accepted => {
                         if root.switcher-rows.length > 0 {
@@ -601,7 +693,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    // ---- Inställningar ----
+    // ---- Settings ----
     if root.settings-open: Rectangle {
         background: #00000060;
         TouchArea { }
@@ -617,30 +709,46 @@ export component MainWindow inherits Window {
                     padding: 16px;
                     spacing: 8px;
                     alignment: start;
-                    Text { text: "Inställningar"; font-size: 18px; font-weight: 800; }
+                    Text { text: "Settings"; font-size: 18px; font-weight: 800; }
 
-                    Text { text: "Standardledare för nya chattar"; font-weight: 600; }
-                    ComboBox { model: root.providers; current-index <=> root.default-leader-index; }
+                    Text { text: "Default leader for new chats"; font-weight: 600; }
+                    Tooltip {
+                        hint: "Choose the initial agent for new chats. Existing chats keep their leader.";
+                        ComboBox { model: root.providers; current-index <=> root.default-leader-index; }
+                    }
+                    Help { text: "Applies only to new chats."; }
 
                     Text { text: "Server (sync)"; font-weight: 600; }
-                    LineEdit { placeholder-text: "http://127.0.0.1:7878 (via SSH-tunnel)"; text <=> root.server-url; }
+                    LineEdit { placeholder-text: "http://127.0.0.1:7878 (via SSH tunnel)"; text <=> root.server-url; }
                     LineEdit { placeholder-text: "Token"; text <=> root.token; input-type: password; }
+                    Help { text: "Save the server URL and matching token before syncing."; }
 
-                    Text { text: "VM-targets, en per rad: namn ssh-värd [daemonport]"; font-weight: 600; }
+                    Text { text: "VM targets: name ssh-host [daemon-port]"; font-weight: 600; }
                     TextEdit {
                         height: 80px;
                         text <=> root.targets-text;
                         font-size: 12px;
                     }
+                    Help { text: "Use one SSH destination per line. The project path must exist on that VM."; }
 
-                    Text { text: "Global genväg"; font-weight: 600; }
+                    Text { text: "Global shortcut"; font-weight: 600; }
                     LineEdit { placeholder-text: "CmdOrCtrl+Shift+Space"; text <=> root.hotkey; }
+                    Help { text: "Use this shortcut to show the app from anywhere."; }
 
                     HorizontalLayout {
                         spacing: 8px;
-                        Button { text: "Spara"; primary: true; clicked => { root.save-settings(); } }
-                        Button { text: "Synka nu"; clicked => { root.sync-now(); } }
-                        Button { text: "Stäng"; clicked => { root.settings-open = false; } }
+                        Tooltip {
+                            hint: "Save these settings and apply the global shortcut.";
+                            Button { text: "Save"; primary: true; clicked => { root.save-settings(); } }
+                        }
+                        Tooltip {
+                            hint: "Exchange local and remote changes using saved server settings.";
+                            Button { text: "Sync now"; clicked => { root.sync-now(); } }
+                        }
+                        Tooltip {
+                            hint: "Close settings without saving pending edits.";
+                            Button { text: "Close"; clicked => { root.settings-open = false; } }
+                        }
                     }
                     if root.settings-message != "": Text {
                         text: root.settings-message;
@@ -649,17 +757,38 @@ export component MainWindow inherits Window {
                     }
 
                     HorizontalLayout {
-                        Text { text: "Agenter på den här datorn"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                        Button { text: "Kontrollera"; clicked => { root.refresh-cli(); } }
+                        Text { text: "Agents on this computer"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                        Tooltip {
+                            hint: "Check installed agent versions and sign-in status again.";
+                            Button { text: "Check again"; clicked => { root.refresh-cli(); } }
+                        }
                     }
                     for cli in root.cli-rows: HorizontalLayout {
                         spacing: 8px;
-                        Text { text: cli.ok ? "✓" : "✗"; color: cli.ok ? #22c55e : #ef4444; width: 16px; }
+                        Glyph { source: cli.ok ? @image-url("icons/check.svg") : @image-url("icons/x.svg"); colorize: cli.ok ? #22c55e : #ef4444; }
                         Text { text: cli.name; font-weight: 600; width: 110px; }
                         Text { text: cli.detail; wrap: word-wrap; horizontal-stretch: 1; }
                     }
                 }
             }
+        }
+    }
+
+    if Tip.message != "": Rectangle {
+        width: 310px;
+        x: clamp(Tip.left, 6px, root.width - self.width - 6px);
+        y: Tip.bottom + self.height + 12px < root.height ? Tip.bottom + 6px : Tip.top - self.height - 6px;
+        background: Palette.foreground;
+        border-radius: 6px;
+        height: label.preferred-height + 20px;
+        label := Text {
+            x: 10px;
+            y: 10px;
+            width: parent.width - 20px;
+            text: Tip.message;
+            color: Palette.background;
+            wrap: word-wrap;
+            font-size: 13px;
         }
     }
 }

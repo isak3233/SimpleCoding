@@ -161,9 +161,9 @@ mod tests {
             kinds,
             [
                 ("project".into(), "b".into()),
-                ("chat".into(), "Ny chat".into()),
+                ("chat".into(), "New chat".into()),
                 ("project".into(), "a".into()),
-                ("chat".into(), "Ny chat".into())
+                ("chat".into(), "New chat".into())
             ]
         );
         assert!(rows[3].selected);

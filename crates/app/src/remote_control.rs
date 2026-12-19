@@ -74,7 +74,7 @@ impl FirstUrl {
 /// Förklarar varför Remote Control slutade. Claude kräver ett engångsgodkännande i
 /// terminalen och att mappen är betrodd (testat med Claude Code 2.1.329).
 fn exit_message(status: sc_core::RunStatus, last_line: &str, error: Option<String>) -> String {
-    let mut message = format!("Remote Control avslutades ({}).", status.id());
+    let mut message = format!("Remote Control exited ({}).", status.id());
     let reason = if last_line.is_empty() {
         error.unwrap_or_default()
     } else {
@@ -87,8 +87,8 @@ fn exit_message(status: sc_core::RunStatus, last_line: &str, error: Option<Strin
     let lower = reason.to_lowercase();
     if lower.contains("no answer") || lower.contains("not trusted") {
         message.push_str(
-            "\n\nKör `claude remote-control` en gång i en terminal i projektmappen och svara y. \
-             Slå sedan på Remote Control igen.",
+            "\n\nRun `claude remote-control` once in a terminal in the project folder and answer y. \
+             Then enable Remote Control again.",
         );
     }
     message
@@ -99,32 +99,32 @@ pub fn toggle(app: &mut App, s: &Session, on: bool) -> String {
     let provider = s.leader;
     let controls = &mut app.controls;
     if s.target != Target::Local {
-        return "Remote Control stöds ännu inte för VM-projekt.".into();
+        return "Remote Control is unavailable for VM projects.".into();
     }
     if !on {
         controls.stop(id);
         return if provider == Provider::Claude {
-            "Remote Control av."
+            "Remote Control off."
         } else {
-            "Remote Control av för chatten. Maskinens tjänst fortsätter."
+            "Remote Control disabled for this chat. The machine service continues running."
         }
         .into();
     }
     if controls.active(s) {
-        return "Remote Control är redan aktiv.".into();
+        return "Remote Control is already active.".into();
     }
     if controls.started.contains(&provider) {
         controls.enabled.insert(id, provider);
         return format!(
-            "Remote Control för {} har redan begärts på maskinen.",
+            "Remote Control for {} was already requested on this machine.",
             provider.label()
         );
     }
     let Some(spec) = adapter(provider).remote_control_command(&s.title, s.yolo) else {
-        return "Remote Control stöds inte.".into();
+        return "Remote Control is unsupported.".into();
     };
     let Some(program) = discover::find(spec.program) else {
-        return format!("Hittar inte {}.", spec.program);
+        return format!("Cannot find {}.", spec.program);
     };
     let mut cmd = process::command(&program, &spec, s.workdir.as_ref());
     if provider != Provider::Claude {
@@ -141,7 +141,7 @@ pub fn toggle(app: &mut App, s: &Session, on: bool) -> String {
                         String::from_utf8_lossy(&out.stderr)
                     ),
                 ),
-                Err(e) => (false, format!("Kunde inte starta Remote Control: {e}")),
+                Err(e) => (false, format!("Could not start Remote Control: {e}")),
             };
             post(move |app| {
                 if !ok {
@@ -155,7 +155,7 @@ pub fn toggle(app: &mut App, s: &Session, on: bool) -> String {
             });
         });
         return format!(
-            "Startar Remote Control för {} på maskinen.",
+            "Starting Remote Control for {} on this machine.",
             provider.label()
         );
     }
@@ -193,9 +193,9 @@ pub fn toggle(app: &mut App, s: &Session, on: bool) -> String {
     }) {
         Ok(handle) => {
             controls.claude.insert(id, (generation, handle));
-            "Startade separat Remote Control för Claude.".into()
+            "Started separate Remote Control for Claude.".into()
         }
-        Err(e) => format!("Kunde inte starta Remote Control: {e}"),
+        Err(e) => format!("Could not start Remote Control: {e}"),
     }
 }
 
@@ -209,10 +209,10 @@ mod tests {
             "Remote Control did not start: \"Enable Remote Control?\" got no answer.",
             None,
         );
-        assert!(m.contains("svara y"), "{m}");
+        assert!(m.contains("answer y"), "{m}");
         assert_eq!(
             exit_message(sc_core::RunStatus::Done, "", None),
-            "Remote Control avslutades (done)."
+            "Remote Control exited (done)."
         );
     }
 

@@ -9,14 +9,14 @@ async fn main() -> anyhow::Result<()> {
     let config = sc_core::config::load()?;
     let token = config
         .token
-        .ok_or_else(|| anyhow::anyhow!("sätt SIMPLECODING_TOKEN eller token i config.toml"))?;
+        .ok_or_else(|| anyhow::anyhow!("set SIMPLECODING_TOKEN or token in config.toml"))?;
     let data = sc_core::data_dir().join("daemon");
     let daemon = simplecoding_daemon::Daemon::new(&data, std::env::current_exe().ok())?;
     let app = simplecoding_daemon::router(daemon.clone(), &token);
     let address = std::env::var("SIMPLECODING_LISTEN").unwrap_or_else(|_| "127.0.0.1:7879".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
     println!(
-        "simplecoding-daemon lyssnar på {address} (data i {})",
+        "simplecoding-daemon listening on {address} (data in {})",
         data.display()
     );
     axum::serve(listener, app)

@@ -43,7 +43,7 @@ fn truncate(s: &str, max: usize) -> String {
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n… ({} tecken till)", &s[..end], s.len() - end)
+    format!("{}\n… ({} more bytes)", &s[..end], s.len() - end)
 }
 
 /// Gör verktygets indata läsbar: kommando, fil, diff eller formaterad JSON.
@@ -222,7 +222,7 @@ impl Transcript {
                     item.open = false;
                     item.msg.detail = truncate(output, MAX_DETAIL);
                     if *is_error {
-                        item.msg.title.push_str(" ✗");
+                        item.msg.title.push_str(" (failed)");
                     }
                     done.push(item.msg.clone());
                     self.mark_dirty(i);
@@ -244,12 +244,12 @@ impl Transcript {
                 self.quota_hit |= quota;
                 let body = if *quota {
                     format!(
-                        "{message}\n\nKvoten är slut. Välj en annan ledare i toppfältet och skicka igen."
+                        "{message}\n\nQuota exhausted. Choose another leader in the top bar and send again."
                     )
                 } else {
                     message.clone()
                 };
-                let title = if *quota { "Kvot slut" } else { "Fel" };
+                let title = if *quota { "Quota exhausted" } else { "Error" };
                 let m = self.new_message(Role::Error, title, &body);
                 self.push_item(m.clone(), false, None);
                 done.push(m);
@@ -266,7 +266,7 @@ impl Transcript {
             if self.items[i].open {
                 self.items[i].open = false;
                 if self.items[i].msg.detail.is_empty() {
-                    self.items[i].msg.detail = "(inget resultat)".into();
+                    self.items[i].msg.detail = "(no result)".into();
                 }
                 done.push(self.items[i].msg.clone());
                 self.mark_dirty(i);
@@ -274,10 +274,10 @@ impl Transcript {
         }
         let mut summary = Vec::new();
         if status == RunStatus::Cancelled {
-            summary.push("Avbruten".to_string());
+            summary.push("Cancelled".to_string());
         }
         if let Some(u) = self.usage.take() {
-            let mut s = format!("{} in · {} ut", u.input_tokens, u.output_tokens);
+            let mut s = format!("{} in · {} out", u.input_tokens, u.output_tokens);
             if let Some(c) = u.cost_usd {
                 s.push_str(&format!(" · ${c:.3}"));
             }
@@ -304,8 +304,8 @@ pub fn with_history(items: &[Item], prompt: &str, max_chars: usize) -> String {
     let mut used = 0;
     for item in items.iter().rev() {
         let who = match item.msg.role {
-            Role::User => "Användaren",
-            Role::Assistant => "Assistenten",
+            Role::User => "User",
+            Role::Assistant => "Assistant",
             _ => continue,
         };
         let line = format!("{who}: {}", item.msg.body.trim());
@@ -320,7 +320,7 @@ pub fn with_history(items: &[Item], prompt: &str, max_chars: usize) -> String {
     }
     lines.reverse();
     format!(
-        "Tidigare i den här chatten (med en annan AI-agent):\n\n{}\n\n---\n\n{prompt}",
+        "Earlier in this chat (with another AI agent):\n\n{}\n\n---\n\n{prompt}",
         lines.join("\n\n")
     )
 }
@@ -338,7 +338,7 @@ mod tests {
         let p = with_history(&t.items, "ny fråga", 25);
         assert_eq!(
             p,
-            "Tidigare i den här chatten (med en annan AI-agent):\n\nAssistenten: svar\n\n---\n\nny fråga"
+            "Earlier in this chat (with another AI agent):\n\nAssistant: svar\n\n---\n\nny fråga"
         );
         assert_eq!(with_history(&[], "x", 100), "x");
     }
@@ -379,7 +379,7 @@ mod tests {
             is_error: true,
         });
         assert_eq!(done[0].detail, "innehåll");
-        assert_eq!(done[0].title, "Read ✗");
+        assert_eq!(done[0].title, "Read (failed)");
         // Ordningen i databasen följer ordningen i chatten.
         assert!(t.items[0].msg.created_at < t.items[1].msg.created_at);
     }
@@ -400,8 +400,8 @@ mod tests {
         });
         let done = t.finish(RunStatus::Cancelled);
         assert_eq!(done.len(), 2, "tomt textblock sparas inte");
-        assert_eq!(done[0].detail, "(inget resultat)");
-        assert_eq!(done[1].body, "Avbruten · 10 in · 2 ut · $0.010");
+        assert_eq!(done[0].detail, "(no result)");
+        assert_eq!(done[1].body, "Cancelled · 10 in · 2 out · $0.010");
         assert!(!t.is_running());
     }
 
@@ -413,7 +413,7 @@ mod tests {
             quota: true,
         });
         assert!(t.quota_hit);
-        assert!(done[0].body.contains("annan ledare"));
+        assert!(done[0].body.contains("another leader"));
     }
 
     #[test]

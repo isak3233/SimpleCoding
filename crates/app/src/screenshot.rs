@@ -23,46 +23,41 @@ fn seed(store: &Store) -> Result<Uuid> {
     let project = Project::new("/demo/SimpleCoding", Target::Local);
     store.upsert_project(&project)?;
     let mut other = Session::new(&project, Provider::Claude);
-    other.title = "Planera sökfunktionen".into();
+    other.title = "Plan search".into();
     store.upsert_session(&other)?;
     let mut chat = Session::new(&project, Provider::Codex);
-    chat.title = "Titel för tomma chattar".into();
+    chat.title = "Title for empty chats".into();
     store.upsert_session(&chat)?;
     let id = chat.id;
     store.add_message(&Message::new(
         id,
         Role::User,
         "",
-        "Visa en standardtitel när chatten saknar namn.",
+        "Show a default title for unnamed chats.",
     ))?;
-    store.add_message(&Message::new(id,Role::Assistant,"","## Ny standardtitel\n- **Tomma** namn ersätts med `Ny chatt`.\n- Övriga namn behålls.\n\n```rust\nlet title = name.unwrap_or(\"Ny chatt\");\n```"))?;
+    store.add_message(&Message::new(id,Role::Assistant,"","## New default title\n- Replace **empty** names with `New chat`.\n- Keep existing names.\n\n```rust\nlet title = name.unwrap_or(\"New chat\");\n```"))?;
     let mut edit = Message::new(id, Role::Tool, "Edit", "src/chat.rs");
     edit.detail =
-        "- let title = name.unwrap_or_default();\n+ let title = name.unwrap_or(\"Ny chatt\");"
+        "- let title = name.unwrap_or_default();\n+ let title = name.unwrap_or(\"New chat\");"
             .into();
     store.add_message(&edit)?;
     store.add_message(&Message::new(
         id,
         Role::Error,
         "",
-        "Kvoten är slut. Försök igen kl. 14.00.",
+        "Quota exhausted. Try again at 14:00.",
     ))?;
-    store.add_message(&Message::new(
-        id,
-        Role::Info,
-        "",
-        "Ändringarna är sparade lokalt.",
-    ))?;
+    store.add_message(&Message::new(id, Role::Info, "", "Changes saved locally."))?;
     store.upsert_task(&Task {
         id: Uuid::new_v4(),
         session_id: id,
         provider: Provider::Claude,
         model: None,
-        prompt: "Testa standardtiteln för nya chattar".into(),
+        prompt: "Test the default title for new chats".into(),
         workdir: project.path,
         worktree: None,
         status: RunStatus::Done,
-        result: "Båda testfallen godkända.".into(),
+        result: "Both tests passed.".into(),
         log: "cargo test".into(),
         created_at: chat.updated_at,
         updated_at: chat.updated_at,
@@ -76,7 +71,7 @@ pub fn run(dir: &Path) -> Result<()> {
     unsafe { std::env::set_var("SIMPLECODING_DATA_DIR", data.path()) };
     let mut fonts = fontdb::Database::new();
     fonts.load_system_fonts();
-    ensure!(!fonts.is_empty(), "Inga systemfonter hittades");
+    ensure!(!fonts.is_empty(), "No system fonts found");
     std::fs::create_dir_all(dir)?;
     let store = Store::open(&crate::delegation::db_path())?;
     let id = seed(&store)?;
@@ -92,7 +87,7 @@ pub fn run(dir: &Path) -> Result<()> {
         let pixels = w.window().take_snapshot()?;
         ensure!(
             pixels.as_slice().windows(2).any(|p| p[0] != p[1]),
-            "Tom bild: {name}"
+            "Empty image: {name}"
         );
         image::save_buffer(
             dir.join(name),
@@ -103,7 +98,20 @@ pub fn run(dir: &Path) -> Result<()> {
         )?;
         Ok(())
     };
+    w.invoke_set_dark(false);
     save("main.png")?;
+    w.invoke_set_dark(true);
+    save("dark.png")?;
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(1010., 25.),
+        });
+    slint::platform::update_timers_and_animations();
+    std::thread::sleep(std::time::Duration::from_millis(550));
+    save("tooltip.png")?;
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerExited);
+    w.invoke_set_dark(false);
     let messages = w.get_messages();
     let mut tool = messages.row_data(2).unwrap();
     tool.open = true;

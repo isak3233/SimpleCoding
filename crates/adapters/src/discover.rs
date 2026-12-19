@@ -227,25 +227,25 @@ pub fn output(program: &Program, args: &[&str], timeout_secs: u64) -> Option<Str
 pub fn status(provider: sc_core::Provider) -> (bool, String) {
     use sc_core::Provider;
     let Some(program) = find(provider.program()) else {
-        return (false, "inte installerad (hittas inte i PATH)".into());
+        return (false, "not installed (not found in PATH)".into());
     };
-    let version = version(&program).unwrap_or_else(|| "okänd version".into());
+    let version = version(&program).unwrap_or_else(|| "unknown version".into());
     let (ok, login) = match provider {
         Provider::Claude => match output(&program, &["auth", "status"], 20) {
             Some(out)
                 if out.contains("\"loggedIn\": true") || out.contains("\"loggedIn\":true") =>
             {
-                (true, "inloggad".to_string())
+                (true, "signed in".to_string())
             }
-            Some(_) => (false, "inte inloggad (kör `claude auth login`)".into()),
-            None => (true, "inloggning okänd".into()),
+            Some(_) => (false, "not signed in (run `claude auth login`)".into()),
+            None => (true, "sign-in status unknown".into()),
         },
         Provider::Codex => match output(&program, &["login", "status"], 20) {
             Some(out) if out.to_lowercase().contains("not logged in") => {
-                (false, "inte inloggad (kör `codex login`)".into())
+                (false, "not signed in (run `codex login`)".into())
             }
-            Some(out) if out.to_lowercase().contains("logged in") => (true, "inloggad".into()),
-            _ => (true, "inloggning okänd".into()),
+            Some(out) if out.to_lowercase().contains("logged in") => (true, "signed in".into()),
+            _ => (true, "sign-in status unknown".into()),
         },
         Provider::Antigravity => match output(&program, &["usage"], 30) {
             Some(out) => {
@@ -254,9 +254,9 @@ pub fn status(provider: sc_core::Provider) -> (bool, String) {
                     .filter(|l| l.contains("Remaining"))
                     .map(|l| l.split('\t').take(3).collect::<Vec<_>>().join(" "))
                     .collect();
-                (true, format!("kvot: {}", quota.join("; ")))
+                (true, format!("quota: {}", quota.join("; ")))
             }
-            None => (true, "kvot okänd".into()),
+            None => (true, "quota unknown".into()),
         },
     };
     (

@@ -85,7 +85,7 @@ fn open_tunnel(t: &RemoteTarget) -> Result<(u16, Option<Child>), String> {
     sc_adapters::process::hide_console(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Kunde inte starta ssh: {e}"))?;
+        .map_err(|e| format!("Could not start ssh: {e}"))?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(20) {
         if let Ok(Some(status)) = child.try_wait() {
@@ -94,7 +94,7 @@ fn open_tunnel(t: &RemoteTarget) -> Result<(u16, Option<Child>), String> {
                 let _ = std::io::Read::read_to_string(&mut e, &mut err);
             }
             return Err(format!(
-                "SSH-tunneln till {} stängdes ({status}): {}",
+                "SSH tunnel to {} closed ({status}): {}",
                 t.ssh_host,
                 err.trim()
             ));
@@ -106,7 +106,7 @@ fn open_tunnel(t: &RemoteTarget) -> Result<(u16, Option<Child>), String> {
     }
     let _ = child.kill();
     Err(format!(
-        "SSH-tunneln till {} svarade inte inom 20 s",
+        "SSH tunnel to {} timed out after 20 seconds",
         t.ssh_host
     ))
 }
@@ -121,13 +121,13 @@ fn connect_ws(port: u16, token: &str) -> Result<Socket, String> {
         "Authorization",
         format!("Bearer {token}")
             .parse()
-            .map_err(|_| "ogiltig token".to_string())?,
+            .map_err(|_| "invalid token".to_string())?,
     );
     let (ws, _) = tungstenite::connect(req).map_err(|e| match e {
         tungstenite::Error::Http(r) if r.status() == 401 => {
-            "Daemonen nekade token (401). Samma token måste finnas i båda config.toml.".to_string()
+            "Daemon rejected token (401). Use the same token in both config.toml files.".to_string()
         }
-        e => format!("Kunde inte ansluta till daemonen: {e}"),
+        e => format!("Could not connect to daemon: {e}"),
     })?;
     if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
         let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
@@ -147,7 +147,7 @@ fn pump(mut ws: Socket, rx: mpsc::Receiver<ClientMsg>, target: String) {
                 Ok(msg) => {
                     let text = serde_json::to_string(&msg).unwrap_or_default();
                     if ws.send(tungstenite::Message::Text(text.into())).is_err() {
-                        return lost(target, "kunde inte skicka");
+                        return lost(target, "send failed");
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -163,7 +163,9 @@ fn pump(mut ws: Socket, rx: mpsc::Receiver<ClientMsg>, target: String) {
                     post(move |app| handle(app, msg));
                 }
             }
-            Ok(tungstenite::Message::Close(_)) => return lost(target, "daemonen stängde"),
+            Ok(tungstenite::Message::Close(_)) => {
+                return lost(target, "daemon closed the connection");
+            }
             Ok(_) => {}
             Err(tungstenite::Error::Io(e))
                 if matches!(
@@ -180,7 +182,7 @@ fn lost(target: String, why: &str) {
     post(move |app| {
         app.remote.connections.remove(&target);
         app.status(format!(
-            "Anslutningen till VM:en {target} bröts ({why}). Körningar där fortsätter; skicka igen eller starta om appen för att koppla på."
+            "Disconnected from VM {target} ({why}). Remote runs continue. Send again or restart the app to reconnect."
         ));
     });
 }
@@ -211,7 +213,7 @@ fn handle(app: &mut App, msg: ServerMsg) {
             app.show_tasks();
         }
         ServerMsg::Running { .. } => {}
-        ServerMsg::Error { message } => app.status(format!("Daemonen: {message}")),
+        ServerMsg::Error { message } => app.status(format!("Daemon: {message}")),
     }
 }
 
@@ -224,13 +226,13 @@ fn connection(app: &mut App, name: &str) -> Result<mpsc::Sender<ClientMsg>, Stri
         .config
         .target(name)
         .cloned()
-        .ok_or_else(|| format!("VM:en {name} finns inte i inställningarna."))?;
+        .ok_or_else(|| format!("VM {name} is missing from settings."))?;
     let token = target
         .token
         .clone()
         .or_else(|| app.config.token.clone())
-        .ok_or("Ingen token i inställningarna (samma som i daemonens config.toml).")?;
-    app.status(format!("Ansluter till {name}…"));
+        .ok_or("Enter the token from the daemon's config.toml in settings.")?;
+    app.status(format!("Connecting to {name}..."));
     let (port, tunnel) = open_tunnel(&target)?;
     let ws = connect_ws(port, &token)?;
     let (tx, rx) = mpsc::channel();
@@ -251,7 +253,7 @@ pub fn start(app: &mut App, name: &str, run: RunSpec) -> Result<RemoteRun, Strin
     let tx = connection(app, name)?;
     let session_id = run.session_id;
     tx.send(ClientMsg::Start { run })
-        .map_err(|_| "Anslutningen till daemonen är stängd.".to_string())?;
+        .map_err(|_| "Daemon connection closed.".to_string())?;
     Ok(RemoteRun { session_id, tx })
 }
 

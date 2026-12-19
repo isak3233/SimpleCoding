@@ -227,13 +227,13 @@ pub fn spawn(
                 let code = match exit {
                     Some(Ok(s)) => s.to_string(),
                     Some(Err(e)) => e.to_string(),
-                    None => "okänd".into(),
+                    None => "unknown".into(),
                 };
                 let tail = stderr_tail.join("\n");
                 let message = if tail.trim().is_empty() {
-                    format!("Processen avslutades ({code})")
+                    format!("Process exited ({code})")
                 } else {
-                    format!("Processen avslutades ({code}):\n{tail}")
+                    format!("Process exited ({code}):\n{tail}")
                 };
                 sink(RunOutput::Event(AgentEvent::Error {
                     quota: sc_core::event::looks_like_quota_error(&tail),

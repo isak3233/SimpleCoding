@@ -85,7 +85,7 @@ impl Target {
 
     pub fn label(&self) -> String {
         match self {
-            Target::Local => "Lokalt".into(),
+            Target::Local => "Local".into(),
             Target::Remote { name } => format!("VM: {name}"),
         }
     }
@@ -116,7 +116,7 @@ impl Session {
         Session {
             id: Uuid::new_v4(),
             project_id: project.id,
-            title: "Ny chat".into(),
+            title: "New chat".into(),
             leader,
             model: None,
             workdir: project.path.clone(),
@@ -193,11 +193,11 @@ impl RunStatus {
 
     pub fn label(self) -> &'static str {
         match self {
-            RunStatus::Idle => "väntar",
-            RunStatus::Running => "kör",
-            RunStatus::Done => "klar",
-            RunStatus::Error => "fel",
-            RunStatus::Cancelled => "avbruten",
+            RunStatus::Idle => "waiting",
+            RunStatus::Running => "running",
+            RunStatus::Done => "done",
+            RunStatus::Error => "error",
+            RunStatus::Cancelled => "cancelled",
         }
     }
 }

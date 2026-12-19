@@ -101,7 +101,7 @@ pub fn parse(text: &str) -> Vec<Block> {
 /// `- x`, `* x`, `1. x` blir punktrader. Numret behålls.
 fn bullet(line: &str) -> Option<String> {
     if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-        return Some(format!("•  {rest}"));
+        return Some(format!("-  {rest}"));
     }
     let digits = line.chars().take_while(char::is_ascii_digit).count();
     if digits > 0 && line[digits..].starts_with(". ") {
@@ -168,7 +168,7 @@ mod tests {
             ]
         );
         assert_eq!(blocks[1].text, "Det här är **viktigt**\nfortsättning");
-        assert_eq!(blocks[2].text, "•  ett");
+        assert_eq!(blocks[2].text, "-  ett");
         assert_eq!(blocks[4].text, "1.  tre");
         assert_eq!(blocks[6].text, "fn main() {}");
     }

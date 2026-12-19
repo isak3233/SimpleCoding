@@ -108,7 +108,7 @@ fn delegation_returns_the_helpers_answer_and_saves_a_task_card() {
     let tasks = Store::open(&s.ctx.db).unwrap().tasks(session).unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].status, RunStatus::Done);
-    assert!(tasks[0].log.contains("→ Write"), "{}", tasks[0].log);
+    assert!(tasks[0].log.contains("Tool: Write"), "{}", tasks[0].log);
     assert!(work.join("hjalpagent.txt").exists());
 }
 
@@ -167,7 +167,7 @@ fn writing_helper_in_a_git_repo_gets_its_own_worktree() {
     );
     let task = &Store::open(&s.ctx.db).unwrap().tasks(session).unwrap()[0];
     let wt = task.worktree.as_ref().unwrap();
-    let path = wt.split(" (gren").next().unwrap();
+    let path = wt.split(" (branch").next().unwrap();
     assert!(Path::new(path).join("hjalpagent.txt").exists());
     let branches = git(&r, &["branch", "--list", "simplecoding/*"]).unwrap();
     assert!(branches.contains("simplecoding/"), "{branches}");
@@ -178,7 +178,7 @@ fn helpers_cannot_delegate_further() {
     let (s, _) = server(&tmp("w"), 1);
     let (text, is_error) = call(&s, "delegate_to_codex", json!({"task": "x"}));
     assert!(is_error);
-    assert!(text.contains("inte delegera"), "{text}");
+    assert!(text.contains("cannot delegate"), "{text}");
 }
 
 #[test]

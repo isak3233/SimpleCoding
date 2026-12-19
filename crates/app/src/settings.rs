@@ -25,16 +25,19 @@ pub fn targets_from_text(text: &str) -> Result<Vec<RemoteTarget>, String> {
             continue;
         }
         if parts.len() < 2 || parts.len() > 3 {
-            return Err(format!("Rad {}: skriv `namn ssh-värd [daemonport]`", n + 1));
+            return Err(format!(
+                "Line {}: enter `name ssh-host [daemon-port]`",
+                n + 1
+            ));
         }
         let daemon_port = match parts.get(2) {
             Some(p) => p
                 .parse()
-                .map_err(|_| format!("Rad {}: ogiltig port {p}", n + 1))?,
+                .map_err(|_| format!("Line {}: invalid port {p}", n + 1))?,
             None => 7879,
         };
         if out.iter().any(|t| t.name == parts[0]) {
-            return Err(format!("Rad {}: namnet {} finns redan", n + 1, parts[0]));
+            return Err(format!("Line {}: duplicate name {}", n + 1, parts[0]));
         }
         out.push(RemoteTarget {
             name: parts[0].into(),

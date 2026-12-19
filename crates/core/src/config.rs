@@ -62,8 +62,8 @@ pub fn load() -> Result<Config> {
     let mut config = match path() {
         Some(p) if p.exists() => {
             let text = std::fs::read_to_string(&p)
-                .with_context(|| format!("kunde inte läsa {}", p.display()))?;
-            parse(&text).with_context(|| format!("ogiltig {}", p.display()))?
+                .with_context(|| format!("could not read {}", p.display()))?;
+            parse(&text).with_context(|| format!("Invalid configuration: {}", p.display()))?
         }
         _ => Config::default(),
     };
@@ -77,7 +77,7 @@ pub fn load() -> Result<Config> {
 
 /// Skriver filen med rättigheter 600 (token ligger i den).
 pub fn save(config: &Config) -> Result<()> {
-    let p = path().context("hittar ingen hemkatalog")?;
+    let p = path().context("cannot find home directory")?;
     save_to(config, &p)
 }
 

@@ -45,7 +45,7 @@ pub struct Context {
 
 impl Context {
     pub fn from_env() -> Result<Context> {
-        let var = |k: &str| std::env::var(k).map_err(|_| anyhow::anyhow!("{k} saknas"));
+        let var = |k: &str| std::env::var(k).map_err(|_| anyhow::anyhow!("Missing {k}"));
         Ok(Context {
             db: var(ENV_DB)?.into(),
             session_id: Uuid::parse_str(&var(ENV_SESSION)?)?,
@@ -125,21 +125,19 @@ fn tools() -> Value {
             json!({
                 "name": format!("delegate_to_{}", p.id()),
                 "description": format!(
-                    "Ge en avgränsad deluppgift till {}. Den ser inte din konversation, så \
-                     skriv all kontext i `task`. Svarar med resultatet om det blir klart \
-                     inom `wait_seconds` (högst 50), annars med ett task_id som du hämtar \
-                     med get_task_result. Skrivande uppgifter i ett git-repo körs i ett \
-                     eget git worktree på en egen gren som du sedan granskar och slår ihop.",
+                    "Delegate a specific task to {}. Include all context in `task` because the agent cannot see this conversation. \
+                     Returns the result within `wait_seconds` (maximum 50) or a task_id for get_task_result. \
+                     Write tasks in Git repositories use a separate worktree and branch for you to review and merge.",
                     p.label()
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "task": {"type": "string", "description": "Uppgiften, med all nödvändig kontext"},
-                        "model": {"type": "string", "description": "Valfri modell"},
-                        "workdir": {"type": "string", "description": "Mapp att arbeta i (standard: projektets)"},
-                        "readonly": {"type": "boolean", "description": "Sant om uppgiften bara läser (inget eget worktree)"},
-                        "wait_seconds": {"type": "integer", "description": "Hur länge svaret väntas in, 0–50"}
+                        "task": {"type": "string", "description": "Task with all required context"},
+                        "model": {"type": "string", "description": "Optional model"},
+                        "workdir": {"type": "string", "description": "Working folder (defaults to the project folder)"},
+                        "readonly": {"type": "boolean", "description": "True for read-only tasks (no separate worktree)"},
+                        "wait_seconds": {"type": "integer", "description": "Seconds to wait for the result, 0-50"}
                     },
                     "required": ["task"]
                 }
@@ -148,12 +146,12 @@ fn tools() -> Value {
         .collect();
     tools.push(json!({
         "name": "list_agents",
-        "description": "Lista agenter som kan ta uppgifter, och dina pågående uppgifter",
+        "description": "List available agents and your active tasks",
         "inputSchema": {"type": "object", "properties": {}}
     }));
     tools.push(json!({
         "name": "get_task_result",
-        "description": "Hämta status och resultat för en delegerad uppgift. Väntar upp till wait_seconds (högst 50) om den fortfarande kör.",
+        "description": "Get the status and result of a delegated task. Wait up to wait_seconds (maximum 50) if still running.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -206,9 +204,9 @@ fn describe(t: &Task) -> String {
         s.push_str(&format!("\nworktree: {w}"));
     }
     if !t.result.is_empty() {
-        s.push_str(&format!("\n\nresultat:\n{}", t.result));
+        s.push_str(&format!("\n\nresult:\n{}", t.result));
     } else if t.status == RunStatus::Running {
-        s.push_str("\n\nKör fortfarande. Anropa get_task_result igen senare.");
+        s.push_str("\n\nStill running. Call get_task_result again later.");
     }
     s
 }
@@ -259,7 +257,7 @@ impl Server {
             match name {
                 "list_agents" => self.list_agents(),
                 "get_task_result" => self.get_task_result(args),
-                _ => Err(anyhow::anyhow!("okänt verktyg {name}")),
+                _ => Err(anyhow::anyhow!("unknown tool {name}")),
             }
         };
         match outcome {
@@ -276,7 +274,7 @@ impl Server {
                 "{} (delegate_to_{}): {}",
                 p.label(),
                 p.id(),
-                if found { "installerad" } else { "saknas" }
+                if found { "installed" } else { "missing" }
             ));
         }
         let tasks = self.store()?.tasks(self.ctx.session_id)?;
@@ -293,10 +291,10 @@ impl Server {
             })
             .collect();
         lines.push(format!(
-            "\nPågående uppgifter ({}/{MAX_CONCURRENT}):{}",
+            "\nActive tasks ({}/{MAX_CONCURRENT}):{}",
             running.len(),
             if running.is_empty() {
-                " inga".to_string()
+                " none".to_string()
             } else {
                 format!("\n{}", running.join("\n"))
             }
@@ -306,18 +304,16 @@ impl Server {
 
     fn delegate(&self, provider: Provider, args: &Value) -> Result<String> {
         if self.ctx.depth > 0 {
-            anyhow::bail!("Hjälpagenter får inte delegera vidare.");
+            anyhow::bail!("Helpers cannot delegate further.");
         }
         let task_text = args["task"].as_str().unwrap_or_default().trim();
         if task_text.is_empty() {
-            anyhow::bail!("`task` saknas.");
+            anyhow::bail!("Missing `task`.");
         }
         {
             let shared = self.shared.0.lock().unwrap();
             if shared.running.len() >= MAX_CONCURRENT {
-                anyhow::bail!(
-                    "Redan {MAX_CONCURRENT} hjälpagenter igång. Vänta på något resultat först."
-                );
+                anyhow::bail!("Already running {MAX_CONCURRENT} helpers. Wait for one to finish.");
             }
         }
         let workdir = args["workdir"]
@@ -348,7 +344,7 @@ impl Server {
             model: model.clone(),
             prompt: task_text.to_string(),
             workdir: workdir.clone(),
-            worktree: worktree.as_ref().map(|(p, b)| format!("{p} (gren {b})")),
+            worktree: worktree.as_ref().map(|(p, b)| format!("{p} (branch {b})")),
             status: RunStatus::Running,
             result: String::new(),
             log: String::new(),
@@ -360,8 +356,8 @@ impl Server {
         let mut prompt = task_text.to_string();
         if let Some((path, branch)) = &worktree {
             prompt.push_str(&format!(
-                "\n\n(Du arbetar i ett eget git worktree: {path}, gren {branch}. \
-                 Committa dina ändringar där när du är klar.)"
+                "\n\n(You are working in a separate Git worktree: {path}, branch {branch}. \
+                 Commit your changes there when done.)"
             ));
         }
         let spec = RunSpec {
@@ -401,12 +397,13 @@ impl Server {
                 RunOutput::Event(AgentEvent::Text { text }) => *tx.lock().unwrap() = text,
                 RunOutput::Event(AgentEvent::ToolCall { name, input, .. }) => {
                     t.log
-                        .push_str(&format!("→ {name} {}\n", first_line(&input)));
+                        .push_str(&format!("Tool: {name} {}\n", first_line(&input)));
                     tx.lock().unwrap().clear();
                     save = true;
                 }
                 RunOutput::Event(AgentEvent::Error { message, .. }) => {
-                    t.log.push_str(&format!("✗ {}\n", first_line(&message)));
+                    t.log
+                        .push_str(&format!("Error: {}\n", first_line(&message)));
                     if t.result.is_empty() {
                         t.result = message;
                     }
@@ -419,7 +416,7 @@ impl Server {
                     if !final_text.is_empty() {
                         t.result = final_text;
                     } else if t.result.is_empty() {
-                        t.result = format!("(inget svar, status {})", status.id());
+                        t.result = format!("(no response, status {})", status.id());
                     }
                     save = true;
                 }
@@ -468,7 +465,7 @@ impl Server {
 
     fn get_task_result(&self, args: &Value) -> Result<String> {
         let id = Uuid::parse_str(args["task_id"].as_str().unwrap_or_default())
-            .map_err(|_| anyhow::anyhow!("ogiltigt task_id"))?;
+            .map_err(|_| anyhow::anyhow!("invalid task_id"))?;
         self.wait_for(id, clamp_wait(&args["wait_seconds"]))
     }
 
@@ -489,7 +486,7 @@ impl Server {
             .store()?
             .task(id)?
             .filter(|t| t.session_id == self.ctx.session_id)
-            .ok_or_else(|| anyhow::anyhow!("hittar ingen uppgift {id} i den här chatten"))?;
+            .ok_or_else(|| anyhow::anyhow!("task {id} not found in this chat"))?;
         Ok(describe(&task))
     }
 

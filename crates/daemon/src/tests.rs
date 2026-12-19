@@ -102,7 +102,7 @@ fn spec(prompt: &str) -> RunSpec {
 #[test]
 fn wrong_token_is_rejected() {
     let addr = start_daemon();
-    assert!(connect(&addr, "fel").is_err());
+    assert!(connect(&addr, "wrong-token").is_err());
     assert!(connect(&addr, "hemlig").is_ok());
 }
 
@@ -184,6 +184,6 @@ fn missing_folder_gives_error_and_done() {
     let (events, status) = until_done(&mut ws);
     assert_eq!(status, RunStatus::Error);
     assert!(
-        matches!(&events[0].1, AgentEvent::Error { message, .. } if message.contains("finns inte"))
+        matches!(&events[0].1, AgentEvent::Error { message, .. } if message.contains("does not exist"))
     );
 }

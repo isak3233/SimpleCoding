@@ -5,13 +5,13 @@ async fn main() -> anyhow::Result<()> {
     let config = sc_core::config::load()?;
     let token = config
         .token
-        .ok_or_else(|| anyhow::anyhow!("sätt SIMPLECODING_TOKEN eller token i config.toml"))?;
+        .ok_or_else(|| anyhow::anyhow!("set SIMPLECODING_TOKEN or token in config.toml"))?;
     let database = std::env::var("SIMPLECODING_DB").unwrap_or_else(|_| "simplecoding.db".into());
     let store = sc_store::sync::ServerStore::open(database.as_ref())?;
     let app = simplecoding_server::router(store, &token);
     let address = std::env::var("SIMPLECODING_LISTEN").unwrap_or_else(|_| "127.0.0.1:7878".into());
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    println!("simplecoding-server lyssnar på {address} (databas {database})");
+    println!("simplecoding-server listening on {address} (database {database})");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

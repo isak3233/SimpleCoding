@@ -149,7 +149,7 @@ impl App {
                 self.controls.reconcile(&s);
                 self.sessions = s;
             }
-            (Err(e), _) | (_, Err(e)) => self.status(format!("Databasfel: {e}")),
+            (Err(e), _) | (_, Err(e)) => self.status(format!("Database error: {e}")),
         }
         if self
             .current
@@ -191,7 +191,7 @@ impl App {
                 Some(s)
             }
             Err(e) => {
-                self.status(format!("Kunde inte spara: {e}"));
+                self.status(format!("Could not save: {e}"));
                 None
             }
         }
@@ -200,7 +200,7 @@ impl App {
     fn persist(&self, messages: &[Message]) {
         for m in messages {
             if let Err(e) = self.store.add_message(m) {
-                self.status(format!("Kunde inte spara meddelande: {e}"));
+                self.status(format!("Could not save message: {e}"));
             }
         }
     }
@@ -244,7 +244,7 @@ impl App {
     pub fn add_project(&mut self, path: &str, target_index: usize) {
         let path = path.trim();
         if path.is_empty() {
-            self.window.set_add_project_error("Ange en sökväg.".into());
+            self.window.set_add_project_error("Enter a path.".into());
             return;
         }
         let target = target_choices(&self.config)
@@ -255,7 +255,7 @@ impl App {
             let expanded = expand_home(path);
             if !std::path::Path::new(&expanded).is_dir() {
                 self.window
-                    .set_add_project_error(format!("Mappen finns inte: {expanded}").into());
+                    .set_add_project_error(format!("Folder does not exist: {expanded}").into());
                 return;
             }
             expanded
@@ -265,7 +265,7 @@ impl App {
         let project = Project::new(&path, target);
         if let Err(e) = self.store.upsert_project(&project) {
             self.window
-                .set_add_project_error(format!("Kunde inte spara: {e}").into());
+                .set_add_project_error(format!("Could not save: {e}").into());
             return;
         }
         self.window.set_add_project_error("".into());
@@ -292,7 +292,7 @@ impl App {
             .or_else(|| self.projects.first().map(|p| p.id));
         let Some(project) = project_id.and_then(|id| self.projects.iter().find(|p| p.id == id))
         else {
-            self.status("Lägg till ett projekt först (knappen längst ner till vänster).");
+            self.status("Add a project first using the button at the bottom left.");
             return;
         };
         // Återanvänd en tom chat i samma projekt i stället för att skapa många.
@@ -314,7 +314,7 @@ impl App {
             session.model = cur.model.clone();
         }
         if let Err(e) = self.store.upsert_session(&session) {
-            self.status(format!("Kunde inte skapa chat: {e}"));
+            self.status(format!("Could not create chat: {e}"));
             return;
         }
         self.sessions.insert(0, session.clone());
@@ -326,7 +326,7 @@ impl App {
             run.ctl.cancel();
         }
         if let Err(e) = self.store.delete_session(id) {
-            self.status(format!("Kunde inte ta bort: {e}"));
+            self.status(format!("Could not delete: {e}"));
             return;
         }
         self.controls.stop(id);
@@ -483,7 +483,7 @@ impl App {
             return;
         }
         if self.runs.contains_key(&id) {
-            self.status("Stoppa körningen innan du byter ledare.");
+            self.status("Stop the run before changing leaders.");
             self.show_toolbar();
             return;
         }
@@ -500,7 +500,7 @@ impl App {
             self.info(
                 id,
                 &format!(
-                    "Ledare: {}. Den nya ledaren får chattens historik som text i nästa meddelande.",
+                    "Leader: {}. The new leader will receive the chat history as text with your next message.",
                     leader.label()
                 ),
             );
@@ -525,9 +525,9 @@ impl App {
         self.info(
             id,
             if on {
-                "Gör vad du vill: PÅ från nästa meddelande. Agenten frågar inte innan den ändrar, kör kommandon eller pushar."
+                "Full access (YOLO) starts with your next message. The agent can edit files, run commands and push without approval."
             } else {
-                "Gör vad du vill: av från nästa meddelande."
+                "Full access (YOLO) will be off from your next message."
             },
         );
         self.refresh_sidebar();
@@ -555,7 +555,7 @@ impl App {
         }
         let Some(id) = self.current else { return };
         if self.runs.contains_key(&id) {
-            self.status("Vänta tills körningen är klar, eller stoppa den.");
+            self.status("Wait for the run to finish or stop it.");
             return;
         }
         let session = self.session(id).cloned().unwrap();
@@ -567,7 +567,7 @@ impl App {
         };
         let m = self.transcript(id).add(Role::User, "", &text);
         self.persist(&[m]);
-        let title = if session.title == "Ny chat" {
+        let title = if session.title == "New chat" {
             title_from(&text)
         } else {
             session.title.clone()
@@ -630,7 +630,7 @@ impl App {
         let handle = sc_adapters::process::spawn(cmd, parser, move |out| {
             post(move |app| app.on_output(id, out));
         })
-        .map_err(|e| format!("Kunde inte starta {}: {e}", spec.provider.program()))?;
+        .map_err(|e| format!("Could not start {}: {e}", spec.provider.program()))?;
         Ok(RunCtl::Local(handle))
     }
 
@@ -648,7 +648,7 @@ impl App {
             RunOutput::Exit(status) => {
                 let msgs = self.transcript(id).finish(status);
                 self.persist(&msgs);
-                let _ = self.store.fail_running_tasks(id, "Ledaren avslutades");
+                let _ = self.store.fail_running_tasks(id, "Leader exited");
                 let run = self.runs.remove(&id);
                 self.update_session(id, |s| s.status = status);
                 let long = run.is_some_and(|r| r.started.elapsed().as_secs() >= 30);
@@ -675,7 +675,7 @@ impl App {
             && let Some(run) = self.runs.get(&id)
         {
             run.ctl.cancel();
-            self.status("Stoppar…");
+            self.status("Stopping...");
         }
     }
 
@@ -730,10 +730,10 @@ impl App {
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                 self.window
-                    .set_settings_message(format!("Sparat i {path}").into());
+                    .set_settings_message(format!("Saved to {path}").into());
                 crate::desktop::apply_hotkey(self);
             }
-            Err(e) => w.set_settings_message(format!("Kunde inte spara: {e}").into()),
+            Err(e) => w.set_settings_message(format!("Could not save: {e}").into()),
         }
     }
 
@@ -743,7 +743,7 @@ impl App {
                 .iter()
                 .map(|p| CliRow {
                     name: p.label().into(),
-                    detail: "kontrollerar…".into(),
+                    detail: "checking...".into(),
                     ok: true,
                 })
                 .collect::<Vec<_>>(),
@@ -840,7 +840,7 @@ pub fn title_from(text: &str) -> String {
         title.push('…');
     }
     if title.is_empty() {
-        "Ny chat".into()
+        "New chat".into()
     } else {
         title
     }
@@ -854,7 +854,7 @@ mod tests {
     fn title_is_first_line_shortened() {
         assert_eq!(title_from("\n  Fixa buggen\nmer"), "Fixa buggen");
         assert_eq!(title_from(&"å".repeat(70)).chars().count(), 61);
-        assert_eq!(title_from("   "), "Ny chat");
+        assert_eq!(title_from("   "), "New chat");
     }
 
     #[test]

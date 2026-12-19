@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
     }
     let store_path = delegation::db_path();
     let store = sc_store::Store::open(&store_path)
-        .map_err(|e| anyhow::anyhow!("kunde inte öppna {}: {e}", store_path.display()))?;
+        .map_err(|e| anyhow::anyhow!("could not open {}: {e}", store_path.display()))?;
     let _ = store.reset_running();
     let (config, config_error) = match sc_core::config::load() {
         Ok(c) => (c, None),
@@ -43,7 +43,7 @@ fn main() -> anyhow::Result<()> {
     wire(&window);
     let app = App::new(window.clone_strong(), store, config);
     if let Some(e) = config_error {
-        app.status(format!("Fel i config: {e}"));
+        app.status(format!("Configuration error: {e}"));
     }
     app::install(app);
     with_app(remote::reattach);
