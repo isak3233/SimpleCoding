@@ -9,14 +9,15 @@ Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
 | 2 | Tooltip-komponent på alla kontroller + hjälptext i inställningar | A | Codex | ✅ 00bd46d |
 | 4 | Lucide SVG-ikoner (`@image-url`), licens i repot, ingen tofu | A | Codex | ✅ 00bd46d |
 | 5 | App-ikon: Window.icon, tray, Windows-exe (.ico via build.rs) | A | Codex | ✅ 00bd46d (ingen .icns) |
-| 3 | Browse…-knapp (rfd), projektnamn = mappnamn, fjärrmappväljare för VM | B | Codex | |
-| 6 | Add VM-dialog, ssh-config Hosts, nyckelfil, Test connection, edit/delete, Install on VM, migrering | B | Codex | |
+| 3 | Browse…-knapp (rfd), projektnamn = mappnamn, fjärrmappväljare för VM | B | Codex | ✅ |
+| 6 | Add VM-dialog, ssh-config Hosts, nyckelfil, Test connection, edit/delete, Install on VM, migrering | B | Codex | ✅ |
 | 7 | Agents-sektion: status + Install + login-terminal för claude/codex/agy, lokalt och VM | C | Codex | |
 | 8 | Modell-combobox per leverantör (Default, kända, Custom…) | C | Codex | |
 | 9 | Visuell genomgång, tomma lägen, teman, skärmdumpar av nya dialoger, UX-granskning | D | Codex + Antigravity granskar | |
 | – | README, fmt/clippy/test, push, tagg v0.3.0, release grön | E | Opus | |
 
 ## Val
+- Phase B uses the native folder picker locally and SSH with NUL-delimited directory names on VMs. Users can paste a path when SSH is unavailable. Fresh Linux installs use the latest VM release and a user service with a nohup fallback. Installation tests use a fake SSH runner.
 - Faserna körs i följd (samma filer: main.slint, app.rs), en Codex-uppgift per fas.
 - Granskning: Antigravity (Claude/GPT-kvot; Gemini-kvoten är 0 % till 2026-12-20).
 
@@ -71,6 +72,7 @@ Jag (Opus) planerar, instruerar och granskar. Kod före regeln skrevs av mig.
 | – | Granskning före release | Antigravity (Codex skrev) | |
 
 ## Val
+- Phase B uses the native folder picker locally and SSH with NUL-delimited directory names on VMs. Users can paste a path when SSH is unavailable. Fresh Linux installs use the latest VM release and a user service with a nohup fallback. Installation tests use a fake SSH runner.
 - Claude `--remote-control` fungerar inte med `-p` (testat, 2.1.329): fjärrstyrning körs som
   separat `claude remote-control`-process (M6). Appens egen körning är alltid `-p` + stream-json.
 - En process per tur, fortsättning med leverantörens konversations-id (`--resume` m.fl.).

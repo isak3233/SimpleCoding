@@ -16,6 +16,7 @@ pub struct Config {
     /// Global genväg som visar fönstret. Standard `CmdOrCtrl+Shift+Space`.
     pub hotkey: Option<String>,
     /// VM:ar med `simplecoding-daemon`.
+    #[serde(deserialize_with = "read_targets")]
     pub targets: Vec<RemoteTarget>,
 }
 
@@ -25,6 +26,8 @@ pub struct RemoteTarget {
     pub name: String,
     /// Allt som `ssh` accepterar, t.ex. `opc@1.2.3.4` eller ett alias i `~/.ssh/config`.
     pub ssh_host: String,
+    #[serde(default)]
+    pub identity_file: Option<String>,
     #[serde(default = "default_daemon_port")]
     pub daemon_port: u16,
     /// Lokal port för tunneln. 0 = välj en ledig.
@@ -132,6 +135,7 @@ ssh_host = "opc@vm"
             targets: vec![RemoteTarget {
                 name: "vm".into(),
                 ssh_host: "h".into(),
+                identity_file: None,
                 daemon_port: 7879,
                 local_port: 0,
                 token: None,
@@ -142,4 +146,60 @@ ssh_host = "opc@vm"
         assert_eq!(parse(&std::fs::read_to_string(&file).unwrap()).unwrap(), c);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+fn read_targets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RemoteTarget>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Targets {
+        List(Vec<RemoteTarget>),
+        Text(String),
+    }
+    match Targets::deserialize(d)? {
+        Targets::List(v) => Ok(v),
+        Targets::Text(text) => targets_from_text(&text).map_err(serde::de::Error::custom),
+    }
+}
+pub fn targets_from_text(text: &str) -> Result<Vec<RemoteTarget>, String> {
+    let mut out: Vec<RemoteTarget> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() || parts[0].starts_with('#') {
+            continue;
+        }
+        if parts.len() < 2 || parts.len() > 3 {
+            return Err(format!(
+                "Line {}: enter `name ssh-host [daemon-port]`",
+                n + 1
+            ));
+        }
+        let daemon_port = match parts.get(2) {
+            Some(p) => p
+                .parse()
+                .map_err(|_| format!("Line {}: invalid port {p}", n + 1))?,
+            None => 7879,
+        };
+        if out.iter().any(|t| t.name == parts[0]) {
+            return Err(format!("Line {}: duplicate name {}", n + 1, parts[0]));
+        }
+        out.push(RemoteTarget {
+            name: parts[0].into(),
+            ssh_host: parts[1].into(),
+            identity_file: None,
+            daemon_port,
+            local_port: 0,
+            token: None,
+        });
+    }
+    Ok(out)
+}
+
+#[test]
+fn migrate_targets() {
+    let old = parse("targets = 'build user@build 8000'").unwrap();
+    let structured =
+        parse("[[targets]]\nname='build'\nssh_host='user@build'\ndaemon_port=8000").unwrap();
+    assert_eq!(old, structured);
+    assert_eq!(old.targets[0].identity_file, None);
+    assert_eq!(parse(&toml::to_string(&old).unwrap()).unwrap(), old);
 }

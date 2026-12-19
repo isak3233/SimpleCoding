@@ -1,0 +1,151 @@
+use sc_core::config::RemoteTarget;
+use std::process::Command;
+
+pub fn aliases(config: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in config.lines() {
+        let mut words = line
+            .split('#')
+            .next()
+            .unwrap()
+            .split(|c: char| c.is_whitespace() || c == '=')
+            .filter(|s| !s.is_empty());
+        if words.next().is_some_and(|s| s.eq_ignore_ascii_case("host")) {
+            for name in words {
+                let name = name.trim_matches('"');
+                if !name.contains(['*', '?', '!', '[']) && !name.is_empty() {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+pub fn command(t: &RemoteTarget) -> Result<Command, String> {
+    if t.ssh_host.is_empty()
+        || t.ssh_host.starts_with('-')
+        || t.ssh_host.contains(char::is_whitespace)
+    {
+        return Err("Enter an SSH alias or user@host.".into());
+    }
+    let mut cmd = Command::new("ssh");
+    if let Some(key) = &t.identity_file {
+        cmd.arg("-i").arg(key);
+    }
+    sc_adapters::process::hide_console(&mut cmd);
+    Ok(cmd)
+}
+
+pub fn ssh(t: &RemoteTarget, script: &str) -> Result<String, String> {
+    let out = command(t)?
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "--",
+            &t.ssh_host,
+            script,
+        ])
+        .output()
+        .map_err(|e| format!("Cannot start SSH: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "SSH failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|_| "Expected UTF-8 output from SSH.".into())
+}
+
+pub fn folders(t: &RemoteTarget, path: &str) -> Result<(String, Vec<String>), String> {
+    list_folders(path, |script| ssh(t, script))
+}
+
+fn list_folders(
+    path: &str,
+    run: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(String, Vec<String>), String> {
+    let dir = if path.is_empty() {
+        "\"$HOME\"".into()
+    } else {
+        format!("'{}'", path.replace('\'', "'\"'\"'"))
+    };
+    let output = run(&format!(
+        r#"CDPATH=; cd {dir} && printf '%s\0' "$PWD" && find . -mindepth 1 -maxdepth 1 -type d -print0"#
+    ))?;
+    let mut entries = output.split_terminator('\0');
+    let cwd = entries
+        .next()
+        .filter(|s| s.starts_with('/'))
+        .ok_or("Invalid folder response.")?;
+    let mut names = entries
+        .filter_map(|s| s.strip_prefix("./").map(String::from))
+        .collect::<Vec<_>>();
+    names.sort();
+    Ok((cwd.into(), names))
+}
+
+pub fn install(
+    port: u16,
+    mut run: impl FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let arch = match run("uname -m")?.trim() {
+        "x86_64" => "x64",
+        "aarch64" | "arm64" => "arm64",
+        other => return Err(format!("Unsupported architecture: {other}")),
+    };
+    let script = include_str!("install.sh")
+        .replace("@ARCH@", arch)
+        .replace("@PORT@", &port.to_string());
+    let token = run(&script)?;
+    let token = token.trim();
+    if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Invalid installation response.".into());
+    }
+    Ok(token.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn config_hosts() {
+        assert_eq!(
+            aliases("Host * build dev? !skip # abc\nhOSt=lab build\n HostName example"),
+            ["build", "lab"]
+        );
+    }
+    #[test]
+    fn browse_quoted_folder() {
+        let (cwd, names) = list_folders("/home/dev's files", |script| {
+            assert!(script.contains(r#"cd '/home/dev'"'"'s files'"#));
+            Ok("/home/dev's files\0./two words\0./src\0".into())
+        })
+        .unwrap();
+        assert_eq!(cwd, "/home/dev's files");
+        assert_eq!(names, ["src", "two words"]);
+        assert!(list_folders("", |_| Err("SSH unavailable".into())).is_err());
+    }
+
+    #[test]
+    fn fake_install() {
+        for (cpu, asset) in [("x86_64", "x64"), ("aarch64", "arm64")] {
+            let token = install(9000, |s| {
+                if s == "uname -m" {
+                    return Ok(cpu.into());
+                }
+                assert!(s.contains(&format!("simplecoding-vm-linux-{asset}.tar.gz")));
+                assert!(s.contains("127.0.0.1:9000"));
+                Ok("a".repeat(64))
+            })
+            .unwrap();
+            assert_eq!(token.len(), 64);
+        }
+        assert!(install(7879, |_| Ok("unknown".into())).is_err());
+    }
+}

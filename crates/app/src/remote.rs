@@ -10,7 +10,7 @@ use sc_core::config::RemoteTarget;
 use sc_core::protocol::{ClientMsg, RunSpec, ServerMsg};
 use std::collections::HashMap;
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
@@ -66,7 +66,7 @@ fn open_tunnel(t: &RemoteTarget) -> Result<(u16, Option<Child>), String> {
     } else {
         free_port().map_err(|e| e.to_string())?
     };
-    let mut cmd = Command::new("ssh");
+    let mut cmd = crate::vm_setup::command(t)?;
     cmd.args([
         "-N",
         "-o",
@@ -77,6 +77,7 @@ fn open_tunnel(t: &RemoteTarget) -> Result<(u16, Option<Child>), String> {
         "ServerAliveInterval=30",
         "-L",
         &format!("{port}:127.0.0.1:{}", t.daemon_port),
+        "--",
         &t.ssh_host,
     ])
     .stdin(Stdio::null())

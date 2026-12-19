@@ -141,6 +141,26 @@ pub fn run(dir: &Path) -> Result<()> {
     );
     app.open_settings();
     save("settings.png")?;
+    w.set_vm_index(-1);
+    w.set_port("7879".into());
+    w.set_host("build".into());
+    w.set_vm_name("Build machine".into());
+    w.set_aliases(crate::settings::model(["build".into(), "lab".into()]));
+    w.set_cwd("/home/alex".into());
+    w.set_folders(crate::settings::model(
+        ["Documents", "projects", "src"].map(String::from),
+    ));
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        w.set_settings_open(true);
+        w.set_editing(true);
+        save(&format!("add-vm-{theme}.png"))?;
+        w.set_editing(false);
+        w.set_settings_open(false);
+        w.set_picking(true);
+        save(&format!("remote-folder-{theme}.png"))?;
+        w.set_picking(false);
+    }
     w.hide()?;
     Ok(())
 }

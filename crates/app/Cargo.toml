@@ -20,6 +20,7 @@ ureq.workspace = true
 uuid.workspace = true
 notify-rust = "4"
 global-hotkey = "0.7"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.21"

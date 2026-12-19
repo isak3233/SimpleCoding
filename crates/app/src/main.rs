@@ -12,6 +12,7 @@ mod screenshot;
 mod settings;
 mod sync;
 mod ui;
+mod vm_setup;
 
 use app::{App, with_app};
 use uuid::Uuid;
@@ -78,6 +79,7 @@ fn main() -> anyhow::Result<()> {
 
 /// Kopplar UI:ts callbacks till appen.
 fn wire(w: &MainWindow) {
+    settings::wire(w);
     w.on_search_changed(|t| {
         with_app(|a| a.search(&t));
     });

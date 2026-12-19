@@ -132,7 +132,7 @@ impl App {
         self.window.set_status_text(text.into());
     }
 
-    fn refresh_targets(&self) {
+    pub(crate) fn refresh_targets(&self) {
         let labels: Vec<SharedString> = target_choices(&self.config)
             .iter()
             .map(|t| t.label().into())
@@ -695,7 +695,7 @@ impl App {
         w.set_token(c.token.clone().unwrap_or_default().into());
         w.set_hotkey(c.hotkey.clone().unwrap_or_default().into());
         w.set_default_leader_index(default_leader(c).index() as i32);
-        w.set_targets_text(crate::settings::targets_to_text(&c.targets).into());
+        crate::settings::refresh(self);
         w.set_settings_message("".into());
         w.set_settings_open(true);
         if w.get_cli_rows().row_count() == 0 {
@@ -705,13 +705,6 @@ impl App {
 
     pub fn save_settings(&mut self) {
         let w = &self.window;
-        let targets = match crate::settings::targets_from_text(&w.get_targets_text()) {
-            Ok(t) => t,
-            Err(e) => {
-                w.set_settings_message(e.into());
-                return;
-            }
-        };
         let mut c = self.config.clone();
         c.server_url = Some(w.get_server_url().trim().to_string()).filter(|s| !s.is_empty());
         c.token = Some(w.get_token().trim().to_string()).filter(|s| !s.is_empty());
@@ -721,7 +714,6 @@ impl App {
                 .id()
                 .into(),
         );
-        c.targets = targets;
         match sc_core::config::save(&c) {
             Ok(()) => {
                 self.config = c;

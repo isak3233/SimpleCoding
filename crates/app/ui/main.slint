@@ -248,7 +248,7 @@ component SideItem inherits Rectangle {
     callback clicked();
     callback new-chat();
     callback remove();
-    height: entry.kind == "project" ? 34px : 44px;
+    height: entry.kind == "project" ? 46px : 44px;
     background: entry.selected ? #3b82f630 : area.has-hover ? #80808018 : transparent;
     border-radius: 6px;
     area := TouchArea { clicked => { root.clicked(); } }
@@ -256,12 +256,12 @@ component SideItem inherits Rectangle {
         padding-left: 6px;
         padding-right: 4px;
         spacing: 4px;
-        Text {
-            text: entry.title;
-            font-weight: 700;
-            vertical-alignment: center;
-            overflow: elide;
+        Tooltip {
             horizontal-stretch: 1;
+            hint: entry.subtitle;
+            clicked => { root.clicked(); }
+            Text { text: entry.title; font-weight: 700; overflow: elide; vertical-alignment: center; }
+            Text { text: entry.subtitle; font-size: 11px; color: Palette.foreground.with-alpha(0.65); overflow: elide; }
         }
         Text {
             text: entry.target;
@@ -359,7 +359,31 @@ export component MainWindow inherits Window {
     in-out property <bool> settings-open;
     in-out property <string> server-url;
     in-out property <string> token;
-    in-out property <string> targets-text;
+
+    in-out property <string> folder-path;
+    in-out property <string> cwd;
+    in property <[string]> folders;
+    in property <[string]> vm-list;
+    in property <[string]> aliases;
+    in-out property <bool> picking;
+    in-out property <bool> editing;
+    in-out property <bool> busy;
+    in-out property <bool> success;
+    in-out property <string> feedback;
+    in-out property <int> vm-index;
+    in-out property <int> picker-index;
+    in-out property <string> vm-name;
+    in-out property <string> host;
+    in-out property <string> identity;
+    in-out property <string> port;
+    callback edit-vm(int);
+    callback remove-vm(int);
+    callback vm-action(string);
+    callback browse(int, string);
+    callback key-file();
+    changed editing => { Tip.message = ""; }
+    changed picking => { Tip.message = ""; }
+
     in-out property <string> hotkey;
     in-out property <int> default-leader-index;
     in property <[CliRow]> cli-rows;
@@ -390,6 +414,7 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         capture-key-pressed(event) => {
+            if root.editing || root.picking { return reject; }
             if (event.modifiers.control || event.modifiers.meta) && (event.text == "k" || event.text == "K") {
                 root.open-switcher();
                 return accept;
@@ -454,15 +479,23 @@ export component MainWindow inherits Window {
                             text: "Add project";
                             icon: @image-url("icons/plus.svg");
                             colorize-icon: true;
-                            clicked => { root.adding-project = true; }
+                            clicked => { root.folder-path = ""; root.adding-project = true; }
                         }
                     }
                     if root.adding-project: VerticalLayout {
                         spacing: 4px;
-                        project-path := LineEdit { placeholder-text: "Folder path"; }
+                        Tooltip {
+                            hint: "Paste a path on the selected computer or browse for a folder.";
+                            project-path := LineEdit { text <=> root.folder-path; placeholder-text: project-target.current-index > 0 ? "/home/user/project" : "Folder path"; }
+                        }
+                        Tooltip {
+                            hint: "Choose a folder locally or over SSH on the selected VM.";
+                            Button { text: "Browse…"; clicked => { root.browse(project-target.current-index, ""); } }
+                        }
+                        if project-target.current-index > 0: Help { text: "If SSH fails, paste the full path on the VM."; }
                         Tooltip {
                             hint: "Choose where the folder lives and commands will run.";
-                            project-target := ComboBox { model: root.targets; current-index: 0; }
+                            project-target := ComboBox { model: root.targets; current-index: 0; selected(value) => { root.folder-path = ""; } }
                         }
                         if root.add-project-error != "": Text {
                             text: root.add-project-error;
@@ -723,14 +756,26 @@ export component MainWindow inherits Window {
                     LineEdit { placeholder-text: "Token"; text <=> root.token; input-type: password; }
                     Help { text: "Save the server URL and matching token before syncing."; }
 
-                    Text { text: "VM targets: name ssh-host [daemon-port]"; font-weight: 600; }
-                    TextEdit {
-                        height: 80px;
-                        text <=> root.targets-text;
-                        font-size: 12px;
+                    HorizontalLayout {
+                        Text { text: "Virtual machines"; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
+                        Tooltip {
+                            hint: "Configure a new SSH destination.";
+                            Button { text: "Add VM"; clicked => { root.edit-vm(-1); } }
+                        }
                     }
-                    Help { text: "Use one SSH destination per line. The project path must exist on that VM."; }
-
+                    for vm[i] in root.vm-list: HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: vm; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                        Tooltip {
+                            hint: "Change the connection settings for this VM.";
+                            Button { text: "Edit"; clicked => { root.edit-vm(i); } }
+                        }
+                        Tooltip {
+                            hint: "Remove this connection immediately. Files on the VM are unchanged.";
+                            Button { text: "Remove"; clicked => { root.remove-vm(i); } }
+                        }
+                    }
+                    Help { text: "VM changes are saved immediately. Projects refer to VMs by name."; }
                     Text { text: "Global shortcut"; font-weight: 600; }
                     LineEdit { placeholder-text: "CmdOrCtrl+Shift+Space"; text <=> root.hotkey; }
                     Help { text: "Use this shortcut to show the app from anywhere."; }
@@ -774,6 +819,133 @@ export component MainWindow inherits Window {
         }
     }
 
+    if root.editing || root.picking: Rectangle {
+        background: #00000080;
+        TouchArea {}
+        Rectangle {
+            width: min(550px, root.width - 32px);
+            height: min(530px, root.height - 32px);
+            background: Palette.background;
+            border-radius: 12px;
+            ScrollView {
+                VerticalLayout {
+                    padding: 20px;
+                    alignment: start;
+                    spacing: 12px;
+                    Text { text: root.picking ? "Choose a VM folder" : root.vm-index < 0 ? "Add VM" : "Edit VM"; font-size: 20px; font-weight: 800; }
+                    if root.editing: VerticalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text { text: "Name"; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Tooltip {
+                                horizontal-stretch: 1;
+                                hint: "Give this VM a unique project destination name.";
+                                LineEdit { enabled: !root.busy; placeholder-text: "Build machine"; text <=> root.vm-name; edited => { root.feedback = ""; } }
+                            }
+                        }
+                        Text { text: "SSH host"; font-weight: 600; }
+                        Rectangle {
+                            height: 36px;
+                            if root.aliases.length > 0: Tooltip {
+                                hint: "Choose an SSH host from ~/.ssh/config.";
+                                ComboBox {
+                                    enabled: !root.busy;
+                                    model: root.aliases;
+                                    current-index: -1;
+                                    selected(value) => { root.host = value; root.feedback = ""; }
+                                }
+                            }
+                            Tooltip {
+                                x: 0;
+                                width: parent.width - (root.aliases.length > 0 ? 36px : 0px);
+                                hint: "Type user@host or choose an SSH alias.";
+                                LineEdit { enabled: !root.busy; placeholder-text: "user@host"; text <=> root.host; edited => { root.feedback = ""; } }
+                            }
+                        }
+                        Text { text: "Key file (optional)"; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Tooltip {
+                                horizontal-stretch: 1;
+                                hint: "Leave empty to use your usual SSH keys.";
+                                LineEdit { enabled: !root.busy; placeholder-text: "Default SSH keys"; text <=> root.identity; edited => { root.feedback = ""; } }
+                            }
+                            Tooltip {
+                                hint: "Choose a local private key file.";
+                                Button { text: "Browse…"; enabled: !root.busy; clicked => { root.key-file(); } }
+                            }
+                        }
+                        Text { text: "Daemon port"; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Tooltip {
+                                horizontal-stretch: 1;
+                                hint: "Use the port the daemon listens on inside the VM.";
+                                LineEdit { enabled: !root.busy; placeholder-text: "7879"; text <=> root.port; edited => { root.feedback = ""; } }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Tooltip {
+                                hint: "Run a non-interactive SSH check with an eight-second connection timeout.";
+                                Button { text: "Test connection"; enabled: !root.busy; clicked => { root.vm-action("test"); } }
+                            }
+                            Tooltip {
+                                hint: "Download the latest Linux daemon on this VM, start it and save this connection.";
+                                Button { text: "Install SimpleCoding on VM"; enabled: !root.busy; clicked => { root.vm-action("install"); } }
+                            }
+                        }
+                        Help { text: "Install starts a new user daemon on Linux and saves the VM automatically."; }
+                    }
+                    if root.picking: VerticalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        HorizontalLayout {
+                            height: 36px;
+                            spacing: 10px;
+                            Tooltip {
+                                hint: "Open the parent folder.";
+                                Button { text: "Up"; enabled: !root.busy && root.cwd != "/" && root.cwd != ""; clicked => { root.browse(-1, ".."); } }
+                            }
+
+                            Text { text: root.cwd; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                        }
+                        ListView {
+                            height: 320px;
+                            for folder in root.folders: Tooltip {
+                                height: 38px;
+                                hint: "Open " + folder;
+                                Button { text: folder; icon: @image-url("icons/chevron-right.svg"); enabled: !root.busy; clicked => { root.browse(-1, folder); } }
+                            }
+                        }
+                        if root.folders.length == 0 && !root.busy && root.feedback == "": Help { text: "No subfolders"; }
+                    }
+                    if root.feedback != "": Text {
+                        text: root.feedback; wrap: word-wrap;
+                        color: root.busy ? Palette.foreground : root.success ? (Palette.color-scheme == ColorScheme.dark ? #4ade80 : #15803d) : (Palette.color-scheme == ColorScheme.dark ? #f87171 : #b91c1c);
+                    }
+                    HorizontalLayout {
+                        height: 36px;
+                        alignment: end; spacing: 8px;
+                        Tooltip {
+                            hint: "Close this dialog without saving.";
+                            Button { text: "Cancel"; enabled: !root.busy; clicked => { root.editing = false; root.picking = false; } }
+                        }
+                        if root.editing: Tooltip {
+                            hint: "Save this connection immediately.";
+                            Button { text: "Save VM"; primary: true; enabled: !root.busy; clicked => { root.vm-action("save"); } }
+                        }
+                        if root.picking: Tooltip {
+                            hint: "Use the current folder as the project path.";
+                            Button { text: "Choose folder"; primary: true; enabled: !root.busy && root.cwd != ""; clicked => { root.folder-path = root.cwd; root.picking = false; } }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if Tip.message != "": Rectangle {
         width: 310px;
         x: clamp(Tip.left, 6px, root.width - self.width - 6px);
