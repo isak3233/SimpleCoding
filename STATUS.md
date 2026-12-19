@@ -13,7 +13,7 @@ Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
 | 6 | Add VM-dialog, ssh-config Hosts, nyckelfil, Test connection, edit/delete, Install on VM, migrering | B | Codex | ✅ |
 | 7 | Agents-sektion: status + Install + login-terminal för claude/codex/agy, lokalt och VM | C | Codex | ✅ d5774f1 |
 | 8 | Modell-combobox per leverantör (Default, kända, Custom…) | C | Codex | ✅ d5774f1 |
-| 9 | Visuell genomgång, tomma lägen, teman, skärmdumpar av nya dialoger, UX-granskning | D | Codex + Antigravity granskar | |
+| 9 | Visuell genomgång, tomma lägen, teman, skärmdumpar av nya dialoger, UX-granskning | D | Codex + Antigravity granskar | ✅ 779403f, docs/UX-REVIEW.md |
 | – | README, fmt/clippy/test, push, tagg v0.3.0, release grön | E | Opus | |
 
 ## Val
@@ -22,6 +22,8 @@ Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
 - Granskning: Antigravity (Claude/GPT-kvot; Gemini-kvoten är 0 % till 2026-12-20).
 
 ## Logg
+- Fas D 779403f: alla P0/P1 i docs/UX-REVIEW.md åtgärdade (retry-knapp på fel hoppades över). YOLO-etiketten återställd till "Full access (YOLO)" av Opus.
+- README uppdaterad av Antigravity; skärmdumpar i docs/screenshots/. fmt/clippy/test gröna lokalt.
 - Fas A 00bd46d, B 148d184, C d5774f1 (Codex). Granskat via skärmdumpar. Codex-modellistan är inbyggd (verkliga slugs ur ~/.codex/models_cache.json), agy-listan läses ur `agy models`.
 - Fas D: UX-granskning av skärmdumpar körs av Antigravity (claude-sonnet-5-5-high), Codex åtgärdar.
 
