@@ -1,4 +1,27 @@
-# SimpleCoding v0.3.0: UX-omtag (pågår)
+KLART
+
+# SimpleCoding v0.3.0: UX-omtag
+
+## Slutrapport v0.3.0
+v0.3.0 är taggad och släppt (https://github.com/isak3233/SimpleCoding/releases/tag/v0.3.0).
+CI och release-bygget (Windows, macOS arm64/x64, Linux, VM x64/arm64) är gröna.
+Alla 9 krav är gjorda (checklistan nedan). Koden skrevs av Codex i fyra faser, UX-granskningen
+och README gjordes av Antigravity, och planering, granskning och release av Opus.
+
+Verifierat:
+- fmt, clippy -D warnings och tester (76 st) gröna lokalt och i CI.
+- 22 headless-skärmdumpar (ljust/mörkt, tomt läge, Settings, Add VM med OK/fel, VM-mappväljare,
+  tooltip, YOLO) visar engelsk text, inga tofu-rutor och de nya dialogerna. Ett urval finns i docs/screenshots/.
+- Alla storlekar i app.ico finns inbäddade i den släppta Windows-exe-filen.
+- Install-skriptets release-URL finns och arkivet innehåller simplecoding-daemon (nedladdat, inte installerat).
+
+Ej verifierat:
+- Fönster-/tray-/aktivitetsfältsikon och native mapp-/fildialoger (rfd) på en riktig skärm (Windows/macOS/Linux).
+- "Install SimpleCoding on VM" mot en riktig VM (testat med falsk ssh, för att inte röra daemonen som kör här).
+- Agents → Install/Log in på riktigt (inget installerades eller loggades in här). Inloggningsstatus
+  bygger på att credential-filer finns, så ett utgånget konto kan visas som inloggat.
+- Kodex-modellistan är inbyggd (slugs från codex models-cache 2026-12-19) och kan bli inaktuell.
+- Ingen .icns för macOS (frivilligt).
 
 Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
 
@@ -14,7 +37,7 @@ Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
 | 7 | Agents-sektion: status + Install + login-terminal för claude/codex/agy, lokalt och VM | C | Codex | ✅ d5774f1 |
 | 8 | Modell-combobox per leverantör (Default, kända, Custom…) | C | Codex | ✅ d5774f1 |
 | 9 | Visuell genomgång, tomma lägen, teman, skärmdumpar av nya dialoger, UX-granskning | D | Codex + Antigravity granskar | ✅ 779403f, docs/UX-REVIEW.md |
-| – | README, fmt/clippy/test, push, tagg v0.3.0, release grön | E | Opus | |
+| – | README, fmt/clippy/test, push, tagg v0.3.0, release grön | E | Opus + Antigravity (README) | ✅ |
 
 ## Val
 - Phase B uses the native folder picker locally and SSH with NUL-delimited directory names on VMs. Users can paste a path when SSH is unavailable. Fresh Linux installs use the latest VM release and a user service with a nohup fallback. Installation tests use a fake SSH runner.
