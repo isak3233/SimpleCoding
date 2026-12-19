@@ -117,7 +117,7 @@ fn code_blocks(lang: &str, lines: &[&str]) -> Vec<Block> {
     vec![block(Kind::Code, lines.join("\n"))]
 }
 
-fn diff_line(line: &str) -> Block {
+pub fn diff_line(line: &str) -> Block {
     let kind = if line.starts_with('+') && !line.starts_with("+++") {
         Kind::DiffAdd
     } else if line.starts_with('-') && !line.starts_with("---") {

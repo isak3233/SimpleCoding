@@ -82,7 +82,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.select_chat(id);
     app.toggle_item(2);
     w.show()?;
-    w.window().set_size(PhysicalSize::new(1100, 720));
+    w.window().set_size(PhysicalSize::new(1160, 840));
     let save = |name: &str| -> Result<()> {
         slint::platform::update_timers_and_animations();
         let pixels = w.window().take_snapshot()?;
@@ -105,7 +105,7 @@ pub fn run(dir: &Path) -> Result<()> {
     save("dark.png")?;
     w.window()
         .dispatch_event(slint::platform::WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(1010., 25.),
+            position: slint::LogicalPosition::new(1010., 75.),
         });
     slint::platform::update_timers_and_animations();
     std::thread::sleep(std::time::Duration::from_millis(550));
@@ -122,6 +122,9 @@ pub fn run(dir: &Path) -> Result<()> {
     w.set_running(false);
     tool.open = false;
     messages.set_row_data(2, tool);
+    w.set_confirming(true);
+    save("confirmation.png")?;
+    w.set_confirming(false);
     w.set_yolo(true);
     save("yolo.png")?;
     w.set_yolo(false);
@@ -144,6 +147,14 @@ pub fn run(dir: &Path) -> Result<()> {
     );
     app.open_settings();
     save("settings.png")?;
+    w.set_settings_bottom(true);
+    save("settings-bottom.png")?;
+    w.set_settings_bottom(false);
+    w.set_targets(crate::settings::model([
+        "Local".into(),
+        "Build machine".into(),
+    ]));
+    w.set_picker_index(0);
     w.set_vm_index(-1);
     w.set_port("7879".into());
     w.set_host("build".into());
@@ -158,12 +169,39 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_settings_open(true);
         w.set_editing(true);
         save(&format!("add-vm-{theme}.png"))?;
+        w.set_success(true);
+        w.set_feedback("Connection successful.".into());
+        save(&format!("connection-ok-{theme}.png"))?;
+        w.set_success(false);
+        w.set_feedback("Connection failed. Permission denied (publickey).".into());
+        save(&format!("connection-error-{theme}.png"))?;
+        w.set_feedback("".into());
         w.set_editing(false);
         w.set_settings_open(false);
         w.set_picking(true);
         save(&format!("remote-folder-{theme}.png"))?;
         w.set_picking(false);
     }
+    w.invoke_set_dark(false);
+    w.set_search_text("missing".into());
+    app.search("missing");
+    save("no-results.png")?;
+    w.set_search_text("".into());
+    app.search("");
+    w.set_messages(Default::default());
+    w.set_tasks(Default::default());
+    save("empty-chat.png")?;
+    w.set_has_chat(false);
+    w.set_has_chats(false);
+    let project = w.get_side_rows().row_data(0).unwrap();
+    w.set_side_rows([project].as_slice().into());
+    save("no-chats.png")?;
+    w.set_has_projects(false);
+    w.set_side_rows(Default::default());
+    w.set_chat_title("".into());
+    save("empty.png")?;
+    w.set_adding_project(true);
+    save("add-project.png")?;
     w.hide()?;
     Ok(())
 }

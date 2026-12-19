@@ -24,6 +24,29 @@ pub fn blocks(text: &str) -> Vec<MdBlock> {
         .collect()
 }
 
+// Keep ordinary logs in a single selectable block, including lines starting
+// with a dash. Only split patch output into individually tinted lines.
+fn tool_output(output: &str) -> Vec<MdBlock> {
+    let literal = |kind: &str, text: &str| MdBlock {
+        kind: kind.into(),
+        text: text.into(),
+        styled: StyledText::default(),
+    };
+    if output.is_empty() {
+        Vec::new()
+    } else if output.starts_with("diff --git ")
+        || output.starts_with("--- ")
+        || (output.starts_with("- ") && output.contains("\n+ "))
+    {
+        output
+            .lines()
+            .map(|line| literal(markdown::diff_line(line).kind.id(), line))
+            .collect()
+    } else {
+        vec![literal("code", output)]
+    }
+}
+
 pub fn chat_item(item: &Item) -> ChatItem {
     let m = &item.msg;
     let blocks = match m.role {
@@ -38,7 +61,7 @@ pub fn chat_item(item: &Item) -> ChatItem {
         role: m.role.id().into(),
         title: m.title.as_str().into(),
         blocks: ModelRc::new(VecModel::from(blocks)),
-        detail: m.detail.as_str().into(),
+        detail: ModelRc::new(VecModel::from(tool_output(&m.detail))),
         open: item.open,
         expanded: item.expanded,
     }
@@ -62,12 +85,16 @@ fn leader_short(s: &Session) -> &'static str {
 }
 
 pub fn chat_row(s: &Session, selected: bool, project_name: Option<&str>) -> SideRow {
-    let mut subtitle = s.status.label().to_string();
+    let mut subtitle = if s.status == sc_core::RunStatus::Idle {
+        "Idle".to_string()
+    } else {
+        s.status.label().to_string()
+    };
     if let Some(p) = project_name {
-        subtitle = format!("{p} · {subtitle}");
+        subtitle = p.to_string();
     }
     if s.yolo {
-        subtitle.push_str(" · YOLO");
+        subtitle.push_str(" · Full access");
     }
     SideRow {
         kind: "chat".into(),
@@ -177,5 +204,15 @@ mod tests {
         let b = blocks("Vec<String> är <okänd> tagg");
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].kind, "p");
+    }
+
+    #[test]
+    fn distinguishes_patch_results_from_command_logs() {
+        let patch = tool_output("- old\n+ new");
+        assert_eq!(patch[0].kind, "del");
+        assert_eq!(patch[1].kind, "add");
+        let log = tool_output("- one\n- two");
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].kind, "code");
     }
 }

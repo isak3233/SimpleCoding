@@ -164,6 +164,8 @@ impl App {
     }
 
     pub fn refresh_sidebar(&self) {
+        self.window.set_has_projects(!self.projects.is_empty());
+        self.window.set_has_chats(!self.sessions.is_empty());
         let rows = ui::sidebar(
             &self.projects,
             &self.sessions,
@@ -246,7 +248,8 @@ impl App {
     pub fn add_project(&mut self, path: &str, target_index: usize) {
         let path = path.trim();
         if path.is_empty() {
-            self.window.set_add_project_error("Enter a path.".into());
+            self.window
+                .set_add_project_error("Choose a folder first.".into());
             return;
         }
         let target = target_choices(&self.config)
@@ -503,7 +506,7 @@ impl App {
             self.info(
                 id,
                 &format!(
-                    "Leader: {}. The new leader will receive the chat history as text with your next message.",
+                    "Agent: {}. The new agent will receive the chat history as text with your next message.",
                     leader.label()
                 ),
             );
@@ -528,9 +531,9 @@ impl App {
         self.info(
             id,
             if on {
-                "Full access (YOLO) starts with your next message. The agent can edit files, run commands and push without approval."
+                "Full access starts with your next message. The agent can edit files, run commands and push without approval."
             } else {
-                "Full access (YOLO) will be off from your next message."
+                "Full access will be off from your next message."
             },
         );
         self.refresh_sidebar();
@@ -651,7 +654,7 @@ impl App {
             RunOutput::Exit(status) => {
                 let msgs = self.transcript(id).finish(status);
                 self.persist(&msgs);
-                let _ = self.store.fail_running_tasks(id, "Leader exited");
+                let _ = self.store.fail_running_tasks(id, "Agent exited");
                 let run = self.runs.remove(&id);
                 self.update_session(id, |s| s.status = status);
                 let long = run.is_some_and(|r| r.started.elapsed().as_secs() >= 30);
@@ -691,12 +694,24 @@ impl App {
 
     // ---- Inställningar ----
 
+    fn show_shortcut(&self) {
+        let shortcut = self
+            .config
+            .hotkey
+            .as_deref()
+            .unwrap_or(crate::desktop::DEFAULT);
+        self.window.set_hotkey(shortcut.into());
+        self.window.set_shortcut_keys(crate::settings::model(
+            shortcut.split('+').take(5).map(str::to_owned),
+        ));
+    }
+
     pub fn open_settings(&mut self) {
         let c = &self.config;
         let w = &self.window;
         w.set_server_url(c.server_url.clone().unwrap_or_default().into());
         w.set_token(c.token.clone().unwrap_or_default().into());
-        w.set_hotkey(c.hotkey.clone().unwrap_or_default().into());
+        self.show_shortcut();
         w.set_default_leader_index(default_leader(c).index() as i32);
         crate::settings::refresh(self);
         w.set_settings_message("".into());
@@ -726,6 +741,7 @@ impl App {
                     .unwrap_or_default();
                 self.window
                     .set_settings_message(format!("Saved to {path}").into());
+                self.show_shortcut();
                 crate::desktop::apply_hotkey(self);
             }
             Err(e) => w.set_settings_message(format!("Could not save: {e}").into()),

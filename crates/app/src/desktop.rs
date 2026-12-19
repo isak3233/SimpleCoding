@@ -5,7 +5,7 @@ use sc_core::RunStatus;
 use slint::{ComponentHandle, Timer, TimerMode, winit_030::WinitWindowAccessor};
 use std::time::Duration;
 
-const DEFAULT: &str = "CmdOrCtrl+Shift+Space";
+pub const DEFAULT: &str = "CmdOrCtrl+Shift+Space";
 
 #[derive(Default)]
 pub struct Desktop {

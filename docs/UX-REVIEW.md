@@ -294,3 +294,31 @@ Everything is stock Slint widgets with no design system behind them. `main.slint
 4. Empty states and running state (4, 8).
 5. Messages, cards, composer (13, 14, 15, 22).
 6. Safety/clarity extras: YOLO confirm, switcher keys, Add-project dialog, tooltip trimming (16, 21, 23, 24, 25).
+
+## Phase D follow-up
+
+1. fixed — Chat title and target above the agent and model toolbar.
+2. fixed — Matching switches, with remote access in Settings.
+3. fixed — Labeled New chat button and visible delete controls.
+4. fixed — Locked pickers, progress line, working status and fixed-width Stop.
+5. fixed — Sectioned Settings with a pinned footer and save feedback.
+6. fixed — Shared dialog surfaces and content-based sizing.
+7. fixed — Named VM, path, folder rows, loading feedback and destination action.
+8. fixed — Welcome, no chats, empty conversation, no VMs and no matches.
+9. fixed — Shared type scale and heading weights.
+10. fixed — Shared layout, radius and control tokens.
+11. fixed — Theme-aware semantic text and disabled states.
+12. fixed — Distinct dark surfaces, field outlines and tinted messages.
+13. fixed — Centered transcript with role labels and consistent insets.
+14. fixed — Neutral cards, status pills, activity dots and colored patches.
+15. fixed — Framed composer with persistent destination and keyboard hints.
+16. fixed — Confirmation, session-only opt-out, reserved warning and Turn off.
+17. fixed — Sidebar gutter, selection marker, compact rows and Idle label.
+18. fixed — Agent actions, clearer labels, shortcut keys and recording.
+19. fixed — Separate SSH alias picker and connection feedback.
+20. fixed — VM editing replaces the Settings surface.
+21. fixed — Keyboard selection, Current tag, search icon and key hints.
+22. skipped: retrying a stored error could repeat side effects. The transcript has no reliable link from an error to a retryable request. Live status sits above the composer.
+23. fixed — Target-first project dialog with validation and composer focus.
+24. fixed — Compact tooltips and accessible icon labels. All controls retain hints as requested.
+25. fixed — Sidebar divider, icon targets, window title, numeric port and focus indicators. Scrollbars retain Slint’s platform behavior.
