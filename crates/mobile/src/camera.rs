@@ -415,14 +415,7 @@ fn capture(tx: SyncSender<Event>, stop: &AtomicBool) -> Result<()> {
                 let (pw, ph) = if angle % 180 == 0 { (w, h) } else { (h, w) };
                 let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(pw as u32, ph as u32);
                 for (i, pixel) in buffer.make_mut_slice().iter_mut().enumerate() {
-                    let (x, row) = (i % pw, i / pw);
-                    let (sx, sy) = match angle {
-                        90 => (row, h - 1 - x),
-                        180 => (w - 1 - x, h - 1 - row),
-                        270 => (w - 1 - row, x),
-                        _ => (x, row),
-                    };
-                    let v = y[sy * stride + sx];
+                    let v = crate::qr::sample_rotated(y, w, h, stride, angle, i % pw, i / pw);
                     *pixel = Rgb8Pixel::new(v, v, v);
                 }
                 if tx.send(Event::Preview(buffer)).is_err() {
@@ -430,7 +423,7 @@ fn capture(tx: SyncSender<Event>, stop: &AtomicBool) -> Result<()> {
                 }
                 n += 1;
                 if n % 3 == 0
-                    && let Some(code) = crate::qr::scan(y, w, h, stride)
+                    && let Some(code) = crate::qr::scan(y, w, h, stride, angle)
                 {
                     let done = code.is_ok();
                     if tx.send(Event::Code(code)).is_err() || done {

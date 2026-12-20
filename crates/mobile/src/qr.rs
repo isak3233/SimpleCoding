@@ -1,10 +1,42 @@
 use sc_core::pairing::Pairing;
 
+pub fn sample_rotated(
+    y: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    angle: i32,
+    x: usize,
+    row: usize,
+) -> u8 {
+    let (sx, sy) = match angle {
+        90 => (row, height - 1 - x),
+        180 => (width - 1 - x, height - 1 - row),
+        270 => (width - 1 - row, x),
+        _ => (x, row),
+    };
+    y[sy * stride + sx]
+}
+
 /// No payload or parse error may be logged. A damaged grid can be retried
 /// silently, while a decoded, unrelated QR deserves visible feedback.
-pub fn scan(y: &[u8], width: usize, height: usize, stride: usize) -> Option<Result<String, ()>> {
-    let mut image =
-        rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y0| y[y0 * stride + x]);
+/// Rotate to the display orientation so portrait phones keep a tighter
+/// adaptive threshold window along the shorter axis.
+pub fn scan(
+    y: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    angle: i32,
+) -> Option<Result<String, ()>> {
+    let (pw, ph) = if angle % 180 == 0 {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    let mut image = rqrr::PreparedImage::prepare_from_greyscale(pw, ph, |x, row| {
+        sample_rotated(y, width, height, stride, angle, x, row)
+    });
     let mut result = None;
     for grid in image.detect_grids() {
         let mut bytes = vec![];
@@ -28,7 +60,13 @@ mod tests {
     use qrcode::{Color, QrCode};
     use ssh_key::{PrivateKey, private::Ed25519Keypair};
 
-    fn read(code: &str, scale: usize, rotate: bool, noise: u8) -> Option<Result<String, ()>> {
+    fn read(
+        code: &str,
+        scale: usize,
+        rotate: bool,
+        noise: u8,
+        angle: i32,
+    ) -> Option<Result<String, ()>> {
         let qr = QrCode::new(code).unwrap();
         let size = (qr.width() + 8) * scale;
         let stride = size + 12;
@@ -49,7 +87,7 @@ mod tests {
                 y[i] = if black { n } else { 255 - n };
             }
         }
-        scan(&y, size, size, stride)
+        scan(&y, size, size, stride, angle)
     }
 
     #[test]
@@ -68,15 +106,20 @@ mod tests {
             host_key: key.public_key().to_openssh().unwrap(),
         };
         let code = p.encode();
-        for (scale, rotate, noise) in [(5, false, 0), (5, true, 0), (4, true, 15)] {
-            assert!(read(&code, scale, rotate, noise) == Some(Ok(code.clone())));
+        for (scale, rotate, noise, angle) in [
+            (5, false, 0, 0),
+            (5, true, 0, 0),
+            (5, true, 0, 90),
+            (4, true, 15, 270),
+        ] {
+            assert!(read(&code, scale, rotate, noise, angle) == Some(Ok(code.clone())));
         }
     }
 
     #[test]
     fn rejects_other_and_malformed_codes() {
         for code in ["hello", "scpair1:e30"] {
-            assert_eq!(read(code, 6, false, 0), Some(Err(())));
+            assert_eq!(read(code, 6, false, 0, 0), Some(Err(())));
         }
     }
 }
