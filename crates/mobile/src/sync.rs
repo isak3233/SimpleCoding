@@ -130,20 +130,22 @@ impl Cache {
             .into_iter()
             .map(|m| {
                 let role = m.data["role"].as_str().unwrap_or("Message");
-                Bubble {
-                    label: if role == "user" {
-                        "You"
-                    } else {
-                        m.data["title"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .or(if role == "assistant" { agent } else { None })
-                            .unwrap_or(role)
-                    }
-                    .into(),
-                    body: m.data["body"].as_str().unwrap_or_default().into(),
-                    error: role == "error",
+                let label = if role == "user" {
+                    "You"
+                } else {
+                    m.data["title"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or(if role == "assistant" { agent } else { None })
+                        .unwrap_or(role)
+                };
+                let body = m.data["body"].as_str().unwrap_or_default();
+                if role == "info"
+                    && let Some(reply) = body.strip_prefix(sc_core::side::PREFIX)
+                {
+                    return crate::render::bubble("Side agent", reply, false, false);
                 }
+                crate::render::bubble(label, body, role == "error", role == "tool")
             })
             .collect();
         (

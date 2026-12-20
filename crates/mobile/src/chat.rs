@@ -8,13 +8,14 @@ pub struct Item {
     pub label: String,
     pub text: String,
     pub error: bool,
-    tool: Option<String>,
+    pub tool: Option<String>,
 }
 pub struct Chat {
     pub info: SessionInfo,
     pub leader: bool,
     pub items: Vec<Item>,
     pub seq: u64,
+    replies: usize,
     stream: Option<usize>,
     pub dirty_from: usize,
 }
@@ -44,8 +45,19 @@ impl Chat {
             leader,
             items: vec![],
             seq: 0,
+            replies: 0,
             stream: None,
             dirty_from: 0,
+        }
+    }
+    pub fn side_replies(&mut self, side: &crate::side::Side) {
+        while let Some((after, text)) = side.replies.get(self.replies)
+            && *after <= self.seq
+        {
+            let stream = self.stream;
+            self.push("Side agent", text.clone(), false);
+            self.stream = stream;
+            self.replies += 1;
         }
     }
     pub fn attach(&self) -> ClientMsg {
@@ -115,7 +127,12 @@ impl Chat {
                 self.seq = seq;
                 self.info.running = true;
                 match event {
-                    E::User { text } => self.push("You", text, false),
+                    E::User { text } => {
+                        if self.info.title.is_empty() {
+                            self.info.title = text.chars().take(80).collect();
+                        }
+                        self.push("You", text, false)
+                    }
                     E::Started { conversation_id } => {
                         self.info.conversation_id = Some(conversation_id)
                     }
@@ -154,14 +171,15 @@ impl Chat {
                             .find(|(_, i)| i.tool.as_ref() == Some(&id))
                         {
                             self.dirty_from = self.dirty_from.min(index);
-                            item.tool = None;
+
                             item.error = is_error;
                             item.label.push_str(&format!(" · {result}"));
                             if !output.trim().is_empty() {
                                 item.text.push_str(&format!("\n{}", summary(&output)));
                             }
                         } else {
-                            self.push(result, summary(&output), is_error)
+                            self.push(result, summary(&output), is_error);
+                            self.items.last_mut().unwrap().tool = Some(id);
                         }
                     }
                     E::Error { message, .. } => self.push("Error", message, true),

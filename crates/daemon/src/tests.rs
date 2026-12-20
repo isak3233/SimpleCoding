@@ -253,3 +253,93 @@ fn side_agent_has_no_chat_or_user_event() {
     send(&mut ws, &ClientMsg::Sessions);
     assert!(matches!(recv(&mut ws), ServerMsg::Sessions { sessions } if sessions.is_empty()));
 }
+
+#[test]
+fn browse_and_create_folders() {
+    let root = tmp("browse").canonicalize().unwrap();
+    let mut ws = connect(&start_daemon(), "hemlig").unwrap();
+    send(&mut ws, &ClientMsg::ListDir { path: None });
+    let ServerMsg::Dir {
+        path: home_path,
+        error: None,
+        ..
+    } = recv(&mut ws)
+    else {
+        panic!()
+    };
+    assert!(!home_path.is_empty());
+
+    let dir = root.join("alpha");
+    let path = dir.display().to_string();
+    send(&mut ws, &ClientMsg::MakeDir { path: path.clone() });
+    assert_eq!(
+        recv(&mut ws),
+        ServerMsg::Dir {
+            path: path.clone(),
+            parent: Some(root.display().to_string()),
+            entries: vec![],
+            error: None
+        }
+    );
+    std::fs::create_dir(dir.join(".git")).unwrap();
+    std::fs::create_dir(root.join(".hidden")).unwrap();
+    std::fs::write(root.join("file"), "").unwrap();
+    for i in 0..501 {
+        std::fs::create_dir(root.join(format!("Beta{i}"))).unwrap();
+    }
+    send(
+        &mut ws,
+        &ClientMsg::ListDir {
+            path: Some(root.display().to_string()),
+        },
+    );
+    let ServerMsg::Dir {
+        entries,
+        error: None,
+        ..
+    } = recv(&mut ws)
+    else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 500);
+    assert!(entries[0].hidden);
+    assert_eq!(entries[1].name, "alpha");
+    assert!(entries[1].git && entries[1].is_dir);
+    send(&mut ws, &ClientMsg::MakeDir { path });
+    assert!(matches!(
+        recv(&mut ws),
+        ServerMsg::Dir { error: Some(_), .. }
+    ));
+    send(
+        &mut ws,
+        &ClientMsg::ListDir {
+            path: Some(root.join("file").display().to_string()),
+        },
+    );
+    assert!(matches!(
+        recv(&mut ws),
+        ServerMsg::Dir { error: Some(_), .. }
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        send(
+            &mut ws,
+            &ClientMsg::ListDir {
+                path: Some(locked.display().to_string()),
+            },
+        );
+        let resp = recv(&mut ws);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can still read 000 directories; non-root gets an error string.
+        if std::env::var("USER").as_deref() != Ok("root") {
+            assert!(matches!(resp, ServerMsg::Dir { error: Some(_), .. }));
+        }
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}

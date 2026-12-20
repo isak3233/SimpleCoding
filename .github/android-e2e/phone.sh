@@ -96,10 +96,84 @@ for attempt in {1..30}; do
     if [[ -n "$after" && "$before" != "$after" ]]; then
         echo "$after"
         adb shell monkey -p "$app" -c android.intent.category.LAUNCHER 1
-        sleep 6
+        sleep 10
         adb exec-out screencap -p > "$OUT/relaunched.png"
         adb shell pidof "$app"
-        exit 0
+        updated=yes
+        break
     fi
 done
-exit 1
+test "${updated:-}" = yes
+
+# Start a new chat via the folder browser: ~/e2e-projects/demo
+adb shell input tap 1125 2632
+sleep 3
+adb exec-out screencap -p > "$OUT/e2e-5-step1.png"
+adb shell input tap 720 1000
+sleep 4
+adb exec-out screencap -p > "$OUT/e2e-6-browser-home.png"
+adb shell input tap 720 1113
+sleep 3
+adb exec-out screencap -p > "$OUT/e2e-7-browser-projects.png"
+adb shell input tap 720 1113
+sleep 3
+adb exec-out screencap -p > "$OUT/e2e-8-browser-demo.png"
+adb shell input tap 720 2807
+sleep 3
+adb exec-out screencap -p > "$OUT/e2e-9-step2.png"
+adb shell input tap 720 2300
+sleep 2
+folder_message=From_folder_browser
+adb shell input text "$folder_message"
+sleep 2
+adb shell input tap 720 2585
+sleep 6
+adb exec-out screencap -p > "$OUT/e2e-10-new-chat.png"
+
+sqlite3 "$E2E/data/daemon/events.db" <<SQL | grep -x 1
+SELECT EXISTS (
+  SELECT 1 FROM sessions s
+  JOIN events u ON u.session_id=s.session_id
+  JOIN events d ON d.session_id=s.session_id AND d.seq>u.seq
+  WHERE s.workdir LIKE '%/e2e-projects/demo'
+    AND json_extract(u.json,'$.event.type')='user'
+    AND json_extract(u.json,'$.event.text')='$folder_message'
+    AND json_extract(d.json,'$.type')='done'
+    AND json_extract(d.json,'$.status')='done'
+);
+SQL
+
+adb logcat -d > "$OUT/after-new-chat.log"
+grep -F "e2e: markdown bullet blocks" "$OUT/after-new-chat.log"
+
+# Send a side-agent note on the open chat
+adb shell input tap 150 2810
+sleep 2
+adb exec-out screencap -p > "$OUT/e2e-11-side-note.png"
+adb shell input tap 500 2510
+sleep 2
+side_note=Side_note_e2e
+adb shell input text "$side_note"
+sleep 2
+adb shell input tap 1205 2465
+sleep 6
+adb exec-out screencap -p > "$OUT/e2e-12-side-reply.png"
+
+python3 - "$OUT/claude.log" "$side_note" <<'PY'
+import json, sys
+log_path, note = sys.argv[1], sys.argv[2]
+rows = [json.loads(line) for line in open(log_path, encoding="utf-8") if line.strip()]
+def is_side_run(r):
+    argv = r["argv"]
+    return (
+        r["cwd"].endswith("/e2e-projects/demo")
+        and "--permission-mode" in argv
+        and "acceptEdits" in argv
+        and note in argv[-1]
+    )
+assert any(is_side_run(r) for r in rows), f"No matching side-agent run in {rows!r}"
+PY
+
+adb logcat -d > "$OUT/after-side.log"
+grep -F "e2e: side reply" "$OUT/after-side.log"
+adb shell pidof "$app"

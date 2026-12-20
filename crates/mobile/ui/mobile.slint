@@ -1,16 +1,23 @@
-import { Palette, TextEdit, LineEdit, ComboBox, Switch } from "std-widgets.slint";
+import { Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint";
 
 export struct Row { title: string, detail: string, folder: string, path: string, active: bool }
-export struct Bubble { label: string, body: string, error: bool }
+export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
+export struct Bubble { label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
+export struct Folder { name: string, path: string, hidden: bool, git: bool }
 
 global Theme {
-    out property <bool> dark: Palette.background.to-hsv().value < 0.5;
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark
+        || (Palette.color-scheme == ColorScheme.unknown && Palette.background.to-hsv().value < 0.5);
     out property <color> bg: dark ? #10151e : #f3f6fa;
     out property <color> card: dark ? #1c2431 : white;
+    out property <color> surface: dark ? #151c27 : #e9eef5;
+    out property <color> border: dark ? #2d384b : #d8e1ed;
     out property <color> ink: dark ? #f3f6ff : #182236;
     out property <color> muted: dark ? #a5b3ca : #586781;
     out property <color> accent: dark ? #73e5ce : #00695d;
+    out property <color> accent-soft: dark ? #73e5ce.with-alpha(0.15) : #00695d.with-alpha(0.11);
     out property <color> danger: dark ? #ff9999 : #af263d;
+    out property <color> success: dark ? #5ee29c : #15803d;
 }
 
 component Label inherits Text {
@@ -48,6 +55,122 @@ component Action inherits Rectangle {
     touch := TouchArea { enabled: root.enabled; clicked => { root.tapped(); } }
 }
 
+component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    callback tapped();
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { if enabled { tapped(); } }
+    height: 50px;
+    width: 50px;
+    border-radius: 15px;
+    background: active ? Theme.accent-soft : Theme.card;
+    border-width: active ? 1.5px : 1px;
+    border-color: active ? Theme.accent : Theme.border;
+    opacity: !enabled ? 0.5 : touch.pressed ? 0.75 : 1;
+    Image {
+        width: 22px;
+        height: 22px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: root.active ? Theme.accent : Theme.ink;
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.tapped(); } }
+}
+
+component MdBlockView inherits VerticalLayout {
+    in property <MdBlock> block;
+    property <bool> is-diff: block.kind == "add" || block.kind == "del" || block.kind == "ctx";
+
+    if block.kind == "h": Text {
+        text: block.text;
+        color: Theme.ink;
+        font-size: 18px;
+        font-weight: 700;
+        wrap: word-wrap;
+    }
+    if block.kind == "p": StyledText {
+        text: block.styled;
+        default-color: Theme.ink;
+        link-color: Theme.accent;
+    }
+    if block.kind == "li": HorizontalLayout {
+        spacing: 8px;
+        padding-left: 4px;
+        Text {
+            text: block.marker;
+            color: Theme.accent;
+            font-weight: 700;
+            font-size: 16px;
+            min-width: 18px;
+            horizontal-stretch: 0;
+            vertical-alignment: top;
+        }
+        StyledText {
+            horizontal-stretch: 1;
+            text: block.styled;
+            default-color: Theme.ink;
+            link-color: Theme.accent;
+        }
+    }
+    if block.kind == "quote": HorizontalLayout {
+        spacing: 10px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        Rectangle {
+            width: 3px;
+            border-radius: 2px;
+            background: Theme.accent.with-alpha(0.6);
+            horizontal-stretch: 0;
+        }
+        StyledText {
+            horizontal-stretch: 1;
+            text: block.styled;
+            default-color: Theme.muted;
+            link-color: Theme.accent;
+        }
+    }
+    if block.kind == "code": Rectangle {
+        background: Theme.surface;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.border;
+        VerticalLayout {
+            padding: 10px;
+            Text {
+                text: block.text;
+                color: Theme.ink;
+                font-family: "monospace";
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+        }
+    }
+    if is-diff: Rectangle {
+        background: block.kind == "add" ? Theme.success.with-alpha(0.15)
+            : block.kind == "del" ? Theme.danger.with-alpha(0.15)
+            : Theme.surface;
+        border-radius: 4px;
+        VerticalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            Text {
+                text: block.text;
+                color: block.kind == "add" ? Theme.success : block.kind == "del" ? Theme.danger : Theme.ink;
+                font-family: "monospace";
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
 export component Phone inherits Window {
     title: "SimpleCoding";
     preferred-width: 412px;
@@ -56,30 +179,63 @@ export component Phone inherits Window {
     default-font-size: 16px;
     forward-focus: keys;
     public function preview-dark() { Palette.color-scheme = ColorScheme.dark; }
+    public function preview-light() { Palette.color-scheme = ColorScheme.light; }
+
     in-out property <int> page;
     in property <string> vm;
     in property <string> version;
     in property <bool> online;
     in property <string> problem;
     in property <[Row]> rows;
-    in property <[string]> folders;
+    in property <[Folder]> folders;
     in property <[Bubble]> bubbles;
     in property <bool> running;
     in property <string> agent;
     in property <string> project;
     in-out property <string> draft;
     private property <bool> confirming;
-    callback connect(string);
-    callback refresh();
+
+    // Side agent state
+    in-out property <string> note;
+    in-out property <bool> show-note;
+    in property <bool> side-working;
+
+    // Folder browser & New chat flow state
+    in-out property <string> directory;
+    in property <string> parent-path;
+    in property <[Folder]> crumbs;
+    in property <[Folder]> entries;
+    in property <bool> loading;
+    in property <bool> manual;
+    in property <string> folder-error;
+    in-out property <bool> show-hidden;
+    in-out property <bool> creating-folder;
+    in-out property <string> new-folder-name;
+    in-out property <string> selected-folder;
+    in-out property <string> selected-folder-name;
+    in-out property <int> new-agent: 0;
+    in-out property <string> new-model;
+    in-out property <bool> new-leader: true;
+    in-out property <bool> new-full: false;
+    in-out property <string> new-prompt;
+
     in property <string> readonly;
     in property <string> sync-issue;
     in property <string> notice;
     in property <string> upgrade;
     in property <bool> busy;
+
+    callback connect(string);
+    callback refresh();
     callback check-update();
     callback install();
     callback open-chat(int);
-    callback create(string,int,string,bool,bool);
+    callback browse(string);
+    callback select-folder(string);
+    callback toggle-hidden();
+    callback make-folder(string);
+    callback side-note();
+    callback create(string, int, string, bool, bool, string);
     callback send();
     callback stop();
     callback forget();
@@ -105,11 +261,19 @@ export component Phone inherits Window {
                 if root.page > 1: Action { caption: "‹"; width: 54px; tapped => { root.confirming = false; root.back(); } }
                 VerticalLayout {
                     Label {
-                        text: root.page == 1 ? root.vm : root.page == 2 ? "New chat" : root.page == 3 ? root.project : "Settings";
+                        text: root.page == 1 ? root.vm
+                            : root.page == 2 ? "Choose a folder"
+                            : root.page == 3 ? root.project
+                            : root.page == 4 ? "Settings"
+                            : root.page == 5 ? "Browse folders"
+                            : "New chat";
                         font-size: 21px; font-weight: 700;
                     }
                     Hint {
-                        text: (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.running ? "Running" : "Connected");
+                        text: root.page == 2 ? "Step 1 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
+                            : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "Select a project folder")
+                            : root.page == 6 ? "Step 2 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
+                            : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.running ? "Running" : "Connected");
                         color: root.online ? Theme.accent : Theme.muted;
                     }
                 }
@@ -177,31 +341,104 @@ export component Phone inherits Window {
             }
             if root.page == 1 && root.upgrade != "": Action { caption: root.upgrade; primary: true; enabled: !root.busy; tapped => { root.install(); } }
             if root.page == 1 && root.upgrade != "" && root.notice != "": Hint { text: root.notice; wrap: char-wrap; }
+
+            // Page 2: New chat Step 1 — Choose a folder
             if root.page == 2: Flickable {
                 content-width: self.width;
-                content-height: form.height;
-                form := VerticalLayout {
+                content-height: step1.height;
+                step1 := VerticalLayout {
                     width: parent.width;
                     height: self.preferred-height;
-                    padding-top: 14px;
-                    spacing: 14px;
-                    Label { text: "Project folder"; font-weight: 600; }
-                    if root.folders.length > 1: ComboBox {
-                        height: 50px;
-                        model: root.folders;
-                        selected(value) => { if self.current-index > 0 { path.text = value; } }
+                    padding-top: 6px;
+                    padding-bottom: 18px;
+                    spacing: 12px;
+
+                    if root.folders.length > 0: VerticalLayout {
+                        spacing: 8px;
+                        Hint { text: "RECENT PROJECTS"; font-weight: 700; }
+                        for folder in root.folders: Rectangle {
+                            min-height: 64px;
+                            border-radius: 14px;
+                            background: Theme.card;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            opacity: recent-touch.pressed ? 0.78 : 1;
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                Image {
+                                    width: 22px; height: 22px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/folder.svg");
+                                    colorize: Theme.accent;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Label { text: folder.name; font-weight: 600; }
+                                    Hint { text: folder.path; }
+                                }
+                                Image {
+                                    width: 18px; height: 18px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/chevron-right.svg");
+                                    colorize: Theme.muted;
+                                }
+                            }
+                            recent-touch := TouchArea {
+                                clicked => { root.select-folder(folder.path); }
+                            }
+                        }
                     }
-                    path := LineEdit { height: 50px; placeholder-text: "/home/user/project"; }
-                    Label { text: "Agent"; font-weight: 600; }
-                    provider := ComboBox { height: 50px; model: ["Claude", "Codex", "Antigravity"]; }
-                    model := LineEdit { height: 50px; placeholder-text: "Model (optional)"; }
-                    leader := Switch { height: 50px; text: "Leader workflow"; checked: true; }
-                    Hint { text: "The leader plans, delegates work and reviews changes."; wrap: word-wrap; }
-                    full := Switch { height: 50px; text: "Full access"; checked: false; }
-                    Hint { text: "Allows the agent to run commands and modify files on the VM without asking for approval."; wrap: word-wrap; }
-                    Action { caption: "Create chat"; enabled: path.text != ""; primary: true; tapped => { root.create(path.text, provider.current-index, model.text, leader.checked, full.checked); } }
+
+                    VerticalLayout {
+                        padding-top: root.folders.length > 0 ? 8px : 0px;
+                        spacing: 8px;
+                        Hint { text: "BROWSE VM"; font-weight: 700; }
+                        Rectangle {
+                            height: 60px;
+                            border-radius: 15px;
+                            background: Theme.accent;
+                            opacity: !root.online ? 0.5 : browse-touch.pressed ? 0.78 : 1;
+                            accessible-role: button;
+                            accessible-label: "Browse";
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                spacing: 12px;
+                                Image {
+                                    width: 22px; height: 22px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/folder.svg");
+                                    colorize: Theme.bg;
+                                }
+                                Label {
+                                    text: "Browse";
+                                    color: Theme.bg;
+                                    font-weight: 700;
+                                    horizontal-stretch: 1;
+                                }
+                                Image {
+                                    width: 18px; height: 18px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/chevron-right.svg");
+                                    colorize: Theme.bg;
+                                }
+                            }
+                            browse-touch := TouchArea {
+                                enabled: root.online;
+                                clicked => { root.browse(""); }
+                            }
+                        }
+                        Hint {
+                            text: "Explore directories on the VM or create a new folder for your project.";
+                            wrap: word-wrap;
+                        }
+                    }
                 }
             }
+
+            // Page 3: Chat screen
             if root.page == 3: Flickable {
                 content-width: self.width;
                 content-height: history.height;
@@ -212,26 +449,144 @@ export component Phone inherits Window {
                     height: self.preferred-height;
                     spacing: 12px;
                     if root.bubbles.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
-                    for msg in root.bubbles: Rectangle {
-                        background: msg.label == "You" ? Theme.accent.transparentize(0.87) : Theme.card;
-                        border-radius: 14px;
-                        VerticalLayout {
-                            padding: 14px; spacing: 6px;
-                            Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
-                            Label { text: msg.body; wrap: word-wrap; }
+                    for msg in root.bubbles: VerticalLayout {
+                        if msg.tool: Rectangle {
+                            background: Theme.surface;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px;
+                                padding-top: 10px; padding-bottom: 10px;
+                                spacing: 8px;
+                                Hint {
+                                    text: msg.label;
+                                    color: msg.error ? Theme.danger : Theme.accent;
+                                    font-weight: 600;
+                                    horizontal-stretch: 0;
+                                }
+                                Hint {
+                                    text: msg.body;
+                                    color: Theme.muted;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        if !msg.tool && msg.label == "Side agent": Rectangle {
+                            background: Theme.card;
+                            border-radius: 14px;
+                            border-width: 1.5px;
+                            border-color: Theme.accent.with-alpha(0.55);
+                            VerticalLayout {
+                                padding: 14px; spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Image {
+                                        width: 16px; height: 16px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("icons/message-circle.svg");
+                                        colorize: Theme.accent;
+                                    }
+                                    Hint { text: "Side agent"; color: Theme.accent; font-weight: 700; }
+                                }
+                                for b in msg.blocks: MdBlockView { block: b; }
+                            }
+                        }
+                        if !msg.tool && msg.label != "Side agent": Rectangle {
+                            background: msg.label == "You" ? Theme.accent-soft
+                                : msg.error ? Theme.danger.with-alpha(0.12)
+                                : Theme.card;
+                            border-radius: 14px;
+                            border-width: msg.error ? 1px : 0px;
+                            border-color: Theme.danger.with-alpha(0.45);
+                            VerticalLayout {
+                                padding: 14px; spacing: 8px;
+                                Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
+                                for b in msg.blocks: MdBlockView { block: b; }
+                            }
                         }
                     }
                 }
             }
             if root.page == 3 && root.readonly != "": Label { text: root.readonly; wrap: word-wrap; }
+            if root.page == 3 && root.readonly == "" && root.side-working: Rectangle {
+                height: 36px;
+                border-radius: 10px;
+                background: Theme.accent-soft;
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 8px;
+                    Image {
+                        width: 16px; height: 16px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/message-circle.svg");
+                        colorize: Theme.accent;
+                    }
+                    Hint { text: "Side agent working…"; color: Theme.accent; font-weight: 600; }
+                }
+            }
+            if root.page == 3 && root.readonly == "" && root.show-note: Rectangle {
+                background: Theme.card;
+                border-radius: 14px;
+                border-width: 1.5px;
+                border-color: Theme.accent.with-alpha(0.5);
+                VerticalLayout {
+                    padding: 10px; spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Image {
+                            width: 16px; height: 16px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/message-circle.svg");
+                            colorize: Theme.accent;
+                        }
+                        Hint { text: "Note for the side agent"; color: Theme.accent; font-weight: 600; horizontal-stretch: 1; }
+                        IconButton {
+                            width: 36px; height: 36px;
+                            icon: @image-url("icons/x.svg");
+                            label: "Close side agent note";
+                            tapped => { root.show-note = false; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            height: 48px;
+                            horizontal-stretch: 1;
+                            text <=> root.note;
+                            placeholder-text: "Bug, idea, or task…";
+                            accepted => { root.side-note(); }
+                        }
+                        Action {
+                            width: 78px; height: 48px;
+                            caption: "Send";
+                            primary: true;
+                            enabled: root.online && !root.side-working && root.note != "";
+                            tapped => { root.side-note(); }
+                        }
+                    }
+                }
+            }
             if root.page == 3 && root.readonly == "": HorizontalLayout {
-                spacing: 10px; height: 76px;
+                spacing: 8px; height: 76px;
+                IconButton {
+                    width: 50px; height: 76px;
+                    icon: @image-url("icons/message-circle.svg");
+                    active: root.show-note || root.side-working;
+                    label: "Note for the side agent";
+                    tapped => { root.show-note = !root.show-note; }
+                }
                 TextEdit { text <=> root.draft; placeholder-text: "Message…"; wrap: word-wrap; }
-                Action { width: 82px; caption: root.running ? "Stop" : "Send"; primary: !root.running; danger: root.running;
+                Action {
+                    width: 82px; height: 76px;
+                    caption: root.running ? "Stop" : "Send";
+                    primary: !root.running;
+                    danger: root.running;
                     enabled: root.online && (root.running || root.draft != "");
                     tapped => { if root.running { root.stop(); } else { root.send(); } }
                 }
             }
+
+            // Page 4: Settings
             if root.page == 4: VerticalLayout {
                 spacing: 18px;
                 Hint { text: "Paired VM"; }
@@ -245,6 +600,432 @@ export component Phone inherits Window {
                 if root.upgrade != "": Action { caption: root.upgrade; primary: true; enabled: !root.busy; tapped => { root.install(); } }
                 Hint { text: root.notice; wrap: char-wrap; }
                 Rectangle { vertical-stretch: 1; }
+            }
+
+            // Page 5: Full-screen folder browser (or fallback for old daemon)
+            if root.page == 5 && root.manual: VerticalLayout {
+                spacing: 14px;
+                Rectangle {
+                    background: Theme.card;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    HorizontalLayout {
+                        padding: 14px; spacing: 10px;
+                        Image {
+                            width: 20px; height: 20px;
+                            y: 2px;
+                            source: @image-url("icons/triangle-alert.svg");
+                            colorize: Theme.accent;
+                        }
+                        Label {
+                            text: "Update the VM's agent service to browse folders";
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+                Label { text: "Project folder path"; font-weight: 600; }
+                LineEdit {
+                    height: 52px;
+                    text <=> root.directory;
+                    placeholder-text: "/home/user/project";
+                }
+                Action {
+                    caption: "Use this folder";
+                    primary: true;
+                    enabled: root.directory != "";
+                    tapped => { root.select-folder(root.directory); }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+
+            if root.page == 5 && !root.manual: Rectangle {
+                VerticalLayout {
+                    spacing: 10px;
+
+                // Breadcrumb bar
+                if root.crumbs.length > 0: Flickable {
+                    height: 44px;
+                    content-height: 44px;
+                    content-width: crumb-row.preferred-width;
+                    crumb-row := HorizontalLayout {
+                        height: 44px;
+                        spacing: 4px;
+                        for crumb[i] in root.crumbs: HorizontalLayout {
+                            spacing: 4px;
+                            if i > 0: Image {
+                                width: 14px; height: 14px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("icons/chevron-right.svg");
+                                colorize: Theme.muted;
+                            }
+                            Rectangle {
+                                min-height: 40px;
+                                border-radius: 10px;
+                                background: i == root.crumbs.length - 1 ? Theme.accent-soft : Theme.card;
+                                border-width: 1px;
+                                border-color: i == root.crumbs.length - 1 ? Theme.accent.with-alpha(0.5) : Theme.border;
+                                opacity: crumb-touch.pressed ? 0.75 : 1;
+                                HorizontalLayout {
+                                    padding-left: 10px; padding-right: 10px;
+                                    Label {
+                                        text: crumb.name;
+                                        font-size: 14px;
+                                        font-weight: i == root.crumbs.length - 1 ? 700 : 500;
+                                        color: i == root.crumbs.length - 1 ? Theme.accent : Theme.ink;
+                                    }
+                                }
+                                crumb-touch := TouchArea { clicked => { root.browse(crumb.path); } }
+                            }
+                        }
+                    }
+                }
+
+                // Toolbar: New folder + Hidden toggle
+                HorizontalLayout {
+                    height: 48px;
+                    spacing: 8px;
+                    Rectangle {
+                        height: 48px;
+                        border-radius: 12px;
+                        background: root.creating-folder ? Theme.accent-soft : Theme.card;
+                        border-width: 1px;
+                        border-color: root.creating-folder ? Theme.accent : Theme.border;
+                        opacity: new-dir-touch.pressed ? 0.75 : 1;
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 14px; spacing: 8px;
+                            Image {
+                                width: 18px; height: 18px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("icons/plus.svg");
+                                colorize: Theme.accent;
+                            }
+                            Label { text: "New folder"; font-size: 15px; font-weight: 600; }
+                        }
+                        new-dir-touch := TouchArea {
+                            enabled: !root.loading && root.directory != "";
+                            clicked => { root.creating-folder = !root.creating-folder; }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Rectangle {
+                        height: 48px;
+                        border-radius: 12px;
+                        background: root.show-hidden ? Theme.accent-soft : Theme.card;
+                        border-width: 1px;
+                        border-color: root.show-hidden ? Theme.accent : Theme.border;
+                        opacity: hidden-touch.pressed ? 0.75 : 1;
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 12px; spacing: 6px;
+                            if root.show-hidden: Image {
+                                width: 16px; height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("icons/check.svg");
+                                colorize: Theme.accent;
+                            }
+                            Label {
+                                text: "Hidden";
+                                font-size: 15px;
+                                font-weight: 600;
+                                color: root.show-hidden ? Theme.accent : Theme.muted;
+                            }
+                        }
+                        hidden-touch := TouchArea { clicked => { root.toggle-hidden(); } }
+                    }
+                }
+
+                // Inline New folder creator
+                if root.creating-folder: Rectangle {
+                    background: Theme.card;
+                    border-radius: 14px;
+                    border-width: 1.5px;
+                    border-color: Theme.accent.with-alpha(0.5);
+                    HorizontalLayout {
+                        padding: 10px; spacing: 8px;
+                        LineEdit {
+                            height: 48px;
+                            horizontal-stretch: 1;
+                            text <=> root.new-folder-name;
+                            placeholder-text: "Folder name";
+                            accepted => { root.make-folder(root.new-folder-name); }
+                        }
+                        Action {
+                            width: 82px; height: 48px;
+                            caption: "Create";
+                            primary: true;
+                            enabled: !root.loading && root.new-folder-name != "";
+                            tapped => { root.make-folder(root.new-folder-name); }
+                        }
+                    }
+                }
+
+                if root.folder-error != "": Hint { text: root.folder-error; color: Theme.danger; wrap: word-wrap; }
+
+                // Directory list
+                Rectangle {
+                    vertical-stretch: 1;
+                    Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: dir-list.height;
+                        dir-list := VerticalLayout {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        spacing: 8px;
+                        padding-bottom: 8px;
+
+                        if root.loading && root.entries.length == 0: Hint {
+                            text: "Loading folders…";
+                            horizontal-alignment: center;
+                        }
+                        if root.parent-path != "": Rectangle {
+                            height: 56px;
+                            border-radius: 14px;
+                            background: Theme.card;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            opacity: up-touch.pressed ? 0.78 : 1;
+                            HorizontalLayout {
+                                padding-left: 14px; padding-right: 14px; spacing: 12px;
+                                Image {
+                                    width: 20px; height: 20px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/up.svg");
+                                    colorize: Theme.accent;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Label { text: "Up"; font-weight: 600; }
+                                    Hint { text: root.parent-path; }
+                                }
+                            }
+                            up-touch := TouchArea {
+                                enabled: !root.loading;
+                                clicked => { root.browse(root.parent-path); }
+                            }
+                        }
+
+                        if !root.loading && root.entries.length == 0 && root.directory != "": Hint {
+                            text: "No subfolders here.";
+                            horizontal-alignment: center;
+                        }
+
+                        for entry in root.entries: Rectangle {
+                            height: 58px;
+                            border-radius: 14px;
+                            background: Theme.card;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            opacity: entry-touch.pressed ? 0.78 : 1;
+                            HorizontalLayout {
+                                padding-left: 14px; padding-right: 14px; spacing: 12px;
+                                Image {
+                                    width: 22px; height: 22px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/folder.svg");
+                                    colorize: entry.git ? Theme.accent : Theme.muted;
+                                }
+                                Label {
+                                    text: entry.name;
+                                    font-weight: 600;
+                                    color: entry.hidden ? Theme.muted : Theme.ink;
+                                    horizontal-stretch: 1;
+                                }
+                                if entry.git: Rectangle {
+                                    height: 24px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 8px;
+                                    background: Theme.accent-soft;
+                                    HorizontalLayout {
+                                        padding-left: 8px; padding-right: 8px;
+                                        Text {
+                                            text: "git";
+                                            color: Theme.accent;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Image {
+                                    width: 18px; height: 18px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/chevron-right.svg");
+                                    colorize: Theme.muted;
+                                }
+                            }
+                            entry-touch := TouchArea {
+                                enabled: !root.loading;
+                                clicked => { root.browse(entry.path); }
+                            }
+                        }
+                    }
+                    }
+                }
+
+                // Sticky bottom bar: Use this folder
+                Rectangle {
+                    vertical-stretch: 0;
+                    height: 106px;
+                    background: Theme.card;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        Hint {
+                            height: 20px;
+                            text: root.directory == "" ? "Loading…" : root.directory;
+                        }
+                        Action {
+                            caption: "Use this folder";
+                            primary: true;
+                            enabled: !root.loading && root.directory != "";
+                            tapped => { root.select-folder(root.directory); }
+                        }
+                    }
+                }
+                }
+            }
+
+            // Page 6: New chat Step 2 — Agent, options, first message
+            if root.page == 6: Flickable {
+                content-width: self.width;
+                content-height: step2.height;
+                step2 := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    padding-top: 4px;
+                    padding-bottom: 14px;
+                    spacing: 10px;
+
+                    // Selected folder summary
+                    Rectangle {
+                        background: Theme.card;
+                        border-radius: 14px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            Image {
+                                width: 22px; height: 22px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("icons/folder.svg");
+                                colorize: Theme.accent;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Label {
+                                    text: root.selected-folder-name != "" ? root.selected-folder-name : root.selected-folder;
+                                    font-weight: 600;
+                                }
+                                if root.selected-folder-name != "": Hint { text: root.selected-folder; }
+                            }
+                            Rectangle {
+                                width: 84px; height: 44px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 12px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                opacity: change-touch.pressed ? 0.75 : 1;
+                                Label {
+                                    text: "Change";
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                }
+                                change-touch := TouchArea { clicked => { root.page = 2; } }
+                            }
+                        }
+                    }
+
+                    // Agent segmented control
+                    VerticalLayout {
+                        spacing: 8px;
+                        Label { text: "Agent"; font-weight: 600; }
+                        Rectangle {
+                            height: 52px;
+                            border-radius: 14px;
+                            background: Theme.card;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            HorizontalLayout {
+                                padding: 4px;
+                                spacing: 4px;
+                                for name[idx] in ["Claude", "Codex", "Antigravity"]: Rectangle {
+                                    horizontal-stretch: 1;
+                                    border-radius: 11px;
+                                    background: root.new-agent == idx ? Theme.accent : transparent;
+                                    Label {
+                                        text: name;
+                                        font-size: 14px;
+                                        font-weight: root.new-agent == idx ? 700 : 500;
+                                        color: root.new-agent == idx ? Theme.bg : Theme.ink;
+                                        horizontal-alignment: center;
+                                    }
+                                    TouchArea { clicked => { root.new-agent = idx; } }
+                                }
+                            }
+                        }
+                    }
+
+                    LineEdit {
+                        height: 50px;
+                        text <=> root.new-model;
+                        placeholder-text: "Model (optional)";
+                    }
+
+                    Rectangle {
+                        background: Theme.card;
+                        border-radius: 14px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Switch { height: 48px; text: "Leader workflow"; checked <=> root.new-leader; }
+                            Hint { text: "The leader plans, delegates work and reviews changes."; wrap: word-wrap; }
+                            Rectangle { height: 1px; background: Theme.border; }
+                            Switch { height: 48px; text: "Full access"; checked <=> root.new-full; }
+                            Hint { text: "Allows the agent to run commands and modify files on the VM without asking for approval."; wrap: word-wrap; }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Label { text: "First message"; font-weight: 600; }
+                        TextEdit {
+                            height: 92px;
+                            text <=> root.new-prompt;
+                            placeholder-text: "What should the agent work on?";
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Action {
+                        height: 54px;
+                        caption: "Start chat";
+                        primary: true;
+                        enabled: root.online && root.selected-folder != "" && root.new-prompt != "";
+                        tapped => {
+                            root.create(
+                                root.selected-folder,
+                                root.new-agent,
+                                root.new-model,
+                                root.new-leader,
+                                root.new-full,
+                                root.new-prompt
+                            );
+                        }
+                    }
+                }
             }
         }
     }

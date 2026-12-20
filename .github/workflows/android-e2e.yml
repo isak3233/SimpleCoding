@@ -3,7 +3,7 @@ name: Android end-to-end test
 on:
   workflow_dispatch:
   push:
-    branches: [android-e2e, mobile-update]
+    branches: [android-e2e, mobile-update, mobile-v07]
 
 permissions:
   contents: read
@@ -79,6 +79,7 @@ jobs:
         if: always()
         run: |
           if test -f "$E2E/data/daemon/events.db"; then
+            sqlite3 "$E2E/data/daemon/events.db" '.dump sessions' > "$OUT/sessions.sql"
             sqlite3 "$E2E/data/daemon/events.db" '.dump events' > "$OUT/events.sql"
           fi
 

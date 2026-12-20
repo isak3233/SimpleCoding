@@ -6,7 +6,7 @@
 //! kommandon. Meddelandet till huvudagenten skickas direkt om huvudagenten är ledig,
 //! annars köas det tills den nuvarande körningen är klar.
 
-use sc_core::{Provider, Session};
+use crate::{Provider, Session};
 use uuid::Uuid;
 
 pub const FILES: &str = "FIXES.md and ROADMAP.md";
@@ -39,6 +39,10 @@ more lines `TASK: <self-contained task for the main agent>` (one per task) and o
 `TO_AGENT: <short information for the main agent>`. Write nothing after those lines.";
 
 pub fn prompt(session: &Session, recent: &str, note: &str, first: bool) -> String {
+    project_prompt(&session.workdir, &session.title, recent, note, first)
+}
+
+pub fn project_prompt(workdir: &str, title: &str, recent: &str, note: &str, first: bool) -> String {
     let mut p = String::new();
     if first {
         p.push_str(&format!(
@@ -59,7 +63,7 @@ pub fn prompt(session: &Session, recent: &str, note: &str, first: bool) -> Strin
              the task to add the entry too.\n\
              3. Use `TO_AGENT:` only for information the main agent should know that is not a \
              task.\n\n",
-            session.workdir, session.title
+            workdir, title
         ));
     }
     if !recent.trim().is_empty() {
@@ -161,7 +165,7 @@ mod tests {
     #[test]
     fn every_prompt_repeats_the_reply_format() {
         let s = Session::new(
-            &sc_core::Project::new("/p", sc_core::Target::Local),
+            &crate::Project::new("/p", crate::Target::Local),
             Provider::Claude,
         );
         assert!(prompt(&s, "", "fix it", false).contains("TASK:"));

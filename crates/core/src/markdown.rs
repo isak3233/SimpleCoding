@@ -129,7 +129,6 @@ pub fn diff_line(line: &str) -> Block {
 }
 
 /// Diff som block, för verktyg som ändrar filer (`old` → `new`).
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn diff(old: &str, new: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     for l in old.lines() {

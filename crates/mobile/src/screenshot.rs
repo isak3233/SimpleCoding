@@ -1,16 +1,18 @@
 use super::*;
-use sc_core::AgentEvent as E;
+use sc_core::{AgentEvent as E, protocol::DirEntry};
 use slint::platform::{
     Platform, WindowAdapter,
     software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
 };
 use std::rc::Rc;
+
 struct Headless;
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
     }
 }
+
 pub fn screenshots(dir: &Path) -> Result<()> {
     slint::platform::set_platform(Box::new(Headless))?;
     fs::create_dir_all(dir)?;
@@ -61,15 +63,65 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     })
     .collect();
     let sessions = show_sessions(&w, sessions);
+    let recent = [
+        folders::folder("/home/alex/code/SimpleCoding"),
+        folders::folder("/home/alex/code/Notebook"),
+    ];
+    w.set_folders(ModelRc::from(recent.as_slice()));
     save(1, "chats.png")?;
-    save(2, "new-chat.png")?;
+    save(2, "new-chat-step1.png")?;
+
+    // Folder browser screenshot (dark + light)
+    let entries = vec![
+        DirEntry {
+            name: ".cache".into(),
+            is_dir: true,
+            git: false,
+            hidden: true,
+        },
+        DirEntry {
+            name: "Notebook".into(),
+            is_dir: true,
+            git: true,
+            hidden: false,
+        },
+        DirEntry {
+            name: "SimpleCoding".into(),
+            is_dir: true,
+            git: true,
+            hidden: false,
+        },
+        DirEntry {
+            name: "scratch".into(),
+            is_dir: true,
+            git: false,
+            hidden: false,
+        },
+    ];
+    folders::show(
+        &w,
+        "/home/alex/code",
+        Some("/home/alex".into()),
+        &entries,
+        false,
+    );
+    save(5, "folder-browser.png")?;
+
+    // New chat step 2
+    w.set_selected_folder("/home/alex/code/SimpleCoding".into());
+    w.set_selected_folder_name("SimpleCoding".into());
+    w.set_new_agent(0);
+    w.set_new_model("".into());
+    w.set_new_leader(true);
+    w.set_new_full(false);
+    w.set_new_prompt("Add markdown rendering and folder browser tests.".into());
+    save(6, "new-chat-step2.png")?;
+
+    // Markdown-heavy chat + collapsed tool call + Side agent reply card
     let mut c = Chat::new(sessions[0].clone(), true);
     let events = [
         E::User {
-            text: "Review the new search flow. What happens when the query is empty?".into(),
-        },
-        E::Text {
-            text: "I’ll check how the search panel handles an empty query and whether we cover it in tests.".into(),
+            text: "Review the search panel and summarize what needs fixing.".into(),
         },
         E::ToolCall {
             id: "1".into(),
@@ -81,11 +133,18 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             output: "124 lines".into(),
             is_error: false,
         },
-        E::TextDelta {
-            text: "An empty query shows the five most recent projects. ".into(),
-        },
-        E::TextDelta {
-            text: "I’m checking whether clearing the field also resets the selection…".into(),
+        E::Text {
+            text: concat!(
+                "## Search findings\n\n",
+                "Checked **empty query** handling and *keyboard navigation* in `src/search.rs`:\n\n",
+                "- Empty queries now list the **five most recent projects** with proper hanging indent when items wrap across lines.\n",
+                "- Clearing the field resets selection using `reset_selection()`.\n",
+                "1. Add unit test for empty filter\n",
+                "2. Check [Slint docs](https://slint.dev) for focus scope\n\n",
+                "> Note: keep tool calls collapsed to one line on mobile.\n\n",
+                "```rust\nfn reset_selection(idx: &mut usize) {\n    *idx = 0;\n}\n```"
+            )
+            .into(),
         },
     ];
     for event in events {
@@ -95,7 +154,38 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             event,
         });
     }
+    let mut side = side::Side::default();
+    let _ = side.start(&c, "Also log empty search queries in FIXES.md");
+    side.observe_side(
+        1,
+        &ServerMsg::Event {
+            session_id: sc_core::side::side_id(c.info.session_id),
+            seq: 1,
+            event: E::Text {
+                text:
+                    "Added a checklist item to **FIXES.md** and queued a task for the main agent."
+                        .into(),
+            },
+        },
+    );
+    side.observe_side(
+        2,
+        &ServerMsg::Done {
+            session_id: sc_core::side::side_id(c.info.session_id),
+            seq: 2,
+            status: sc_core::RunStatus::Done,
+        },
+    );
+    c.side_replies(&side);
     w.set_bubbles(ModelRc::new(VecModel::default()));
     show_chat(&w, &mut c);
-    save(3, "chat.png")
+    w.set_show_note(true);
+    w.set_note("Check scroll position on keyboard open".into());
+    save(3, "chat.png")?;
+
+    // Light theme checks
+    w.invoke_preview_light();
+    w.set_show_note(false);
+    save(3, "chat-light.png")?;
+    save(5, "folder-browser-light.png")
 }

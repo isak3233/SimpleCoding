@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+mod folders;
+
 /// Jämför utan att avbryta vid första avvikande byte.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
@@ -369,6 +371,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                     }
                 };
                 match msg {
+                    ClientMsg::ListDir { .. } | ClientMsg::MakeDir { .. } => {
+                        let Ok(reply) = tokio::task::spawn_blocking(move || folders::request(msg)).await else { break };
+                        if !send(&mut socket, &reply).await { break; }
+                    }
                     ClientMsg::Start { run } => {
                         let id = run.session_id;
                         let last = daemon.log.lock().unwrap().last_seq(id);

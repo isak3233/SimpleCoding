@@ -1,7 +1,10 @@
 mod chat;
+mod folders;
 #[cfg(target_os = "android")]
 mod installer;
 mod network;
+mod render;
+mod side;
 mod sync;
 mod update;
 use anyhow::{Context, Result};
@@ -28,6 +31,8 @@ struct Settings {
     pairing: Option<Pairing>,
     #[serde(default)]
     cache_id: Uuid,
+    #[serde(default)]
+    sides: HashMap<Uuid, side::Side>,
     leaders: HashMap<Uuid, bool>,
 }
 impl Settings {
@@ -110,8 +115,7 @@ fn show_sessions(w: &Phone, mut sessions: Vec<SessionInfo>) -> Vec<SessionInfo> 
         last = &s.workdir;
     }
     w.set_rows(ModelRc::from(rows.as_slice()));
-    folders.insert(0, "Choose a recent folder".into());
-    w.set_folders(ModelRc::from(folders.as_slice()));
+
     sessions
 }
 fn show_chat(w: &Phone, c: &mut Chat) {
@@ -124,11 +128,11 @@ fn show_chat(w: &Phone, c: &mut Chat) {
         .downcast_ref::<VecModel<Bubble>>()
         .expect("mutable chat model");
     for (index, i) in c.items.iter().enumerate().skip(c.dirty_from) {
-        let row = Bubble {
-            label: i.label.as_str().into(),
-            body: i.text.as_str().into(),
-            error: i.error,
-        };
+        let row = render::bubble(&i.label, &i.text, i.error, i.tool.is_some());
+        #[cfg(debug_assertions)]
+        if i.label == "Side agent" {
+            println!("e2e: side reply");
+        }
         if index < rows.row_count() {
             rows.set_row_data(index, row)
         } else {
@@ -148,6 +152,9 @@ struct App {
     daemon: Vec<SessionInfo>,
     cache: sync::Cache,
     updater: update::Updater,
+    browsing: Option<std::time::Instant>,
+    dir_path: String,
+    dir_entries: Vec<sc_core::protocol::DirEntry>,
 }
 impl App {
     fn cache_path(&self) -> PathBuf {
@@ -168,9 +175,9 @@ impl App {
     }
     fn render(&mut self, w: &Phone) {
         self.sessions = show_sessions(w, self.cache.merged(&self.daemon));
-        let mut folders = vec![SharedString::from("Choose a recent folder")];
+        let mut folders = vec![];
         for s in &self.daemon {
-            let path = SharedString::from(&s.workdir);
+            let path = folders::folder(&s.workdir);
             if !folders.contains(&path) {
                 folders.push(path)
             }
@@ -190,6 +197,9 @@ impl App {
     }
     fn list(&mut self, w: &Phone) {
         self.chat = None;
+        w.set_note("".into());
+        w.set_show_note(false);
+        w.set_side_working(false);
         w.set_readonly("".into());
         w.set_page(1);
         w.set_draft("".into());
@@ -201,11 +211,62 @@ impl App {
             self.send(c.attach())
         }
         w.set_bubbles(ModelRc::new(VecModel::default()));
+        if let Some(side) = self.settings.sides.get(&c.info.session_id) {
+            c.side_replies(side);
+            w.set_side_working(side.working);
+        }
         show_chat(w, &mut c);
         self.chat = Some(c);
         w.set_page(3);
     }
+    fn browse(&mut self, w: &Phone, msg: ClientMsg) {
+        self.browsing = Some(std::time::Instant::now());
+        w.set_loading(true);
+        w.set_folder_error("".into());
+        self.send(msg);
+    }
+    fn fallback(&mut self, w: &Phone) {
+        self.browsing = None;
+        w.set_loading(false);
+        w.set_manual(true);
+    }
+    fn event(&mut self, w: &Phone, msg: ServerMsg) -> Result<()> {
+        let (id, seq) = match &msg {
+            ServerMsg::Event {
+                session_id, seq, ..
+            }
+            | ServerMsg::Done {
+                session_id, seq, ..
+            } => (*session_id, *seq),
+            _ => return Ok(()),
+        };
+        let main = sc_core::side::side_id(id);
+        let mut save = false;
+        if let Some(side) = self.settings.sides.get_mut(&main) {
+            save = side.observe_side(seq, &msg);
+        } else if let Some(side) = self.settings.sides.get_mut(&id) {
+            save = side.observe_main(seq, &msg);
+        }
+        if let Some(c) = &mut self.chat {
+            c.apply(msg);
+            if let Some(side) = self.settings.sides.get(&c.info.session_id) {
+                c.side_replies(side);
+                w.set_side_working(side.working);
+            }
+        }
+        if save {
+            self.settings.save(&self.path)?;
+            self.send(ClientMsg::Sessions);
+        }
+        Ok(())
+    }
     fn poll(&mut self, w: &Phone) {
+        if self
+            .browsing
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(8))
+        {
+            self.fallback(w);
+        }
         self.updater.poll(w);
         let mut changed = false;
         while let Some(update) = self.link.as_ref().and_then(|l| l.updates.try_recv().ok()) {
@@ -223,6 +284,16 @@ impl App {
                 Update::Online => {
                     w.set_online(true);
                     w.set_problem("".into());
+                    let requests: Vec<_> = self
+                        .settings
+                        .sides
+                        .iter_mut()
+                        .flat_map(|(id, s)| s.reconnect(*id))
+                        .collect();
+                    for msg in requests {
+                        self.send(msg);
+                    }
+                    self.send(ClientMsg::List);
                     self.refresh();
                     if let Some(c) = &self.chat {
                         self.send(c.attach());
@@ -242,15 +313,65 @@ impl App {
                         }
                         changed = true;
                     }
+                    for s in &sessions {
+                        let leader = self
+                            .settings
+                            .leaders
+                            .get(&s.session_id)
+                            .copied()
+                            .unwrap_or(true);
+                        if let Some(side) = self.settings.sides.get_mut(&s.session_id)
+                            && let Some(msg) = side.next(s, leader)
+                        {
+                            self.send(msg);
+                            if let Some(c) = &mut self.chat
+                                && c.info.session_id == s.session_id
+                            {
+                                c.info.running = true;
+                            }
+                        }
+                    }
                     self.daemon = sessions;
                     self.render(w);
                 }
+                Update::Data(ServerMsg::Running { sessions }) => {
+                    for (id, side) in &mut self.settings.sides {
+                        if side.working && !sessions.contains(&sc_core::side::side_id(*id)) {
+                            side.working = false;
+                            if self.chat.as_ref().is_some_and(|c| c.info.session_id == *id) {
+                                w.set_side_working(false);
+                            }
+                        }
+                    }
+                }
+                Update::Data(ServerMsg::Dir {
+                    path,
+                    parent,
+                    entries,
+                    error,
+                }) => {
+                    if self.browsing.take().is_some() {
+                        w.set_loading(false);
+                        if let Some(error) = error {
+                            w.set_folder_error(error.into());
+                        } else {
+                            self.dir_path = path.clone();
+                            self.dir_entries = entries;
+                            w.set_creating_folder(false);
+                            w.set_new_folder_name("".into());
+                            folders::show(w, &path, parent, &self.dir_entries, w.get_show_hidden());
+                        }
+                    }
+                }
+                Update::Data(ServerMsg::Error { .. }) if self.browsing.is_some() => {
+                    self.fallback(w)
+                }
                 Update::Data(ServerMsg::Error { message }) => w.set_problem(message.into()),
                 Update::Data(msg) => {
-                    if let Some(c) = &mut self.chat {
-                        c.apply(msg);
-                        changed = true;
+                    if let Err(e) = self.event(w, msg) {
+                        w.set_problem(e.to_string().into());
                     }
+                    changed = true;
                 }
             }
         }
@@ -303,6 +424,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
         daemon: vec![],
         cache: Default::default(),
         updater: update::Updater::new(),
+        browsing: None,
+        dir_path: String::new(),
+        dir_entries: vec![],
     };
     if let Some(p) = app.settings.pairing.clone() {
         app.connect(&w, p);
@@ -404,12 +528,89 @@ pub fn run(dir: PathBuf) -> Result<()> {
             a.open(ui, Chat::new(s.clone(), leader));
         }
     });
-    callback!(on_create, |a, ui, folder, agent, model, leader, full| {
+    callback!(on_browse, |a, ui, path| {
+        if path.is_empty() {
+            a.dir_path.clear();
+            a.dir_entries.clear();
+            ui.set_manual(false);
+            ui.set_creating_folder(false);
+            ui.set_new_folder_name("".into());
+            ui.set_directory("".into());
+            ui.set_crumbs(Default::default());
+            ui.set_entries(Default::default());
+            ui.set_parent_path("".into());
+            ui.set_page(5);
+        }
+        a.browse(
+            ui,
+            ClientMsg::ListDir {
+                path: (!path.is_empty()).then(|| path.to_string()),
+            },
+        );
+    });
+    callback!(on_select_folder, |a, ui, path| {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            a.browsing = None;
+            ui.set_selected_folder(trimmed.into());
+            ui.set_selected_folder_name(basename(trimmed).into());
+            ui.set_page(6);
+        }
+    });
+    callback!(on_toggle_hidden, |a, ui| {
+        let next = !ui.get_show_hidden();
+        ui.set_show_hidden(next);
+        if !a.dir_path.is_empty() {
+            folders::apply_filter(ui, &a.dir_path, &a.dir_entries, next);
+        }
+    });
+    callback!(on_make_folder, |a, ui, name| {
+        match folders::child(&ui.get_directory(), &name) {
+            Ok(path) => a.browse(ui, ClientMsg::MakeDir { path }),
+            Err(e) => ui.set_folder_error(e.to_string().into()),
+        }
+    });
+    callback!(on_side_note, |a, ui| {
+        let note = ui.get_note();
+        if ui.get_online()
+            && !note.trim().is_empty()
+            && let Some(c) = &a.chat
+        {
+            let side = a.settings.sides.entry(c.info.session_id).or_default();
+            if !side.working {
+                let msg = side.start(c, &note);
+                a.settings.save(&a.path)?;
+                a.send(msg);
+                ui.set_side_working(true);
+                ui.set_note("".into());
+                ui.set_show_note(false);
+            }
+        }
+    });
+    callback!(on_create, |a,
+                          ui,
+                          folder,
+                          agent,
+                          model,
+                          leader,
+                          full,
+                          first| {
+        anyhow::ensure!(
+            ui.get_online() && !first.trim().is_empty(),
+            "Enter a message while connected"
+        );
         anyhow::ensure!(!folder.trim().is_empty(), "Enter a project folder");
         let s = session(&folder, agent, &model, full);
         a.settings.leaders.insert(s.session_id, leader);
         a.settings.save(&a.path)?;
-        a.open(ui, Chat::new(s, leader));
+        ui.set_new_prompt("".into());
+        ui.set_new_model("".into());
+        ui.set_problem("".into());
+        let mut chat = Chat::new(s, leader);
+        chat.info.running = true;
+        let msg = chat.start(first.to_string());
+        a.open(ui, chat);
+        a.send(msg);
     });
     callback!(on_send, |a, ui| {
         let prompt = ui.get_draft();
@@ -433,7 +634,10 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
     });
     callback!(on_back, |a, ui| {
-        if ui.get_page() > 1 {
+        if matches!(ui.get_page(), 5 | 6) {
+            a.browsing = None;
+            ui.set_page(2);
+        } else if ui.get_page() > 1 {
             a.list(ui)
         } else {
             slint::quit_event_loop()?

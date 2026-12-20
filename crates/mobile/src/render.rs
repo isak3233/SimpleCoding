@@ -1,0 +1,104 @@
+use crate::{Bubble, MdBlock};
+use sc_core::markdown::{self, Kind};
+use slint::{ModelRc, StyledText, VecModel};
+
+pub fn blocks(body: &str) -> Vec<MdBlock> {
+    markdown::parse(body)
+        .into_iter()
+        .map(|b| {
+            let (marker, text) = match b.kind {
+                Kind::Bullet => b
+                    .text
+                    .split_once("  ")
+                    .map(|(m, t)| (if m == "-" { "•" } else { m }, t)),
+                _ => None,
+            }
+            .unwrap_or(("", &b.text));
+            let styled = match b.kind {
+                Kind::Paragraph | Kind::Bullet | Kind::Quote => StyledText::from_markdown(text)
+                    .unwrap_or_else(|_| StyledText::from_plain_text(text)),
+                _ => StyledText::default(),
+            };
+            MdBlock {
+                kind: b.kind.id().into(),
+                marker: marker.into(),
+                text: text.into(),
+                styled,
+            }
+        })
+        .collect()
+}
+
+pub fn bubble(label: &str, body: &str, error: bool, tool: bool) -> Bubble {
+    let blocks = if tool { vec![] } else { blocks(body) };
+    #[cfg(debug_assertions)]
+    if !blocks.is_empty() {
+        let kinds: Vec<&str> = blocks.iter().map(|b| b.kind.as_str()).collect();
+        println!("e2e: markdown blocks: {}", kinds.join(","));
+        if blocks.iter().any(|b| b.kind == "li") {
+            println!("e2e: markdown bullet blocks");
+        }
+    }
+    Bubble {
+        label: label.into(),
+        body: if tool {
+            body.lines().next().unwrap_or_default()
+        } else {
+            body
+        }
+        .into(),
+        error,
+        tool,
+        blocks: ModelRc::new(VecModel::from(blocks)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hanging_markers_and_inline_styles() {
+        let b = blocks(
+            "# Plan\n**bold** and *italic*\n- `code`\n* star item\n12. [link](https://example.org)\n> note\n```rust\n- literal\n```",
+        );
+        assert_eq!(
+            b.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(),
+            ["h", "p", "li", "li", "li", "quote", "code"]
+        );
+        assert_eq!(b[0].text, "Plan");
+        assert_eq!(
+            b[1].styled,
+            StyledText::from_markdown("**bold** and *italic*").unwrap()
+        );
+        assert_eq!(b[2].marker, "•");
+        assert_eq!(b[2].text, "`code`");
+        assert_eq!(b[2].styled, StyledText::from_markdown("`code`").unwrap());
+        assert_eq!(b[3].marker, "•");
+        assert_eq!(b[3].text, "star item");
+        assert_eq!(b[4].marker, "12.");
+        assert_eq!(
+            b[4].styled,
+            StyledText::from_markdown("[link](https://example.org)").unwrap()
+        );
+        assert_eq!(b[5].text, "note");
+        assert_eq!(b[6].text, "- literal");
+    }
+
+    #[test]
+    fn tool_calls_stay_collapsed_one_liners() {
+        let b = bubble("Read", "src/main.rs\nline 2\nline 3", false, true);
+        assert!(b.tool);
+        assert_eq!(b.body, "src/main.rs");
+        assert_eq!(slint::Model::row_count(&b.blocks), 0);
+    }
+
+    #[test]
+    fn diff_code_block_produces_diff_kinds() {
+        let b = blocks("```diff\n-old\n+new\n ctx\n```");
+        assert_eq!(
+            b.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(),
+            ["del", "add", "ctx"]
+        );
+    }
+}

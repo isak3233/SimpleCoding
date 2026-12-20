@@ -29,6 +29,13 @@ pub struct RunSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    ListDir {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    MakeDir {
+        path: String,
+    },
     Start {
         run: RunSpec,
     },
@@ -48,6 +55,16 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Dir {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        parent: Option<String>,
+        #[serde(default)]
+        entries: Vec<DirEntry>,
+        #[serde(default)]
+        error: Option<String>,
+    },
     Sessions {
         #[serde(default)]
         sessions: Vec<SessionInfo>,
@@ -72,6 +89,17 @@ pub enum ServerMsg {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub git: bool,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,5 +184,35 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn dir_messages_roundtrip_and_defaults() {
+        let list_home: ClientMsg = serde_json::from_str(r#"{"type":"list_dir"}"#).unwrap();
+        assert_eq!(list_home, ClientMsg::ListDir { path: None });
+        let make = ClientMsg::MakeDir {
+            path: "/tmp/demo".into(),
+        };
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(serde_json::to_value(&make).unwrap()).unwrap(),
+            make
+        );
+        let minimal: ServerMsg =
+            serde_json::from_str(r#"{"type":"dir","path":"/tmp","entries":[{"name":"demo"}]}"#)
+                .unwrap();
+        assert_eq!(
+            minimal,
+            ServerMsg::Dir {
+                path: "/tmp".into(),
+                parent: None,
+                entries: vec![DirEntry {
+                    name: "demo".into(),
+                    is_dir: false,
+                    git: false,
+                    hidden: false,
+                }],
+                error: None,
+            }
+        );
     }
 }
