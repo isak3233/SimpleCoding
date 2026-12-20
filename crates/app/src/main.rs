@@ -51,6 +51,7 @@ fn main() -> anyhow::Result<()> {
     update::cleanup();
     let window = MainWindow::new()?;
     window.set_app_version(update::VERSION.into());
+    window.invoke_set_theme(app::theme_index(&config));
     wire(&window);
     let app = App::new(window.clone_strong(), store, config);
     if let Some(e) = config_error {
@@ -173,6 +174,9 @@ fn wire(w: &MainWindow) {
     });
     w.on_open_settings(|| {
         with_app(App::open_settings);
+    });
+    w.on_theme_changed(|i| {
+        with_app(|a| a.theme_changed(i));
     });
     w.on_save_settings(|| {
         with_app(App::save_settings);

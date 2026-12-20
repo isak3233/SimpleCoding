@@ -13,6 +13,8 @@ pub struct Config {
     pub server_url: Option<String>,
     /// `claude`, `codex` eller `antigravity`.
     pub default_leader: Option<String>,
+    /// `system` (standard), `light` eller `dark`.
+    pub theme: Option<String>,
     /// Global genväg som visar fönstret. Standard `CmdOrCtrl+Shift+Space`.
     pub hotkey: Option<String>,
     /// VM:ar med `simplecoding-daemon`.

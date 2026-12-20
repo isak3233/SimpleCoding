@@ -253,6 +253,7 @@ impl App {
                     SideRun {
                         ctl,
                         text: String::new(),
+                        denied: false,
                     },
                 );
             }

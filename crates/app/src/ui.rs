@@ -49,6 +49,18 @@ fn tool_output(output: &str) -> Vec<MdBlock> {
 
 pub fn chat_item(item: &Item) -> ChatItem {
     let m = &item.msg;
+    if m.role == Role::Info
+        && let Some(reply) = m.body.strip_prefix(crate::side::PREFIX)
+    {
+        return ChatItem {
+            role: m.role.id().into(),
+            title: "side".into(),
+            blocks: ModelRc::new(VecModel::from(blocks(reply))),
+            detail: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
+            open: false,
+            expanded: false,
+        };
+    }
     let blocks = match m.role {
         Role::Info => vec![MdBlock {
             kind: "p".into(),

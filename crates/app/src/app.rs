@@ -61,6 +61,8 @@ pub(crate) struct SideRun {
     ctl: RunCtl,
     /// Senaste textblocket (svaret).
     text: String,
+    /// Fick inte skriva FIXES.md/ROADMAP.md (t.ex. en gammal daemon utan skrivläge).
+    denied: bool,
 }
 
 pub struct App {
@@ -117,6 +119,15 @@ fn target_choices(config: &Config) -> Vec<Target> {
         name: t.name.clone(),
     }));
     v
+}
+
+/// 0 = system, 1 = ljust, 2 = mörkt.
+pub fn theme_index(config: &Config) -> i32 {
+    match config.theme.as_deref() {
+        Some("light") => 1,
+        Some("dark") => 2,
+        _ => 0,
+    }
 }
 
 pub fn default_leader(config: &Config) -> Provider {
@@ -180,6 +191,7 @@ impl App {
         }
         app.refresh_targets();
         app.reload();
+        app.load_queues();
         if let Some(first) = app.sessions.iter().find(|s| !s.archived).map(|s| s.id) {
             app.select_chat(first);
         } else {
@@ -409,6 +421,7 @@ impl App {
             run.ctl.cancel();
         }
         self.queued.remove(&id);
+        self.save_queue(id);
         self.flows.remove(&id);
         if let Err(e) = self.store.delete_session(id) {
             self.status(format!("Could not delete: {e}"));
@@ -517,9 +530,17 @@ impl App {
         self.window.set_running(running);
         self.window.set_chat_title(title.into());
         let model = self.chat_model.clone();
+        // Följ bara med om man redan är längst ner, eller om man själv just skrev.
+        let follow = self.window.invoke_near_bottom();
         let t = self.transcript(id);
         let from = t.dirty_from.min(model.row_count());
-        let grew = t.items.len() > model.row_count() || t.items.last().is_some_and(|i| i.open);
+        let sent = t
+            .items
+            .iter()
+            .skip(model.row_count())
+            .any(|i| i.msg.role == Role::User);
+        let grew = (follow || sent)
+            && (t.items.len() > model.row_count() || t.items.last().is_some_and(|i| i.open));
         for (i, item) in t.items.iter().enumerate().skip(from) {
             let row = ui::chat_item(item);
             if i < model.row_count() {
@@ -670,6 +691,13 @@ impl App {
         let Some(id) = self.current else { return };
         if self.runs.contains_key(&id) {
             self.queue(id, text);
+            return;
+        }
+        // Köade meddelanden (t.ex. uppgifter från sidoagenten) följer med nästa tur.
+        if let Some(q) = self.queued.remove(&id).filter(|q| !q.is_empty()) {
+            self.save_queue(id);
+            let all = format!("{}\n\n{text}", q.join("\n\n"));
+            self.start_turn(id, &all, &all);
             return;
         }
         self.start_turn(id, &text, &text);
@@ -887,11 +915,28 @@ impl App {
         w.set_token(c.token.clone().unwrap_or_default().into());
         self.show_shortcut();
         w.set_default_leader_index(default_leader(c).index() as i32);
+        w.set_theme_index(theme_index(c));
         crate::settings::refresh(self);
         w.set_settings_message("".into());
         w.set_settings_open(true);
         if w.get_cli_rows().row_count() == 0 {
             self.refresh_cli();
+        }
+    }
+
+    pub fn theme_changed(&mut self, index: i32) {
+        self.window.invoke_set_theme(index);
+        let mut c = self.config.clone();
+        c.theme = match index {
+            1 => Some("light".into()),
+            2 => Some("dark".into()),
+            _ => None,
+        };
+        match sc_core::config::save(&c) {
+            Ok(()) => self.config = c,
+            Err(e) => self
+                .window
+                .set_settings_message(format!("Could not save: {e}").into()),
         }
     }
 

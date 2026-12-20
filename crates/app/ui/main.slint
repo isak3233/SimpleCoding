@@ -78,7 +78,7 @@ global Ui {
     out property <length> radius: 6px;
     out property <length> round: 8px;
     out property <length> dialog: 12px;
-    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark || (Palette.color-scheme == ColorScheme.unknown && Palette.background.to-hsv().value < 0.5);
     out property <color> app: dark ? #1b1b1b : #fafafa;
     out property <color> side: dark ? #232323 : #f3f4f6;
     out property <color> card: dark ? #262626 : white;
@@ -377,10 +377,27 @@ component Bubble inherits Rectangle {
             spacing: Ui.xs;
             for b in item.blocks: Block { block: b; }
         }
-        if item.role == "info": Text {
+        if item.role == "info" && item.title != "side": Text {
             text: item.blocks.length > 0 ? item.blocks[0].text : "";
-            font-size: Type.caption;
+            font-size: Type.help;
             color: Ui.muted;
+            wrap: word-wrap;
+        }
+        if item.role == "info" && item.title == "side": Rectangle {
+            background: Ui.card;
+            border-radius: Ui.round;
+            border-width: 1px;
+            border-color: Ui.line;
+            VerticalLayout {
+                padding: Ui.md;
+                spacing: Ui.xs;
+                HorizontalLayout {
+                    spacing: Ui.sm;
+                    Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/message-circle.svg"); colorize: Ui.info; }
+                    Text { text: "Side agent"; font-size: Type.help; font-weight: 600; color: Ui.muted; vertical-alignment: center; }
+                }
+                for b in item.blocks: Block { block: b; }
+            }
         }
     }
     if is-tool: Tooltip { hint: "Show or hide the tool output.";
@@ -568,6 +585,8 @@ export component MainWindow inherits Window {
         root.yolo-toggled(on);
     }
     public function set-dark(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    // 0 = följ systemet, 1 = ljust, 2 = mörkt.
+    public function set-theme(theme: int) { Palette.color-scheme = theme == 1 ? ColorScheme.light : theme == 2 ? ColorScheme.dark : ColorScheme.unknown; }
     icon: @image-url("app-256.png");
     // A conditional control can disappear before receiving a pointer exit.
     changed settings-open => { root.recording = false; Tip.message = ""; }
@@ -724,6 +743,8 @@ export component MainWindow inherits Window {
     in-out property <string> hotkey;
     in property <[string]> shortcut-keys;
     in-out property <int> default-leader-index;
+    in-out property <int> theme-index;
+    callback theme-changed(int);
     in-out property <int> agent-target: 0;
     in property <bool> needs-node;
     in property <bool> agent-busy;
@@ -742,6 +763,11 @@ export component MainWindow inherits Window {
     callback open-settings();
 
     callback hide-window();
+
+    // Följer bara med när man redan är (nästan) längst ner.
+    public function near-bottom() -> bool {
+        return chat-list.content-y <= chat-list.visible-height - chat-list.content-height + 64px;
+    }
 
     public function scroll-to-bottom() {
         chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
@@ -1694,6 +1720,18 @@ export component MainWindow inherits Window {
                                 hint: "Open the official Node.js download site in your browser.";
                                 Button { text: "Get Node.js and npm"; clicked => { Platform.open-url("https://nodejs.org"); } }
                             }
+
+                            Section { title: "Appearance"; }
+                            Text { text: "Theme"; font-weight: 600; }
+                            Tooltip {
+                                hint: "System follows the computer's light or dark mode.";
+                                ComboBox {
+                                    model: ["System", "Light", "Dark"];
+                                    current-index <=> root.theme-index;
+                                    selected => { root.theme-changed(self.current-index); }
+                                }
+                            }
+                            Help { text: "Applies immediately and is saved."; }
 
                             Section { title: "Chat defaults"; }
                             Text { text: "Default agent for new chats"; font-weight: 600; }

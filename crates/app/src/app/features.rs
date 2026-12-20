@@ -22,6 +22,7 @@ impl App {
         let q = self.queued.entry(id).or_default();
         q.push(text);
         let n = q.len();
+        self.save_queue(id);
         self.status(format!(
             "{n} message{} queued. {} when the agent finishes.",
             if n == 1 { "" } else { "s" },
@@ -34,16 +35,38 @@ impl App {
         self.show_extras();
     }
 
+    /// Kön sparas i databasen, så att den finns kvar om appen startas om.
+    pub(crate) fn save_queue(&self, id: Uuid) {
+        let q = self.queued.get(&id).filter(|q| !q.is_empty());
+        let json = q.map_or(String::new(), |q| {
+            serde_json::to_string(q).unwrap_or_default()
+        });
+        let _ = self.store.set_meta(&format!("queue:{id}"), &json);
+    }
+
+    pub(crate) fn load_queues(&mut self) {
+        for s in &self.sessions {
+            if let Ok(Some(json)) = self.store.meta(&format!("queue:{}", s.id))
+                && let Ok(q) = serde_json::from_str::<Vec<String>>(&json)
+                && !q.is_empty()
+            {
+                self.queued.insert(s.id, q);
+            }
+        }
+    }
+
     /// Efter en tur: /compact, frågor, kö och varning om andra agenter.
     pub(crate) fn after_run(&mut self, id: Uuid, status: RunStatus) {
         if self.compacting.remove(&id) {
             self.finish_compact(id, status);
         }
         self.detect_questions(id);
-        if status == RunStatus::Done
+        // Skickas även efter ett fel; bara Stop behåller kön.
+        if status != RunStatus::Cancelled
             && let Some(q) = self.queued.remove(&id)
             && !q.is_empty()
         {
+            self.save_queue(id);
             let text = q.join("\n\n");
             self.start_turn(id, &text, &text);
             return;
@@ -114,6 +137,7 @@ impl App {
             }
             "/queue" if arg == "clear" => {
                 self.queued.remove(&id);
+                self.save_queue(id);
                 self.status("Queue cleared.");
                 self.show_extras();
             }
@@ -632,6 +656,7 @@ impl App {
                     SideRun {
                         ctl,
                         text: String::new(),
+                        denied: false,
                     },
                 );
             }
@@ -662,6 +687,15 @@ impl App {
             RunOutput::Event(AgentEvent::ToolCall { .. }) => {
                 if let Some(r) = self.side_runs.get_mut(&main) {
                     r.text.clear();
+                }
+            }
+            RunOutput::Event(AgentEvent::ToolResult {
+                is_error: true,
+                output,
+                ..
+            }) if side::permission_denied(&output) => {
+                if let Some(r) = self.side_runs.get_mut(&main) {
+                    r.denied = true;
                 }
             }
             RunOutput::Event(AgentEvent::Error { message, quota }) => {
@@ -696,22 +730,42 @@ impl App {
             }
             RunOutput::Event(_) => {}
             RunOutput::Exit(status) => {
-                let text = self
+                let (text, denied) = self
                     .side_runs
                     .remove(&main)
-                    .map(|r| r.text)
+                    .map(|r| (r.text, r.denied))
                     .unwrap_or_default();
-                let (shown, message) = side::split_reply(&text);
-                if !shown.is_empty() {
-                    self.info(main, &format!("Side agent: {shown}"));
+                let reply = side::split_reply(&text);
+                if !reply.shown.is_empty() {
+                    self.info(main, &format!("{}{}", side::PREFIX, reply.shown));
                 } else if status != RunStatus::Done {
                     self.info(main, &format!("Side agent stopped ({}).", status.label()));
                 }
-                if let Some(m) = message {
-                    let text = side::to_main(&m);
+                if denied {
+                    let hint = match self.session(main).map(|s| s.target.clone()) {
+                        Some(Target::Remote { name }) => format!(
+                            "The side agent was not allowed to write {}. The daemon on {name} is probably old: Settings → Edit VM → Install or update on VM (when nothing runs there).",
+                            side::FILES
+                        ),
+                        _ => format!("The side agent was not allowed to write {}.", side::FILES),
+                    };
+                    self.info(main, &hint);
+                }
+                if reply.has_message() {
+                    let text = side::to_main(&reply);
+                    let what = match reply.tasks.len() {
+                        0 => "a message".to_string(),
+                        1 => "1 task".to_string(),
+                        n => format!("{n} tasks"),
+                    };
                     if self.runs.contains_key(&main) {
                         self.queue(main, text);
+                        self.info(
+                            main,
+                            &format!("Side agent queued {what} for the main agent. It is sent when the current run finishes."),
+                        );
                     } else if self.session(main).is_some() {
+                        self.info(main, &format!("Side agent sent {what} to the main agent."));
                         self.start_turn(main, &text, &text);
                     }
                 }
@@ -781,6 +835,7 @@ impl App {
             self.controls.stop(*chat);
             self.transcripts.remove(chat);
             self.queued.remove(chat);
+            self.save_queue(*chat);
             self.flows.remove(chat);
         }
         if let Err(e) = self.store.delete_project(id) {

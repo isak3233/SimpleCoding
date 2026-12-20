@@ -180,6 +180,20 @@ pub fn run(dir: &Path) -> Result<()> {
     save("presence-queue-side.png")?;
     w.set_running(false);
     w.set_queued_count(0);
+    if let Some(id) = app.current_session().map(|s| s.id) {
+        app.info(
+            id,
+            &format!(
+                "{}Added two items to FIXES.md: the chat jumps while text streams in, and the side agent's text is cut off. Both are sent to the main agent as tasks.",
+                crate::side::PREFIX
+            ),
+        );
+        app.info(
+            id,
+            "Side agent queued 2 tasks for the main agent. It is sent when the current run finishes.",
+        );
+        save("side-tasks.png")?;
+    }
     w.set_side_running(false);
     w.set_presence_warning("".into());
     let bar = |name: &str, p: f32, reset: &str| LimitBar {
