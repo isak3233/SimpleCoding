@@ -1,5 +1,9 @@
 mod chat;
+#[cfg(target_os = "android")]
+mod installer;
 mod network;
+mod sync;
+mod update;
 use anyhow::{Context, Result};
 use chat::Chat;
 use network::{Link, Update};
@@ -139,13 +143,39 @@ struct App {
     link: Option<Link>,
     sessions: Vec<SessionInfo>,
     chat: Option<Chat>,
+    daemon: Vec<SessionInfo>,
+    cache: sync::Cache,
+    updater: update::Updater,
 }
 impl App {
     fn connect(&mut self, w: &Phone, p: Pairing) {
         w.set_vm(p.name.as_str().into());
         w.set_online(false);
         w.set_problem("".into());
-        self.link = Some(Link::connect(&self.runtime, p));
+        let path = self.path.with_file_name("sync.json");
+        self.cache = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        self.render(w);
+        self.link = Some(Link::connect(&self.runtime, p, path));
+    }
+    fn render(&mut self, w: &Phone) {
+        self.sessions = show_sessions(w, self.cache.merged(&self.daemon));
+        let mut folders = vec![SharedString::from("Choose a recent folder")];
+        for s in &self.daemon {
+            let path = SharedString::from(&s.workdir);
+            if !folders.contains(&path) {
+                folders.push(path)
+            }
+        }
+        w.set_folders(ModelRc::from(folders.as_slice()));
+    }
+    fn refresh(&self) {
+        self.send(ClientMsg::Sessions);
+        if let Some(link) = &self.link {
+            let _ = link.refresh.try_send(());
+        }
     }
     fn send(&self, msg: ClientMsg) {
         if let Some(l) = &self.link {
@@ -154,6 +184,7 @@ impl App {
     }
     fn list(&mut self, w: &Phone) {
         self.chat = None;
+        w.set_readonly("".into());
         w.set_page(1);
         w.set_draft("".into());
         w.set_bubbles(Default::default());
@@ -169,13 +200,24 @@ impl App {
         w.set_page(3);
     }
     fn poll(&mut self, w: &Phone) {
+        self.updater.poll(w);
         let mut changed = false;
         while let Some(update) = self.link.as_ref().and_then(|l| l.updates.try_recv().ok()) {
             match update {
+                Update::Synced(cache) => {
+                    self.cache = cache;
+                    w.set_sync_issue("".into());
+                    self.render(w);
+                }
+                Update::SyncIssue(reason) => {
+                    w.set_sync_issue(reason.into());
+                    self.cache = Default::default();
+                    self.render(w);
+                }
                 Update::Online => {
                     w.set_online(true);
                     w.set_problem("".into());
-                    self.send(ClientMsg::Sessions);
+                    self.refresh();
                     if let Some(c) = &self.chat {
                         self.send(c.attach());
                     }
@@ -194,7 +236,8 @@ impl App {
                         }
                         changed = true;
                     }
-                    self.sessions = show_sessions(w, sessions);
+                    self.daemon = sessions;
+                    self.render(w);
                 }
                 Update::Data(ServerMsg::Error { message }) => w.set_problem(message.into()),
                 Update::Data(msg) => {
@@ -251,6 +294,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
         link: None,
         sessions: vec![],
         chat: None,
+        daemon: vec![],
+        cache: Default::default(),
+        updater: update::Updater::new(),
     };
     if let Some(p) = app.settings.pairing.clone() {
         app.connect(&w, p);
@@ -278,6 +324,12 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }));
         }};
     }
+    callback!(on_check_update, |a, ui| {
+        a.updater.start(ui, false);
+    });
+    callback!(on_install, |a, ui| {
+        a.updater.start(ui, true);
+    });
     callback!(on_connect, |a, ui, code| {
         let p = Pairing::decode(&code)?;
         a.settings.pairing = Some(p.clone());
@@ -296,6 +348,15 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.settings = Settings::default();
         a.settings.save(&a.path)?;
         a.link = None;
+        a.cache = Default::default();
+        a.daemon.clear();
+        ui.set_sync_issue("".into());
+        for name in ["sync.json", "sync.partial"] {
+            let path = a.path.with_file_name(name);
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+        }
         a.sessions = show_sessions(ui, vec![]);
         ui.set_online(false);
         ui.set_problem("".into());
@@ -304,13 +365,29 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_refresh, |a, ui| {
         if ui.get_online() {
-            a.send(ClientMsg::Sessions)
+            a.refresh()
         } else if let Some(p) = a.settings.pairing.clone() {
             a.connect(ui, p)
         }
     });
     callback!(on_open_chat, |a, ui, index| {
         if let Some(s) = a.sessions.get(index as usize) {
+            if !a.daemon.iter().any(|d| d.session_id == s.session_id) {
+                let (note, bubbles) = a.cache.history(s.session_id);
+                #[cfg(debug_assertions)]
+                println!(
+                    "e2e: opened synced chat {} with {} messages",
+                    s.session_id,
+                    bubbles.len()
+                );
+                ui.set_readonly(note.into());
+                ui.set_project(basename(&s.workdir).into());
+                ui.set_running(false);
+                ui.set_agent(s.provider.label().into());
+                ui.set_bubbles(ModelRc::from(bubbles.as_slice()));
+                ui.set_page(3);
+                return Ok(());
+            }
             let leader = a
                 .settings
                 .leaders

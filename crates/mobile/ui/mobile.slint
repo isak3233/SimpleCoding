@@ -71,6 +71,13 @@ export component Phone inherits Window {
     private property <bool> confirming;
     callback connect(string);
     callback refresh();
+    in property <string> readonly;
+    in property <string> sync-issue;
+    in property <string> notice;
+    in property <string> upgrade;
+    in property <bool> busy;
+    callback check-update();
+    callback install();
     callback open-chat(int);
     callback create(string,int,string,bool,bool);
     callback send();
@@ -133,6 +140,7 @@ export component Phone inherits Window {
                     Action { caption: "Connect"; primary: true; tapped => { root.connect(code.text); } }
                 }
             }
+            if root.page == 1 && root.sync-issue != "": Hint { text: root.sync-issue; wrap: word-wrap; }
             if root.page == 1: Rectangle {
                 if root.rows.length == 0: Label { text: root.online ? "No chats yet" : "Loading chats…"; horizontal-alignment: center; }
                 Flickable {
@@ -167,6 +175,8 @@ export component Phone inherits Window {
                 }
                 Action { x: parent.width - self.width; y: parent.height - self.height; width: 144px; caption: "+ New chat"; primary: true; tapped => { root.page = 2; } }
             }
+            if root.page == 1 && root.upgrade != "": Action { caption: root.upgrade; primary: true; enabled: !root.busy; tapped => { root.install(); } }
+            if root.page == 1 && root.upgrade != "" && root.notice != "": Hint { text: root.notice; wrap: char-wrap; }
             if root.page == 2: Flickable {
                 content-width: self.width;
                 content-height: form.height;
@@ -201,7 +211,7 @@ export component Phone inherits Window {
                     width: parent.width;
                     height: self.preferred-height;
                     spacing: 12px;
-                    if root.bubbles.length == 0: Hint { text: "Send a message to begin."; }
+                    if root.bubbles.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
                     for msg in root.bubbles: Rectangle {
                         background: msg.label == "You" ? Theme.accent.transparentize(0.87) : Theme.card;
                         border-radius: 14px;
@@ -213,7 +223,8 @@ export component Phone inherits Window {
                     }
                 }
             }
-            if root.page == 3: HorizontalLayout {
+            if root.page == 3 && root.readonly != "": Label { text: root.readonly; wrap: word-wrap; }
+            if root.page == 3 && root.readonly == "": HorizontalLayout {
                 spacing: 10px; height: 76px;
                 TextEdit { text <=> root.draft; placeholder-text: "Message…"; wrap: word-wrap; }
                 Action { width: 82px; caption: root.running ? "Stop" : "Send"; primary: !root.running; danger: root.running;
@@ -230,6 +241,9 @@ export component Phone inherits Window {
                 } }
                 if root.confirming: Action { caption: "Cancel"; tapped => { root.confirming = false; } }
                 Hint { text: "SimpleCoding " + root.version; }
+                Action { caption: "Check for updates"; enabled: !root.busy; tapped => { root.check-update(); } }
+                if root.upgrade != "": Action { caption: root.upgrade; primary: true; enabled: !root.busy; tapped => { root.install(); } }
+                Hint { text: root.notice; wrap: char-wrap; }
                 Rectangle { vertical-stretch: 1; }
             }
         }

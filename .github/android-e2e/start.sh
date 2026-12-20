@@ -5,7 +5,7 @@ cd "$GITHUB_WORKSPACE"
 mkdir -p "$OUT" "$E2E/project"
 ssh-keygen -q -t ed25519 -N "" -f "$E2E/host"
 ssh-keygen -q -t ed25519 -N "" -f "$E2E/phone"
-echo "restrict,port-forwarding,permitopen=\"127.0.0.1:7979\" $(cat "$E2E/phone.pub")" > "$E2E/authorized_keys"
+echo "restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:7979\",permitopen=\"127.0.0.1:7878\" $(cat "$E2E/phone.pub")" > "$E2E/authorized_keys"
 cat > "$E2E/sshd_config" <<CONFIG
 ListenAddress 0.0.0.0
 Port 2222
@@ -28,6 +28,11 @@ echo "::add-mask::$SIMPLECODING_TOKEN"
 target/debug/examples/make_pairing 10.0.2.2 2222 "$(id -un)" 7979 "$SIMPLECODING_TOKEN" \
     "$E2E/phone" "$E2E/host.pub" CI > "$E2E/pairing.txt"
 
+SIMPLECODING_DB="$E2E/sync.db" target/release/simplecoding-server > "$OUT/server.log" 2>&1 &
+mkdir "$E2E/www"
+cp app.apk "$E2E/www/simplecoding-android-arm64.apk"
+echo '{"tag_name":"v1.0.0","assets":[{"name":"simplecoding-android-arm64.apk","browser_download_url":"http://10.0.2.2:8787/simplecoding-android-arm64.apk"}]}' > "$E2E/www/latest"
+python3 -m http.server 8787 --bind 127.0.0.1 --directory "$E2E/www" > "$OUT/http.log" 2>&1 &
 PATH="$PWD/.github/android-e2e:$PATH" SIMPLECODING_DATA_DIR="$E2E/data" \
     SIMPLECODING_LISTEN=127.0.0.1:7979 target/release/simplecoding-daemon > "$OUT/daemon.log" 2>&1 &
 for _ in {1..50}; do

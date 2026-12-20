@@ -20,3 +20,25 @@ with connect("ws://127.0.0.1:7979/ws", additional_headers=headers) as ws:
                 raise RuntimeError("Seed failed")
             print(run["session_id"], file=open(os.environ["SESSION_FILE"], "w"))
             break
+
+from urllib.request import Request, urlopen
+import time
+
+stamp = int(time.time())
+changes = []
+
+def add(table, **data):
+    key = str(uuid.uuid4())
+    changes.append(dict(table=table, id=key, updated_at=stamp, data=dict(id=key, **data)))
+    return key
+
+project = add("projects", name="Laptop", path="/home/dev/demo", target="local", updated_at=stamp)
+chat = add("sessions", title="Computer chat", project_id=project, workdir="/home/dev/demo",
+           target="local", leader="claude", updated_at=stamp)
+for role, body in [("user", "From my laptop"), ("assistant", "Synced reply")]:
+    add("messages", session_id=chat, role=role, title=role, body=body, created_at=stamp)
+headers["Content-Type"] = "application/json"
+with urlopen(Request("http://127.0.0.1:7878/v1/push", json.dumps(changes).encode(), headers)) as response:
+    assert json.load(response)["accepted"] == len(changes)
+with open(os.environ["E2E"] + "/synced", "w") as f:
+    print(chat, file=f)
