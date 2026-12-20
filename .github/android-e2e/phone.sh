@@ -32,7 +32,9 @@ message=Hello_from_phone
 adb shell input text "$message"
 sleep 2
 adb exec-out screencap -p > "$OUT/e2e-draft.png"
-adb shell input tap 1234 2810
+# The hardware keyboard toolbar shifts Send up 84px on focus.
+# Both positions include y=2750 (overlap 2716..2804).
+adb shell input tap 1234 2750
 sleep 6
 adb exec-out screencap -p > "$OUT/e2e-3-sent.png"
 adb shell pidof "$app"
