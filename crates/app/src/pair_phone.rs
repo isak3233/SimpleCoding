@@ -64,7 +64,8 @@ fn provision(
         key: private.to_string(),
         host_key: host_key.into(),
     }
-    .encode();
+    .encode()
+    .map_err(|_| "Invalid pairing details from VM.")?;
     // Validate exactly as the phone will, without echoing any credential.
     Pairing::decode(&code).map_err(|_| "Invalid pairing details from VM.")?;
     Ok(code)
@@ -86,9 +87,13 @@ pub fn pair(t: &RemoteTarget) -> Result<(String, SharedPixelBuffer<Rgb8Pixel>), 
 }
 
 pub fn qr(text: &str) -> Result<SharedPixelBuffer<Rgb8Pixel>, String> {
-    // Prefer three whole pixels per module for the typical ~1 KB payload.
-    let code = QrCode::with_error_correction_level(text, EcLevel::L)
-        .map_err(|_| "Pairing text is too long for a QR code.")?;
+    // Prefer M through version 10. For larger codes preserve module size.
+    let code = match QrCode::with_error_correction_level(text, EcLevel::M) {
+        Ok(code) if code.width() <= 57 => code,
+        _ => QrCode::with_error_correction_level(text, EcLevel::L)
+            .map_err(|_| "Pairing text is too long for a QR code.")?,
+    };
+    // Leave four white modules on each side and scale by whole pixels.
     let width = code.width();
     let scale = (384 / (width + 8)).max(2);
     let side = (width + 8) * scale;
@@ -186,6 +191,7 @@ mod tests {
                 ))
             })
             .unwrap();
+            assert!(code.starts_with("SCPAIR2:"));
             let p = Pairing::decode(&code).unwrap();
             assert_eq!(p.host, "build.example.org");
             assert_eq!(p.ssh_port, 2222);
@@ -196,8 +202,10 @@ mod tests {
             assert_eq!(p.host_key, host_key);
             let private = PrivateKey::from_openssh(p.key).unwrap();
             assert_eq!(
-                &private.public_key().to_openssh().unwrap(),
-                keys.last().unwrap()
+                private.public_key().key_data(),
+                ssh_key::PublicKey::from_openssh(keys.last().unwrap())
+                    .unwrap()
+                    .key_data()
             );
             let pixels = qr(&code).unwrap();
             assert_eq!(pixels.height(), pixels.width());

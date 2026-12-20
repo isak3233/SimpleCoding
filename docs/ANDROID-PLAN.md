@@ -13,7 +13,8 @@ version 0.5.0, APK:n i GitHub Releases, självsignerad. Ledaren delegerar koden 
 - **Parkoppling från desktopappen.** Settings → VM → *Pair phone…* skapar ett ed25519-nyckelpar,
   lägger den publika nyckeln i VM:ens `~/.ssh/authorized_keys` med
   `restrict,port-forwarding,permitopen="127.0.0.1:<port>"` (nyckeln kan bara nå daemonen),
-  läser daemonens token och VM:ens värdnyckel och visar en QR-kod + text `scpair1:…`.
+  läser daemonens token och VM:ens värdnyckel och visar en QR-kod + text `SCPAIR2:…`.
+  Telefonappen kan också läsa `scpair1:…` från äldre desktopappar.
   Pixel-kameran läser QR-koden och kopierar texten; den klistras in i telefonappen.
   Värdnyckeln i koden kontrolleras vid varje anslutning.
 - **Daemonen kommer ihåg chattar.** Ny `ClientMsg::Sessions` → `ServerMsg::Sessions` med

@@ -31,6 +31,6 @@ fn main() -> Result<()> {
         host_key: fs::read_to_string(host_key)?.trim().to_owned(),
         name: name.clone(),
     };
-    println!("{}", pairing.encode());
+    println!("{}", pairing.encode()?);
     Ok(())
 }

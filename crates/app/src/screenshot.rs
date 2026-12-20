@@ -328,7 +328,7 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_saved_host(w.get_host());
         w.set_saved_port(w.get_port());
         save(&format!("edit-vm-{theme}.png"))?;
-        let fake = format!("scpair1:{}", "fake-pairing-example".repeat(55));
+        let fake = format!("SCPAIR2:{}:", "FAKE-PAIRING-EXAMPLE".repeat(10));
         w.set_pair_qr(slint::Image::from_rgb8(
             crate::pair_phone::qr(&fake).map_err(anyhow::Error::msg)?,
         ));

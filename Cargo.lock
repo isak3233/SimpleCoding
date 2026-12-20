@@ -5396,6 +5396,8 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "hex",
+ "qrcode",
  "serde",
  "serde_json",
  "ssh-key",

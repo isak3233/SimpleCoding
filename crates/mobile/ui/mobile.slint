@@ -135,7 +135,7 @@ export component Phone inherits Window {
                         text: "In SimpleCoding on your computer: Settings → VM → Pair phone. Scan the QR code with the camera, copy the text and paste it here.";
                         wrap: word-wrap;
                     }
-                    code := TextEdit { placeholder-text: "scpair1:…"; height: 160px; wrap: char-wrap; }
+                    code := TextEdit { placeholder-text: "SCPAIR2:… (scpair1:… for older desktops)"; height: 160px; wrap: char-wrap; }
                     Hint { text: "Keep this code private. It grants access to your VM."; wrap: word-wrap; }
                     Action { caption: "Connect"; primary: true; tapped => { root.connect(code.text); } }
                 }
