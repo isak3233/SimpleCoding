@@ -30,7 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
-          cargo apk build -p simplecoding-mobile --target x86_64-linux-android
+          cargo apk build -p simplecoding-mobile --lib --target x86_64-linux-android
           apk="$(find target -name '*.apk' -path '*debug/apk*' | head -n 1)"
           if [ -z "$apk" ] || [ ! -f "$apk" ]; then
             echo "Error: debug APK not found under target/" >&2
