@@ -63,6 +63,10 @@ fn edit(app: &mut App, i: i32) {
     );
     w.set_port(t.map_or(7879, |t| t.daemon_port).to_string().into());
     w.set_feedback("".into());
+    w.set_saved_host(w.get_host());
+    w.set_saved_name(w.get_vm_name());
+    w.set_saved_identity(w.get_identity());
+    w.set_saved_port(w.get_port());
     w.set_editing(true);
 }
 
@@ -100,6 +104,29 @@ fn action_vm(app: &mut App, action: &str) -> Result<(), String> {
     }
     if action == "save" {
         return persist(app, i, Some(t));
+    }
+    if action == "pair" {
+        if old != Some(&t) {
+            return Err("Save the VM before pairing.".into());
+        }
+        w.set_busy(true);
+        w.set_feedback("Creating a phone key…".into());
+        std::thread::spawn(move || {
+            let result = crate::pair_phone::pair(&t);
+            post(move |a| {
+                let w = &a.window;
+                w.set_busy(false);
+                match result {
+                    Ok((code, pixels)) => {
+                        w.set_feedback("".into());
+                        w.set_pair_qr(slint::Image::from_rgb8(pixels));
+                        w.set_pair_code(code.into());
+                    }
+                    Err(e) => w.set_feedback(e.into()),
+                }
+            });
+        });
+        return Ok(());
     }
     let install = action == "install";
     if install && app.has_runs_on(&t.name) {
@@ -207,6 +234,27 @@ fn browse(app: &mut App, i: i32, name: &str) {
 }
 
 pub fn wire(w: &MainWindow) {
+    w.on_copy_pairing(|| {
+        with_app(|a| {
+            let w = &a.window;
+            let result = crate::agents::copy_text(w.get_pair_code().to_string());
+            w.set_copy_status(
+                if result.is_ok() {
+                    "Copied"
+                } else {
+                    "Clipboard unavailable"
+                }
+                .into(),
+            );
+        });
+    });
+    w.on_close_pairing(|| {
+        with_app(|a| {
+            a.window.set_pair_code(Default::default());
+            a.window.set_pair_qr(Default::default());
+            a.window.set_copy_status(Default::default());
+        });
+    });
     w.on_edit_vm(|i| {
         with_app(|a| edit(a, i));
     });

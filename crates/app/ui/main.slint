@@ -732,6 +732,18 @@ export component MainWindow inherits Window {
     in-out property <string> host;
     in-out property <string> identity;
     in-out property <string> port;
+    in property <string> saved-host;
+    in property <string> saved-name;
+    in property <string> saved-identity;
+    in property <string> saved-port;
+    private property <bool> can-pair: root.vm-index >= 0 && root.host != "" && root.host != "-"
+        && root.host == root.saved-host && root.vm-name == root.saved-name
+        && root.identity == root.saved-identity && root.port == root.saved-port;
+    in property <string> pair-code;
+    in property <image> pair-qr;
+    in property <string> copy-status;
+    callback copy-pairing();
+    callback close-pairing();
     callback edit-vm(int);
     callback remove-vm(int);
     callback vm-action(string);
@@ -792,6 +804,7 @@ export component MainWindow inherits Window {
         capture-key-pressed(event) => {
             if root.editing || root.picking {
                 if event.text == Key.Escape && !root.busy {
+                    if root.pair-code != "" { root.close-pairing(); return accept; }
                     root.editing = false;
                     root.picking = false;
                     return accept;
@@ -1848,7 +1861,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.editing || root.picking: Rectangle {
+    if (root.editing || root.picking) && root.pair-code == "": Rectangle {
         background: Ui.veil; TouchArea {}
         Panel {
             width: root.editing ? 640px : 560px;
@@ -1928,8 +1941,13 @@ export component MainWindow inherits Window {
                                     hint: "Install the latest Linux daemon on this VM, or update an existing one (restarts it), and save this connection.";
                                     Button { text: "Install or update on VM"; enabled: !root.busy; clicked => { root.vm-action("install"); } }
                                 }
+                                Tooltip {
+                                    hint: root.can-pair ? "Create a separate SSH key for the SimpleCoding Android app." : "Save the VM with an SSH host before pairing.";
+                                    Button { text: "Pair phone…"; enabled: root.can-pair && !root.busy; clicked => { root.vm-action("pair"); } }
+                                }
                             }
                             Help { text: "Install starts a user daemon on Linux (or reuses the one already there) and saves the VM with its token. Save alone does not install anything."; }
+                            Help { text: "Pair phone lets the SimpleCoding Android app reach this VM’s agent service. The phone gets its own SSH key with TCP connections limited to that service. To see chats on the phone, use Install or update on VM to get daemon v0.5.0 or newer."; }
                         }
                         if root.picking: VerticalLayout {
                             spacing: Ui.sm;
@@ -1991,6 +2009,43 @@ export component MainWindow inherits Window {
                         max-width: 380px;
                         Button { text: "Choose " + root.cwd; primary: true; enabled: !root.busy && root.cwd != ""; clicked => { root.folder-path = root.cwd; root.picking = false; } }
                     }
+                }
+            }
+        }
+    }
+    if root.pair-code != "": Rectangle {
+        background: Ui.veil; TouchArea {}
+        Panel {
+            width: 800px;
+            height: 516px;
+            VerticalLayout {
+                padding: Ui.lg; spacing: Ui.md;
+                Text { text: "Pair phone"; font-size: Type.title; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: Ui.xl;
+                    Rectangle {
+                        width: 384px; height: 384px; background: white;
+                        Image {
+                            source: root.pair-qr;
+                            width: self.source.width * 1px; height: self.width;
+                            image-rendering: pixelated;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center; spacing: Ui.lg;
+                        Text { text: root.vm-name; font-size: Type.section; font-weight: 600; overflow: elide; }
+                        Text { text: "1. Install SimpleCoding on the phone:\ngithub.com/isak3233/SimpleCoding/releases/latest\n(simplecoding-android-arm64.apk)."; wrap: word-wrap; }
+                        Text { text: "2. Open the camera, point it at the QR code and tap Copy text."; wrap: word-wrap; }
+                        Text { text: "3. Open SimpleCoding on the phone and paste."; wrap: word-wrap; }
+                        Text { text: "This code contains a key to your VM's agent service. Don't share it."; wrap: word-wrap; color: Ui.danger; font-weight: 600; }
+                    }
+                }
+                Rule {}
+                HorizontalLayout {
+                    height: Ui.control; spacing: Ui.sm;
+                    Text { text: root.copy-status; vertical-alignment: center; color: Ui.muted; horizontal-stretch: 1; }
+                    Button { text: "Copy pairing text"; clicked => { root.copy-pairing(); } }
+                    Button { text: "Close"; primary: true; clicked => { root.close-pairing(); } }
                 }
             }
         }

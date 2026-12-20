@@ -275,18 +275,22 @@ fn terminal(cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn copy_text(text: String) -> Result<(), String> {
+    CLIPBOARD
+        .with_borrow_mut(|slot| {
+            let mut clipboard = arboard::Clipboard::new()?;
+            clipboard.set_text(text)?;
+            *slot = Some(clipboard);
+            Ok::<_, arboard::Error>(())
+        })
+        .map_err(|e| e.to_string())
+}
+
 pub fn action(a: &App, i: i32, copy: bool) {
     let p = P::ALL[i as usize];
     let result = login(p, target(a).as_ref()).and_then(|cmd| {
         if copy {
-            CLIPBOARD
-                .with_borrow_mut(|slot| {
-                    let mut clipboard = arboard::Clipboard::new()?;
-                    clipboard.set_text(cmd)?;
-                    *slot = Some(clipboard);
-                    Ok::<_, arboard::Error>(())
-                })
-                .map_err(|e| e.to_string())?;
+            copy_text(cmd)?;
             Ok(String::from("Command copied. Paste it in a terminal."))
         } else {
             terminal(&cmd)?;
