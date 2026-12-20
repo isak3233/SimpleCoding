@@ -256,6 +256,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
         app.connect(&w, p);
         w.set_page(1);
     }
+    #[cfg(all(target_os = "android", debug_assertions))]
+    let pairing_file = dir.join("e2e-pairing.txt");
     let state = Rc::new(RefCell::new(app));
     let access = {
         let weak = w.as_weak();
@@ -283,6 +285,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.connect(ui, p);
         ui.set_page(1);
     });
+    #[cfg(all(target_os = "android", debug_assertions))]
+    if w.get_page() == 0
+        && let Ok(code) = fs::read_to_string(&pairing_file)
+    {
+        fs::remove_file(pairing_file)?;
+        w.invoke_connect(code.into());
+    }
     callback!(on_forget, |a, ui| {
         a.settings = Settings::default();
         a.settings.save(&a.path)?;
