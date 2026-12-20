@@ -75,6 +75,33 @@ jobs:
           disable-animations: true
           script: bash .github/android-e2e/phone.sh
 
+      - name: Configure virtualscene QR poster
+        run: |
+          res="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/emulator/resources"
+          cp "$E2E/pairing-qr.png" "$res/sc_qr.png"
+          cat >> "$res/Toren1BD.posters" <<'POSTER'
+
+          poster qr
+              size 1.3 1.3
+              position 0 0 -1.5
+              rotation 0 0 0
+              default sc_qr.png
+          POSTER
+          cat "$res/Toren1BD.posters"
+
+      - name: Scan QR code and connect in Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          profile: pixel_7_pro
+          enable-hw-keyboard: true
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back virtualscene
+          disable-animations: true
+          script: bash .github/android-e2e/qr-scan.sh
+
       - name: Dump events
         if: always()
         run: |

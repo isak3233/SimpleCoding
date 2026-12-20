@@ -201,6 +201,8 @@ pub fn bind(w: &Phone) -> Timer {
             && w.get_scanning()
             && let Some(code) = STATE.with_borrow_mut(|s| tick(s, &w))
         {
+            #[cfg(debug_assertions)]
+            println!("e2e: qr scanned");
             STATE.with_borrow(|s| {
                 if let Some(app) = &s.activity {
                     let _ = vibrate(app);

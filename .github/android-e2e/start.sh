@@ -26,7 +26,7 @@ CONFIG
 export SIMPLECODING_TOKEN="$(openssl rand -hex 32)"
 echo "::add-mask::$SIMPLECODING_TOKEN"
 target/debug/examples/make_pairing 10.0.2.2 2222 "$(id -un)" 7979 "$SIMPLECODING_TOKEN" \
-    "$E2E/phone" "$E2E/host.pub" CI > "$E2E/pairing.txt"
+    "$E2E/phone" "$E2E/host.pub" CI "$E2E/pairing-qr.png" > "$E2E/pairing.txt"
 
 SIMPLECODING_DB="$E2E/sync.db" target/release/simplecoding-server > "$OUT/server.log" 2>&1 &
 mkdir "$E2E/www"
