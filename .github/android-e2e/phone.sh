@@ -13,6 +13,13 @@ adb shell settings put secure show_ime_with_hard_keyboard 0
 adb logcat -c
 adb shell monkey -p "$app" -c android.intent.category.LAUNCHER 1
 sleep 25
+# A slow emulator boot can leave a Pixel Launcher ANR over the app.
+focus=$(adb shell dumpsys window | grep 'mCurrentFocus=')
+echo "$focus"
+if [[ "$focus" == *"com.google.android.apps.nexuslauncher"* ]]; then
+    adb shell am force-stop com.google.android.apps.nexuslauncher
+    sleep 3
+fi
 adb exec-out screencap -p > "$OUT/e2e-1-chats.png"
 # 3.5 pixels per logical pixel. Header, folder and top inset precede the 76dp row.
 adb shell input tap 720 780
@@ -24,6 +31,11 @@ sleep 2
 message=Hello_from_phone
 adb shell input text "$message"
 sleep 2
+# Some emulator profiles still open the IME despite the hardware keyboard.
+if adb shell dumpsys input_method | grep 'mInputShown=true'; then
+    adb shell input keyevent BACK
+    sleep 2
+fi
 adb shell input tap 1234 2810
 sleep 6
 adb exec-out screencap -p > "$OUT/e2e-3-sent.png"
