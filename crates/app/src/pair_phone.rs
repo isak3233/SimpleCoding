@@ -48,6 +48,7 @@ fn provision(
     let script = include_str!("pair_phone.sh")
         .replace('\r', "")
         .replace("@PORT@", &t.daemon_port.to_string())
+        .replace("@SYNC_PORT@", &t.sync_port.to_string())
         .replace("@PUBLIC_KEY@", &public);
     let response = run(&script)?;
     let (token, host_key, user) = parse_response(&response)?;
@@ -58,7 +59,7 @@ fn provision(
         ssh_port,
         user: user.into(),
         daemon_port: t.daemon_port,
-        sync_port: 7878,
+        sync_port: t.sync_port,
         token: token.into(),
         key: private.to_string(),
         host_key: host_key.into(),

@@ -1,3 +1,20 @@
+# SimpleCoding v0.6.0: sync via VM:en och automatisk uppdatering på telefonen
+
+Senast uppdaterad 2026-12-20. Ledare Opus; koden skrevs av Codex (desktop-sync, mobil). Plan: docs/SYNC-UPDATE-PLAN.md.
+
+| Krav | Läge |
+|---|---|
+| Synkserver på VM:en | ✅ `simplecoding-server.service` (systemd --user), 127.0.0.1:7878, samma token som daemonen. Health 200, 401 utan token |
+| Desktop: *Sync chats through this VM*, egen tunnel, Install on VM installerar servern | ✅ tester + integrationstest (riktig daemon och synkserver) |
+| Desktop importerar VM-chattar från daemonen (även från telefonen) | ✅ integrationstest |
+| Telefonen: automatisk uppdatering | ✅ i emulator: banner, nedladdning, Androids dialog, paketet uppdaterat och appen startad igen |
+| Telefonen: sync (datorns chattar, skrivskyddade) | ✅ i emulator, över SSH till synkservern |
+
+Ej verifierat: riktig Pixel, riktig nedladdning från GitHub (testet använde en lokal låtsasrelease),
+desktop-sync mellan två riktiga datorer, Install or update on VM mot den riktiga VM:en.
+
+---
+
 # SimpleCoding v0.5.0: Android-app
 
 Senast uppdaterad 2026-12-20. Ledare Opus; koden skrevs av Codex (daemon, telefonapp, Pair phone,

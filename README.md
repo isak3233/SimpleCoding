@@ -50,8 +50,15 @@ Binärerna är inte signerade:
   datorn), chatten med svar som strömmar, verktygsanrop, **Stop**, **New chat** (mapp, agent,
   modell, workflow *Leader*, *Full access*). Värdnyckeln kontrolleras vid varje anslutning.
   Appen ansluter igen av sig själv när nätet kommer tillbaka.
-- **Uppdatera:** ladda ner nya APK:n från samma länk och installera över den gamla (samma
-  signeringsnyckel, inställningarna finns kvar). Appen uppdaterar sig inte själv.
+- **Uppdatera:** appen kollar GitHub vid start och var sjätte timme (och med **Check for updates**
+  under Settings). Finns en ny version visas **Update to x.y.z**. Appen laddar ner APK:n och
+  öppnar Androids installation, du trycker *Uppdatera*. Första gången ber Android dig tillåta
+  att SimpleCoding installerar appar. Inställningarna finns kvar (samma signeringsnyckel).
+  v0.5.0 saknar funktionen, så den uppdateras en sista gång för hand från länken ovan.
+- **Sync:** telefonen hämtar också chattar från VM:ens synkserver, alltså även chattar som bara
+  körts lokalt på en dator. De visas skrivskyddade (*Continue it there*). Kräver en parkoppling
+  gjord med v0.6.0 eller senare. Med en äldre visar appen *Pair again to see chats from your
+  computers*.
 - **Ta bort telefonens åtkomst:** ta bort raden som slutar med `simplecoding-phone-…` i VM:ens
   `~/.ssh/authorized_keys`.
 
@@ -113,7 +120,7 @@ Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml
 
 systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
 
-## Vad appen gör (v0.5.0)
+## Vad appen gör (v0.6.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,
