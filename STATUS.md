@@ -1,3 +1,23 @@
+# SimpleCoding v0.7.0: QR i appen, Markdown, sidoagent och mappväljare på telefonen
+
+Senast uppdaterad 2026-12-20. Plan: docs/MOBILE-V07-PLAN.md. Codex fick slut på kvot mitt i;
+Antigravity (Gemini) tog över Markdown/sidoagent/mappväljare och QR-skannern. Codex gjorde den kompakta
+parkopplingen när kvoten var tillbaka. Opus planerade, löste merge-konflikter och rättade att skannern
+bara godtog `scpair1:`.
+
+| Krav | Läge |
+|---|---|
+| Skanna QR i appen med kameran | ✅ emulator: riktig QR i virtuell kamerascen → avkodad → ansluten via SSH |
+| Kortare QR (`SCPAIR2:`, Base45) | ✅ 956 → 206 tecken, QR 105×105 → 49×49, felkorrigering M |
+| Markdown på telefonen | ✅ rubriker, fetstil, punkter, numrerade listor, citat, kod; logcat-kontroll i emulator |
+| Sidoagent på telefonen | ✅ emulator: anteckning → edits-only-körning → svarskort |
+| Starta VM-chattar med mappväljare | ✅ emulator: bläddra till mapp med git-märke, starta chatt, kontrollerat i daemonens databas |
+
+Ej verifierat: riktig Pixel (kamera i verkligt ljus, nekad kamerabehörighet), New folder/dolda mappar i
+emulatorn (bara enhetstester), daemonen v0.7.0 på den riktiga VM:en.
+
+---
+
 # SimpleCoding v0.6.0: sync via VM:en och automatisk uppdatering på telefonen
 
 Senast uppdaterad 2026-12-20. Ledare Opus; koden skrevs av Codex (desktop-sync, mobil). Plan: docs/SYNC-UPDATE-PLAN.md.

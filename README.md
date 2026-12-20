@@ -32,7 +32,9 @@ Binärerna är inte signerade:
 
 - Telefonappen styr agenter som kör på din VM. Agenterna kan inte köra på telefonen.
 - **Krav:** en VM med SimpleCoding-daemonen v0.5.0 eller nyare (Settings → Edit VM →
-  **Install or update on VM** i desktopappen). Äldre daemon ger ingen chattlista.
+  **Install or update on VM** i desktopappen). Äldre daemon ger ingen chattlista. Mappväljaren
+  kräver att VM:ens daemon är v0.7.0 eller nyare (**Install or update on VM**); med äldre
+  daemon skriver man sökvägen själv.
 - **Installera:** öppna länken ovan på telefonen, ladda ner APK:n och öppna den. Android
   frågar om du vill tillåta installation från webbläsaren (*Installera okända appar*), svara ja.
   Play Protect kan varna för en okänd utvecklare: välj *Installera ändå*. APK:n är signerad med
@@ -41,15 +43,23 @@ Binärerna är inte signerade:
 - **Parkoppla:** i desktopappen **Settings → Remote machines (VMs) → Edit → Pair phone…**.
   Appen skapar en egen SSH-nyckel för telefonen och lägger den i VM:ens `~/.ssh/authorized_keys`
   med `restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:<port>"`, så att
-  nyckeln bara kan nå daemonen. Rikta telefonens kamera mot QR-koden, tryck *Kopiera text* och
-  klistra in i SimpleCoding på telefonen (eller använd **Copy pairing text**). Koden innehåller
+  nyckeln bara kan nå daemonen. Öppna SimpleCoding på telefonen, tryck **Scan QR code** och
+  rikta kameran mot QR-koden från **Pair phone…** (appen ber om kamerabehörighet första
+  gången). Det går fortfarande att klistra in texten i stället (**Copy pairing text** på
+  datorn). Koden börjar nu med `SCPAIR2:` och är mycket kortare (QR 49×49 i stället för
+  105×105); koder från äldre desktopappar (`scpair1:`) fungerar fortfarande. Koden innehåller
   nyckeln: dela den inte.
 - VM:ens SSH-port måste gå att nå från telefonen (samma som när du kör `ssh` från datorn). Inga
   nya portar öppnas.
 - **I appen:** chattlista per projektmapp (alla chattar som körts via daemonen, även från
-  datorn), chatten med svar som strömmar, verktygsanrop, **Stop**, **New chat** (mapp, agent,
-  modell, workflow *Leader*, *Full access*). Värdnyckeln kontrolleras vid varje anslutning.
-  Appen ansluter igen av sig själv när nätet kommer tillbaka.
+  datorn), chatten med svar som strömmar och visas formaterade (rubriker, fetstil,
+  punktlistor, numrerade listor, citat, kodblock), verktygsanrop och **Stop**.
+  **Sidoagenten** finns i chatten (pratbubbla-knappen bredvid meddelandefältet): en anteckning
+  skrivs i `FIXES.md`/`ROADMAP.md` och vidarebefordras till huvudagenten när det behövs, som
+  på datorn. **New chat** har en mappväljare för VM:en (senaste projekt, bläddra i mappträdet
+  med brödsmulor, git-märkning, dolda mappar, **New folder**, **Use this folder**), sedan
+  agent, modell, *Leader*, *Full access* och första meddelandet. Värdnyckeln kontrolleras vid
+  varje anslutning. Appen ansluter igen av sig själv när nätet kommer tillbaka.
 - **Uppdatera:** appen kollar GitHub vid start och var sjätte timme (och med **Check for updates**
   under Settings). Finns en ny version visas **Update to x.y.z**. Appen laddar ner APK:n och
   öppnar Androids installation, du trycker *Uppdatera*. Första gången ber Android dig tillåta
@@ -120,7 +130,7 @@ Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml
 
 systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
 
-## Vad appen gör (v0.6.0)
+## Vad appen gör (v0.7.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,
