@@ -11,6 +11,8 @@ adb shell input keyevent KEYCODE_WAKEUP
 adb push "$E2E/pairing.txt" /data/local/tmp/pairing.txt
 adb shell chmod 644 /data/local/tmp/pairing.txt
 adb shell run-as "$app" sh -c "'mkdir -p files && cat /data/local/tmp/pairing.txt > files/e2e-pairing.txt'"
+# SELinux can deny the app direct access to shell-owned files.
+adb shell run-as "$app" sh -c "'cat /data/local/tmp/simplecoding-e2e-update.json > files/simplecoding-e2e-update.json'"
 adb shell rm /data/local/tmp/pairing.txt
 adb shell wm size 1440x3120
 adb shell wm density 560

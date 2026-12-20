@@ -9,11 +9,11 @@ use std::{fs::File, os::fd::FromRawFd};
 
 pub fn install(url: &str, progress: impl Fn(String)) -> Result<String> {
     let ctx = ndk_context::android_context();
-    // Android owns the VM and activity global reference for this activity.
+    // Android owns the VM and application global reference.
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast())? };
     let mut env = vm.attach_current_thread()?;
-    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let result = run(&mut env, &activity, url, progress);
+    let application = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let result = run(&mut env, &application, url, progress);
     if env.exception_check()? {
         env.exception_describe()?;
         env.exception_clear()?;
@@ -22,7 +22,7 @@ pub fn install(url: &str, progress: impl Fn(String)) -> Result<String> {
 }
 fn run(
     env: &mut JNIEnv,
-    activity: &JObject,
+    application: &JObject,
     url: &str,
     progress: impl Fn(String),
 ) -> Result<String> {
@@ -31,7 +31,7 @@ fn run(
         .i()?;
     let pm = env
         .call_method(
-            activity,
+            application,
             "getPackageManager",
             "()Landroid/content/pm/PackageManager;",
             &[],
@@ -70,7 +70,13 @@ fn run(
             &[(&action).into(), (&uri).into()],
         )?;
         env.call_method(
-            activity,
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(0x10000000)],
+        )?;
+        env.call_method(
+            application,
             "startActivity",
             "(Landroid/content/Intent;)V",
             &[(&intent).into()],
@@ -78,7 +84,7 @@ fn run(
         return Ok(message.into());
     }
     let dir = env
-        .call_method(activity, "getCacheDir", "()Ljava/io/File;", &[])?
+        .call_method(application, "getCacheDir", "()Ljava/io/File;", &[])?
         .l()?;
     let path = env
         .call_method(dir, "getAbsolutePath", "()Ljava/lang/String;", &[])?
@@ -88,7 +94,7 @@ fn run(
     super::update::download(url, &apk, progress)?;
     let resolver = env
         .call_method(
-            activity,
+            application,
             "getContentResolver",
             "()Landroid/content/ContentResolver;",
             &[],
@@ -152,10 +158,10 @@ fn run(
         &intent,
         "addFlags",
         "(I)Landroid/content/Intent;",
-        &[JValue::Int(1)],
+        &[JValue::Int(0x10000000 | 1)],
     )?;
     env.call_method(
-        activity,
+        application,
         "startActivity",
         "(Landroid/content/Intent;)V",
         &[(&intent).into()],

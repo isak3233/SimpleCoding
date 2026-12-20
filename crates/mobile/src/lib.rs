@@ -26,6 +26,8 @@ slint::include_modules!();
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Settings {
     pairing: Option<Pairing>,
+    #[serde(default)]
+    cache_id: Uuid,
     leaders: HashMap<Uuid, bool>,
 }
 impl Settings {
@@ -148,11 +150,15 @@ struct App {
     updater: update::Updater,
 }
 impl App {
+    fn cache_path(&self) -> PathBuf {
+        self.path
+            .with_file_name(format!("sync-{}.json", self.settings.cache_id))
+    }
     fn connect(&mut self, w: &Phone, p: Pairing) {
         w.set_vm(p.name.as_str().into());
         w.set_online(false);
         w.set_problem("".into());
-        let path = self.path.with_file_name("sync.json");
+        let path = self.cache_path();
         self.cache = fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -332,6 +338,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_connect, |a, ui, code| {
         let p = Pairing::decode(&code)?;
+        a.settings.cache_id = Uuid::new_v4();
         a.settings.pairing = Some(p.clone());
         a.settings.save(&a.path)?;
         a.connect(ui, p);
@@ -345,14 +352,14 @@ pub fn run(dir: PathBuf) -> Result<()> {
         w.invoke_connect(code.into());
     }
     callback!(on_forget, |a, ui| {
+        let cache = a.cache_path();
         a.settings = Settings::default();
         a.settings.save(&a.path)?;
         a.link = None;
         a.cache = Default::default();
         a.daemon.clear();
         ui.set_sync_issue("".into());
-        for name in ["sync.json", "sync.partial"] {
-            let path = a.path.with_file_name(name);
+        for path in [cache.with_extension("partial"), cache] {
             if path.exists() {
                 fs::remove_file(path)?;
             }

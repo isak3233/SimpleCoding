@@ -147,3 +147,33 @@ impl Cache {
         )
     }
 }
+
+#[test]
+fn pages_cache_history_and_daemon_priority() {
+    use serde_json::json;
+    let id = Uuid::new_v4();
+    let mut cache = Cache::default();
+    let page = |value| serde_json::from_value(value).unwrap();
+    assert!(cache.apply(page(json!({"rev":5,"more":true,"changes":[
+        {"table":"projects","id":"p","rev":1,"data":{"name":"Desktop"}},
+        {"table":"sessions","id":id,"rev":2,"data":{"project_id":"p","title":"Synced","leader":"codex","target":"remote:Office"}}
+    ]}))).unwrap());
+    assert_eq!(cache.rev, 2);
+    let mut cache: Cache = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert!(!cache.apply(page(json!({"rev":5,"more":false,"changes":[
+        {"table":"messages","id":"m","rev":3,"data":{"session_id":id,"body":"Second","created_at":2}},
+        {"table":"messages","id":"n","rev":4,"data":{"session_id":id,"body":"First","created_at":1}},
+        {"table":"tasks","id":"t","rev":5,"data":{}}
+    ]}))).unwrap());
+    assert_eq!(cache.rev, 5);
+    let mut synced = cache.merged(&[]).pop().unwrap();
+    assert_eq!(synced.workdir, "Desktop");
+    let (note, history) = cache.history(id);
+    assert!(note.contains("Office"));
+    assert_eq!(history[0].body, "First");
+    assert_eq!(history[1].body, "Second");
+    synced.title = "VM".into();
+    let merged = cache.merged(&[synced]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].title, "VM");
+}

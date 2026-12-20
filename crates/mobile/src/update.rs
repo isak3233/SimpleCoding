@@ -15,7 +15,12 @@ struct Source {
 impl Source {
     fn load() -> Self {
         #[cfg(debug_assertions)]
-        if let Ok(bytes) = std::fs::read("/data/local/tmp/simplecoding-e2e-update.json")
+        if let Ok(bytes) =
+            std::fs::read("/data/local/tmp/simplecoding-e2e-update.json").or_else(|_| {
+                std::fs::read(
+                    "/data/data/io.github.isak3233.simplecoding/files/simplecoding-e2e-update.json",
+                )
+            })
             && let Ok(source) = serde_json::from_slice(&bytes)
         {
             return source;
