@@ -26,6 +26,9 @@ russh = { version = "0.66", default-features = false, features = ["ring", "ciphe
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+scopeguard = "1"
+ndk-sys = { version = "0.6", features = ["media"] }
+rqrr = { version = "0.10", default-features = false }
 ndk-context = "0.1"
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-software"] }
 
@@ -58,3 +61,15 @@ name = "android.permission.INTERNET"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.REQUEST_INSTALL_PACKAGES"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CAMERA"
+
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.camera"
+required = false
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false }
+ssh-key = { version = "0.7", features = ["ed25519"] }
+rqrr = { version = "0.10", default-features = false }

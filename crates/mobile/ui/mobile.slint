@@ -69,6 +69,13 @@ export component Phone inherits Window {
     in property <string> project;
     in-out property <string> draft;
     private property <bool> confirming;
+    in property <bool> camera-available;
+    in property <bool> scanning;
+    in property <image> preview;
+    in property <string> scan-message;
+    in property <bool> show-settings;
+    callback scan(bool);
+    callback camera-settings();
     callback connect(string);
     callback refresh();
     in property <string> readonly;
@@ -88,7 +95,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -117,7 +124,26 @@ export component Phone inherits Window {
                 if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
             }
             if root.problem != "": Hint { text: root.problem; color: Theme.danger; wrap: word-wrap; max-height: 72px; }
-            if root.page == 0: Flickable {
+            if root.scanning: VerticalLayout {
+                spacing: 16px;
+                Label { text: "Point the camera at the QR code in SimpleCoding on your computer (Settings → VM → Pair phone)"; wrap: word-wrap; }
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    Image { width: parent.width; height: parent.height; source: root.preview; image-fit: cover; }
+                    Rectangle {
+                        width: min(parent.width, parent.height) * 0.88;
+                        height: self.width;
+                        border-width: 3px;
+                        border-radius: 14px;
+                        border-color: #73e5ce;
+                    }
+                }
+                Label { text: root.scan-message; wrap: word-wrap; horizontal-alignment: center; }
+                if root.show-settings: Action { caption: "Open settings"; primary: true; tapped => { root.camera-settings(); } }
+                Action { caption: "Cancel"; tapped => { root.scan(false); } }
+            }
+            if root.page == 0 && !root.scanning: Flickable {
                 content-width: self.width;
                 content-height: pair.height;
                 pair := VerticalLayout {
@@ -131,13 +157,14 @@ export component Phone inherits Window {
                     }
                     Label { text: "SimpleCoding"; font-size: 29px; font-weight: 700; }
                     Label { text: "Pair your phone"; color: Theme.accent; font-weight: 600; }
+                    if root.camera-available: Action { caption: "Scan QR code"; primary: true; height: 66px; tapped => { root.scan(true); } }
                     Label {
-                        text: "In SimpleCoding on your computer: Settings → VM → Pair phone. Scan the QR code with the camera, copy the text and paste it here.";
+                        text: "Paste a pairing code from SimpleCoding on your computer (Settings → VM → Pair phone).";
                         wrap: word-wrap;
                     }
                     code := TextEdit { placeholder-text: "scpair1:…"; height: 160px; wrap: char-wrap; }
                     Hint { text: "Keep this code private. It grants access to your VM."; wrap: word-wrap; }
-                    Action { caption: "Connect"; primary: true; tapped => { root.connect(code.text); } }
+                    Action { caption: "Connect"; primary: !root.camera-available; tapped => { root.connect(code.text); } }
                 }
             }
             if root.page == 1 && root.sync-issue != "": Hint { text: root.sync-issue; wrap: word-wrap; }
