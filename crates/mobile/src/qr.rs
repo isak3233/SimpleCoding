@@ -35,7 +35,7 @@ impl Frame<'_> {
     /// monitors, and static camera phases.
     pub fn scan_attempt(&self, attempt: usize) -> Option<Result<String, ()>> {
         let (pw, ph) = self.display_size();
-        let mut image = match attempt % 5 {
+        let mut image = match attempt % 6 {
             0 => rqrr::PreparedImage::prepare_from_greyscale(pw, ph, |x, row| self.sample(x, row)),
             1 => {
                 let buf = self.extract(pw, ph);
@@ -55,6 +55,12 @@ impl Frame<'_> {
             }
             4 if pw >= 400 => {
                 let (tw, th) = (pw * 8 / 9, ph * 8 / 9);
+                let buf = self.extract(tw, th);
+                let t = otsu(&buf);
+                rqrr::PreparedImage::prepare_from_bitmap(tw, th, |x, y| buf[y * tw + x] <= t)
+            }
+            5 if pw >= 400 => {
+                let (tw, th) = (pw * 2 / 3, ph * 2 / 3);
                 let buf = self.extract(tw, th);
                 let t = otsu(&buf);
                 rqrr::PreparedImage::prepare_from_bitmap(tw, th, |x, y| buf[y * tw + x] <= t)
@@ -81,11 +87,31 @@ impl Frame<'_> {
     fn extract(&self, tw: usize, th: usize) -> Vec<u8> {
         let (pw, ph) = self.display_size();
         let mut buf = Vec::with_capacity(tw * th);
+        if tw == pw && th == ph {
+            for y in 0..ph {
+                for x in 0..pw {
+                    buf.push(self.sample(x, y));
+                }
+            }
+            return buf;
+        }
         for y in 0..th {
-            let sy = y * ph / th;
+            let gy = (y * ph) << 8;
+            let sy0 = (gy / th) >> 8;
+            let fy = (gy / th) & 0xff;
+            let sy1 = (sy0 + 1).min(ph - 1);
             for x in 0..tw {
-                let sx = x * pw / tw;
-                buf.push(self.sample(sx, sy));
+                let gx = (x * pw) << 8;
+                let sx0 = (gx / tw) >> 8;
+                let fx = (gx / tw) & 0xff;
+                let sx1 = (sx0 + 1).min(pw - 1);
+                let p00 = self.sample(sx0, sy0) as usize;
+                let p10 = self.sample(sx1, sy0) as usize;
+                let p01 = self.sample(sx0, sy1) as usize;
+                let p11 = self.sample(sx1, sy1) as usize;
+                let top = p00 * (256 - fx) + p10 * fx;
+                let bot = p01 * (256 - fx) + p11 * fx;
+                buf.push(((top * (256 - fy) + bot * fy + 32768) >> 16) as u8);
             }
         }
         buf

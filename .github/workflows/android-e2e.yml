@@ -83,7 +83,7 @@ jobs:
 
           poster qr
               size 0.95 0.95
-              position 0.22 -0.08 -1.6
+              position 0.23 -0.06 -1.42
               rotation 0 0 0
               default sc_qr.png
           POSTER
