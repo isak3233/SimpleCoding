@@ -74,7 +74,6 @@ impl Frame<'_> {
                 continue;
             }
             if let Ok(code) = String::from_utf8(bytes)
-                && code.trim_start().starts_with("scpair1:")
                 && Pairing::decode(&code).is_ok()
             {
                 return Some(Ok(code));
@@ -241,7 +240,7 @@ mod tests {
             key: key.to_openssh(Default::default()).unwrap().to_string(),
             host_key: key.public_key().to_openssh().unwrap(),
         };
-        let code = p.encode();
+        let code = p.encode().unwrap();
         for (scale, rotate, noise, angle, attempt) in [
             (5, false, 0, 0, 0),
             (5, true, 0, 0, 1),
@@ -260,7 +259,7 @@ mod tests {
 
     #[test]
     fn rejects_other_and_malformed_codes() {
-        for code in ["hello", "scpair1:e30"] {
+        for code in ["hello", "scpair1:e30", "SCPAIR2:NOTVALID"] {
             assert_eq!(read(code, 6, false, 0, 0, 0), Some(Err(())));
         }
     }

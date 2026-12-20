@@ -326,7 +326,7 @@ export component Phone inherits Window {
                         text: "Paste a pairing code from SimpleCoding on your computer (Settings → VM → Pair phone).";
                         wrap: word-wrap;
                     }
-                    code := TextEdit { placeholder-text: "scpair1:…"; height: 160px; wrap: char-wrap; }
+                    code := TextEdit { placeholder-text: "SCPAIR2:… (scpair1:… for older desktops)"; height: 160px; wrap: char-wrap; }
                     Hint { text: "Keep this code private. It grants access to your VM."; wrap: word-wrap; }
                     Action { caption: "Connect"; primary: !root.camera-available; tapped => { root.connect(code.text); } }
                 }

@@ -92,7 +92,7 @@ fn main() -> Result<()> {
         host_key: fs::read_to_string(host_key)?.trim().to_owned(),
         name: name.clone(),
     };
-    let encoded = pairing.encode();
+    let encoded = pairing.encode()?;
     #[cfg(not(target_os = "android"))]
     if let Some(path) = qr_out {
         write_qr(&encoded, path)?;
