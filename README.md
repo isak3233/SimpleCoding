@@ -15,6 +15,7 @@ Ladda ner filen för din dator från senaste releasen:
 | Linux (x64) | [simplecoding-linux-x64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-linux-x64.tar.gz) |
 | VM/server (x64) | [simplecoding-vm-linux-x64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-vm-linux-x64.tar.gz) |
 | VM/server (ARM, t.ex. Oracle Ampere) | [simplecoding-vm-linux-arm64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-vm-linux-arm64.tar.gz) |
+| Android (Pixel och andra arm64-telefoner) | [simplecoding-android-arm64.apk](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-android-arm64.apk) |
 
 Binärerna är inte signerade:
 
@@ -26,6 +27,33 @@ Binärerna är inte signerade:
   ./simplecoding
   ```
 - **Linux:** `tar -xzf simplecoding-linux-x64.tar.gz && ./simplecoding`
+
+### Android
+
+- Telefonappen styr agenter som kör på din VM. Agenterna kan inte köra på telefonen.
+- **Krav:** en VM med SimpleCoding-daemonen v0.5.0 eller nyare (Settings → Edit VM →
+  **Install or update on VM** i desktopappen). Äldre daemon ger ingen chattlista.
+- **Installera:** öppna länken ovan på telefonen, ladda ner APK:n och öppna den. Android
+  frågar om du vill tillåta installation från webbläsaren (*Installera okända appar*), svara ja.
+  Play Protect kan varna för en okänd utvecklare: välj *Installera ändå*. APK:n är signerad med
+  projektets egen nyckel (inte Google Play), SHA-256-fingeravtryck för certifikatet:
+  `54:1C:37:AB:17:31:B9:45:BD:6F:38:55:5F:BA:C5:E3:A8:9D:DC:AE:95:26:7C:80:D2:A9:1E:30:A4:B5:39:CA`.
+- **Parkoppla:** i desktopappen **Settings → Remote machines (VMs) → Edit → Pair phone…**.
+  Appen skapar en egen SSH-nyckel för telefonen och lägger den i VM:ens `~/.ssh/authorized_keys`
+  med `restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:<port>"`, så att
+  nyckeln bara kan nå daemonen. Rikta telefonens kamera mot QR-koden, tryck *Kopiera text* och
+  klistra in i SimpleCoding på telefonen (eller använd **Copy pairing text**). Koden innehåller
+  nyckeln: dela den inte.
+- VM:ens SSH-port måste gå att nå från telefonen (samma som när du kör `ssh` från datorn). Inga
+  nya portar öppnas.
+- **I appen:** chattlista per projektmapp (alla chattar som körts via daemonen, även från
+  datorn), chatten med svar som strömmar, verktygsanrop, **Stop**, **New chat** (mapp, agent,
+  modell, workflow *Leader*, *Full access*). Värdnyckeln kontrolleras vid varje anslutning.
+  Appen ansluter igen av sig själv när nätet kommer tillbaka.
+- **Uppdatera:** ladda ner nya APK:n från samma länk och installera över den gamla (samma
+  signeringsnyckel, inställningarna finns kvar). Appen uppdaterar sig inte själv.
+- **Ta bort telefonens åtkomst:** ta bort raden som slutar med `simplecoding-phone-…` i VM:ens
+  `~/.ssh/authorized_keys`.
 
 ### Uppdatera
 
@@ -86,7 +114,7 @@ Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml
 
 systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
 
-## Vad appen gör (v0.4.1)
+## Vad appen gör (v0.5.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,
@@ -155,6 +183,7 @@ mörka/ljusa tema.
   5. skriver ut token, och appen sparar VM:en automatiskt.
 
   VM:en måste kunna nå GitHub med `curl` och ha `openssl`.
+- **Pair phone…** (Edit VM) kopplar Android-appen till VM:en, se *Android* ovan.
 - **Sync:** ange server-URL (`http://127.0.0.1:7878` via SSH-tunnel) och token under
   *Sync server* i inställningarna. Appen synkar vid start, var 5:e minut och efter varje
   körning. **Sync now** synkar direkt.
@@ -170,7 +199,10 @@ mörka/ljusa tema.
 - **Effort** per chat (listan *Effort: …* i verktygsraden): Claude och Antigravity `--effort`,
   Codex `model_reasoning_effort` (Codex har `minimal … xhigh`, `max` blir `xhigh`).
 - **Workflows** (listan *Workflow: …*): en kort Markdown-fil som säger hur agenten ska arbeta,
-  t.ex. vilka hjälpagenter och modeller den ska använda. Se [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
+  t.ex. vilka hjälpagenter och modeller den ska använda. Standard-workflowet *Leader* låter
+  Codex, sedan Antigravity och sist Claude Sonnet skriva koden; ledaren kodar bara själv när
+  ingen av dem går att använda. Workflows kräver att VM:ens daemon är v0.4.0 eller nyare, annars
+  ignoreras de tyst. Se [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
 - **Frågeflöde:** när agenten behöver beslut avslutar den svaret med ett `questions`-block.
   Appen visar frågorna en i taget med knappar (rekommenderat alternativ först), *Other answer…*,
   **Back** och **Use recommended** som svarar rekommenderat på alla. Svaren skickas automatiskt.
