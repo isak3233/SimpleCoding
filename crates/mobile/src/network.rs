@@ -64,19 +64,22 @@ impl Link {
                     let (ssh, stream) = timeout(Duration::from_secs(20), tunnel(&p))
                         .await
                         .context("SSH connection timed out")??;
-                    tokio::select!{
-                        result=websocket(stream,p.daemon_port,&p.token,&mut messages,&tx)=>result,
-                        _=async {
-                            while pulls.recv().await.is_some(){
-                                let result=timeout(Duration::from_secs(90),pull(&ssh,&p,&path)).await;
-                                let update=match result{
-                                    Ok(Ok(cache))=>Update::Synced(cache),
-                                    Ok(Err(e))=>Update::SyncIssue(e.to_string()),
-                                    Err(_)=>Update::SyncIssue("Sync timed out".into())
-                                };
-                                if tx.send(update).is_err(){break}
+                    let sync = async {
+                        while pulls.recv().await.is_some() {
+                            let result = timeout(Duration::from_secs(90), pull(&ssh, &p, &path)).await;
+                            let update = match result {
+                                Ok(Ok(cache)) => Update::Synced(cache),
+                                Ok(Err(e)) => Update::SyncIssue(e.to_string()),
+                                Err(_) => Update::SyncIssue("Sync timed out".into()),
+                            };
+                            if tx.send(update).is_err() {
+                                break;
                             }
-                        }=>Ok(())
+                        }
+                    };
+                    tokio::select! {
+                        result = websocket(stream, p.daemon_port, &p.token, &mut messages, &tx) => result,
+                        _ = sync => Ok(()),
                     }
                 }
                 .await;

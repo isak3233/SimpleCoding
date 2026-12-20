@@ -135,12 +135,13 @@ impl Updater {
             self.start(w, false)
         }
         let Some(rx) = &self.job else { return };
-        while let Ok(event) = rx.try_recv() {
+        // Coalesce progress notifications between UI frames. The final event is always last.
+        if let Some(event) = rx.try_iter().last() {
             let status = match event {
                 #[cfg(target_os = "android")]
                 Ok(Event::Progress(p)) => {
                     w.set_notice(p.into());
-                    continue;
+                    return;
                 }
                 Ok(Event::Checked(Some((version, url)))) => {
                     self.url = url;
@@ -157,7 +158,6 @@ impl Updater {
             w.set_notice(status.into());
             w.set_busy(false);
             self.job = None;
-            break;
         }
     }
 }
