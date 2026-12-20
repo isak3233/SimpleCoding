@@ -10,7 +10,8 @@ use std::{
     cell::RefCell,
     ptr::null_mut,
     sync::{
-        Mutex,
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -24,11 +25,21 @@ enum Event {
     Code(Result<String, ()>),
 }
 
+struct Capture {
+    frames: Receiver<Event>,
+    stop: Arc<AtomicBool>,
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct Scanner {
     activity: Option<AndroidApp>,
     active: bool,
-    frames: Option<Receiver<Event>>,
+    capture: Option<Capture>,
     failed: bool,
 }
 thread_local! { static STATE:RefCell<Scanner>=RefCell::default(); }
@@ -45,7 +56,7 @@ pub fn active(active: bool) {
     STATE.with_borrow_mut(|s| {
         s.active = active;
         if !active {
-            s.frames = None;
+            s.capture = None;
             s.failed = false;
         }
     });
@@ -118,6 +129,45 @@ fn permission(app: &AndroidApp, action: Permission) -> Result<bool> {
     result
 }
 
+fn vibrate(app: &AndroidApp) -> Result<()> {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast())? };
+    let mut env = vm.attach_current_thread()?;
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    let result = env.with_local_frame(16, |env| -> Result<()> {
+        let name = env.new_string("vibrator")?;
+        let vibrator = env
+            .call_method(
+                &activity,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[(&name).into()],
+            )?
+            .l()?;
+        if vibrator.is_null() {
+            return Ok(());
+        }
+        let effect = env
+            .call_static_method(
+                "android/os/VibrationEffect",
+                "createOneShot",
+                "(JI)Landroid/os/VibrationEffect;",
+                &[40i64.into(), (-1i32).into()],
+            )?
+            .l()?;
+        env.call_method(
+            &vibrator,
+            "vibrate",
+            "(Landroid/os/VibrationEffect;)V",
+            &[(&effect).into()],
+        )?;
+        Ok(())
+    });
+    if env.exception_check()? {
+        env.exception_clear()?;
+    }
+    result
+}
+
 pub fn bind(w: &Phone) -> Timer {
     w.set_camera_available(true);
     let weak = w.as_weak();
@@ -129,7 +179,7 @@ pub fn bind(w: &Phone) -> Timer {
         w.set_scan_message("".into());
         w.set_show_settings(false);
         STATE.with_borrow_mut(|s| {
-            s.frames = None;
+            s.capture = None;
             s.failed = false;
             if open {
                 let _ = permission(s.activity.as_ref().unwrap(), Permission::Request);
@@ -151,6 +201,11 @@ pub fn bind(w: &Phone) -> Timer {
             && w.get_scanning()
             && let Some(code) = STATE.with_borrow_mut(|s| tick(s, &w))
         {
+            STATE.with_borrow(|s| {
+                if let Some(app) = &s.activity {
+                    let _ = vibrate(app);
+                }
+            });
             w.invoke_scan(false);
             w.invoke_connect(code.into());
         }
@@ -162,7 +217,7 @@ fn tick(s: &mut Scanner, w: &Phone) -> Option<String> {
     if !s.active || s.failed {
         return None;
     }
-    if s.frames.is_none() {
+    if s.capture.is_none() {
         if !permission(s.activity.as_ref()?, Permission::Check).unwrap_or(false) {
             w.set_scan_message(
                 "Allow camera access to scan a QR code, or cancel and paste the code.".into(),
@@ -173,18 +228,25 @@ fn tick(s: &mut Scanner, w: &Phone) -> Option<String> {
         w.set_show_settings(false);
         w.set_scan_message("Starting camera…".into());
         let (tx, rx) = mpsc::sync_channel(2);
-        s.frames = Some(rx);
+        let stop = Arc::new(AtomicBool::new(false));
+        s.capture = Some(Capture {
+            frames: rx,
+            stop: stop.clone(),
+        });
         std::thread::spawn(move || {
             // Serialize quick cancel/reopen and permission transitions.
             static LOCK: Mutex<()> = Mutex::new(());
             let _guard = LOCK.lock().unwrap();
-            if let Err(e) = capture(tx) {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Err(e) = capture(tx, &stop) {
                 eprintln!("Camera unavailable: {e}");
             }
         });
     }
     loop {
-        match s.frames.as_ref()?.try_recv() {
+        match s.capture.as_ref()?.frames.try_recv() {
             Ok(Event::Preview(buffer)) => {
                 if w.get_scan_message() == "Starting camera…" {
                     w.set_scan_message("".into());
@@ -192,7 +254,7 @@ fn tick(s: &mut Scanner, w: &Phone) -> Option<String> {
                 w.set_preview(slint::Image::from_rgb8(buffer));
                 #[cfg(debug_assertions)]
                 {
-                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    use std::sync::atomic::AtomicUsize;
                     static COUNT: AtomicUsize = AtomicUsize::new(0);
                     if COUNT.fetch_add(1, Ordering::Relaxed) == 4 {
                         println!("e2e: camera frames 5");
@@ -213,7 +275,7 @@ fn tick(s: &mut Scanner, w: &Phone) -> Option<String> {
     }
 }
 
-fn capture(tx: SyncSender<Event>) -> Result<()> {
+fn capture(tx: SyncSender<Event>, stop: &AtomicBool) -> Result<()> {
     // All pointers stay on this thread. Release successful allocations in
     // reverse order, including on partial initialization and disconnect.
     macro_rules! check {
@@ -280,8 +342,9 @@ fn capture(tx: SyncSender<Event>) -> Result<()> {
                 &mut request
             ));
             defer! {ACaptureRequest_free(request);}
-            let modes = entry(Tag::ACAMERA_CONTROL_AF_AVAILABLE_MODES)?;
-            if std::slice::from_raw_parts(modes.data.u8_, modes.count as usize).contains(&4) {
+            if let Ok(modes) = entry(Tag::ACAMERA_CONTROL_AF_AVAILABLE_MODES)
+                && std::slice::from_raw_parts(modes.data.u8_, modes.count as usize).contains(&4)
+            {
                 check!(ACaptureRequest_setEntry_u8(
                     request,
                     Tag::ACAMERA_CONTROL_AF_MODE.0,
@@ -314,16 +377,17 @@ fn capture(tx: SyncSender<Event>) -> Result<()> {
                 &mut session
             ));
             defer! {ACameraCaptureSession_close(session);}
+            let mut requests = [request];
             check!(ACameraCaptureSession_setRepeatingRequest(
                 session,
                 null_mut(),
                 1,
-                &mut request,
+                requests.as_mut_ptr(),
                 null_mut()
             ));
             let mut last = Instant::now();
             let mut n = 0;
-            loop {
+            while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(75));
                 let mut image = null_mut();
                 if AImageReader_acquireLatestImage(reader, &mut image).0 != 0 {
@@ -372,6 +436,7 @@ fn capture(tx: SyncSender<Event>) -> Result<()> {
                     }
                 }
             }
+            return Ok(());
         }
     }
     anyhow::bail!("No back camera")

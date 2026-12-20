@@ -65,6 +65,9 @@ name = "android.permission.REQUEST_INSTALL_PACKAGES"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.CAMERA"
 
+[[package.metadata.android.uses_permission]]
+name = "android.permission.VIBRATE"
+
 [[package.metadata.android.uses_feature]]
 name = "android.hardware.camera"
 required = false

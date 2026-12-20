@@ -139,7 +139,7 @@ export component Phone inherits Window {
                         border-color: #73e5ce;
                     }
                 }
-                Label { text: root.scan-message; wrap: word-wrap; horizontal-alignment: center; }
+                if root.scan-message != "": Label { text: root.scan-message; wrap: word-wrap; horizontal-alignment: center; }
                 if root.show-settings: Action { caption: "Open settings"; primary: true; tapped => { root.camera-settings(); } }
                 Action { caption: "Cancel"; tapped => { root.scan(false); } }
             }
