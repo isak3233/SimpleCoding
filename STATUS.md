@@ -1,3 +1,33 @@
+# SimpleCoding v0.5.0: Android-app
+
+Senast uppdaterad 2026-12-20. Ledare Opus; koden skrevs av Codex (daemon, telefonapp, Pair phone,
+emulatortest) och Antigravity (release-signering, röktest, README). Plan: docs/ANDROID-PLAN.md.
+
+| Krav | Läge |
+|---|---|
+| APK för Pixel 7 Pro (arm64) i GitHub Releases | ✅ `simplecoding-android-arm64.apk`, byggs av release.yml |
+| Självsignerad | ✅ egen RSA 4096-nyckel (PKCS12) i GitHub-secrets, apksigner v2/v3. Kopia i `~/SimpleCoding/.android-signing/` (ignoreras av git) |
+| Telefonen styr agenter på VM:en | ✅ inbyggd SSH (russh) med låst värdnyckel → daemonens WebSocket |
+| Parkoppling | ✅ desktop *Pair phone…* (QR + text), nyckeln begränsad till daemonporten |
+| Chattlista, historik, skicka, strömning, stopp, ny chatt | ✅ |
+| Leader-workflowet tydligt om att andra agenter kodar först | ✅ ny standardtext, oförändrad gammal leader.md uppgraderas |
+
+Verifierat:
+- fmt, clippy -D warnings, alla tester lokalt; CI grön.
+- Röktest: appen startar i Android 14-emulator (x86_64) utan krasch.
+- End-to-end i emulator med Pixel 7 Pro-profil (`android-e2e.yml`): parkoppling, SSH med publik nyckel,
+  chattlista, historik, meddelande skickat från telefonen och svar från (falsk) agent tillbaka.
+
+Ej verifierat:
+- På en riktig Pixel 7 Pro (arm64-bygget är bara installerat i CI, inte kört). Emulatortestet kör x86_64-bygget.
+- QR-skanning med kameran, *Pair phone…* mot en riktig VM (bara med falsk ssh), Windows.
+- Riktig agent via telefonen (testet använder en falsk `claude`).
+
+Viktigt: VM-daemonen på servern är från före v0.4.0 och ignorerar workflows tyst (därför kom Leader-
+workflowet aldrig fram i chatten som byggde detta). Uppdatera: Settings → Edit VM → Install or update on VM.
+
+---
+
 # SimpleCoding v0.4.1: Summarize, hjälpagenter i sidopanelen, automatisk uppdatering
 
 Senast uppdaterad 2026-12-20.
