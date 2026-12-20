@@ -64,9 +64,8 @@ fortsätter under tiden; lokala körningar måste vara klara först. Programfile
 mapp du själv kan skriva i. Automatisk uppdatering finns från v0.4.1; äldre versioner
 installeras om en sista gång.
 
-VM:ens daemon uppdateras med **Settings → Edit VM → Install or update on VM**. Den laddar ner
-senaste daemonen och startar om den om versionen skiljer sig (chattar som kör på VM:en avbryts,
-så appen vägrar om någon kör).
+**Settings → Edit VM → Install or update on VM** uppdaterar daemonen och synkservern.
+Bara ändrade tjänster startas om. Vänta tills chattarna på VM:en är klara innan du uppdaterar.
 
 ### Förkrav
 
@@ -77,7 +76,7 @@ körs: `claude`, `codex`, `agy`.
 
 Det normala sättet: **Settings → Remote machines (VMs) → Add VM**, fyll i SSH-värd,
 tryck **Test connection** och sedan **Install or update on VM**. Då installeras och
-startas daemonen utan att du behöver följa stegen nedan (se vad den gör ovan).
+startas både daemonen och synkservern. En VM som redan är inställd för hand fortsätter fungera.
 Appen öppnar SSH-tunneln själv, så inga portar behöver öppnas i Oracles brandvägg.
 
 #### Manuellt (reservlösning)
@@ -162,6 +161,7 @@ mörka/ljusa tema.
   - *SSH host*: skriv `user@host` eller välj ett alias ur `~/.ssh/config` i listan,
   - *Key file (optional)* med **Browse…** (annars används dina vanliga SSH-nycklar),
   - *Agent service port (on the VM)*, standard 7879,
+  - **Sync chats through this VM** för synk via en enda vald VM,
   - **Test connection** (icke-interaktiv SSH-kontroll med 8 sekunders timeout, visar OK eller
     felmeddelandet),
   - **Install or update on VM** (se nedan) och **Save VM**.
@@ -169,24 +169,18 @@ mörka/ljusa tema.
   Befintliga VM:ar listas med **Edit** och **Remove** (tar bara bort anslutningen, inget på
   VM:en). VM-ändringar sparas direkt. Gamla inställningar (`namn ssh-värd [daemonport]`)
   migreras automatiskt. Appen öppnar själv en SSH-tunnel (`ssh -L`) och kopplar på igen efter omstart.
-- **Installera på VM med ett klick:** **Install or update on VM** (kräver Linux på VM:en)
-  kör ett skript över SSH som:
-  1. avbryter om `~/.local/bin/simplecoding-daemon`, systemd-enheten eller `daemon.env`
-     redan finns,
-  2. hämtar senaste `simplecoding-vm-linux-<arkitektur>.tar.gz` från GitHub Releases
-     (arkitekturen avgörs med `uname -m`) och lägger daemonen i
-     `~/.local/bin/simplecoding-daemon`,
-  3. skapar en slumpad token (`openssl rand -hex 32`) och skriver den, tillsammans med
-     lyssningsadressen `127.0.0.1:<port>`, i `~/.config/simplecoding/daemon.env`,
-  4. startar daemonen som `systemd --user`-tjänst (`simplecoding-daemon.service`) om
-     användar-systemd finns, annars med `nohup` (logg i `~/.config/simplecoding/daemon.log`),
-  5. skriver ut token, och appen sparar VM:en automatiskt.
-
-  VM:en måste kunna nå GitHub med `curl` och ha `openssl`.
+- **Installera på VM med ett klick:** På Linux hämtar **Install or update on VM** båda
+  programmen från samma GitHub-release till `~/.local/bin`. Installationen återanvänder
+  daemonens token eller skapar en ny och sparar VM:en i appen. Tjänsterna körs med
+  `systemd --user` eller `nohup`. Synkservern lyssnar på `127.0.0.1:7878` och använder
+  `~/.config/simplecoding/server.env` och `~/.local/share/simplecoding-server/sync.db`.
+  Befintliga tjänstefiler och chattar behålls. VM:en behöver `curl` och `openssl`.
 - **Pair phone…** (Edit VM) kopplar Android-appen till VM:en, se *Android* ovan.
-- **Sync:** ange server-URL (`http://127.0.0.1:7878` via SSH-tunnel) och token under
-  *Sync server* i inställningarna. Appen synkar vid start, var 5:e minut och efter varje
-  körning. **Sync now** synkar direkt.
+- **Sync:** Välj **Edit VM → Sync chats through this VM**. Installationen slår på synk
+  om ingen annan VM är vald. Appen öppnar SSH-tunneln själv och synkar vid start, var
+  femte minut, efter körningar och med **Sync now**. När appen är ansluten hämtar den
+  även VM-chattar från telefonen eller andra datorer varje minut. Manuell URL och token
+  under **Sync server** används för synk när ingen VM är vald.
 - **Allow remote access** (chattens remote control): Claude startar `claude remote-control` för
   chattens mapp (kräver att du en gång kört `claude remote-control` i en terminal och
   svarat y). Codex och agy startar maskinens remote-control. Obs: appens egen chatt

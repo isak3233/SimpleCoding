@@ -4,11 +4,13 @@
 //! WebSocket med daemonen genom tunneln. Med `ssh_host = "-"` ansluter appen direkt till
 //! `127.0.0.1:<daemonport>` (när daemonen kör på samma dator, t.ex. för test).
 
+mod import;
 use crate::app::{App, post};
 use sc_adapters::process::RunOutput;
+use sc_core::AgentEvent;
 use sc_core::config::RemoteTarget;
 use sc_core::protocol::{ClientMsg, RunSpec, ServerMsg};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
@@ -19,12 +21,20 @@ use uuid::Uuid;
 /// En öppen anslutning till en daemon.
 pub struct Connection {
     tx: mpsc::Sender<ClientMsg>,
-    tunnel: Option<Child>,
+    _tunnel: Tunnel,
+    id: Uuid,
+    last_poll: Instant,
+    imports: import::Imports,
 }
 
-impl Drop for Connection {
+pub struct Tunnel {
+    pub port: u16,
+    child: Option<Child>,
+}
+
+impl Drop for Tunnel {
     fn drop(&mut self) {
-        if let Some(mut c) = self.tunnel.take() {
+        if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -34,6 +44,11 @@ impl Drop for Connection {
 #[derive(Default)]
 pub struct Remotes {
     connections: HashMap<String, Connection>,
+    started: HashSet<Uuid>,
+    reconnect: HashMap<String, Instant>,
+    connecting: HashSet<String>,
+    imported: bool,
+    refresh: bool,
 }
 
 impl Remotes {
@@ -41,6 +56,7 @@ impl Remotes {
     /// ansluter på nytt.
     pub fn forget(&mut self, name: &str) {
         self.connections.remove(name);
+        self.reconnect.remove(name);
     }
 }
 
@@ -65,33 +81,19 @@ fn free_port() -> std::io::Result<u16> {
 }
 
 /// Startar SSH-tunneln och väntar tills porten svarar.
-fn open_tunnel(t: &RemoteTarget) -> Result<(u16, Option<Child>), String> {
+pub fn open_tunnel(t: &RemoteTarget, local: u16, remote: u16) -> Result<Tunnel, String> {
     if t.ssh_host == "-" {
-        return Ok((t.daemon_port, None));
+        return Ok(Tunnel {
+            port: remote,
+            child: None,
+        });
     }
-    let port = if t.local_port != 0 {
-        t.local_port
+    let port = if local != 0 {
+        local
     } else {
         free_port().map_err(|e| e.to_string())?
     };
-    let mut cmd = crate::vm_setup::command(t)?;
-    cmd.args([
-        "-N",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ServerAliveInterval=30",
-        "-L",
-        &format!("{port}:127.0.0.1:{}", t.daemon_port),
-        "--",
-        &t.ssh_host,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-    sc_adapters::process::hide_console(&mut cmd);
+    let mut cmd = tunnel_command(t, port, remote)?;
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start ssh: {e}"))?;
@@ -109,19 +111,48 @@ fn open_tunnel(t: &RemoteTarget) -> Result<(u16, Option<Child>), String> {
             ));
         }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Ok((port, Some(child)));
+            return Ok(Tunnel {
+                port,
+                child: Some(child),
+            });
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     let _ = child.kill();
+    let _ = child.wait();
     Err(format!(
         "SSH tunnel to {} timed out after 20 seconds",
         t.ssh_host
     ))
 }
 
+fn tunnel_command(
+    t: &RemoteTarget,
+    port: u16,
+    remote: u16,
+) -> Result<std::process::Command, String> {
+    let mut cmd = crate::vm_setup::command(t)?;
+    cmd.args([
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ServerAliveInterval=30",
+        "-L",
+        &format!("127.0.0.1:{port}:127.0.0.1:{remote}"),
+        "--",
+        &t.ssh_host,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
 /// Installationen lämnar ut daemonens token även om den redan är installerad.
-const FIX_TOKEN: &str = "Open Settings, edit the VM and click Install SimpleCoding on VM.";
+const FIX_TOKEN: &str = "Open Settings, edit the VM and click Install or update on VM.";
 
 type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
 
@@ -135,12 +166,24 @@ fn connect_ws(port: u16, token: &str) -> Result<Socket, String> {
             .parse()
             .map_err(|_| "invalid token".to_string())?,
     );
-    let (ws, _) = tungstenite::connect(req).map_err(|e| match e {
-        tungstenite::Error::Http(r) if r.status() == 401 => {
-            format!("Daemon rejected token (401). {FIX_TOKEN}")
-        }
-        e => format!("Could not connect to daemon: {e}"),
-    })?;
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("Could not connect to daemon: {e}"))?;
+    let timeout = Some(Duration::from_secs(15));
+    stream
+        .set_read_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    let (ws, _) = tungstenite::client(req, tungstenite::stream::MaybeTlsStream::Plain(stream))
+        .map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))
+                if r.status() == 401 =>
+            {
+                format!("Daemon rejected token (401). {FIX_TOKEN}")
+            }
+            e => format!("Could not connect to daemon: {e}"),
+        })?;
     if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
         let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
     }
@@ -152,14 +195,14 @@ fn seq_key(id: Uuid) -> String {
 }
 
 /// Läser från daemonen och skickar köade meddelanden, tills anslutningen bryts.
-fn pump(mut ws: Socket, rx: mpsc::Receiver<ClientMsg>, target: String) {
+fn pump(mut ws: Socket, rx: mpsc::Receiver<ClientMsg>, target: String, id: Uuid) {
     loop {
         loop {
             match rx.try_recv() {
                 Ok(msg) => {
                     let text = serde_json::to_string(&msg).unwrap_or_default();
                     if ws.send(tungstenite::Message::Text(text.into())).is_err() {
-                        return lost(target, "send failed");
+                        return lost(target, id, "send failed");
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -172,11 +215,21 @@ fn pump(mut ws: Socket, rx: mpsc::Receiver<ClientMsg>, target: String) {
         match ws.read() {
             Ok(tungstenite::Message::Text(t)) => {
                 if let Ok(msg) = serde_json::from_str::<ServerMsg>(&t) {
-                    post(move |app| handle(app, msg));
+                    let name = target.clone();
+                    post(move |app| {
+                        if app
+                            .remote
+                            .connections
+                            .get(&name)
+                            .is_some_and(|c| c.id == id)
+                        {
+                            handle(app, &name, msg);
+                        }
+                    });
                 }
             }
             Ok(tungstenite::Message::Close(_)) => {
-                return lost(target, "daemon closed the connection");
+                return lost(target, id, "daemon closed the connection");
             }
             Ok(_) => {}
             Err(tungstenite::Error::Io(e))
@@ -184,50 +237,115 @@ fn pump(mut ws: Socket, rx: mpsc::Receiver<ClientMsg>, target: String) {
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
-            Err(e) => return lost(target, &e.to_string()),
+            Err(e) => return lost(target, id, &e.to_string()),
         }
     }
 }
 
-fn lost(target: String, why: &str) {
+fn lost(target: String, id: Uuid, why: &str) {
     let why = why.to_string();
     post(move |app| {
-        app.remote.connections.remove(&target);
-        app.status(format!(
-            "Disconnected from VM {target} ({why}). Remote runs continue. Send again or restart the app to reconnect."
-        ));
+        if app
+            .remote
+            .connections
+            .get(&target)
+            .is_some_and(|c| c.id == id)
+        {
+            app.remote.connections.remove(&target);
+            app.remote.reconnect.insert(target.clone(), Instant::now());
+            app.status(format!(
+                "Disconnected from VM {target} ({why}). Will reconnect."
+            ));
+        }
     });
 }
 
-fn handle(app: &mut App, msg: ServerMsg) {
-    match msg {
-        ServerMsg::Event {
-            session_id,
-            seq,
-            event,
-        } => {
-            let _ = app.store.set_meta(&seq_key(session_id), &seq.to_string());
-            if !matches!(event, sc_core::AgentEvent::User { .. }) {
-                app.remote_event(session_id, RunOutput::Event(event));
+fn dial(t: &RemoteTarget, token: &str) -> Result<(Socket, Tunnel), String> {
+    let tunnel = open_tunnel(t, t.local_port, t.daemon_port)?;
+    Ok((connect_ws(tunnel.port, token)?, tunnel))
+}
+
+fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::Sender<ClientMsg> {
+    let (tx, rx) = mpsc::channel();
+    let target = name.to_string();
+    let id = Uuid::new_v4();
+    std::thread::spawn(move || pump(ws, rx, target, id));
+    app.remote.reconnect.remove(name);
+    app.remote.connections.insert(
+        name.into(),
+        Connection {
+            tx: tx.clone(),
+            _tunnel: tunnel,
+            id,
+            last_poll: Instant::now(),
+            imports: Default::default(),
+        },
+    );
+    let _ = tx.send(ClientMsg::Sessions);
+    tx
+}
+
+const POLL: Duration = Duration::from_secs(60);
+
+/// En anslutning för import får aldrig blockera UI-tråden.
+pub fn ensure_connected(app: &mut App, t: RemoteTarget) {
+    if app.remote.connections.contains_key(&t.name) || app.remote.connecting.contains(&t.name) {
+        return;
+    }
+    let Some(token) = t.token.clone().or_else(|| app.config.token.clone()) else {
+        return;
+    };
+    app.remote.connecting.insert(t.name.clone());
+    std::thread::spawn(move || {
+        let result = dial(&t, &token);
+        post(move |app| {
+            app.remote.connecting.remove(&t.name);
+            if app.config.target(&t.name) != Some(&t)
+                || app.remote.connections.contains_key(&t.name)
+            {
+                return;
             }
-        }
-        ServerMsg::Done {
-            session_id,
-            seq,
-            status,
-        } => {
-            let _ = app.store.set_meta(&seq_key(session_id), &seq.to_string());
-            if app.has_run(session_id) {
-                app.remote_event(session_id, RunOutput::Exit(status));
+            match result {
+                Ok(pair) => {
+                    let tx = register(app, &t.name, pair);
+                    for id in running_on(app, &t.name) {
+                        attach_run(app, id, tx.clone());
+                    }
+                }
+                Err(e) => {
+                    app.remote
+                        .reconnect
+                        .insert(t.name.clone(), Instant::now() + POLL);
+                    app.status(format!("Cannot import chats from {}: {e}", t.name));
+                }
             }
+        });
+    });
+}
+
+pub fn poll(app: &mut App) {
+    // Coalesce a full replay into one refresh and upload per timer tick.
+    if std::mem::take(&mut app.remote.refresh) || app.remote.imported {
+        app.store_reloaded();
+    }
+    if std::mem::take(&mut app.remote.imported) {
+        crate::sync::start_with(app, true);
+    }
+    for c in app.remote.connections.values_mut() {
+        if c.last_poll.elapsed() >= POLL {
+            c.last_poll = Instant::now();
+            let _ = c.tx.send(ClientMsg::Sessions);
         }
-        ServerMsg::Task { task } => {
-            // Uppgiften refererar till en session som finns lokalt.
-            let _ = app.store.upsert_task(&task);
-            app.show_tasks();
-        }
-        ServerMsg::Running { .. } | ServerMsg::Sessions { .. } => {}
-        ServerMsg::Error { message } => app.status(format!("Daemon: {message}")),
+    }
+    let retry: Vec<_> = app
+        .remote
+        .reconnect
+        .iter()
+        .filter(|(_, at)| Instant::now() >= **at)
+        .filter_map(|(name, _)| app.config.target(name).cloned())
+        .collect();
+    for t in retry {
+        ensure_connected(app, t);
     }
 }
 
@@ -247,18 +365,7 @@ fn connection(app: &mut App, name: &str) -> Result<mpsc::Sender<ClientMsg>, Stri
         .or_else(|| app.config.token.clone())
         .ok_or_else(|| format!("VM {name} has no daemon token. {FIX_TOKEN}"))?;
     app.status(format!("Connecting to {name}..."));
-    let (port, tunnel) = open_tunnel(&target)?;
-    let ws = connect_ws(port, &token)?;
-    let (tx, rx) = mpsc::channel();
-    let target_name = name.to_string();
-    std::thread::spawn(move || pump(ws, rx, target_name));
-    app.remote.connections.insert(
-        name.into(),
-        Connection {
-            tx: tx.clone(),
-            tunnel,
-        },
-    );
+    let tx = register(app, name, dial(&target, &token)?);
     app.status("");
     Ok(tx)
 }
@@ -268,37 +375,121 @@ pub fn start(app: &mut App, name: &str, run: RunSpec) -> Result<RemoteRun, Strin
     let session_id = run.session_id;
     tx.send(ClientMsg::Start { run })
         .map_err(|_| "Daemon connection closed.".to_string())?;
+    app.remote.started.insert(session_id);
     Ok(RemoteRun { session_id, tx })
 }
 
-/// Kopplar på körningar som pågick på en VM när appen stängdes.
-pub fn reattach(app: &mut App) {
-    let running: Vec<(Uuid, String)> = app
-        .sessions()
+fn running_on(app: &App, name: &str) -> Vec<Uuid> {
+    app.sessions()
         .iter()
-        .filter(|s| s.status == sc_core::RunStatus::Running)
-        .filter_map(|s| match &s.target {
-            sc_core::Target::Remote { name } => Some((s.id, name.clone())),
-            _ => None,
+        .filter(|s| {
+            !s.archived
+                && s.status == sc_core::RunStatus::Running
+                && matches!(&s.target, sc_core::Target::Remote {name:n} if n == name)
         })
-        .collect();
-    for (id, name) in running {
-        match connection(app, &name) {
-            Ok(tx) => {
-                let after_seq = app
-                    .store
-                    .meta(&seq_key(id))
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                let _ = tx.send(ClientMsg::Attach {
-                    session_id: id,
-                    after_seq,
-                });
-                app.attach_remote(id, RemoteRun { session_id: id, tx });
-            }
-            Err(e) => app.status(e),
+        .map(|s| s.id)
+        .collect()
+}
+
+fn attach_run(app: &mut App, id: Uuid, tx: mpsc::Sender<ClientMsg>) {
+    let after_seq = stored_seq(&app.store, id).unwrap_or_default();
+    let _ = tx.send(ClientMsg::Attach {
+        session_id: id,
+        after_seq,
+    });
+    app.attach_remote(id, RemoteRun { session_id: id, tx });
+}
+
+pub fn reattach(app: &mut App) {
+    for t in app.config.targets.clone() {
+        if !running_on(app, &t.name).is_empty() {
+            ensure_connected(app, t);
         }
     }
+}
+
+pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
+    Ok(store
+        .meta(&seq_key(id))?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_default())
+}
+
+fn handle(app: &mut App, name: &str, msg: ServerMsg) {
+    let result = match msg {
+        ServerMsg::Sessions { sessions } => {
+            for info in sessions {
+                match import::discover(&app.store, name, &info, app.has_run(info.session_id)) {
+                    Ok(Some(attach)) => {
+                        app.remote.refresh = true;
+                        let _ = app.remote.connections[name].tx.send(attach);
+                    }
+                    Ok(None) => {}
+                    Err(e) => app.status(format!("Cannot import VM chat: {e}")),
+                }
+            }
+            Ok(())
+        }
+        ServerMsg::Event {
+            session_id,
+            seq,
+            event,
+        } => output(app, name, session_id, seq, RunOutput::Event(event)),
+        ServerMsg::Done {
+            session_id,
+            seq,
+            status,
+        } => output(app, name, session_id, seq, RunOutput::Exit(status)),
+        ServerMsg::Task { task } => {
+            let _ = app.store.upsert_task(&task);
+            app.show_tasks();
+            Ok(())
+        }
+        ServerMsg::Running { .. } => Ok(()),
+        ServerMsg::Error { message } => {
+            app.status(format!("Daemon: {message}"));
+            Ok(())
+        }
+    };
+    if let Err(e) = result {
+        app.status(format!("Cannot save VM chat: {e}"));
+    }
+}
+
+fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_store::Result<()> {
+    if app.has_run(id) {
+        if seq <= stored_seq(&app.store, id)? {
+            return Ok(());
+        }
+        let own = app.remote.started.contains(&id);
+        if matches!(out, RunOutput::Exit(_)) {
+            app.remote.started.remove(&id);
+        }
+        app.store.set_meta(&seq_key(id), &seq.to_string())?;
+        if !own || !matches!(out, RunOutput::Event(AgentEvent::User { .. })) {
+            app.output_at(id, Some(seq), out);
+        }
+    } else if let Some(c) = app.remote.connections.get_mut(name) {
+        app.remote.refresh |= matches!(out, RunOutput::Event(AgentEvent::User { .. }));
+        if matches!(out, RunOutput::Exit(_)) {
+            app.remote.started.remove(&id);
+        }
+        app.remote.imported |= c.imports.accept(&app.store, name, id, seq, out)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod integration;
+
+#[test]
+fn sync_tunnel_forwards_loopback_only() {
+    let t = sc_core::config::targets_from_text("one user@vm")
+        .unwrap()
+        .remove(0);
+    let command = tunnel_command(&t, 41001, 9091).unwrap();
+    let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+    assert!(args.ends_with(&["-L", "127.0.0.1:41001:127.0.0.1:9091", "--", "user@vm"]));
+    assert!(args.contains(&"ExitOnForwardFailure=yes"));
+    assert!(args.contains(&"BatchMode=yes"));
 }

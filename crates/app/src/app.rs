@@ -81,6 +81,7 @@ pub struct App {
     expanded_tasks: Vec<Uuid>,
     search_hits: Option<Vec<Uuid>>,
     pub remote: crate::remote::Remotes,
+    pub sync: crate::sync::State,
     pub desktop: crate::desktop::Desktop,
     pub controls: crate::remote_control::Controls,
     show_archived: bool,
@@ -166,6 +167,7 @@ impl App {
             expanded_tasks: Vec::new(),
             search_hits: None,
             remote: Default::default(),
+            sync: Default::default(),
             desktop: Default::default(),
             controls: Default::default(),
             show_archived: false,
@@ -715,7 +717,14 @@ impl App {
         } else {
             text.to_string()
         };
-        let m = self.transcript(id).add(Role::User, "", shown);
+        let seq = if matches!(session.target, Target::Remote { .. }) {
+            crate::remote::stored_seq(&self.store, id)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+        } else {
+            None
+        };
+        let m = self.transcript(id).prompt(seq, shown);
         self.persist(&[m]);
         let title = if session.title == "New chat" {
             title_from(shown)
@@ -799,6 +808,10 @@ impl App {
     }
 
     pub fn on_output(&mut self, id: Uuid, out: RunOutput) {
+        self.output_at(id, None, out);
+    }
+
+    pub fn output_at(&mut self, id: Uuid, seq: Option<u64>, out: RunOutput) {
         let main = crate::side::side_id(id);
         if self.side_runs.contains_key(&main) && !self.runs.contains_key(&id) {
             self.on_side_output(main, out);
@@ -846,11 +859,11 @@ impl App {
                         *cost_usd,
                     );
                 }
-                let msgs = self.transcript(id).apply(&e);
+                let msgs = self.transcript(id).apply_at(seq, &e);
                 self.persist(&msgs);
             }
             RunOutput::Exit(status) => {
-                let msgs = self.transcript(id).finish(status);
+                let msgs = self.transcript(id).finish_at(seq, status);
                 self.persist(&msgs);
                 let _ = self.store.fail_running_tasks(id, "Agent exited");
                 let run = self.runs.remove(&id);
@@ -984,20 +997,14 @@ impl App {
 
     pub fn store_reloaded(&mut self) {
         let current = self.current;
+        self.transcripts.retain(|id, _| self.runs.contains_key(id));
         self.reload();
         if let Some(id) = current {
             // Nya meddelanden från en annan dator: läs om transkriptet om inget körs.
-            if !self.runs.contains_key(&id) {
-                self.transcripts.remove(&id);
-                if self.session(id).is_some() {
-                    self.select_chat(id);
-                }
+            if !self.runs.contains_key(&id) && self.session(id).is_some() {
+                self.select_chat(id);
             }
         }
-    }
-
-    pub fn remote_event(&mut self, id: Uuid, out: RunOutput) {
-        self.on_output(id, out);
     }
 
     pub fn has_run(&self, id: Uuid) -> bool {

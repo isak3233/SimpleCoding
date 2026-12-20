@@ -138,6 +138,8 @@ mod tests {
             ssh_host: "alias".into(),
             identity_file: None,
             daemon_port: 9000,
+            sync: false,
+            sync_port: 7878,
             local_port: 0,
             token: None,
         };

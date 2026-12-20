@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// Delad hemlighet mellan app, daemon och server.
     pub token: Option<String>,
-    /// T.ex. `http://127.0.0.1:7878` (via SSH-tunnel). Tomt = bara lokal data.
+    /// Manuell synkserver när ingen VM är vald.
     pub server_url: Option<String>,
     /// `claude`, `codex` eller `antigravity`.
     pub default_leader: Option<String>,
@@ -32,12 +32,20 @@ pub struct RemoteTarget {
     pub identity_file: Option<String>,
     #[serde(default = "default_daemon_port")]
     pub daemon_port: u16,
+    #[serde(default)]
+    pub sync: bool,
+    #[serde(default = "default_sync_port")]
+    pub sync_port: u16,
     /// Lokal port för tunneln. 0 = välj en ledig.
     #[serde(default)]
     pub local_port: u16,
     /// Token för daemonen. Tom = samma som `token`.
     #[serde(default)]
     pub token: Option<String>,
+}
+
+fn default_sync_port() -> u16 {
+    7878
 }
 
 fn default_daemon_port() -> u16 {
@@ -103,6 +111,10 @@ pub fn save_to(config: &Config, p: &Path) -> Result<()> {
 }
 
 impl Config {
+    pub fn sync_target(&self) -> Option<&RemoteTarget> {
+        self.targets.iter().find(|t| t.sync)
+    }
+
     pub fn target(&self, name: &str) -> Option<&RemoteTarget> {
         self.targets.iter().find(|t| t.name == name)
     }
@@ -124,6 +136,8 @@ ssh_host = "opc@vm"
         )
         .unwrap();
         assert_eq!(c.targets[0].daemon_port, 7879);
+        assert!(!c.targets[0].sync);
+        assert_eq!(c.targets[0].sync_port, 7878);
         assert_eq!(c.target("oracle").unwrap().ssh_host, "opc@vm");
     }
 
@@ -139,6 +153,8 @@ ssh_host = "opc@vm"
                 ssh_host: "h".into(),
                 identity_file: None,
                 daemon_port: 7879,
+                sync: true,
+                sync_port: 9901,
                 local_port: 0,
                 token: None,
             }],
@@ -158,7 +174,14 @@ fn read_targets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RemoteTarg
         Text(String),
     }
     match Targets::deserialize(d)? {
-        Targets::List(v) => Ok(v),
+        Targets::List(mut v) => {
+            let mut selected = false;
+            for t in &mut v {
+                t.sync &= !selected;
+                selected |= t.sync;
+            }
+            Ok(v)
+        }
         Targets::Text(text) => targets_from_text(&text).map_err(serde::de::Error::custom),
     }
 }
@@ -189,6 +212,8 @@ pub fn targets_from_text(text: &str) -> Result<Vec<RemoteTarget>, String> {
             ssh_host: parts[1].into(),
             identity_file: None,
             daemon_port,
+            sync: false,
+            sync_port: 7878,
             local_port: 0,
             token: None,
         });

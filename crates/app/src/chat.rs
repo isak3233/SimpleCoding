@@ -36,6 +36,7 @@ pub struct Transcript {
     pub usage: Option<Usage>,
     pub quota_hit: bool,
     last_created: i64,
+    remote_seq: Option<u64>,
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -106,6 +107,14 @@ impl Transcript {
             usage: None,
             quota_hit: false,
             last_created: 0,
+            remote_seq: None,
+        }
+    }
+
+    pub fn starting_after(session_id: Uuid, last_created: i64) -> Self {
+        Self {
+            last_created,
+            ..Self::new(session_id)
         }
     }
 
@@ -144,6 +153,13 @@ impl Transcript {
 
     fn new_message(&mut self, role: Role, title: &str, body: &str) -> Message {
         let mut m = Message::new(self.session_id, role, title, body);
+        // Samma händelse kan komma både från daemonen och via sync.
+        if let Some(seq) = self.remote_seq {
+            m.id = Uuid::new_v5(
+                &self.session_id,
+                format!("daemon:{seq}:{}", m.role.id()).as_bytes(),
+            );
+        }
         m.created_at = m.created_at.max(self.last_created + 1);
         self.last_created = m.created_at;
         m
@@ -184,10 +200,38 @@ impl Transcript {
         Some(self.items[i].msg.clone())
     }
 
+    /// A failed connection may leave a local prompt without consuming a daemon
+    /// sequence number. Keep both prompts if the user retries.
+    pub fn prompt(&mut self, seq: Option<u64>, text: &str) -> Message {
+        self.remote_seq = seq;
+        let mut m = self.new_message(Role::User, "", text);
+        self.remote_seq = None;
+        if seq.is_some() && self.items.iter().any(|item| item.msg.id == m.id) {
+            m.id = Uuid::new_v4();
+        }
+        self.push_item(m.clone(), false, None);
+        m
+    }
+
+    pub fn apply_at(&mut self, seq: Option<u64>, event: &AgentEvent) -> Vec<Message> {
+        self.remote_seq = seq;
+        let done = self.apply(event);
+        self.remote_seq = None;
+        done
+    }
+
+    pub fn finish_at(&mut self, seq: Option<u64>, status: RunStatus) -> Vec<Message> {
+        self.remote_seq = seq;
+        let done = self.finish(status);
+        self.remote_seq = None;
+        done
+    }
+
     /// Tillämpar en händelse. Returnerar inlägg som blivit färdiga och ska sparas.
     pub fn apply(&mut self, event: &AgentEvent) -> Vec<Message> {
         let mut done = Vec::new();
         match event {
+            AgentEvent::User { text } => done.push(self.add(Role::User, "", text)),
             AgentEvent::TextDelta { text } => match self.open_assistant() {
                 Some(i) => {
                     self.items[i].msg.body.push_str(text);
@@ -267,7 +311,6 @@ impl Transcript {
             | AgentEvent::Log { .. }
             | AgentEvent::Context { .. }
             | AgentEvent::Limits { .. }
-            | AgentEvent::User { .. }
             | AgentEvent::Unknown => {}
         }
         done

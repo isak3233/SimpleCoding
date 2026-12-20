@@ -266,6 +266,15 @@ impl Store {
     // ---- Sessioner ----
 
     pub fn upsert_session(&self, s: &Session) -> Result<()> {
+        self.write_session(s, true)
+    }
+
+    /// En import får inte skriva över en synkad rad, inte ens en raderad.
+    pub fn insert_session_if_missing(&self, s: &Session) -> Result<()> {
+        self.write_session(s, false)
+    }
+
+    fn write_session(&self, s: &Session, overwrite: bool) -> Result<()> {
         self.0.execute(
             "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
                  remote_control, conversation_id, status, updated_at, archived, effort, workflow,
@@ -274,7 +283,7 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
                  workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
                  status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15,
-                 deleted_at=NULL, dirty=1",
+                 deleted_at=NULL, dirty=1 WHERE ?16",
             params![
                 s.id.to_string(),
                 s.project_id.to_string(),
@@ -291,6 +300,7 @@ impl Store {
                 s.archived,
                 s.effort,
                 s.workflow,
+                overwrite,
             ],
         )?;
         Ok(())
@@ -327,6 +337,36 @@ impl Store {
             .optional()
     }
 
+    /// Only touch fields owned by the daemon. A concurrent sync may have archived
+    /// or deleted the session since the replay began.
+    pub fn remote_done(
+        &self,
+        id: Uuid,
+        status: RunStatus,
+        conversation: Option<&str>,
+    ) -> Result<()> {
+        self.0.execute(
+            "UPDATE sessions SET status=?2, conversation_id=COALESCE(?3,conversation_id),
+            updated_at=MAX(updated_at+1,?4),dirty=1
+            WHERE id=?1 AND deleted_at IS NULL AND archived=0",
+            params![
+                id.to_string(),
+                status.id(),
+                conversation,
+                sc_core::now_millis()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_deleted(&self, id: Uuid) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND deleted_at IS NOT NULL)",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+    }
+
     pub fn delete_session(&self, id: Uuid) -> Result<()> {
         self.0.execute(
             "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE id=?1",
@@ -361,6 +401,14 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn last_message_time(&self, id: Uuid) -> Result<i64> {
+        self.0.query_row(
+            "SELECT COALESCE(MAX(created_at),0) FROM messages WHERE session_id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
     }
 
     /// I den ordning de skrevs.

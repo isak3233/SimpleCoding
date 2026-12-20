@@ -397,6 +397,8 @@ mod tests {
             ssh_host: "me@vm".into(),
             identity_file: Some("my key".into()),
             daemon_port: 7879,
+            sync: false,
+            sync_port: 7878,
             local_port: 0,
             token: None,
         };
