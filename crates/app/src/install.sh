@@ -3,8 +3,25 @@ umask 077
 bin="$HOME/.local/bin/simplecoding-daemon"
 envfile="$HOME/.config/simplecoding/daemon.env"
 unit="$HOME/.config/systemd/user/simplecoding-daemon.service"
+# Redan installerad: starta om den om den står still och lämna ut befintlig token.
+if [ -x "$bin" ] && [ -f "$envfile" ]; then
+    token=$(sed -n 's/^SIMPLECODING_TOKEN=//p' "$envfile")
+    if [ -f "$unit" ]; then
+        loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+        systemctl --user enable --now simplecoding-daemon.service >&2
+        systemctl --user is-active --quiet simplecoding-daemon.service
+    elif ! pgrep -u "$(id -u)" -f "$bin" >/dev/null 2>&1; then
+        set -a
+        . "$envfile"
+        nohup "$bin" </dev/null >"$HOME/.config/simplecoding/daemon.log" 2>&1 &
+        sleep 1
+        kill -0 "$!"
+    fi
+    echo "$token"
+    exit 0
+fi
 for file in "$bin" "$unit" "$envfile"; do
-    if [ -e "$file" ]; then echo "Already installed: $file" >&2; exit 1; fi
+    if [ -e "$file" ]; then echo "Partial installation found, remove it first: $file" >&2; exit 1; fi
 done
 mkdir -p "$HOME/.local/bin" "$HOME/.config/simplecoding"
 tmp=$(mktemp -d)
@@ -24,6 +41,7 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 UNIT
+    loginctl enable-linger "$USER" >/dev/null 2>&1 || true
     systemctl --user daemon-reload
     systemctl --user enable --now simplecoding-daemon.service >&2
     sleep 1

@@ -1329,7 +1329,7 @@ export component MainWindow inherits Window {
                                     Button { text: "Install SimpleCoding on VM"; enabled: !root.busy; clicked => { root.vm-action("install"); } }
                                 }
                             }
-                            Help { text: "Install starts a new user daemon on Linux and saves the VM automatically."; }
+                            Help { text: "Install starts a user daemon on Linux (or reuses the one already there) and saves the VM with its token. Save alone does not install anything."; }
                         }
                         if root.picking: VerticalLayout {
                             spacing: Ui.sm;

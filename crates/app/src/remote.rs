@@ -112,6 +112,9 @@ fn open_tunnel(t: &RemoteTarget) -> Result<(u16, Option<Child>), String> {
     ))
 }
 
+/// Installationen lämnar ut daemonens token även om den redan är installerad.
+const FIX_TOKEN: &str = "Open Settings, edit the VM and click Install SimpleCoding on VM.";
+
 type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
 
 fn connect_ws(port: u16, token: &str) -> Result<Socket, String> {
@@ -126,7 +129,7 @@ fn connect_ws(port: u16, token: &str) -> Result<Socket, String> {
     );
     let (ws, _) = tungstenite::connect(req).map_err(|e| match e {
         tungstenite::Error::Http(r) if r.status() == 401 => {
-            "Daemon rejected token (401). Use the same token in both config.toml files.".to_string()
+            format!("Daemon rejected token (401). {FIX_TOKEN}")
         }
         e => format!("Could not connect to daemon: {e}"),
     })?;
@@ -232,7 +235,7 @@ fn connection(app: &mut App, name: &str) -> Result<mpsc::Sender<ClientMsg>, Stri
         .token
         .clone()
         .or_else(|| app.config.token.clone())
-        .ok_or("Enter the token from the daemon's config.toml in settings.")?;
+        .ok_or_else(|| format!("VM {name} has no daemon token. {FIX_TOKEN}"))?;
     app.status(format!("Connecting to {name}..."));
     let (port, tunnel) = open_tunnel(&target)?;
     let ws = connect_ws(port, &token)?;
