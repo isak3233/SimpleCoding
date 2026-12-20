@@ -1,8 +1,12 @@
+#[cfg(target_os = "android")]
+mod camera;
 mod chat;
 mod folders;
 #[cfg(target_os = "android")]
 mod installer;
 mod network;
+#[cfg(any(test, target_os = "android"))]
+mod qr;
 mod render;
 mod side;
 mod sync;
@@ -390,9 +394,13 @@ fn android_main(app: slint::android::AndroidApp) {
     let dir = app
         .internal_data_path()
         .expect("Private storage unavailable");
+    camera::init(app.clone());
     slint::android::init_with_event_listener(app, |event| {
         if matches!(event, PollEvent::Main(MainEvent::Resume { .. })) {
             RESUMED.store(true, std::sync::atomic::Ordering::Relaxed);
+            camera::active(true);
+        } else if matches!(event, PollEvent::Main(MainEvent::Pause { .. })) {
+            camera::active(false);
         }
     })
     .unwrap();
@@ -411,6 +419,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
         Settings::default()
     };
     let w = Phone::new()?;
+    #[cfg(target_os = "android")]
+    let _scanner = camera::bind(&w);
     w.set_version(env!("CARGO_PKG_VERSION").into());
     #[cfg(not(target_os = "android"))]
     w.window().set_size(slint::LogicalSize::new(412., 915.));

@@ -3,6 +3,37 @@ set -euo pipefail
 app=io.github.isak3233.simplecoding
 trap 'adb logcat -d > "$OUT/logcat.txt"' EXIT
 adb install -r app.apk
+adb shell pm clear "$app"
+adb shell pm grant "$app" android.permission.CAMERA
+adb shell wm size 1440x3120
+adb shell wm density 560
+adb shell input keyevent KEYCODE_WAKEUP
+adb logcat -c
+adb shell monkey -p "$app" -c android.intent.category.LAUNCHER 1
+sleep 15
+focus=$(adb shell dumpsys window | grep 'mCurrentFocus=' || true)
+echo "$focus"
+if [[ "$focus" == *"com.google.android.apps.nexuslauncher"* ]] || [[ "$focus" == *"Application Not Responding"* ]]; then
+    adb shell am force-stop com.google.android.apps.nexuslauncher
+    sleep 3
+fi
+adb exec-out screencap -p > "$OUT/pair.png"
+pid=$(adb shell pidof "$app")
+adb shell input tap 720 1010
+for attempt in {1..30}; do
+    adb logcat -d --pid="$pid" > "$OUT/camera.log"
+    if grep -F 'e2e: camera frames 5' "$OUT/camera.log"; then break; fi
+    sleep 1
+done
+adb exec-out screencap -p > "$OUT/scanner.png"
+grep -F 'e2e: camera frames 5' "$OUT/camera.log"
+adb shell input tap 720 2870
+sleep 2
+adb exec-out screencap -p > "$OUT/cancel.png"
+test "$(adb shell pidof "$app")" = "$pid"
+adb logcat -d --pid="$pid" | grep -F 'e2e: scanner closed'
+adb shell am force-stop "$app"
+
 adb shell appops set "$app" REQUEST_INSTALL_PACKAGES allow
 echo '{"url":"http://10.0.2.2:8787/latest","version":"0.0.1"}' > "$E2E/update.json"
 adb push "$E2E/update.json" /data/local/tmp/simplecoding-e2e-update.json

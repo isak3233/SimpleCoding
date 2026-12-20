@@ -3,7 +3,7 @@ name: Android end-to-end test
 on:
   workflow_dispatch:
   push:
-    branches: [android-e2e, mobile-update, mobile-v07]
+    branches: [android-e2e, mobile-update, mobile-v07, mobile-qr]
 
 permissions:
   contents: read
@@ -71,9 +71,36 @@ jobs:
           arch: x86_64
           target: google_apis
           force-avd-creation: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back emulated
           disable-animations: true
           script: bash .github/android-e2e/phone.sh
+
+      - name: Configure virtualscene QR poster
+        run: |
+          res="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/emulator/resources"
+          cp "$E2E/pairing-qr.png" "$res/sc_qr.png"
+          cat >> "$res/Toren1BD.posters" <<'POSTER'
+
+          poster qr
+              size 0.95 0.95
+              position 0.23 -0.06 -1.42
+              rotation 0 0 0
+              default sc_qr.png
+          POSTER
+          cat "$res/Toren1BD.posters"
+
+      - name: Scan QR code and connect in Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          profile: pixel_7_pro
+          enable-hw-keyboard: true
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back virtualscene
+          disable-animations: true
+          script: bash .github/android-e2e/qr-scan.sh
 
       - name: Dump events
         if: always()
@@ -89,3 +116,21 @@ jobs:
         with:
           name: android-e2e
           path: ${{ runner.temp }}/android-e2e/
+
+  release-check:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: true
+      - run: cargo install cargo-apk --locked
+      - name: Build with a disposable CI signing key
+        run: |
+          export ANDROID_HOME ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK="$ANDROID_NDK_ROOT"
+          export CARGO_APK_RELEASE_KEYSTORE="$RUNNER_TEMP/ci.p12"
+          export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+          keytool -genkeypair -keystore "$CARGO_APK_RELEASE_KEYSTORE" -storepass:env CARGO_APK_RELEASE_KEYSTORE_PASSWORD -alias ci -keyalg RSA -dname "CN=SimpleCoding CI" -validity 30
+          cargo apk build -p simplecoding-mobile --release --lib
