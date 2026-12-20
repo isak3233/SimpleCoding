@@ -99,7 +99,9 @@ pub fn install(
         "aarch64" | "arm64" => "arm64",
         other => return Err(format!("Unsupported architecture: {other}")),
     };
+    // En Windows-checkout med core.autocrlf ger CRLF, som bash på VM:en inte tål.
     let script = include_str!("install.sh")
+        .replace('\r', "")
         .replace("@ARCH@", arch)
         .replace("@PORT@", &port.to_string());
     let token = run(&script)?;
@@ -141,6 +143,7 @@ mod tests {
                 }
                 assert!(s.contains(&format!("simplecoding-vm-linux-{asset}.tar.gz")));
                 assert!(s.contains("127.0.0.1:9000"));
+                assert!(!s.contains('\r'));
                 Ok("a".repeat(64))
             })
             .unwrap();
