@@ -411,11 +411,17 @@ fn capture(tx: SyncSender<Event>, stop: &AtomicBool) -> Result<()> {
                         && len >= (height - 1) * stride + width
                 );
                 let y = std::slice::from_raw_parts(data, len as usize);
-                let (w, h, stride) = (width as usize, height as usize, stride as usize);
-                let (pw, ph) = if angle % 180 == 0 { (w, h) } else { (h, w) };
+                let frame = crate::qr::Frame {
+                    y,
+                    width: width as usize,
+                    height: height as usize,
+                    stride: stride as usize,
+                    angle,
+                };
+                let (pw, ph) = frame.display_size();
                 let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(pw as u32, ph as u32);
                 for (i, pixel) in buffer.make_mut_slice().iter_mut().enumerate() {
-                    let v = crate::qr::sample_rotated(y, w, h, stride, angle, i % pw, i / pw);
+                    let v = frame.sample(i % pw, i / pw);
                     *pixel = Rgb8Pixel::new(v, v, v);
                 }
                 if tx.send(Event::Preview(buffer)).is_err() {
@@ -423,7 +429,7 @@ fn capture(tx: SyncSender<Event>, stop: &AtomicBool) -> Result<()> {
                 }
                 n += 1;
                 if n % 3 == 0
-                    && let Some(code) = crate::qr::scan(y, w, h, stride, angle)
+                    && let Some(code) = frame.scan_attempt(n / 3 - 1)
                 {
                     let done = code.is_ok();
                     if tx.send(Event::Code(code)).is_err() || done {

@@ -1,57 +1,155 @@
 use sc_core::pairing::Pairing;
 
-pub fn sample_rotated(
-    y: &[u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-    angle: i32,
-    x: usize,
-    row: usize,
-) -> u8 {
-    let (sx, sy) = match angle {
-        90 => (row, height - 1 - x),
-        180 => (width - 1 - x, height - 1 - row),
-        270 => (width - 1 - row, x),
-        _ => (x, row),
-    };
-    y[sy * stride + sx]
+pub struct Frame<'a> {
+    pub y: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub angle: i32,
 }
 
-/// No payload or parse error may be logged. A damaged grid can be retried
-/// silently, while a decoded, unrelated QR deserves visible feedback.
-/// Rotate to the display orientation so portrait phones keep a tighter
-/// adaptive threshold window along the shorter axis.
-pub fn scan(
-    y: &[u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-    angle: i32,
-) -> Option<Result<String, ()>> {
-    let (pw, ph) = if angle % 180 == 0 {
-        (width, height)
-    } else {
-        (height, width)
-    };
-    let mut image = rqrr::PreparedImage::prepare_from_greyscale(pw, ph, |x, row| {
-        sample_rotated(y, width, height, stride, angle, x, row)
-    });
-    let mut result = None;
-    for grid in image.detect_grids() {
-        let mut bytes = vec![];
-        if grid.decode_to(&mut bytes).is_err() {
+impl Frame<'_> {
+    pub fn display_size(&self) -> (usize, usize) {
+        if self.angle % 180 == 0 {
+            (self.width, self.height)
+        } else {
+            (self.height, self.width)
+        }
+    }
+
+    pub fn sample(&self, x: usize, row: usize) -> u8 {
+        let (sx, sy) = match self.angle {
+            90 => (row, self.height - 1 - x),
+            180 => (self.width - 1 - x, self.height - 1 - row),
+            270 => (self.width - 1 - row, x),
+            _ => (x, row),
+        };
+        self.y[sy * self.stride + sx]
+    }
+
+    /// No payload or parse error may be logged. A damaged grid can be retried
+    /// silently, while a decoded, unrelated QR deserves visible feedback.
+    /// Cycles through complementary binarization strategies (1D adaptive,
+    /// global Otsu, 2D local box mean, and slight downscales) so dense
+    /// pairing QR codes decode reliably across uneven lighting, backlit
+    /// monitors, and static camera phases.
+    pub fn scan_attempt(&self, attempt: usize) -> Option<Result<String, ()>> {
+        let (pw, ph) = self.display_size();
+        let mut image = match attempt % 5 {
+            0 => rqrr::PreparedImage::prepare_from_greyscale(pw, ph, |x, row| self.sample(x, row)),
+            1 => {
+                let buf = self.extract(pw, ph);
+                let t = otsu(&buf);
+                rqrr::PreparedImage::prepare_from_bitmap(pw, ph, |x, y| buf[y * pw + x] < t)
+            }
+            2 => {
+                let buf = self.extract(pw, ph);
+                let bits = box2d_bitmap(&buf, pw, ph);
+                rqrr::PreparedImage::prepare_from_bitmap(pw, ph, |x, y| bits[y * pw + x])
+            }
+            3 if pw >= 400 => {
+                let (tw, th) = (pw * 3 / 4, ph * 3 / 4);
+                let buf = self.extract(tw, th);
+                let bits = box2d_bitmap(&buf, tw, th);
+                rqrr::PreparedImage::prepare_from_bitmap(tw, th, |x, y| bits[y * tw + x])
+            }
+            4 if pw >= 400 => {
+                let (tw, th) = (pw * 8 / 9, ph * 8 / 9);
+                let buf = self.extract(tw, th);
+                let t = otsu(&buf);
+                rqrr::PreparedImage::prepare_from_bitmap(tw, th, |x, y| buf[y * tw + x] < t)
+            }
+            _ => rqrr::PreparedImage::prepare_from_greyscale(pw, ph, |x, row| self.sample(x, row)),
+        };
+        let mut result = None;
+        for grid in image.detect_grids() {
+            let mut bytes = vec![];
+            if grid.decode_to(&mut bytes).is_err() {
+                continue;
+            }
+            if let Ok(code) = String::from_utf8(bytes)
+                && code.trim_start().starts_with("scpair1:")
+                && Pairing::decode(&code).is_ok()
+            {
+                return Some(Ok(code));
+            }
+            result = Some(Err(()));
+        }
+        result
+    }
+
+    fn extract(&self, tw: usize, th: usize) -> Vec<u8> {
+        let (pw, ph) = self.display_size();
+        let mut buf = Vec::with_capacity(tw * th);
+        for y in 0..th {
+            let sy = y * ph / th;
+            for x in 0..tw {
+                let sx = x * pw / tw;
+                buf.push(self.sample(sx, sy));
+            }
+        }
+        buf
+    }
+}
+
+fn otsu(buf: &[u8]) -> u8 {
+    let mut hist = [0u64; 256];
+    for &v in buf {
+        hist[v as usize] += 1;
+    }
+    let total = buf.len() as f64;
+    let sum: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| i as f64 * c as f64)
+        .sum();
+    let (mut sum_b, mut w_b, mut best_var, mut best_t) = (0.0, 0.0, -1.0, 128u8);
+    for (t, &count) in hist.iter().enumerate() {
+        w_b += count as f64;
+        if w_b == 0.0 {
             continue;
         }
-        if let Ok(code) = String::from_utf8(bytes)
-            && code.trim_start().starts_with("scpair1:")
-            && Pairing::decode(&code).is_ok()
-        {
-            return Some(Ok(code));
+        let w_f = total - w_b;
+        if w_f == 0.0 {
+            break;
         }
-        result = Some(Err(()));
+        sum_b += t as f64 * count as f64;
+        let m_b = sum_b / w_b;
+        let m_f = (sum - sum_b) / w_f;
+        let var = w_b * w_f * (m_b - m_f) * (m_b - m_f);
+        if var > best_var {
+            best_var = var;
+            best_t = t as u8;
+        }
     }
-    result
+    best_t
+}
+
+fn box2d_bitmap(buf: &[u8], w: usize, h: usize) -> Vec<bool> {
+    let mut sat = vec![0u64; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0u64;
+        for x in 0..w {
+            row += buf[y * w + x] as u64;
+            sat[(y + 1) * (w + 1) + (x + 1)] = sat[y * (w + 1) + (x + 1)] + row;
+        }
+    }
+    let rad = (w / 32).max(8);
+    let mut bits = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let y1 = y.saturating_sub(rad);
+        let y2 = (y + rad + 1).min(h);
+        for x in 0..w {
+            let x1 = x.saturating_sub(rad);
+            let x2 = (x + rad + 1).min(w);
+            let area = ((x2 - x1) * (y2 - y1)) as u64;
+            let sum = sat[y2 * (w + 1) + x2] + sat[y1 * (w + 1) + x1]
+                - sat[y1 * (w + 1) + x2]
+                - sat[y2 * (w + 1) + x1];
+            bits.push((buf[y * w + x] as u64) * area * 100 < sum * 95);
+        }
+    }
+    bits
 }
 
 #[cfg(test)]
@@ -66,6 +164,7 @@ mod tests {
         rotate: bool,
         noise: u8,
         angle: i32,
+        attempt: usize,
     ) -> Option<Result<String, ()>> {
         let qr = QrCode::new(code).unwrap();
         let size = (qr.width() + 8) * scale;
@@ -87,7 +186,14 @@ mod tests {
                 y[i] = if black { n } else { 255 - n };
             }
         }
-        scan(&y, size, size, stride, angle)
+        Frame {
+            y: &y,
+            width: size,
+            height: size,
+            stride,
+            angle,
+        }
+        .scan_attempt(attempt)
     }
 
     #[test]
@@ -106,20 +212,22 @@ mod tests {
             host_key: key.public_key().to_openssh().unwrap(),
         };
         let code = p.encode();
-        for (scale, rotate, noise, angle) in [
-            (5, false, 0, 0),
-            (5, true, 0, 0),
-            (5, true, 0, 90),
-            (4, true, 15, 270),
+        for (scale, rotate, noise, angle, attempt) in [
+            (5, false, 0, 0, 0),
+            (5, true, 0, 0, 1),
+            (5, true, 0, 90, 2),
+            (5, false, 0, 90, 3),
+            (5, false, 0, 90, 4),
+            (4, true, 15, 270, 0),
         ] {
-            assert!(read(&code, scale, rotate, noise, angle) == Some(Ok(code.clone())));
+            assert!(read(&code, scale, rotate, noise, angle, attempt) == Some(Ok(code.clone())));
         }
     }
 
     #[test]
     fn rejects_other_and_malformed_codes() {
         for code in ["hello", "scpair1:e30"] {
-            assert_eq!(read(code, 6, false, 0, 0), Some(Err(())));
+            assert_eq!(read(code, 6, false, 0, 0, 0), Some(Err(())));
         }
     }
 }
