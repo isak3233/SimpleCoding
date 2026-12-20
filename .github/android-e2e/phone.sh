@@ -59,6 +59,18 @@ if [[ "$focus" == *"com.google.android.apps.nexuslauncher"* ]]; then
     sleep 3
 fi
 adb exec-out screencap -p > "$OUT/e2e-1-chats.png"
+# Usage gauge precedes Refresh and Settings. Only the seed turn has run.
+adb shell input tap 635 235
+for attempt in {1..15}; do
+    adb logcat -d > "$OUT/usage.log"
+    if grep -F 'e2e: usage claude windows 2 input 1234' "$OUT/usage.log"; then break; fi
+    sleep 1
+done
+sleep 1
+adb exec-out screencap -p > "$OUT/usage.png"
+grep -F 'e2e: usage claude windows 2 input 1234' "$OUT/usage.log"
+adb shell input tap 150 220
+sleep 2
 # 3.5 pixels per logical pixel. Header, folder and top inset precede the 76dp row.
 adb shell input tap 720 780
 sleep 5

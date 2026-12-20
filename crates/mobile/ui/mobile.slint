@@ -1,5 +1,7 @@
 import { Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint";
 
+export struct UsageBar { name: string, percent: int, reset: string }
+export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
 export struct Row { title: string, detail: string, folder: string, path: string, active: bool }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
 export struct Bubble { label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
@@ -191,6 +193,12 @@ export component Phone inherits Window {
     in property <[Bubble]> bubbles;
     in property <bool> running;
     in property <string> agent;
+    in property <string> quota;
+    in property <string> context-use;
+    in property <[UsageCard]> usage-cards;
+    in property <string> usage-status;
+    in property <bool> usage-busy;
+    callback usage(bool);
     in property <string> project;
     in-out property <string> draft;
     private property <bool> confirming;
@@ -263,7 +271,7 @@ export component Phone inherits Window {
             padding-bottom: 16px + max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
             spacing: 14px;
             if root.page != 0: HorizontalLayout {
-                height: 54px;
+                height: root.page == 3 && (root.quota != "" || root.context-use != "") ? 76px : 54px;
                 spacing: 8px;
                 if root.page > 1: Action { caption: "‹"; width: 54px; tapped => { root.confirming = false; root.back(); } }
                 VerticalLayout {
@@ -271,6 +279,7 @@ export component Phone inherits Window {
                         text: root.page == 1 ? root.vm
                             : root.page == 2 ? "Choose a folder"
                             : root.page == 3 ? root.project
+                            : root.page == 7 ? "Usage"
                             : root.page == 4 ? "Settings"
                             : root.page == 5 ? "Browse folders"
                             : "New chat";
@@ -283,7 +292,12 @@ export component Phone inherits Window {
                             : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.running ? "Running" : "Connected");
                         color: root.online ? Theme.accent : Theme.muted;
                     }
+                    if root.page == 3 && (root.quota != "" || root.context-use != ""): Hint {
+                        text: root.quota + (root.quota != "" && root.context-use != "" ? "  ·  " : "") + root.context-use;
+                        font-size: 13px;
+                    }
                 }
+                if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(false); } }
                 if root.page == 1: Action { caption: "Refresh"; width: 84px; tapped => { root.refresh(); } }
                 if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
             }
@@ -368,6 +382,62 @@ export component Phone inherits Window {
             }
             if root.page == 1 && root.upgrade != "": Action { caption: root.upgrade; primary: true; enabled: !root.busy; tapped => { root.install(); } }
             if root.page == 1 && root.upgrade != "" && root.notice != "": Hint { text: root.notice; wrap: char-wrap; }
+
+            if root.page == 7: Flickable {
+                content-width: self.width;
+                content-height: usage-list.height;
+                usage-list := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    spacing: 12px;
+                    if root.usage-status != "": Hint { text: root.usage-status; wrap: word-wrap; }
+                    for card in root.usage-cards: Rectangle {
+                        background: Theme.card;
+                        border-radius: 18px;
+                        border-color: Theme.border;
+                        border-width: 1px;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                Label { text: card.name; font-size: 18px; font-weight: 700; }
+                                Hint { text: card.checked; horizontal-alignment: right; font-size: 13px; }
+                            }
+                            for bar in card.bars: VerticalLayout {
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Label { text: bar.name; font-size: 14px; font-weight: 600; }
+                                    Hint { text: bar.reset; horizontal-alignment: right; font-size: 13px; }
+                                    Label { text: bar.percent + "%"; width: 46px; horizontal-alignment: right; font-weight: 600; }
+                                }
+                                Rectangle {
+                                    height: 7px; border-radius: 4px; background: Theme.border;
+                                    Rectangle {
+                                        x: 0px;
+                                        width: parent.width * clamp(bar.percent, 0, 100) / 100;
+                                        height: parent.height;
+                                        border-radius: 4px;
+                                        background: bar.percent >= 90 ? Theme.danger : bar.percent >= 70 ? (Theme.dark ? #ffbf54 : #bd7000) : Theme.success;
+                                    }
+                                }
+                            }
+                            if card.error != "": Hint { text: card.error; wrap: word-wrap; }
+                            Rectangle { height: 1px; background: Theme.border; }
+                            HorizontalLayout {
+                                Hint { text: "Last 7 days"; }
+                                Label { text: card.totals; font-size: 14px; horizontal-alignment: right; }
+                            }
+                        }
+                    }
+                    Hint { text: "Check Claude runs a tiny Haiku request and uses a small amount of your quota."; wrap: word-wrap; }
+                }
+            }
+            if root.page == 7: HorizontalLayout {
+                spacing: 10px;
+                Action { caption: root.usage-busy ? "Checking…" : "Refresh"; primary: true; enabled: root.online && !root.usage-busy; tapped => { root.usage(false); } }
+                Action { caption: "Check Claude"; enabled: root.online && !root.usage-busy; tapped => { root.usage(true); } }
+            }
 
             // Page 2: New chat Step 1 — Choose a folder
             if root.page == 2: Flickable {

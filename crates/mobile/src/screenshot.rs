@@ -69,6 +69,31 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     ];
     w.set_folders(ModelRc::from(recent.as_slice()));
     save(1, "chats.png")?;
+    let providers = Provider::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, provider)| sc_core::protocol::ProviderUsage {
+            provider,
+            checked_at: sc_core::now() - 180,
+            windows: ["5h", "Week"]
+                .into_iter()
+                .enumerate()
+                .map(|(j, name)| sc_core::LimitWindow {
+                    name: name.into(),
+                    used_percent: [[31., 32.], [74., 48.], [92., 64.]][i][j],
+                    resets_at: Some(sc_core::now() + [8070, 223230][j]),
+                })
+                .collect(),
+            tokens_7d: sc_core::protocol::TokenTotals {
+                input: [1240000, 42000, 8200][i],
+                output: [45200, 4500, 980][i],
+                cost_usd: (i == 0).then_some(3.21),
+            },
+            error: None,
+        })
+        .collect::<Vec<_>>();
+    usage::show(&w, &providers);
+    save(7, "usage.png")?;
     save(2, "new-chat-step1.png")?;
 
     // Folder browser screenshot (dark + light)
@@ -120,6 +145,8 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     // Markdown-heavy chat + collapsed tool call + Side agent reply card
     let mut c = Chat::new(sessions[0].clone(), true);
     let events = [
+        E::Limits { windows: providers[0].windows.clone() },
+        E::Context { used: 45000, window: 1000000 },
         E::User {
             text: "Review the search panel and summarize what needs fixing.".into(),
         },
@@ -187,5 +214,6 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     w.invoke_preview_light();
     w.set_show_note(false);
     save(3, "chat-light.png")?;
+    save(7, "usage-light.png")?;
     save(5, "folder-browser-light.png")
 }

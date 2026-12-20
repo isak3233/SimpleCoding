@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod folders;
+mod usage;
 
 /// Jämför utan att avbryta vid första avvikande byte.
 fn same(a: &[u8], b: &[u8]) -> bool {
@@ -53,6 +54,16 @@ impl EventLog {
                 model TEXT, title TEXT NOT NULL, yolo INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL, conversation_id TEXT
             );",
+        )?;
+        if !c.column_exists(None, "events", "created_at")? {
+            c.execute_batch("ALTER TABLE events ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !c.column_exists(None, "events", "usage_provider")? {
+            c.execute_batch("ALTER TABLE events ADD COLUMN usage_provider TEXT")?;
+        }
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS usage_events ON events(usage_provider, created_at)
+                         WHERE usage_provider IS NOT NULL",
         )?;
         Ok(EventLog(c))
     }
@@ -122,7 +133,7 @@ impl EventLog {
             .unwrap_or(0) as u64
     }
 
-    fn append(&self, session: Uuid, seq: u64, msg: &ServerMsg) {
+    fn append(&self, session: Uuid, seq: u64, provider: sc_core::Provider, msg: &ServerMsg) {
         match msg {
             ServerMsg::Event {
                 event: AgentEvent::Started { conversation_id },
@@ -141,12 +152,21 @@ impl EventLog {
             }
             _ => {}
         }
+        let usage_provider = match msg {
+            ServerMsg::Event {
+                event: AgentEvent::Limits { .. } | AgentEvent::Usage { .. },
+                ..
+            } => Some(provider.id()),
+            _ => None,
+        };
         let _ = self.0.execute(
-            "INSERT OR REPLACE INTO events (session_id, seq, json) VALUES (?1, ?2, ?3)",
+            "INSERT OR REPLACE INTO events (session_id, seq, json, created_at, usage_provider)
+             VALUES (?1, ?2, ?3, unixepoch(), ?4)",
             params![
                 session.to_string(),
                 seq as i64,
-                serde_json::to_string(msg).unwrap_or_default()
+                serde_json::to_string(msg).unwrap_or_default(),
+                usage_provider
             ],
         );
     }
@@ -209,10 +229,18 @@ impl Daemon {
     }
 
     /// Sparar och sänder ett meddelande med nästa löpnummer.
-    fn emit(&self, session: Uuid, make: impl FnOnce(u64) -> ServerMsg) {
+    fn emit(
+        &self,
+        session: Uuid,
+        provider: sc_core::Provider,
+        make: impl FnOnce(u64) -> ServerMsg,
+    ) {
         let seq = self.next_seq(session);
         let msg = make(seq);
-        self.log.lock().unwrap().append(session, seq, &msg);
+        self.log
+            .lock()
+            .unwrap()
+            .append(session, seq, provider, &msg);
         let _ = self.tx.send(msg);
     }
 
@@ -261,7 +289,7 @@ impl Daemon {
                 registered = true;
             }
             match out {
-                RunOutput::Event(event) => me.emit(id, |seq| ServerMsg::Event {
+                RunOutput::Event(event) => me.emit(id, run.provider, |seq| ServerMsg::Event {
                     session_id: id,
                     seq,
                     event,
@@ -269,7 +297,7 @@ impl Daemon {
                 RunOutput::Exit(status) => {
                     let mut runs = me.runs.lock().unwrap();
                     runs.remove(&id);
-                    me.emit(id, |seq| ServerMsg::Done {
+                    me.emit(id, run.provider, |seq| ServerMsg::Done {
                         session_id: id,
                         seq,
                         status,
@@ -283,7 +311,7 @@ impl Daemon {
                 handle.cancel();
                 return Err(e.to_string());
             }
-            self.emit(id, |seq| ServerMsg::Event {
+            self.emit(id, run.provider, |seq| ServerMsg::Event {
                 session_id: id,
                 seq,
                 event: AgentEvent::User { text: run.prompt },
@@ -315,8 +343,8 @@ impl Daemon {
 }
 
 /// Ett fel som börjar körningen men aldrig startar processen visas som händelse + done.
-fn start_failed(daemon: &Daemon, session: Uuid, message: String) {
-    daemon.emit(session, |seq| ServerMsg::Event {
+fn start_failed(daemon: &Daemon, session: Uuid, provider: sc_core::Provider, message: String) {
+    daemon.emit(session, provider, |seq| ServerMsg::Event {
         session_id: session,
         seq,
         event: AgentEvent::Error {
@@ -324,7 +352,7 @@ fn start_failed(daemon: &Daemon, session: Uuid, message: String) {
             message,
         },
     });
-    daemon.emit(session, |seq| ServerMsg::Done {
+    daemon.emit(session, provider, |seq| ServerMsg::Done {
         session_id: session,
         seq,
         status: RunStatus::Error,
@@ -349,6 +377,7 @@ async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> bool {
 }
 
 async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
+    let mut usage_jobs = tokio::task::JoinSet::new();
     let mut rx = daemon.tx.subscribe();
     // Sessioner som klienten följer, med senast skickade seq.
     let mut following: HashMap<Uuid, u64> = HashMap::new();
@@ -356,6 +385,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
     let mut sent_tasks: HashMap<Uuid, i64> = HashMap::new();
     loop {
         tokio::select! {
+            Some(reply) = usage_jobs.join_next(), if !usage_jobs.is_empty() => {
+                let Ok(reply) = reply else { break };
+                if !send(&mut socket, &reply).await { break; }
+            }
             incoming = socket.recv() => {
                 let Some(Ok(frame)) = incoming else { break };
                 let text = match frame {
@@ -371,16 +404,22 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                     }
                 };
                 match msg {
+                    ClientMsg::Usage { check_claude } => {
+                        if usage_jobs.is_empty() {
+                            usage_jobs.spawn(usage::request(daemon.clone(), check_claude));
+                        }
+                    }
                     ClientMsg::ListDir { .. } | ClientMsg::MakeDir { .. } => {
                         let Ok(reply) = tokio::task::spawn_blocking(move || folders::request(msg)).await else { break };
                         if !send(&mut socket, &reply).await { break; }
                     }
                     ClientMsg::Start { run } => {
                         let id = run.session_id;
+                        let provider = run.provider;
                         let last = daemon.log.lock().unwrap().last_seq(id);
                         following.insert(id, last);
                         if let Err(e) = daemon.start(run) {
-                            start_failed(&daemon, id, e);
+                            start_failed(&daemon, id, provider, e);
                         }
                     }
                     ClientMsg::Cancel { session_id } => daemon.cancel(session_id),

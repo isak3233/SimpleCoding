@@ -3,7 +3,7 @@
 
 use crate::app::{App, post};
 use crate::{LimitBar, TokenRow, UsageRow, vm_setup};
-use sc_adapters::{discover, parse};
+use sc_adapters::{parse, usage::CLAUDE_PROBE};
 use sc_core::config::RemoteTarget;
 use sc_core::{LimitWindow, Provider as P, Target};
 use serde::{Deserialize, Serialize};
@@ -225,7 +225,6 @@ pub fn open(app: &mut App) {
 }
 
 const PATH: &str = r#"export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "#;
-const CLAUDE_PROBE: &str = "Reply with just: ok";
 
 /// Läser kvoten: Codex ur sessionsfilen, agy med `agy usage`, och Claude (bara med
 /// `with_claude`) genom en mycket liten Claude-körning.
@@ -280,42 +279,7 @@ fn probe(
         }
         return Ok(out);
     }
-    if let Some(w) = parse::codex_latest_limits() {
-        out.push((P::Codex, w));
-    }
-    if let Some(agy) = discover::find("agy")
-        && let Some(text) = discover::output(&agy, &["usage", "--json"], 20)
-    {
-        out.push((P::Antigravity, parse::agy_usage(&text)));
-    }
-    if with_claude && let Some(claude) = discover::find("claude") {
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let mut cmd = std::process::Command::new(&claude.path);
-        cmd.args(&claude.prefix_args)
-            .args([
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--model",
-                "haiku",
-                "--effort",
-                "low",
-                "--",
-                CLAUDE_PROBE,
-            ])
-            .current_dir(dir.path())
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        sc_adapters::process::hide_console(&mut cmd);
-        if let Ok(o) = cmd.output() {
-            let text = String::from_utf8_lossy(&o.stdout);
-            if let Some(line) = text.lines().rev().find(|l| l.contains("rate_limit_event")) {
-                out.push((P::Claude, parse::claude_limits_line(line)));
-            }
-        }
-    }
-    Ok(out)
+    sc_adapters::usage::probe_local(with_claude)
 }
 
 pub fn refresh(app: &mut App, with_claude: bool) {

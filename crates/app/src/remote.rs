@@ -445,7 +445,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             app.show_tasks();
             Ok(())
         }
-        ServerMsg::Running { .. } | ServerMsg::Dir { .. } => Ok(()),
+        ServerMsg::Running { .. } | ServerMsg::Dir { .. } | ServerMsg::Usage { .. } => Ok(()),
         ServerMsg::Error { message } => {
             app.status(format!("Daemon: {message}"));
             Ok(())

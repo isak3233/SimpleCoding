@@ -11,6 +11,7 @@ mod render;
 mod side;
 mod sync;
 mod update;
+mod usage;
 use anyhow::{Context, Result};
 use chat::Chat;
 use network::{Link, Update};
@@ -125,6 +126,8 @@ fn show_sessions(w: &Phone, mut sessions: Vec<SessionInfo>) -> Vec<SessionInfo> 
 fn show_chat(w: &Phone, c: &mut Chat) {
     w.set_project(basename(&c.info.workdir).into());
     w.set_agent(c.info.provider.label().into());
+    w.set_quota(c.quota.as_str().into());
+    w.set_context_use(usage::context(c.context.0, c.context.1).into());
     w.set_running(c.info.running || c.seq < c.info.last_seq);
     let model = w.get_bubbles();
     let rows = model
@@ -156,6 +159,8 @@ struct App {
     daemon: Vec<SessionInfo>,
     cache: sync::Cache,
     updater: update::Updater,
+    usage_pending: Option<std::time::Instant>,
+    quotas: HashMap<Provider, String>,
     browsing: Option<std::time::Instant>,
     dir_path: String,
     dir_entries: Vec<sc_core::protocol::DirEntry>,
@@ -166,6 +171,11 @@ impl App {
             .with_file_name(format!("sync-{}.json", self.settings.cache_id))
     }
     fn connect(&mut self, w: &Phone, p: Pairing) {
+        self.usage_pending = None;
+        self.quotas.clear();
+        w.set_usage_cards(Default::default());
+        w.set_usage_busy(false);
+        w.set_usage_status("".into());
         w.set_vm(p.name.as_str().into());
         w.set_online(false);
         w.set_problem("".into());
@@ -219,6 +229,11 @@ impl App {
             c.side_replies(side);
             w.set_side_working(side.working);
         }
+        c.quota = self
+            .quotas
+            .get(&c.info.provider)
+            .cloned()
+            .unwrap_or_default();
         show_chat(w, &mut c);
         self.chat = Some(c);
         w.set_page(3);
@@ -271,6 +286,15 @@ impl App {
         {
             self.fallback(w);
         }
+        if let Some(start) = self.usage_pending {
+            if start.elapsed() >= Duration::from_secs(27) {
+                self.usage_pending = None;
+                w.set_usage_busy(false);
+            }
+            if start.elapsed() >= Duration::from_secs(5) && w.get_usage_cards().row_count() == 0 {
+                w.set_usage_status(usage::UPDATE.into());
+            }
+        }
         self.updater.poll(w);
         let mut changed = false;
         while let Some(update) = self.link.as_ref().and_then(|l| l.updates.try_recv().ok()) {
@@ -304,6 +328,8 @@ impl App {
                     }
                 }
                 Update::Offline(reason) => {
+                    self.usage_pending = None;
+                    w.set_usage_busy(false);
                     w.set_online(false);
                     w.set_problem(reason.into());
                 }
@@ -366,6 +392,43 @@ impl App {
                             folders::show(w, &path, parent, &self.dir_entries, w.get_show_hidden());
                         }
                     }
+                }
+                Update::Data(ServerMsg::Usage { providers }) => {
+                    self.usage_pending = None;
+                    w.set_usage_busy(false);
+                    w.set_usage_status("".into());
+                    for p in &providers {
+                        #[cfg(debug_assertions)]
+                        println!(
+                            "e2e: usage {} windows {} input {}",
+                            p.provider.id(),
+                            p.windows.len(),
+                            p.tokens_7d.input
+                        );
+                        self.quotas.insert(p.provider, usage::short(&p.windows));
+                    }
+                    usage::show(w, &providers);
+                    if let Some(c) = &mut self.chat {
+                        c.quota = self
+                            .quotas
+                            .get(&c.info.provider)
+                            .cloned()
+                            .unwrap_or_default();
+                        changed = true;
+                    }
+                }
+                Update::Data(ServerMsg::Error { message })
+                    if self.usage_pending.is_some() && message.contains("usage") =>
+                {
+                    self.usage_pending = None;
+                    w.set_usage_busy(false);
+                    w.set_usage_status(
+                        if message.contains("unknown") || message.contains("invalid message") {
+                            usage::UPDATE.into()
+                        } else {
+                            message.into()
+                        },
+                    );
                 }
                 Update::Data(ServerMsg::Error { .. }) if self.browsing.is_some() => {
                     self.fallback(w)
@@ -434,6 +497,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
         daemon: vec![],
         cache: Default::default(),
         updater: update::Updater::new(),
+        usage_pending: None,
+        quotas: Default::default(),
         browsing: None,
         dir_path: String::new(),
         dir_entries: vec![],
@@ -504,6 +569,15 @@ pub fn run(dir: PathBuf) -> Result<()> {
         ui.set_vm("".into());
         ui.set_page(0);
     });
+    callback!(on_usage, |a, ui, check_claude| {
+        ui.set_page(7);
+        if a.usage_pending.is_none() && ui.get_online() {
+            a.usage_pending = Some(std::time::Instant::now());
+            ui.set_usage_status("".into());
+            ui.set_usage_busy(true);
+            a.send(ClientMsg::Usage { check_claude });
+        }
+    });
     callback!(on_refresh, |a, ui| {
         if ui.get_online() {
             a.refresh()
@@ -525,6 +599,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 ui.set_project(basename(&s.workdir).into());
                 ui.set_running(false);
                 ui.set_agent(s.provider.label().into());
+                ui.set_quota("".into());
+                ui.set_context_use("".into());
                 ui.set_bubbles(ModelRc::from(bubbles.as_slice()));
                 ui.set_page(3);
                 return Ok(());

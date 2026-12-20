@@ -13,6 +13,8 @@ pub struct Item {
 pub struct Chat {
     pub info: SessionInfo,
     pub leader: bool,
+    pub quota: String,
+    pub context: (u64, u64),
     pub items: Vec<Item>,
     pub seq: u64,
     replies: usize,
@@ -43,6 +45,8 @@ impl Chat {
         Self {
             info,
             leader,
+            quota: String::new(),
+            context: (0, 0),
             items: vec![],
             seq: 0,
             replies: 0,
@@ -127,6 +131,15 @@ impl Chat {
                 self.seq = seq;
                 self.info.running = true;
                 match event {
+                    E::Limits { windows } if !windows.is_empty() => {
+                        self.quota = crate::usage::short(&windows);
+                    }
+                    E::Context { used, window } => {
+                        self.context.0 = used;
+                        if window > 0 {
+                            self.context.1 = window;
+                        }
+                    }
                     E::User { text } => {
                         if self.info.title.is_empty() {
                             self.info.title = text.chars().take(80).collect();

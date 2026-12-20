@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 
 prompt = sys.argv[-1]
 log_path = os.environ.get("CLAUDE_LOG")
@@ -21,5 +22,11 @@ print(json.dumps({"type": "system", "subtype": "init", "session_id": "c1"}))
 print(json.dumps({"type": "assistant", "message": {
     "content": [{"type": "text", "text": reply}]
 }}))
+now = int(time.time())
+print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+    "five_hour": {"utilization": 0.31, "resetsAt": now + 8100},
+    "seven_day": {"utilization": 0.72, "resetsAt": now + 225000}
+}}}))
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
-                  "result": reply, "usage": {}}))
+                  "result": reply, "total_cost_usd": 0.03,
+                  "usage": {"input_tokens": 1234, "output_tokens": 56}}))

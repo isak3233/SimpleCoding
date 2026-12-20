@@ -1,6 +1,6 @@
 //! Daemon-protokollet (WebSocket, JSON, en meddelanderad per ram). Se SPEC avsnitt 9.
 
-use crate::{AgentEvent, Provider, RunStatus, Task};
+use crate::{AgentEvent, LimitWindow, Provider, RunStatus, Task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -29,6 +29,10 @@ pub struct RunSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    Usage {
+        #[serde(default)]
+        check_claude: bool,
+    },
     ListDir {
         #[serde(default)]
         path: Option<String>,
@@ -55,6 +59,10 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Usage {
+        #[serde(default)]
+        providers: Vec<ProviderUsage>,
+    },
     Dir {
         #[serde(default)]
         path: String,
@@ -89,6 +97,28 @@ pub enum ServerMsg {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TokenTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub provider: Provider,
+    #[serde(default)]
+    pub windows: Vec<LimitWindow>,
+    /// Unix seconds, or zero if never checked.
+    #[serde(default)]
+    pub checked_at: i64,
+    #[serde(default)]
+    pub tokens_7d: TokenTotals,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

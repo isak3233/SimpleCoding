@@ -343,3 +343,104 @@ fn browse_and_create_folders() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn usage_migrates_and_merges_across_restarts() {
+    use sc_core::{LimitWindow, protocol::TokenTotals};
+    let path = tmp("usage").join("events.db");
+    Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE events(session_id TEXT, seq INTEGER, json TEXT, PRIMARY KEY(session_id,seq));
+         INSERT INTO events VALUES ('legacy',1,'{}');"
+    ).unwrap();
+    let log = EventLog::open(&path).unwrap();
+    assert_eq!(
+        log.0
+            .query_row("SELECT created_at FROM events", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let window = |used_percent| {
+        vec![LimitWindow {
+            name: "Week".into(),
+            used_percent,
+            resets_at: None,
+        }]
+    };
+    let tokens = |cost_usd| AgentEvent::Usage {
+        input_tokens: 100,
+        output_tokens: 10,
+        cost_usd,
+    };
+    let append = |session_id, seq, provider, event| {
+        log.append(
+            session_id,
+            seq,
+            provider,
+            &ServerMsg::Event {
+                session_id,
+                seq,
+                event,
+            },
+        )
+    };
+    let main = Uuid::new_v4();
+    let side = Uuid::new_v4();
+    append(main, 1, Provider::Claude, tokens(Some(20.)));
+    append(
+        main,
+        2,
+        Provider::Claude,
+        AgentEvent::Limits {
+            windows: window(12.),
+        },
+    );
+    append(
+        side,
+        1,
+        Provider::Claude,
+        AgentEvent::Limits {
+            windows: window(45.),
+        },
+    );
+    log.0
+        .execute("UPDATE events SET created_at=unixepoch()-8*86400", [])
+        .unwrap();
+    append(main, 3, Provider::Claude, tokens(Some(0.25)));
+    append(side, 2, Provider::Claude, tokens(None));
+    append(Uuid::new_v4(), 1, Provider::Codex, tokens(None));
+    drop(log);
+    let log = EventLog::open(&path).unwrap();
+    let rows = log.usage(&[], false, None).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].windows, window(45.));
+    assert!(rows[0].error.is_none());
+    assert!(rows[0].checked_at > 0 && rows[0].checked_at < sc_core::now() - 7 * 86400);
+    assert_eq!(
+        rows[0].tokens_7d,
+        TokenTotals {
+            input: 200,
+            output: 20,
+            cost_usd: Some(0.25)
+        }
+    );
+    assert_eq!(
+        rows[1].tokens_7d,
+        TokenTotals {
+            input: 100,
+            output: 10,
+            cost_usd: None
+        }
+    );
+    assert_eq!(rows[2].checked_at, 0);
+    let fresh = log
+        .usage(&[(Provider::Claude, window(72.))], true, None)
+        .unwrap();
+    assert_eq!(fresh[0].windows, window(72.));
+    assert!(fresh[0].checked_at > rows[0].checked_at);
+    let failed = log
+        .usage(&[(Provider::Claude, vec![])], true, Some("timeout"))
+        .unwrap();
+    assert_eq!(failed[0].windows, rows[0].windows);
+    assert_eq!(failed[0].error.as_deref(), Some("timeout"));
+}

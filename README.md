@@ -51,6 +51,8 @@ Binärerna är inte signerade:
   nyckeln: dela den inte.
 - VM:ens SSH-port måste gå att nå från telefonen (samma som när du kör `ssh` från datorn). Inga
   nya portar öppnas.
+- **Usage** (mätaren i chattlistan) visar agenternas kvoter, när de återställs och hur många
+  token som använts på VM:en de senaste sju dagarna. **Check Claude** gör ett litet Haiku-anrop.
 - **I appen:** chattlista per projektmapp (alla chattar som körts via daemonen, även från
   datorn), chatten med svar som strömmar och visas formaterade (rubriker, fetstil,
   punktlistor, numrerade listor, citat, kodblock), verktygsanrop och **Stop**.

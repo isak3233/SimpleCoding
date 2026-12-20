@@ -4,6 +4,7 @@
 pub mod discover;
 pub mod parse;
 pub mod process;
+pub mod usage;
 
 use sc_core::protocol::RunSpec;
 use sc_core::{AgentAdapter, CommandSpec, EventParser, McpServer, Provider, RunRequest};
