@@ -1,3 +1,12 @@
+# SimpleCoding v0.8.0: Usage på telefonen
+
+Senast uppdaterad 2026-12-21. Kod: Codex. Daemonen svarar på `Usage` (kvotfönster per agent, senast kända
+gränser sparas i events.db, tokens senaste 7 dagarna). Telefonen har en Usage-skärm och kvot/kontext i chattens rubrik.
+Verifierat: tester, emulator-e2e (falsk Claude med kvot- och token-händelser), skärmdumpar. Ej verifierat: riktiga
+CLI-avläsningar via daemonen på VM:en, riktig Pixel. Kräver daemon v0.8.0.
+
+---
+
 # SimpleCoding v0.7.0: QR i appen, Markdown, sidoagent och mappväljare på telefonen
 
 Senast uppdaterad 2026-12-20. Plan: docs/MOBILE-V07-PLAN.md. Codex fick slut på kvot mitt i;
