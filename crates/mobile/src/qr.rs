@@ -40,7 +40,7 @@ impl Frame<'_> {
             1 => {
                 let buf = self.extract(pw, ph);
                 let t = otsu(&buf);
-                rqrr::PreparedImage::prepare_from_bitmap(pw, ph, |x, y| buf[y * pw + x] < t)
+                rqrr::PreparedImage::prepare_from_bitmap(pw, ph, |x, y| buf[y * pw + x] <= t)
             }
             2 => {
                 let buf = self.extract(pw, ph);
@@ -57,7 +57,7 @@ impl Frame<'_> {
                 let (tw, th) = (pw * 8 / 9, ph * 8 / 9);
                 let buf = self.extract(tw, th);
                 let t = otsu(&buf);
-                rqrr::PreparedImage::prepare_from_bitmap(tw, th, |x, y| buf[y * tw + x] < t)
+                rqrr::PreparedImage::prepare_from_bitmap(tw, th, |x, y| buf[y * tw + x] <= t)
             }
             _ => rqrr::PreparedImage::prepare_from_greyscale(pw, ph, |x, row| self.sample(x, row)),
         };
@@ -103,7 +103,8 @@ fn otsu(buf: &[u8]) -> u8 {
         .enumerate()
         .map(|(i, &c)| i as f64 * c as f64)
         .sum();
-    let (mut sum_b, mut w_b, mut best_var, mut best_t) = (0.0, 0.0, -1.0, 128u8);
+    let (mut sum_b, mut w_b, mut best_var, mut best_lo, mut best_hi) =
+        (0.0, 0.0, -1.0, 128usize, 128usize);
     for (t, &count) in hist.iter().enumerate() {
         w_b += count as f64;
         if w_b == 0.0 {
@@ -119,10 +120,13 @@ fn otsu(buf: &[u8]) -> u8 {
         let var = w_b * w_f * (m_b - m_f) * (m_b - m_f);
         if var > best_var {
             best_var = var;
-            best_t = t as u8;
+            best_lo = t;
+            best_hi = t;
+        } else if (var - best_var).abs() <= f64::EPSILON * best_var.max(1.0) {
+            best_hi = t;
         }
     }
-    best_t
+    ((best_lo + best_hi) / 2) as u8
 }
 
 fn box2d_bitmap(buf: &[u8], w: usize, h: usize) -> Vec<bool> {
@@ -220,7 +224,10 @@ mod tests {
             (5, false, 0, 90, 4),
             (4, true, 15, 270, 0),
         ] {
-            assert!(read(&code, scale, rotate, noise, angle, attempt) == Some(Ok(code.clone())));
+            assert!(
+                read(&code, scale, rotate, noise, angle, attempt) == Some(Ok(code.clone())),
+                "failed for scale={scale} rotate={rotate} noise={noise} angle={angle} attempt={attempt}"
+            );
         }
     }
 
