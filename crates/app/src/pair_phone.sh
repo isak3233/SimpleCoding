@@ -20,5 +20,5 @@ keys="$HOME/.ssh/authorized_keys"
 touch "$keys"
 chmod 600 "$keys"
 # restrict alone still permits commands. Force sessions to fail while allowing direct-tcpip.
-printf '\n%s\n' 'restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:@PORT@" @PUBLIC_KEY@' >> "$keys"
+printf '\n%s\n' 'restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:@PORT@",permitopen="127.0.0.1:7878" @PUBLIC_KEY@' >> "$keys"
 printf '\nSC_TOKEN=%s\nSC_HOST_KEY=%s\nSC_USER=%s\n' "$token" "$host_key" "$user"

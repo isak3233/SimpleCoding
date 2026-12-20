@@ -52,12 +52,13 @@ fn provision(
     let response = run(&script)?;
     let (token, host_key, user) = parse_response(&response)?;
     let code = Pairing {
-        v: 1,
+        v: 2,
         name: t.name.clone(),
         host: host.into(),
         ssh_port,
         user: user.into(),
         daemon_port: t.daemon_port,
+        sync_port: 7878,
         token: token.into(),
         key: private.to_string(),
         host_key: host_key.into(),
@@ -166,7 +167,7 @@ mod tests {
                     assert!(script.contains(part), "{part}");
                 }
                 let options =
-                    r#"restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:9000" "#;
+                    r#"restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:9000",permitopen="127.0.0.1:7878" "#;
                 let line = script
                     .split_once(options)
                     .unwrap()

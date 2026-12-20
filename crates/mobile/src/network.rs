@@ -269,6 +269,7 @@ async fn authenticated_tunnel() -> Result<()> {
         ssh_port: listener.local_addr()?.port(),
         user: "test".into(),
         daemon_port: 12345,
+        sync_port: 7878,
         token: "test".into(),
         key: key.to_openssh(Default::default())?.to_string(),
         host_key: host.public_key().to_openssh()?,

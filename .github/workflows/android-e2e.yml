@@ -3,7 +3,7 @@ name: Android end-to-end test
 on:
   workflow_dispatch:
   push:
-    branches: [android-e2e]
+    branches: [android-e2e, mobile-update]
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
 
       - name: Build daemon and pairing helper
         run: |
-          cargo build --release -p simplecoding-daemon
+          cargo build --release -p simplecoding-daemon -p simplecoding-server
           cargo build -p simplecoding-mobile --example make_pairing
 
       - name: Install cargo-apk

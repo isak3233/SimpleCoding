@@ -20,11 +20,12 @@ fn main() -> Result<()> {
         );
     };
     let pairing = Pairing {
-        v: 1,
+        v: 2,
         host: host.clone(),
         ssh_port: ssh_port.parse()?,
         user: user.clone(),
         daemon_port: daemon_port.parse()?,
+        sync_port: 7878,
         token: token.clone(),
         key: fs::read_to_string(key)?,
         host_key: fs::read_to_string(host_key)?.trim().to_owned(),
