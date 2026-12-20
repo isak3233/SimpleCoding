@@ -11,6 +11,12 @@ adb shell input keyevent KEYCODE_WAKEUP
 adb logcat -c
 adb shell monkey -p "$app" -c android.intent.category.LAUNCHER 1
 sleep 15
+focus=$(adb shell dumpsys window | grep 'mCurrentFocus=' || true)
+echo "$focus"
+if [[ "$focus" == *"com.google.android.apps.nexuslauncher"* ]] || [[ "$focus" == *"Application Not Responding"* ]]; then
+    adb shell am force-stop com.google.android.apps.nexuslauncher
+    sleep 3
+fi
 pid=$(adb shell pidof "$app")
 adb shell input tap 720 1010
 sleep 1
