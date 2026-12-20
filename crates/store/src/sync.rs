@@ -258,6 +258,20 @@ impl Store {
         Ok(applied)
     }
 
+    /// En ny server har egna revisionsnummer och saknar kanske vår historik.
+    pub fn select_sync_server(&self, key: &str) -> Result<()> {
+        if self.meta("sync_server")?.as_deref() == Some(key) {
+            return Ok(());
+        }
+        let tx = self.0.unchecked_transaction()?;
+        for t in &TABLES {
+            tx.execute(&format!("UPDATE {} SET dirty=1", t.name), [])?;
+        }
+        self.set_last_pulled_rev(0)?;
+        self.set_meta("sync_server", key)?;
+        tx.commit()
+    }
+
     pub fn last_pulled_rev(&self) -> Result<i64> {
         Ok(self
             .meta("sync_rev")?

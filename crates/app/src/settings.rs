@@ -16,6 +16,12 @@ pub fn model(names: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
 }
 
 pub fn refresh(app: &App) {
+    app.window.set_sync_vm(
+        app.config
+            .sync_target()
+            .map_or("", |t| t.name.as_str())
+            .into(),
+    );
     app.window.set_vm_list(model(
         app.config
             .targets
@@ -24,9 +30,13 @@ pub fn refresh(app: &App) {
     ));
 }
 
-fn persist(app: &mut App, index: i32, target: Option<RemoteTarget>) -> Result<(), String> {
-    let mut c = app.config.clone();
+fn change_target(c: &mut config::Config, index: i32, target: Option<RemoteTarget>) {
     if let Some(t) = target {
+        if t.sync {
+            for other in &mut c.targets {
+                other.sync = false;
+            }
+        }
         if index < 0 {
             c.targets.push(t)
         } else {
@@ -35,7 +45,18 @@ fn persist(app: &mut App, index: i32, target: Option<RemoteTarget>) -> Result<()
     } else {
         c.targets.remove(index as usize);
     }
+}
+
+fn persist(app: &mut App, index: i32, target: Option<RemoteTarget>) -> Result<(), String> {
+    let mut c = app.config.clone();
+    change_target(&mut c, index, target);
     config::save(&c).map_err(|e| format!("Could not save VM settings: {e}"))?;
+    let changed = app.config.sync_target() != c.sync_target();
+    for old in &app.config.targets {
+        if c.target(&old.name) != Some(old) && !app.has_runs_on(&old.name) {
+            app.remote.forget(&old.name);
+        }
+    }
     app.config = c;
     app.refresh_targets();
     app.window.set_agent_target(0);
@@ -43,6 +64,10 @@ fn persist(app: &mut App, index: i32, target: Option<RemoteTarget>) -> Result<()
     refresh(app);
     app.window.set_settings_message("VM settings saved.".into());
     app.window.set_editing(false);
+    if changed {
+        app.window.set_sync_status(Default::default());
+        crate::sync::start_with(app, true);
+    }
     Ok(())
 }
 
@@ -61,6 +86,8 @@ fn edit(app: &mut App, i: i32) {
             .unwrap_or_default()
             .into(),
     );
+    w.set_vm_sync(t.is_some_and(|t| t.sync));
+    w.set_saved_sync(w.get_vm_sync());
     w.set_port(t.map_or(7879, |t| t.daemon_port).to_string().into());
     w.set_feedback("".into());
     w.set_saved_host(w.get_host());
@@ -85,6 +112,8 @@ fn action_vm(app: &mut App, action: &str) -> Result<(), String> {
             .ok()
             .filter(|p| *p > 0)
             .ok_or("Enter a port between 1 and 65535.")?,
+        sync: w.get_vm_sync(),
+        sync_port: old.map_or(7878, |t| t.sync_port),
         local_port: old.map_or(0, |t| t.local_port),
         token: old.and_then(|t| t.token.clone()),
     };
@@ -138,7 +167,7 @@ fn action_vm(app: &mut App, action: &str) -> Result<(), String> {
     w.set_busy(true);
     w.set_feedback(
         if install {
-            "Installing or updating the daemon…"
+            "Installing or updating the daemon and sync server…"
         } else {
             "Testing SSH… "
         }
@@ -146,7 +175,7 @@ fn action_vm(app: &mut App, action: &str) -> Result<(), String> {
     );
     std::thread::spawn(move || {
         let result = if install {
-            vm_setup::install(t.daemon_port, |s| vm_setup::ssh(&t, s))
+            vm_setup::install(t.daemon_port, t.sync_port, |s| vm_setup::ssh(&t, s))
                 .map(|token| t.token = Some(token))
         } else {
             vm_setup::ssh(&t, "echo ok").and_then(|s| {
@@ -162,9 +191,17 @@ fn action_vm(app: &mut App, action: &str) -> Result<(), String> {
             let result = result.and_then(|_| {
                 if install {
                     a.remote.forget(&t.name);
+                    t.sync |= a
+                        .config
+                        .sync_target()
+                        .is_none_or(|other| other.name == t.name);
+                    let restart_sync = a.config.sync_target() == Some(&t);
                     persist(a, i, Some(t))?;
+                    if restart_sync {
+                        crate::sync::start_with(a, true);
+                    }
                     a.window.set_settings_message(
-                        "Daemon installed or updated to the latest version, VM saved.".into(),
+                        "Daemon and sync server installed or updated. VM saved.".into(),
                     );
                     Ok(())
                 } else {
@@ -284,4 +321,27 @@ pub fn wire(w: &MainWindow) {
     w.on_browse(|i, name| {
         with_app(|a| browse(a, i, &name));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn switching_vm_moves_sync_and_preserves_custom_port() {
+        let mut c = config::Config {
+            targets: config::targets_from_text("one a\ntwo b").unwrap(),
+            ..Default::default()
+        };
+        for index in [0, 1] {
+            let mut t = c.targets[index].clone();
+            t.sync = true;
+            t.sync_port = 9999;
+            change_target(&mut c, index as i32, Some(t));
+            assert_eq!(c.targets.iter().filter(|t| t.sync).count(), 1);
+            assert_eq!(c.sync_target(), Some(&c.targets[index]));
+        }
+        assert_eq!(c.targets[0].sync_port, 9999);
+        change_target(&mut c, 1, None);
+        assert!(c.sync_target().is_none());
+    }
 }

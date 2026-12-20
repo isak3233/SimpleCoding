@@ -735,10 +735,14 @@ export component MainWindow inherits Window {
     in property <string> saved-host;
     in property <string> saved-name;
     in property <string> saved-identity;
+    in-out property <bool> vm-sync;
+    in property <bool> saved-sync;
+    in property <string> sync-vm;
+    in property <string> sync-status;
     in property <string> saved-port;
     private property <bool> can-pair: root.vm-index >= 0 && root.host != "" && root.host != "-"
         && root.host == root.saved-host && root.vm-name == root.saved-name
-        && root.identity == root.saved-identity && root.port == root.saved-port;
+        && root.identity == root.saved-identity && root.port == root.saved-port && root.vm-sync == root.saved-sync;
     in property <string> pair-code;
     in property <image> pair-qr;
     in property <string> copy-status;
@@ -1765,6 +1769,8 @@ export component MainWindow inherits Window {
                             }
                             if root.has-chat: Help { text: "Lets other devices drive this chat. Changes apply immediately."; }
                             Section { title: "Sync"; }
+                            if root.sync-vm != "": Text { text: "Syncing through " + root.sync-vm; font-weight: 600; overflow: elide; }
+                            if root.sync-status != "": Help { text: root.sync-status; }
                             Text { text: "Sync server"; font-weight: 600; }
                             Tooltip { hint: "Server URL for syncing chats";
                                 LineEdit { placeholder-text: "http://127.0.0.1:7878 (via SSH tunnel)"; text <=> root.server-url; }
@@ -1774,7 +1780,7 @@ export component MainWindow inherits Window {
                                 LineEdit { placeholder-text: "Sync access token"; text <=> root.token; input-type: password; }
 
                             }
-                            Help { text: "Save the server URL and matching token before syncing."; }
+                            Help { text: root.sync-vm == "" ? "Save the server URL and matching token before syncing." : "Manual server settings apply when VM sync is off."; }
 
                             Section { title: "Remote machines (VMs)"; }
                             HorizontalLayout { spacing: Ui.sm;
@@ -1930,6 +1936,13 @@ export component MainWindow inherits Window {
                                 }
                             }
 
+                            Toggle {
+                                label: "Sync chats through this VM";
+                                enabled: !root.busy;
+                                checked: root.vm-sync;
+                                toggle => { root.vm-sync = !root.vm-sync; }
+                            }
+                            Help { text: "Keeps projects and chats the same on every computer and the phone. Uses the sync server on this VM, installed by Install or update on VM."; }
                             Section { title: "Connection"; }
                             HorizontalLayout {
                                 spacing: Ui.sm;
@@ -1938,7 +1951,7 @@ export component MainWindow inherits Window {
                                     Button { text: "Test connection"; enabled: !root.busy; clicked => { root.vm-action("test"); } }
                                 }
                                 Tooltip {
-                                    hint: "Install the latest Linux daemon on this VM, or update an existing one (restarts it), and save this connection.";
+                                    hint: "Install or update the agent and sync services on this Linux VM and save this connection.";
                                     Button { text: "Install or update on VM"; enabled: !root.busy; clicked => { root.vm-action("install"); } }
                                 }
                                 Tooltip {
@@ -1946,7 +1959,7 @@ export component MainWindow inherits Window {
                                     Button { text: "Pair phone…"; enabled: root.can-pair && !root.busy; clicked => { root.vm-action("pair"); } }
                                 }
                             }
-                            Help { text: "Install starts a user daemon on Linux (or reuses the one already there) and saves the VM with its token. Save alone does not install anything."; }
+                            Help { text: "Install enables sync unless another VM already handles it. Save alone does not install anything."; }
                             Help { text: "Pair phone lets the SimpleCoding Android app reach this VM’s agent service. The phone gets its own SSH key with TCP connections limited to that service. To see chats on the phone, use Install or update on VM to get daemon v0.5.0 or newer."; }
                         }
                         if root.picking: VerticalLayout {

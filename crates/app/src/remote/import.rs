@@ -1,0 +1,316 @@
+//! Import uses the same transcript as live runs, without triggering notifications,
+//! queued prompts or other end-of-run actions for historical turns.
+use super::{seq_key, stored_seq};
+use crate::chat::Transcript;
+use sc_adapters::process::RunOutput;
+use sc_core::protocol::{ClientMsg, SessionInfo};
+use sc_core::{AgentEvent, Message, Project, Session, Target};
+use sc_store::{Result, Store};
+use std::collections::{HashMap, VecDeque};
+use uuid::Uuid;
+
+#[derive(Debug, PartialEq)]
+enum Plan {
+    Create,
+    CatchUp(u64),
+    Skip,
+}
+
+fn plan(known: bool, hidden: bool, busy: bool, stored: u64, last: u64) -> Plan {
+    if hidden || busy {
+        Plan::Skip
+    } else if !known {
+        Plan::Create
+    } else if last > stored {
+        Plan::CatchUp(stored)
+    } else {
+        Plan::Skip
+    }
+}
+
+fn create(store: &Store, target: Target, info: &SessionInfo) -> Result<()> {
+    let project = match store
+        .projects()?
+        .into_iter()
+        .find(|p| p.target == target && p.path == info.workdir)
+    {
+        Some(p) => p,
+        None => {
+            let p = Project::new(&info.workdir, target);
+            store.upsert_project(&p)?;
+            p
+        }
+    };
+    let mut s = Session::new(&project, info.provider);
+    s.id = info.session_id;
+    s.title.clone_from(&info.title);
+    s.model.clone_from(&info.model);
+    s.yolo = info.yolo;
+    s.conversation_id.clone_from(&info.conversation_id);
+    s.updated_at = info.updated_at.saturating_mul(1000);
+    store.insert_session_if_missing(&s)
+}
+
+pub(super) fn discover(
+    store: &Store,
+    name: &str,
+    info: &SessionInfo,
+    busy: bool,
+) -> Result<Option<ClientMsg>> {
+    let id = info.session_id;
+    let target = Target::Remote { name: name.into() };
+    let local = store.session(id)?;
+    let hidden = match &local {
+        Some(s) => s.archived || s.target != target,
+        None => store.session_deleted(id)?,
+    };
+    let after_seq = match plan(
+        local.is_some(),
+        hidden,
+        busy,
+        stored_seq(store, id)?,
+        info.last_seq,
+    ) {
+        Plan::Create => {
+            create(store, target, info)?;
+            0
+        }
+        Plan::CatchUp(seq) => seq,
+        Plan::Skip => return Ok(None),
+    };
+    Ok(Some(ClientMsg::Attach {
+        session_id: id,
+        after_seq,
+    }))
+}
+
+struct Replay {
+    seq: u64,
+    transcript: Transcript,
+    // Older clients synced random message IDs but no daemon cursor.
+    previous: VecDeque<Message>,
+    conversation: Option<String>,
+    changed: bool,
+}
+
+impl Replay {
+    fn new(store: &Store, id: Uuid) -> Result<Self> {
+        let seq = stored_seq(store, id)?;
+        let last = store.last_message_time(id)?;
+        Ok(Self {
+            seq,
+            transcript: Transcript::starting_after(id, last),
+            changed: false,
+            previous: if seq == 0 {
+                store.messages(id)?.into()
+            } else {
+                VecDeque::new()
+            },
+            conversation: None,
+        })
+    }
+
+    fn convert(&mut self, seq: u64, out: RunOutput) -> Vec<Message> {
+        self.seq = seq;
+        let messages = match out {
+            RunOutput::Event(AgentEvent::Started { conversation_id })
+                if !conversation_id.is_empty() =>
+            {
+                self.conversation = Some(conversation_id);
+                Vec::new()
+            }
+            RunOutput::Event(event) => self.transcript.apply_at(Some(seq), &event),
+            RunOutput::Exit(status) => self.transcript.finish_at(Some(seq), status),
+        };
+        messages
+            .into_iter()
+            .filter(|m| {
+                if self.previous.front().is_some_and(|p| {
+                    p.id == m.id
+                        || (p.role == m.role
+                            && p.body == m.body
+                            && p.title == m.title
+                            && p.detail == m.detail)
+                }) {
+                    self.previous.pop_front();
+                    false
+                } else {
+                    self.previous.clear();
+                    true
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Imports(HashMap<Uuid, Replay>);
+
+impl Imports {
+    pub fn accept(
+        &mut self,
+        store: &Store,
+        name: &str,
+        id: Uuid,
+        seq: u64,
+        out: RunOutput,
+    ) -> Result<bool> {
+        let Some(s) = store.session(id)? else {
+            self.0.remove(&id);
+            return Ok(false);
+        };
+        if s.archived || !matches!(&s.target, Target::Remote{name:n} if n == name) {
+            self.0.remove(&id);
+            return Ok(false);
+        }
+        let replay = match self.0.entry(id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Replay::new(store, id)?),
+        };
+        if seq <= replay.seq {
+            return Ok(false);
+        }
+        let status = match out {
+            RunOutput::Exit(status) => Some(status),
+            _ => None,
+        };
+        for msg in replay.convert(seq, out) {
+            store.add_message(&msg)?;
+            replay.changed = true;
+        }
+        if let Some(status) = status {
+            if replay.changed || s.status == sc_core::RunStatus::Idle {
+                store.remote_done(id, status, replay.conversation.as_deref())?;
+            }
+            // Only checkpoint complete turns: a disconnect during a tool call or
+            // streamed answer must replay the opening event too.
+            store.set_meta(&seq_key(id), &seq.to_string())?;
+            if replay.previous.is_empty() {
+                self.0.remove(&id);
+            } else {
+                replay.changed = false;
+                replay.conversation = None;
+                replay.transcript.items.clear();
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_core::{Provider, Role, RunStatus};
+
+    #[test]
+    fn only_missing_or_behind_chats_need_replay() {
+        assert_eq!(plan(false, false, false, 0, 9), Plan::Create);
+        assert_eq!(plan(true, false, false, 4, 9), Plan::CatchUp(4));
+        assert_eq!(plan(true, false, false, 9, 9), Plan::Skip);
+        assert_eq!(plan(true, false, false, 10, 9), Plan::Skip);
+        assert_eq!(plan(true, false, true, 4, 9), Plan::Skip);
+        assert_eq!(plan(false, true, false, 0, 9), Plan::Skip);
+        assert_eq!(plan(true, true, false, 0, 9), Plan::Skip);
+    }
+
+    #[test]
+    fn phone_prompts_text_tools_and_errors_use_live_message_format() {
+        let id = Uuid::new_v4();
+        let mut t = Transcript::new(id);
+        let events = [
+            AgentEvent::User {
+                text: "hello".into(),
+            },
+            AgentEvent::TextDelta {
+                text: "partial".into(),
+            },
+            AgentEvent::Text {
+                text: "answer".into(),
+            },
+            AgentEvent::ToolCall {
+                id: "1".into(),
+                name: "Read".into(),
+                input: r#"{"path":"file"}"#.into(),
+            },
+            AgentEvent::ToolResult {
+                id: "1".into(),
+                output: "content".into(),
+                is_error: false,
+            },
+            AgentEvent::Error {
+                message: "oops".into(),
+                quota: false,
+            },
+        ];
+        let messages: Vec<_> = events
+            .iter()
+            .enumerate()
+            .flat_map(|(i, e)| t.apply_at(Some(i as u64 + 1), e))
+            .collect();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| (m.role, m.body.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Role::User, "hello"),
+                (Role::Assistant, "answer"),
+                (Role::Tool, "file"),
+                (Role::Error, "oops")
+            ]
+        );
+        assert_eq!(messages[2].detail, "content");
+        let mut live = Transcript::new(id);
+        assert_eq!(live.prompt(Some(1), "hello").id, messages[0].id);
+        assert_ne!(live.prompt(Some(1), "retry").id, messages[0].id);
+    }
+
+    #[test]
+    fn interrupted_replay_preserves_partial_text_and_hidden_chats_stay_hidden() {
+        let store = Store::in_memory().unwrap();
+        let id = Uuid::new_v4();
+        let info = SessionInfo {
+            session_id: id,
+            workdir: "/repo".into(),
+            provider: Provider::Codex,
+            model: None,
+            title: "title".into(),
+            updated_at: 3,
+            running: false,
+            last_seq: 5,
+            conversation_id: None,
+            yolo: false,
+        };
+        discover(&store, "vm", &info, false).unwrap();
+        for interrupted in [true, false] {
+            let mut imports = Imports::default();
+            let mut accept = |seq, out| imports.accept(&store, "vm", id, seq, out).unwrap();
+            accept(
+                1,
+                RunOutput::Event(AgentEvent::User {
+                    text: "question".into(),
+                }),
+            );
+            accept(
+                2,
+                RunOutput::Event(AgentEvent::TextDelta { text: "a".into() }),
+            );
+            if !interrupted {
+                accept(
+                    3,
+                    RunOutput::Event(AgentEvent::TextDelta { text: "b".into() }),
+                );
+                accept(4, RunOutput::Exit(RunStatus::Done));
+            }
+        }
+        let messages = store.messages(id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].body, "ab");
+        store.update_session(id, |s| s.archived = true).unwrap();
+        assert!(discover(&store, "vm", &info, false).unwrap().is_none());
+        store.delete_session(id).unwrap();
+        assert!(discover(&store, "vm", &info, false).unwrap().is_none());
+        assert!(store.session(id).unwrap().is_none());
+    }
+}

@@ -68,6 +68,7 @@ fn main() -> anyhow::Result<()> {
         std::time::Duration::from_secs(1),
         || {
             with_app(App::poll_tasks);
+            with_app(remote::poll);
         },
     );
 
