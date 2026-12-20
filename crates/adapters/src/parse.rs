@@ -2,7 +2,7 @@
 //! CLI-versioner med fler händelsetyper inte stör.
 
 use sc_core::event::looks_like_quota_error;
-use sc_core::{AgentEvent, EventParser};
+use sc_core::{AgentEvent, EventParser, LimitWindow};
 use serde_json::Value;
 
 fn str_of(v: &Value) -> String {
@@ -42,6 +42,37 @@ fn error(message: impl Into<String>) -> AgentEvent {
 #[derive(Default)]
 pub struct ClaudeParser {
     started: bool,
+    model: String,
+    context: u64,
+}
+
+/// Namn på kvotfönster ur fönstrets längd.
+fn window_name(key: &str) -> String {
+    match key {
+        "five_hour" | "5h" => "5 hours".into(),
+        "seven_day" | "weekly" => "Week".into(),
+        "seven_day_opus" => "Week (Opus)".into(),
+        "seven_day_sonnet" => "Week (Sonnet)".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+/// `rate_limit_event` från Claude Code: `unifiedWindows.<namn>.utilization` (0–1).
+fn claude_limits(info: &Value) -> Vec<LimitWindow> {
+    let mut out: Vec<LimitWindow> = info["unifiedWindows"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, w)| {
+            Some(LimitWindow {
+                name: window_name(key),
+                used_percent: (w["utilization"].as_f64()? * 100.0).clamp(0.0, 100.0),
+                resets_at: w["resetsAt"].as_i64(),
+            })
+        })
+        .collect();
+    out.sort_by_key(|w| w.name != "5 hours");
+    out
 }
 
 impl EventParser for ClaudeParser {
@@ -54,6 +85,7 @@ impl EventParser for ClaudeParser {
         let mut out = Vec::new();
         match v["type"].as_str().unwrap_or_default() {
             "system" if v["subtype"] == "init" => {
+                self.model = str_of(&v["model"]);
                 if !self.started {
                     self.started = true;
                     out.push(AgentEvent::Started {
@@ -70,6 +102,15 @@ impl EventParser for ClaudeParser {
                 }
             }
             "assistant" if !from_subagent => {
+                let u = &v["message"]["usage"];
+                let used = u64_of(&u["input_tokens"])
+                    + u64_of(&u["cache_creation_input_tokens"])
+                    + u64_of(&u["cache_read_input_tokens"])
+                    + u64_of(&u["output_tokens"]);
+                if used > 0 && used != self.context {
+                    self.context = used;
+                    out.push(AgentEvent::Context { used, window: 0 });
+                }
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     match block["type"].as_str().unwrap_or_default() {
                         "text" => out.push(AgentEvent::Text {
@@ -95,6 +136,12 @@ impl EventParser for ClaudeParser {
                     }
                 }
             }
+            "rate_limit_event" => {
+                let windows = claude_limits(&v["rate_limit_info"]);
+                if !windows.is_empty() {
+                    out.push(AgentEvent::Limits { windows });
+                }
+            }
             "result" => {
                 let u = &v["usage"];
                 out.push(AgentEvent::Usage {
@@ -104,6 +151,24 @@ impl EventParser for ClaudeParser {
                     output_tokens: u64_of(&u["output_tokens"]),
                     cost_usd: v["total_cost_usd"].as_f64(),
                 });
+                let models = &v["modelUsage"];
+                let window = models[self.model.as_str()]["contextWindow"]
+                    .as_u64()
+                    .or_else(|| {
+                        models
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|(_, m)| m["contextWindow"].as_u64())
+                            .max()
+                    })
+                    .unwrap_or(0);
+                if self.context > 0 {
+                    out.push(AgentEvent::Context {
+                        used: self.context,
+                        window,
+                    });
+                }
                 let is_error = v["is_error"].as_bool().unwrap_or(false)
                     || v["subtype"]
                         .as_str()
@@ -126,10 +191,190 @@ impl EventParser for ClaudeParser {
     }
 }
 
-/// `codex exec --json`. Formatet är taget från Codex dokumentation och inte
-/// verifierat mot en inloggad Codex här.
+/// `codex exec --json`. Kontext och kvot finns inte i JSON-strömmen, så de läses ur
+/// Codex egen sessionsfil (`~/.codex/sessions/…/rollout-…-<tråd>.jsonl`) efter varje tur.
 #[derive(Default)]
-pub struct CodexParser;
+pub struct CodexParser {
+    thread: String,
+}
+
+fn codex_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(Into::into)
+        .or_else(|| sc_core::config::home_dir().map(|h| h.join(".codex")))
+}
+
+/// Sessionsfilen för en tråd. Letar bara i de senaste dagarnas mappar.
+fn codex_rollout(thread: &str) -> Option<std::path::PathBuf> {
+    fn newest(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        v.sort();
+        v.reverse();
+        v
+    }
+    if thread.is_empty() {
+        return None;
+    }
+    let root = codex_home()?.join("sessions");
+    let days = newest(&root)
+        .into_iter()
+        .take(2)
+        .flat_map(|y| newest(&y).into_iter().take(2))
+        .flat_map(|m| newest(&m).into_iter().take(3))
+        .take(3);
+    for day in days {
+        for entry in std::fs::read_dir(day).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(&format!("{thread}.jsonl")) {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+/// Senaste Codex-kvoten på den här datorn (ur den nyaste sessionsfilen).
+pub fn codex_latest_limits() -> Option<Vec<LimitWindow>> {
+    let root = codex_home()?.join("sessions");
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    let mut dirs = vec![root];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified())
+                && newest.as_ref().is_none_or(|(t, _)| modified > *t)
+            {
+                newest = Some((modified, path));
+            }
+        }
+    }
+    let text = std::fs::read_to_string(newest?.1).ok()?;
+    codex_token_count(&text).into_iter().find_map(|e| match e {
+        AgentEvent::Limits { windows } => Some(windows),
+        _ => None,
+    })
+}
+
+/// `agy usage --json`: grupper med fönster och hur stor del som återstår.
+pub fn agy_usage(text: &str) -> Vec<LimitWindow> {
+    let Some(v) = text
+        .lines()
+        .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for g in v["command"]["data"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let group = str_of(&g["name"])
+            .replace(" models", "")
+            .replace(" Models", "");
+        for b in g["buckets"].as_array().into_iter().flatten() {
+            if b["disabled"].as_bool() == Some(true) {
+                continue;
+            }
+            let Some(left) = b["remaining_fraction"].as_f64() else {
+                continue;
+            };
+            out.push(LimitWindow {
+                name: format!("{group} · {}", window_name(&str_of(&b["window"]))),
+                used_percent: ((1.0 - left) * 100.0).clamp(0.0, 100.0),
+                resets_at: b["reset_time"].as_str().and_then(unix_from_rfc3339),
+            });
+        }
+    }
+    out
+}
+
+/// `2026-12-20T08:00:06Z` → Unix-sekunder (bara UTC-formatet som agy skriver).
+pub fn unix_from_rfc3339(s: &str) -> Option<i64> {
+    let s = s.trim().trim_end_matches('Z');
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<i64>());
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let mut t = time
+        .split(':')
+        .map(|x| x.split('.').next().unwrap_or("0").parse::<i64>());
+    let (h, min, sec) = (
+        t.next()?.ok()?,
+        t.next()?.ok()?,
+        t.next().unwrap_or(Ok(0)).ok()?,
+    );
+    // Dagar sedan 1970-01-01 (Howard Hinnants algoritm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + min * 60 + sec)
+}
+
+/// Claudes kvot ur en `rate_limit_event`-rad.
+pub fn claude_limits_line(line: &str) -> Vec<LimitWindow> {
+    serde_json::from_str::<Value>(line)
+        .map(|v| claude_limits(&v["rate_limit_info"]))
+        .unwrap_or_default()
+}
+
+/// Kontext och kvot ur sista `token_count`-raden i en Codex-sessionsfil.
+pub fn codex_token_count(text: &str) -> Vec<AgentEvent> {
+    let Some(v) = text
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"token_count\""))
+        .find_map(|l| serde_json::from_str::<Value>(l).ok())
+    else {
+        return Vec::new();
+    };
+    let p = if v["payload"].is_object() {
+        &v["payload"]
+    } else {
+        &v
+    };
+    let mut out = Vec::new();
+    let info = &p["info"];
+    let used = u64_of(&info["last_token_usage"]["total_tokens"]);
+    if used > 0 {
+        out.push(AgentEvent::Context {
+            used,
+            window: u64_of(&info["model_context_window"]),
+        });
+    }
+    let windows: Vec<LimitWindow> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|k| {
+            let w = &p["rate_limits"][*k];
+            let minutes = w["window_minutes"].as_u64()?;
+            Some(LimitWindow {
+                name: match minutes {
+                    300 => "5 hours".into(),
+                    10080 => "Week".into(),
+                    m if m % 1440 == 0 => format!("{} days", m / 1440),
+                    m => format!("{} hours", m / 60),
+                },
+                used_percent: w["used_percent"].as_f64()?.clamp(0.0, 100.0),
+                resets_at: w["resets_at"].as_i64(),
+            })
+        })
+        .collect();
+    if !windows.is_empty() {
+        out.push(AgentEvent::Limits { windows });
+    }
+    out
+}
 
 impl EventParser for CodexParser {
     fn parse_line(&mut self, line: &str) -> Vec<AgentEvent> {
@@ -140,9 +385,12 @@ impl EventParser for CodexParser {
         let item = &v["item"];
         let id = str_of(&item["id"]);
         match v["type"].as_str().unwrap_or_default() {
-            "thread.started" => out.push(AgentEvent::Started {
-                conversation_id: str_of(&v["thread_id"]),
-            }),
+            "thread.started" => {
+                self.thread = str_of(&v["thread_id"]);
+                out.push(AgentEvent::Started {
+                    conversation_id: self.thread.clone(),
+                })
+            }
             "item.started" => match item["type"].as_str().unwrap_or_default() {
                 "command_execution" => out.push(AgentEvent::ToolCall {
                     id,
@@ -204,6 +452,11 @@ impl EventParser for CodexParser {
                     output_tokens: u64_of(&u["output_tokens"]),
                     cost_usd: None,
                 });
+                if let Some(text) =
+                    codex_rollout(&self.thread).and_then(|p| std::fs::read_to_string(p).ok())
+                {
+                    out.extend(codex_token_count(&text));
+                }
                 out.push(AgentEvent::Finished { ok: true });
             }
             "turn.failed" => {
@@ -274,6 +527,12 @@ impl EventParser for AgyParser {
                     output_tokens: u64_of(&u["output_tokens"]),
                     cost_usd: None,
                 });
+                let used = u64_of(&u["input_tokens"])
+                    + u64_of(&u["cache_read_tokens"])
+                    + u64_of(&u["output_tokens"]);
+                if used > 0 {
+                    out.push(AgentEvent::Context { used, window: 0 });
+                }
                 let ok = r["status"] == "SUCCESS";
                 if !ok {
                     let mut message = str_of(&r["error"]);
@@ -443,7 +702,7 @@ mod tests {
 
     #[test]
     fn codex_stream_becomes_common_events() {
-        let events = parse_all(&mut CodexParser, CODEX);
+        let events = parse_all(&mut CodexParser::default(), CODEX);
         assert_eq!(
             events,
             vec![
@@ -476,7 +735,7 @@ mod tests {
     #[test]
     fn codex_failed_turn_is_an_error() {
         let events = parse_all(
-            &mut CodexParser,
+            &mut CodexParser::default(),
             r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit."}}"#,
         );
         assert!(matches!(events[0], AgentEvent::Error { quota: true, .. }));
@@ -488,5 +747,74 @@ mod tests {
             ClaudeParser::default().parse_line("hej"),
             vec![AgentEvent::Log { line: "hej".into() }]
         );
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn claude_reports_context_and_limits() {
+        let mut p = ClaudeParser::default();
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-haiku-5-5"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":900,"output_tokens":4}},"parent_tool_use_id":null}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"seven_day":{"utilization":0.32,"resetsAt":1798059600},"five_hour":{"utilization":0.31,"resetsAt":1797744600}}}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"usage":{},"modelUsage":{"claude-haiku-5-5":{"contextWindow":1000000}}}"#,
+        ];
+        let events: Vec<_> = lines.iter().flat_map(|l| p.parse_line(l)).collect();
+        assert!(events.contains(&AgentEvent::Context {
+            used: 1006,
+            window: 0
+        }));
+        assert!(events.contains(&AgentEvent::Context {
+            used: 1006,
+            window: 1_000_000
+        }));
+        let limits = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::Limits { windows } => Some(windows.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(limits[0].name, "5 hours");
+        assert!((limits[0].used_percent - 31.0).abs() < 0.01);
+        assert_eq!(limits[1].name, "Week");
+    }
+
+    #[test]
+    fn agy_usage_becomes_windows() {
+        let text = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0,"reset_time":"2026-12-20T08:00:06Z"},{"window":"5h","disabled":true,"remaining_fraction":0.99}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.43},{"window":"5h","remaining_fraction":1}]}]}}}"#;
+        let w = agy_usage(text);
+        assert_eq!(w.len(), 3);
+        assert_eq!(w[0].name, "Gemini · Week");
+        assert_eq!(w[0].used_percent, 100.0);
+        assert_eq!(w[0].resets_at, Some(1_797_753_606));
+        assert_eq!(w[1].name, "Claude and GPT · Week");
+        assert_eq!(w[2].name, "Claude and GPT · 5 hours");
+        assert_eq!(unix_from_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+    }
+
+    #[test]
+    fn codex_session_file_gives_context_and_limits() {
+        let text = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":111230},"model_context_window":258400},"rate_limits":{"primary":{"used_percent":57.0,"window_minutes":300,"resets_at":1797664718},"secondary":{"used_percent":28.0,"window_minutes":10080,"resets_at":1798157557}}}}"#;
+        let events = codex_token_count(text);
+        assert_eq!(
+            events[0],
+            AgentEvent::Context {
+                used: 111230,
+                window: 258400
+            }
+        );
+        match &events[1] {
+            AgentEvent::Limits { windows } => {
+                assert_eq!(windows[0].name, "5 hours");
+                assert_eq!(windows[1].name, "Week");
+                assert_eq!(windows[1].used_percent, 28.0);
+            }
+            e => panic!("{e:?}"),
+        }
     }
 }

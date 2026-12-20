@@ -212,3 +212,20 @@ och VM-paket (Linux x64/arm64) → GitHub Release. Ingen signering.
 - Högst 3 samtidiga hjälpagenter, 30 min tidsgräns.
 - Sync: servern lagrar rader generiskt (tabell, id, updated_at, data, rev).
   Meddelanden är append-only, övrigt vinner senaste `updated_at`.
+- v0.4: workflows är Markdown-filer (globala + projektets `.simplecoding/workflows/`) som skickas
+  som extra instruktioner: Claude `--append-system-prompt`, Codex `developer_instructions`,
+  agy före prompten. Frågor till användaren går via ett ```questions-block i svaret (JSON),
+  eftersom `claude -p` saknar AskUserQuestion.
+- v0.4: `/clear` lägger in en markör (Info-meddelande med titeln `clear`); äldre inlägg döljs men
+  finns kvar (meddelanden är append-only för sync). `/compact` sparar sammanfattningen som
+  Info-meddelande `summary` efter markören och skickar den med nästa prompt.
+- v0.4: sidoagenten kör med samma leverantör som chatten (Claude: Sonnet), effort low och
+  "edits only" (Claude `acceptEdits`, Codex `--sandbox workspace-write`, agy `--mode
+  accept-edits`). Svarets sista rad `TO_AGENT: …` skickas till huvudagenten (eller köas).
+- v0.4: projekt sorteras på namn (inte senaste chat) så att de inte hoppar.
+- v0.4: kontext och kvot: Claude ur `assistant.usage`, `modelUsage.contextWindow` och
+  `rate_limit_event`; Codex ur sessionsfilens `token_count`; agy ur `result.usage` och
+  `agy usage --json`. Tokens per tur sparas lokalt i tabellen `usage` (synkas inte).
+- v0.4: `AgentEvent` har en `Unknown`-variant så att app och daemon i olika versioner tål nya
+  händelser. Nya `RunSpec`-fält har `#[serde(default)]`; en gammal daemon ignorerar effort,
+  workflow och sidoagentläget.

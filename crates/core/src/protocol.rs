@@ -16,6 +16,14 @@ pub struct RunSpec {
     pub yolo: bool,
     /// Koppla på `simplecoding-mcp` så att ledaren kan delegera.
     pub delegation: bool,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Workflow och frågeformat. Se `RunRequest::instructions`.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// Sidoagenten: får ändra filer men inte köra kommandon.
+    #[serde(default)]
+    pub edits_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

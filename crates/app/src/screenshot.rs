@@ -1,5 +1,5 @@
 //! Rendera demovyer utan fönstersystem eller externa agentprocesser.
-use crate::{App, CliRow, MainWindow};
+use crate::{App, CliRow, LimitBar, MainWindow, QuestionOption, QuestionView, TokenRow, UsageRow};
 use anyhow::{Result, ensure};
 use sc_core::{Message, Project, Provider, Role, RunStatus, Session, Target, Task};
 use sc_store::Store;
@@ -19,12 +19,13 @@ impl Platform for Headless {
     }
 }
 
-fn seed(store: &Store) -> Result<Uuid> {
+fn seed(store: &Store) -> Result<(Uuid, Uuid)> {
     let project = Project::new("/demo/SimpleCoding", Target::Local);
     store.upsert_project(&project)?;
     let mut other = Session::new(&project, Provider::Claude);
     other.title = "Plan search".into();
     store.upsert_session(&other)?;
+    let other_id = other.id;
     let mut chat = Session::new(&project, Provider::Codex);
     chat.model = Some("gpt-6.3-astra".into());
     chat.title = "Title for empty chats".into();
@@ -63,7 +64,7 @@ fn seed(store: &Store) -> Result<Uuid> {
         created_at: chat.updated_at,
         updated_at: chat.updated_at,
     })?;
-    Ok(id)
+    Ok((id, other_id))
 }
 
 pub fn run(dir: &Path) -> Result<()> {
@@ -75,7 +76,7 @@ pub fn run(dir: &Path) -> Result<()> {
     ensure!(!fonts.is_empty(), "No system fonts found");
     std::fs::create_dir_all(dir)?;
     let store = Store::open(&crate::delegation::db_path())?;
-    let id = seed(&store)?;
+    let (id, other_id) = seed(&store)?;
     slint::platform::set_platform(Box::new(Headless))?;
     let w = MainWindow::new()?;
     let mut app = App::new(w.clone_strong(), store, Default::default());
@@ -132,6 +133,113 @@ pub fn run(dir: &Path) -> Result<()> {
     app.switcher_query("");
     save("switcher.png")?;
     w.set_switcher_open(false);
+    // v0.4: frågeflöde, kommandoförslag, sidfot, varning, användning, arkiv.
+    w.set_context_label("Context 45k / 1.0M (4%)".into());
+    w.set_context_percent(0.045);
+    w.set_limits_label("5h 31% · Week 32%".into());
+    w.set_question(QuestionView {
+        active: true,
+        index: 0,
+        total: 2,
+        header: "Database".into(),
+        text: "Which database should the sync server use?".into(),
+        multi: false,
+        options: [
+            QuestionOption {
+                label: "SQLite".into(),
+                description: "Simple, no extra server".into(),
+                recommended: true,
+                picked: false,
+            },
+            QuestionOption {
+                label: "PostgreSQL".into(),
+                description: "More setup, scales further".into(),
+                recommended: false,
+                picked: false,
+            },
+        ]
+        .as_slice()
+        .into(),
+    });
+    save("questions.png")?;
+    w.set_question(Default::default());
+    app.input_edited("/c");
+    save("commands.png")?;
+    app.input_edited("");
+    w.set_presence_warning(
+        "Claude Code is already running in this folder: an interactive session (terminal or tmux), pid 4242. Two agents editing the same files can conflict."
+            .into(),
+    );
+    w.set_running(true);
+    w.set_queued_count(1);
+    w.set_side_running(true);
+    save("presence-queue-side.png")?;
+    w.set_running(false);
+    w.set_queued_count(0);
+    w.set_side_running(false);
+    w.set_presence_warning("".into());
+    let bar = |name: &str, p: f32, reset: &str| LimitBar {
+        name: name.into(),
+        percent: p,
+        label: format!("{:.0}% used", p * 100.0).into(),
+        reset: reset.into(),
+    };
+    w.set_usage_rows(
+        [
+            UsageRow {
+                provider: "Claude Code".into(),
+                source: "Updated 2 min ago".into(),
+                bars: [
+                    bar("5 hours", 0.31, "resets in 3h 2m"),
+                    bar("Week", 0.32, "resets in 4d 2h"),
+                ]
+                .as_slice()
+                .into(),
+            },
+            UsageRow {
+                provider: "Codex".into(),
+                source: "Updated just now".into(),
+                bars: [
+                    bar("5 hours", 0.57, "resets in 1h 10m"),
+                    bar("Week", 0.28, "resets in 5d 3h"),
+                ]
+                .as_slice()
+                .into(),
+            },
+            UsageRow {
+                provider: "Antigravity".into(),
+                source: "Updated just now".into(),
+                bars: [
+                    bar("Gemini · Week", 1.0, "resets in 6h 41m"),
+                    bar("Claude and GPT · Week", 0.57, "resets in 3d 6h"),
+                ]
+                .as_slice()
+                .into(),
+            },
+        ]
+        .as_slice()
+        .into(),
+    );
+    w.set_token_rows(
+        [TokenRow {
+            label: "Claude Code · opus".into(),
+            value: "1.2M in · 40k out · 12 turns · $3.20".into(),
+        }]
+        .as_slice()
+        .into(),
+    );
+    w.set_usage_open(true);
+    save("usage.png")?;
+    w.set_usage_open(false);
+    w.set_deleting_project_name("SimpleCoding".into());
+    w.set_deleting_project("x".into());
+    save("delete-project.png")?;
+    w.set_deleting_project("".into());
+    app.archive_chat(other_id, true);
+    app.toggle_archived();
+    save("archived.png")?;
+    app.toggle_archived();
+    app.select_chat(id);
     // Fyll listan i förväg så open_settings inte startar CLI-kontroller.
     w.set_cli_rows(
         Provider::ALL

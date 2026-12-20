@@ -4719,18 +4719,19 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sc-adapters"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "sc-core",
  "serde_json",
+ "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "uuid",
 ]
 
 [[package]]
 name = "sc-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -4741,7 +4742,7 @@ dependencies = [
 
 [[package]]
 name = "sc-store"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -4939,7 +4940,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simplecoding"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4951,6 +4952,7 @@ dependencies = [
  "sc-adapters",
  "sc-core",
  "sc-store",
+ "serde",
  "serde_json",
  "simplecoding-mcp",
  "slint",
@@ -4965,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "simplecoding-daemon"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4982,7 +4984,7 @@ dependencies = [
 
 [[package]]
 name = "simplecoding-mcp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "sc-adapters",
@@ -4994,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "simplecoding-server"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",

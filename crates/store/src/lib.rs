@@ -11,7 +11,7 @@ use uuid::Uuid;
 pub use rusqlite::Error;
 pub type Result<T> = rusqlite::Result<T>;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects (
@@ -67,7 +67,35 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_by_session ON tasks(session_id, created_at);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS usage (
+    session_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cost_usd REAL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_by_time ON usage(created_at);
 ";
+
+/// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
+const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
+    ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "effort", "TEXT"),
+    ("sessions", "workflow", "TEXT"),
+];
+
+/// Tokens per leverantör och modell under en period.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageTotal {
+    pub provider: Provider,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub turns: u64,
+}
 
 pub struct Store(pub(crate) Connection);
 
@@ -84,7 +112,7 @@ fn provider_col(row: &Row, i: usize) -> Result<Provider> {
 }
 
 const SESSION_COLS: &str = "id, project_id, title, leader, model, workdir, target, yolo, \
-     remote_control, conversation_id, status, updated_at";
+     remote_control, conversation_id, status, updated_at, archived, effort, workflow";
 
 fn session_row(row: &Row) -> Result<Session> {
     Ok(Session {
@@ -100,6 +128,9 @@ fn session_row(row: &Row) -> Result<Session> {
         conversation_id: row.get(9)?,
         status: RunStatus::from_id(&row.get::<_, String>(10)?),
         updated_at: row.get(11)?,
+        archived: row.get(12)?,
+        effort: row.get(13)?,
+        workflow: row.get(14)?,
     })
 }
 
@@ -172,11 +203,19 @@ impl Store {
     fn init(c: Connection) -> Result<Self> {
         c.execute_batch("PRAGMA foreign_keys = ON;")?;
         let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version < SCHEMA_VERSION {
+        if version < 2 {
             // Version 1 (skelettet) skrev aldrig riktig data; börja om.
             c.execute_batch("DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS sessions;")?;
         }
         c.execute_batch(SCHEMA)?;
+        for (table, column, def) in ADDED_COLUMNS {
+            let exists = c
+                .prepare(&format!("SELECT {column} FROM {table} LIMIT 0"))
+                .is_ok();
+            if !exists {
+                c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"))?;
+            }
+        }
         c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Store(c))
     }
@@ -229,11 +268,13 @@ impl Store {
     pub fn upsert_session(&self, s: &Session) -> Result<()> {
         self.0.execute(
             "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
-                 remote_control, conversation_id, status, updated_at, dirty)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1)
+                 remote_control, conversation_id, status, updated_at, archived, effort, workflow,
+                 dirty)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,1)
              ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
                  workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
-                 status=?11, updated_at=?12, deleted_at=NULL, dirty=1",
+                 status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15,
+                 deleted_at=NULL, dirty=1",
             params![
                 s.id.to_string(),
                 s.project_id.to_string(),
@@ -247,6 +288,9 @@ impl Store {
                 s.conversation_id,
                 s.status.id(),
                 s.updated_at,
+                s.archived,
+                s.effort,
+                s.workflow,
             ],
         )?;
         Ok(())
@@ -399,6 +443,55 @@ impl Store {
         )
     }
 
+    // ---- Användning ----
+
+    /// Sparar en turs tokens. Synkas inte; varje dator räknar sina egna körningar.
+    pub fn add_usage(
+        &self,
+        session_id: Uuid,
+        provider: Provider,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: Option<f64>,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO usage (session_id, provider, model, input_tokens, output_tokens, cost_usd,
+                 created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                session_id.to_string(),
+                provider.id(),
+                model,
+                input_tokens as i64,
+                output_tokens as i64,
+                cost_usd,
+                sc_core::now_millis()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Summor per leverantör och modell sedan `since` (ms), störst först.
+    pub fn usage_since(&self, since: i64) -> Result<Vec<UsageTotal>> {
+        let mut q = self.0.prepare(
+            "SELECT provider, model, SUM(input_tokens), SUM(output_tokens),
+                 COALESCE(SUM(cost_usd), 0), COUNT(*)
+             FROM usage WHERE created_at >= ?1 GROUP BY provider, model
+             ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC",
+        )?;
+        q.query_map([since], |r| {
+            Ok(UsageTotal {
+                provider: provider_col(r, 0)?,
+                model: r.get(1)?,
+                input_tokens: r.get::<_, i64>(2)? as u64,
+                output_tokens: r.get::<_, i64>(3)? as u64,
+                cost_usd: r.get(4)?,
+                turns: r.get::<_, i64>(5)? as u64,
+            })
+        })?
+        .collect()
+    }
+
     // ---- Meta ----
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -475,6 +568,70 @@ pub(crate) mod tests {
         assert_eq!(store.search("100%").unwrap(), [session.id]);
         assert_eq!(store.search("new chat").unwrap(), [session.id]);
         assert!(store.search("finns_inte").unwrap().is_empty());
+    }
+
+    #[test]
+    fn new_session_fields_round_trip() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        let s = store
+            .update_session(session.id, |s| {
+                s.archived = true;
+                s.effort = Some("high".into());
+                s.workflow = Some("leader".into());
+            })
+            .unwrap();
+        assert_eq!(store.session(session.id).unwrap().unwrap(), s);
+    }
+
+    #[test]
+    fn version_2_database_gets_new_columns() {
+        let dir = std::env::temp_dir().join(format!("sc-migrate-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            let old = SCHEMA
+                .split("CREATE TABLE IF NOT EXISTS usage")
+                .next()
+                .unwrap();
+            c.execute_batch(old).unwrap();
+            c.pragma_update(None, "user_version", 2).unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            sample(&store);
+        }
+        // Data från version 2 ska finnas kvar efter migreringen.
+        let c = Connection::open(&path).unwrap();
+        c.pragma_update(None, "user_version", 2).unwrap();
+        drop(c);
+        let store = Store::open(&path).unwrap();
+        let sessions = store.sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(!sessions[0].archived);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn usage_is_summed_per_model() {
+        let store = Store::in_memory().unwrap();
+        let id = Uuid::new_v4();
+        store
+            .add_usage(id, Provider::Claude, "opus", 10, 5, Some(0.5))
+            .unwrap();
+        store
+            .add_usage(id, Provider::Claude, "opus", 20, 5, None)
+            .unwrap();
+        store
+            .add_usage(id, Provider::Codex, "", 1, 1, None)
+            .unwrap();
+        let totals = store.usage_since(0).unwrap();
+        assert_eq!(totals.len(), 2);
+        assert_eq!(totals[0].input_tokens, 30);
+        assert_eq!(totals[0].turns, 2);
+        assert_eq!(totals[0].cost_usd, 0.5);
     }
 
     #[test]

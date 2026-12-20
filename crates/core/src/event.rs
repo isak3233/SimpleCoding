@@ -36,6 +36,25 @@ pub enum AgentEvent {
     Finished { ok: bool },
     /// Rad från stderr eller okänd rad.
     Log { line: String },
+    /// Hur mycket av kontextfönstret som används just nu. `window` 0 = okänt.
+    Context { used: u64, window: u64 },
+    /// Leverantörens kvotfönster (t.ex. 5 timmar och en vecka).
+    Limits { windows: Vec<LimitWindow> },
+    /// Händelse från en nyare version (daemon och app i olika versioner).
+    #[serde(other)]
+    Unknown,
+}
+
+/// Ett kvotfönster: hur stor del som är använd och när det återställs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    /// T.ex. "5 hours", "Week" eller "Gemini · Week".
+    pub name: String,
+    /// 0–100.
+    pub used_percent: f64,
+    /// Unix-tid i sekunder, om känd.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
 }
 
 /// Känner igen kvotfel från alla tre CLI:erna.
@@ -63,6 +82,12 @@ mod tests {
     fn events_serialize_with_a_type_tag() {
         let json = serde_json::to_string(&AgentEvent::TextDelta { text: "x".into() }).unwrap();
         assert_eq!(json, r#"{"type":"text_delta","text":"x"}"#);
+    }
+
+    #[test]
+    fn unknown_events_from_newer_versions_are_tolerated() {
+        let e: AgentEvent = serde_json::from_str(r#"{"type":"brand_new","x":1}"#).unwrap();
+        assert_eq!(e, AgentEvent::Unknown);
     }
 
     #[test]

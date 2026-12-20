@@ -26,10 +26,32 @@ fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
+fn clean(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
 fn push_option(args: &mut Vec<String>, flag: &str, value: &Option<String>) {
-    if let Some(v) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(v) = clean(value) {
         args.push(flag.into());
         args.push(v.to_string());
+    }
+}
+
+/// Codex har `minimal … xhigh` men inte `max`.
+fn codex_effort(effort: &str) -> String {
+    match effort {
+        "max" => "xhigh".into(),
+        "none" => "minimal".into(),
+        e => e.into(),
+    }
+}
+
+/// Resonemangsnivåer som respektive CLI tar emot (utan "Default").
+pub fn efforts(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
+        Provider::Codex => &["minimal", "low", "medium", "high", "xhigh"],
+        Provider::Antigravity => &["low", "medium", "high", "xhigh", "max"],
     }
 }
 
@@ -51,8 +73,12 @@ impl AgentAdapter for Claude {
         ]);
         push_option(&mut a, "--model", &r.model);
         push_option(&mut a, "--resume", &r.resume);
+        push_option(&mut a, "--effort", &r.effort);
+        push_option(&mut a, "--append-system-prompt", &r.instructions);
         if r.yolo {
             a.push("--dangerously-skip-permissions".into());
+        } else if r.edits_only {
+            a.extend(args(&["--permission-mode", "acceptEdits"]));
         }
         if let Some(path) = r.mcp.as_ref().and_then(|m| m.config_file.as_ref()) {
             a.push("--mcp-config".into());
@@ -142,8 +168,24 @@ impl AgentAdapter for Codex {
         }
         a.extend(args(&["--json", "--skip-git-repo-check"]));
         push_option(&mut a, "--model", &r.model);
+        if let Some(effort) = clean(&r.effort) {
+            a.push("-c".into());
+            a.push(format!(
+                "model_reasoning_effort={}",
+                toml_string(&codex_effort(effort))
+            ));
+        }
+        if let Some(text) = clean(&r.instructions) {
+            a.push("-c".into());
+            a.push(format!("developer_instructions={}", toml_string(text)));
+        }
         if r.yolo {
             a.push("--dangerously-bypass-approvals-and-sandbox".into());
+        } else if r.edits_only && resume.is_none() {
+            // `exec resume` tar inte --sandbox; där gäller config i stället.
+            a.extend(args(&["--sandbox", "workspace-write"]));
+        } else if r.edits_only {
+            a.extend(args(&["-c", "sandbox_mode=\"workspace-write\""]));
         }
         if let Some(m) = &r.mcp {
             a.extend(codex_mcp_args(m));
@@ -165,7 +207,7 @@ impl AgentAdapter for Codex {
     }
 
     fn parser(&self) -> Box<dyn EventParser> {
-        Box::new(parse::CodexParser)
+        Box::new(parse::CodexParser::default())
     }
 }
 
@@ -178,8 +220,11 @@ impl AgentAdapter for Antigravity {
         let mut a = args(&["--output-format", "stream-json"]);
         push_option(&mut a, "--model", &r.model);
         push_option(&mut a, "--conversation", &r.resume);
+        push_option(&mut a, "--effort", &r.effort);
         if r.yolo {
             a.push("--dangerously-skip-permissions".into());
+        } else if r.edits_only {
+            a.extend(args(&["--mode", "accept-edits"]));
         }
         let mut spec_env = Vec::new();
         if let Some(m) = &r.mcp {
@@ -189,9 +234,14 @@ impl AgentAdapter for Antigravity {
             a.push("--no-server".into());
             spec_env.extend(m.env.iter().cloned());
         }
+        // agy saknar flagga för systemprompt; instruktionerna går före prompten.
+        let prompt = match clean(&r.instructions) {
+            Some(text) => format!("<instructions>\n{text}\n</instructions>\n\n{}", r.prompt),
+            None => r.prompt.clone(),
+        };
         // `-p` tar prompten som sitt värde, även om den börjar med '-'.
         a.push("-p".into());
-        a.push(r.prompt.clone());
+        a.push(prompt);
         let mut spec = CommandSpec::new("agy", a);
         spec.env = spec_env;
         spec
@@ -240,6 +290,9 @@ pub fn prepare_with(
         resume: run.resume.clone(),
         yolo: run.yolo,
         mcp,
+        effort: run.effort.clone(),
+        instructions: run.instructions.clone(),
+        edits_only: run.edits_only,
     };
     let spec = adapter.run_command(&request);
     let cmd = if own_group {
@@ -350,6 +403,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn effort_and_instructions_reach_every_cli() {
+        let r = RunRequest {
+            prompt: "x".into(),
+            effort: Some("max".into()),
+            instructions: Some("Use Codex for code.".into()),
+            ..Default::default()
+        };
+        let claude = Claude.run_command(&r).args;
+        assert!(claude.windows(2).any(|w| w == ["--effort", "max"]));
+        assert!(
+            claude
+                .windows(2)
+                .any(|w| w == ["--append-system-prompt", "Use Codex for code."])
+        );
+        let codex = Codex.run_command(&r).args;
+        assert!(codex.contains(&"model_reasoning_effort=\"xhigh\"".to_string()));
+        assert!(codex.contains(&"developer_instructions=\"Use Codex for code.\"".to_string()));
+        let agy = Antigravity.run_command(&r).args;
+        assert!(agy.windows(2).any(|w| w == ["--effort", "max"]));
+        assert!(agy.last().unwrap().starts_with("<instructions>"));
+        assert!(agy.last().unwrap().ends_with("\n\nx"));
+    }
+
+    #[test]
+    fn edits_only_allows_edits_but_not_everything() {
+        let r = RunRequest {
+            prompt: "x".into(),
+            edits_only: true,
+            ..Default::default()
+        };
+        for p in Provider::ALL {
+            assert!(!has_skip_flag(&adapter(p).run_command(&r)), "{p:?}");
+        }
+        assert!(
+            Claude
+                .run_command(&r)
+                .args
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+        assert!(
+            Codex
+                .run_command(&r)
+                .args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "workspace-write"])
+        );
     }
 
     #[test]

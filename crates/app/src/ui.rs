@@ -55,6 +55,7 @@ pub fn chat_item(item: &Item) -> ChatItem {
             text: m.body.as_str().into(),
             styled: StyledText::from_plain_text(&m.body),
         }],
+        Role::Assistant => blocks(&crate::questions::strip(&m.body)),
         _ => blocks(&m.body),
     };
     ChatItem {
@@ -105,6 +106,7 @@ pub fn chat_row(s: &Session, selected: bool, project_name: Option<&str>) -> Side
         target: s.target.label().into(),
         status: s.status.id().into(),
         selected,
+        archived: s.archived,
     }
 }
 
@@ -121,31 +123,26 @@ pub fn project_row(p: &Project) -> SideRow {
         },
         status: SharedString::new(),
         selected: false,
+        archived: false,
     }
 }
 
-/// Sessioner grupperade per projekt; projekt med senast ändrade chat först.
+/// Sessioner grupperade per projekt. Projekten står i fast ordning (namn, som de kommer
+/// från databasen) så att de inte hoppar när en chat skapas eller tas bort; chattarna
+/// i varje projekt står med den senast ändrade först.
 pub fn sidebar(
     projects: &[Project],
     sessions: &[Session],
     current: Option<uuid::Uuid>,
     filter: Option<&[uuid::Uuid]>,
+    show_archived: bool,
 ) -> Vec<SideRow> {
-    let latest = |p: &Project| {
-        sessions
-            .iter()
-            .filter(|s| s.project_id == p.id)
-            .map(|s| s.updated_at)
-            .max()
-            .unwrap_or(p.updated_at)
-    };
-    let mut ordered: Vec<&Project> = projects.iter().collect();
-    ordered.sort_by_key(|p| std::cmp::Reverse(latest(p)));
     let mut rows = Vec::new();
-    for p in ordered {
+    for p in projects {
         let chats: Vec<&Session> = sessions
             .iter()
             .filter(|s| s.project_id == p.id)
+            .filter(|s| show_archived || !s.archived)
             .filter(|s| filter.is_none_or(|f| f.contains(&s.id)))
             .collect();
         if filter.is_some() && chats.is_empty() {
@@ -167,7 +164,28 @@ mod tests {
     use sc_core::{Provider, Target};
 
     #[test]
-    fn sidebar_groups_chats_under_projects_latest_first() {
+    fn projects_keep_their_order_and_archived_chats_are_hidden() {
+        let a = Project::new("/a", Target::Local);
+        let b = Project::new("/b", Target::Local);
+        let mut old = Session::new(&a, Provider::Claude);
+        old.archived = true;
+        let new = Session::new(&b, Provider::Claude);
+        let rows = sidebar(
+            &[a.clone(), b.clone()],
+            &[new.clone(), old.clone()],
+            None,
+            None,
+            false,
+        );
+        let titles: Vec<_> = rows.iter().map(|r| r.title.to_string()).collect();
+        assert_eq!(titles, ["a", "b", "New chat"]);
+        let rows = sidebar(&[a, b], &[new, old], None, None, true);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[1].archived);
+    }
+
+    #[test]
+    fn sidebar_groups_chats_under_projects() {
         let old = Project::new("/a", Target::Local);
         let new = Project::new("/b", Target::Local);
         let mut s1 = Session::new(&old, Provider::Claude);
@@ -175,10 +193,11 @@ mod tests {
         let mut s2 = Session::new(&new, Provider::Codex);
         s2.updated_at = 2;
         let rows = sidebar(
-            &[old.clone(), new.clone()],
+            &[new.clone(), old.clone()],
             &[s2.clone(), s1.clone()],
             Some(s1.id),
             None,
+            false,
         );
         let kinds: Vec<_> = rows
             .iter()
@@ -194,7 +213,7 @@ mod tests {
             ]
         );
         assert!(rows[3].selected);
-        let filtered = sidebar(&[old, new], &[s2, s1.clone()], None, Some(&[s1.id]));
+        let filtered = sidebar(&[old, new], &[s2, s1.clone()], None, Some(&[s1.id]), false);
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[1].id, s1.id.to_string());
     }

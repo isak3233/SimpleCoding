@@ -4,7 +4,7 @@ pub mod config;
 pub mod event;
 pub mod protocol;
 
-pub use event::AgentEvent;
+pub use event::{AgentEvent, LimitWindow};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -109,6 +109,15 @@ pub struct Session {
     pub conversation_id: Option<String>,
     pub status: RunStatus,
     pub updated_at: i64,
+    /// Dold i sidopanelen tills den återställs.
+    #[serde(default)]
+    pub archived: bool,
+    /// Resonemangsnivå (`low`, `medium`, `high` …). `None` = CLI:ts standard.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Namnet på ett workflow (fil i workflow-mappen). `None` = inget.
+    #[serde(default)]
+    pub workflow: Option<String>,
 }
 
 impl Session {
@@ -126,6 +135,9 @@ impl Session {
             conversation_id: None,
             status: RunStatus::Idle,
             updated_at: now_millis(),
+            archived: false,
+            effort: None,
+            workflow: None,
         }
     }
 }
@@ -293,6 +305,14 @@ pub struct RunRequest {
     pub yolo: bool,
     /// MCP-server som ger ledaren `delegate_*`-verktygen.
     pub mcp: Option<McpServer>,
+    /// Resonemangsnivå. Tom = CLI:ts standard.
+    pub effort: Option<String>,
+    /// Extra instruktioner (workflow, frågeformat). Claude: systemprompt, Codex:
+    /// developer_instructions, Antigravity: före prompten.
+    pub instructions: Option<String>,
+    /// Får ändra filer i arbetsmappen utan att fråga, men inte köra godtyckliga kommandon
+    /// (sidoagenten). Ignoreras när `yolo` är på.
+    pub edits_only: bool,
 }
 
 /// En stdio-MCP-server som ledaren ska starta.

@@ -68,20 +68,36 @@ fn install(p: P, t: Option<&RemoteTarget>) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// Skalrad som skriver `authenticated` om CLI:t själv säger att man är inloggad.
+/// Filkontroller räcker inte: agy sparar token i nyckelringen på Windows/macOS, och en
+/// gammal credentials-fil kan finnas kvar efter utloggning.
+fn login_check(p: P) -> &'static str {
+    match p {
+        P::Claude => {
+            r#"claude auth status 2>/dev/null | tr -d ' ' | grep -q '"loggedIn":true' && echo authenticated"#
+        }
+        P::Codex => "codex login status >/dev/null 2>&1 && echo authenticated",
+        P::Antigravity => "agy login --status >/dev/null 2>&1 && echo authenticated",
+    }
+}
+
+fn logged_in_locally(p: P, program: &discover::Program) -> bool {
+    match p {
+        P::Claude => discover::output(program, &["auth", "status"], 15)
+            .is_some_and(|s| s.replace(' ', "").contains("\"loggedIn\":true")),
+        P::Codex => discover::succeeds(program, &["login", "status"], 15) == Some(true),
+        P::Antigravity => discover::succeeds(program, &["login", "--status"], 20) == Some(true),
+    }
+}
+
 fn probe(p: P, t: Option<&RemoteTarget>) -> Result<(Option<String>, bool), String> {
-    let file = match p {
-        P::Claude => ".claude/.credentials.json",
-        P::Codex => ".codex/auth.json",
-        P::Antigravity => ".gemini/antigravity-cli/antigravity-oauth-token",
-    };
     if let Some(t) = t {
         let cli = p.program();
         let out = vm_setup::ssh(
             t,
             &format!(
-                r#"{PATH}command -v {cli} >/dev/null || exit 0
-{cli} --version || exit 1
-if test -s "$HOME/{file}"; then echo authenticated; fi"#
+                "{PATH}command -v {cli} >/dev/null || exit 0\n{cli} --version || exit 1\n{}",
+                login_check(p)
             ),
         )?;
         return Ok((
@@ -93,12 +109,7 @@ if test -s "$HOME/{file}"; then echo authenticated; fi"#
         return Ok((None, false));
     };
     let version = discover::version(&program).ok_or("Version check failed")?;
-    let logged = std::env::home_dir()
-        .is_some_and(|h| h.join(file).metadata().is_ok_and(|m| m.len() > 0))
-        || (p == P::Claude
-            && discover::output(&program, &["auth", "status"], 10)
-                .is_some_and(|s| s.replace(' ', "").contains("\"loggedIn\":true")));
-    Ok((Some(version), logged))
+    Ok((Some(version), logged_in_locally(p, &program)))
 }
 
 fn row(p: P, result: Result<(Option<String>, bool), String>) -> CliRow {
@@ -371,6 +382,9 @@ mod tests {
         assert_eq!(installer(P::Codex, false), "npm i -g @openai/codex");
         assert!(installer(P::Antigravity, true).ends_with("install.ps1 | iex"));
         assert_eq!(login(P::Claude, None).unwrap(), "claude auth login");
+        for p in P::ALL {
+            assert!(login_check(p).ends_with("echo authenticated"));
+        }
     }
     #[test]
     fn remote_login_preserves_identity() {

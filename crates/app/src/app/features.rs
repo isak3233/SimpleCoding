@@ -1,0 +1,805 @@
+//! Funktioner från v0.4: kommandon, kö, frågeflöde, sidoagent, arkiv, effort, workflows,
+//! projektborttagning, kontext och kvot i sidfoten.
+
+use super::*;
+use crate::commands::Command;
+use crate::questions::{self, Flow};
+use crate::{CommandHint, QuestionOption, QuestionView, side, usage, workflow};
+
+/// Titeln på markören som `/clear` lägger in. Allt före den döljs och skickas inte.
+pub const CLEAR: &str = crate::chat::CLEAR_TITLE;
+/// Titeln på sammanfattningen som `/compact` lägger in efter markören.
+pub const SUMMARY: &str = crate::chat::SUMMARY_TITLE;
+
+const COMPACT_PROMPT: &str = "Summarize this conversation so a fresh agent can continue the \
+work: the goal, decisions made, what is done, what remains, and important files and commands. \
+Be concise (at most 300 words). Do not change any files.";
+
+impl App {
+    // ---- Kö ----
+
+    pub(crate) fn queue(&mut self, id: Uuid, text: String) {
+        let q = self.queued.entry(id).or_default();
+        q.push(text);
+        let n = q.len();
+        self.status(format!(
+            "{n} message{} queued. {} when the agent finishes.",
+            if n == 1 { "" } else { "s" },
+            if n == 1 {
+                "It is sent"
+            } else {
+                "They are sent"
+            }
+        ));
+        self.show_extras();
+    }
+
+    /// Efter en tur: /compact, frågor, kö och varning om andra agenter.
+    pub(crate) fn after_run(&mut self, id: Uuid, status: RunStatus) {
+        if self.compacting.remove(&id) {
+            self.finish_compact(id, status);
+        }
+        self.detect_questions(id);
+        if status == RunStatus::Done
+            && let Some(q) = self.queued.remove(&id)
+            && !q.is_empty()
+        {
+            let text = q.join("\n\n");
+            self.start_turn(id, &text, &text);
+            return;
+        }
+        if self.queued.get(&id).is_some_and(|q| !q.is_empty()) {
+            self.status("Queued messages were kept. Send a message or type /queue to see them.");
+        }
+        if let Some(s) = self.session(id).cloned() {
+            crate::presence::check(self, &s);
+        }
+    }
+
+    // ---- Kommandon ----
+
+    pub(crate) fn command(&mut self, cmd: Command) {
+        let id = self.current;
+        let arg = cmd.arg.trim().to_string();
+        match cmd.name.as_str() {
+            "/new" => self.new_chat(None),
+            "/usage" => crate::usage::open(self),
+            "/help" => match id {
+                Some(id) => self.info(id, &format!("Commands:\n{}", crate::commands::help())),
+                None => self.status("Open a chat to use commands."),
+            },
+            _ => {
+                let Some(id) = id else {
+                    self.status("Open a chat first.");
+                    return;
+                };
+                self.chat_command(id, &cmd.name, &arg);
+            }
+        }
+    }
+
+    fn chat_command(&mut self, id: Uuid, name: &str, arg: &str) {
+        let running = self.runs.contains_key(&id);
+        let Some(session) = self.session(id).cloned() else {
+            return;
+        };
+        match name {
+            "/clear" | "/compact" | "/agent" | "/model" | "/effort" if running => {
+                self.status("Stop the run first, or wait for it to finish.");
+            }
+            "/clear" => self.clear(id, None),
+            "/compact" => {
+                if session.conversation_id.is_none()
+                    && !self
+                        .transcript(id)
+                        .items
+                        .iter()
+                        .any(|i| i.msg.role == Role::Assistant)
+                {
+                    self.status("Nothing to compact yet.");
+                    return;
+                }
+                self.compacting.insert(id);
+                self.start_turn(id, COMPACT_PROMPT, "/compact");
+            }
+            "/archive" => self.archive_chat(id, true),
+            "/side" if arg.is_empty() => self.status("Write the note after /side."),
+            "/side" => self.side_note(arg),
+            "/context" => {
+                let text = usage::context(self, id)
+                    .map(|(u, w)| usage::context_label(u, w))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "No context data yet. Send a message first.".into());
+                self.info(id, &text);
+            }
+            "/queue" if arg == "clear" => {
+                self.queued.remove(&id);
+                self.status("Queue cleared.");
+                self.show_extras();
+            }
+            "/queue" => {
+                let q = self.queued.get(&id).cloned().unwrap_or_default();
+                let text = if q.is_empty() {
+                    "No queued messages. While the agent works, press Enter to queue a message."
+                        .to_string()
+                } else {
+                    format!(
+                        "Queued messages (sent when the agent finishes, /queue clear to drop):\n{}",
+                        q.iter()
+                            .map(|m| format!("- {}", title_from(m)))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                };
+                self.info(id, &text);
+            }
+            "/model" => {
+                self.model_edited(arg);
+                self.show_toolbar();
+                self.status(if arg.is_empty() {
+                    "Model: Default".to_string()
+                } else {
+                    format!("Model: {arg}")
+                });
+            }
+            "/effort" => {
+                let levels = sc_adapters::efforts(session.leader);
+                let effort = arg.to_lowercase();
+                if effort.is_empty() || effort == "default" {
+                    self.set_effort(id, None);
+                } else if levels.contains(&effort.as_str()) {
+                    self.set_effort(id, Some(effort));
+                } else {
+                    self.status(format!(
+                        "{} supports: default, {}",
+                        session.leader.label(),
+                        levels.join(", ")
+                    ));
+                }
+            }
+            "/workflow" => {
+                let want = arg.to_lowercase();
+                if want.is_empty() || want == "none" || want == "off" {
+                    self.set_workflow(id, None);
+                    return;
+                }
+                let found = self
+                    .workflows
+                    .iter()
+                    .find(|w| w.id.to_lowercase() == want || w.name.to_lowercase() == want)
+                    .map(|w| w.id.clone());
+                match found {
+                    Some(w) => self.set_workflow(id, Some(w)),
+                    None => self.status(format!(
+                        "No workflow named {arg}. Available: {}",
+                        self.workflows
+                            .iter()
+                            .map(|w| w.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                }
+            }
+            "/agent" => {
+                let want = arg.to_lowercase();
+                match Provider::ALL.iter().find(|p| {
+                    p.id() == want || p.program() == want || p.label().to_lowercase() == want
+                }) {
+                    Some(p) => self.leader_changed(p.index()),
+                    None => self.status("Use /agent claude, /agent codex or /agent antigravity."),
+                }
+            }
+            _ => self.status(format!("Unknown command {name}. Type /help.")),
+        }
+    }
+
+    /// Nollställer kontexten. Äldre inlägg döljs men finns kvar i databasen.
+    pub(crate) fn clear(&mut self, id: Uuid, summary: Option<String>) {
+        self.controls.stop(id);
+        self.update_session(id, |s| s.conversation_id = None);
+        let mut msgs = vec![Message::new(
+            id,
+            Role::Info,
+            CLEAR,
+            "Context cleared. The agent starts fresh from here.",
+        )];
+        if let Some(text) = summary {
+            msgs.push(Message::new(id, Role::Info, SUMMARY, &text));
+        }
+        // Strikt stigande tid så att markören hamnar efter allt annat.
+        let last = self
+            .transcript(id)
+            .items
+            .last()
+            .map_or(0, |i| i.msg.created_at);
+        for (n, m) in msgs.iter_mut().enumerate() {
+            m.created_at = m.created_at.max(last + 1 + n as i64);
+        }
+        self.persist(&msgs);
+        self.transcripts.remove(&id);
+        self.flows.remove(&id);
+        usage::clear_context(self, id);
+        if self.current == Some(id) {
+            self.chat_model.set_vec(Vec::new());
+            self.transcript(id).dirty_from = 0;
+            self.show_chat();
+        }
+        self.status(if msgs.len() > 1 {
+            "Compacted: the summary is sent with your next message."
+        } else {
+            "Context cleared."
+        });
+    }
+
+    fn finish_compact(&mut self, id: Uuid, status: RunStatus) {
+        let summary = self
+            .transcript(id)
+            .items
+            .iter()
+            .rev()
+            .find(|i| i.msg.role == Role::Assistant)
+            .map(|i| i.msg.body.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match (status, summary) {
+            (RunStatus::Done, Some(summary)) => self.clear(id, Some(summary)),
+            _ => self.status("Compact failed; the chat was not cleared."),
+        }
+    }
+
+    // ---- Frågeflöde ----
+
+    /// Startar ett frågeflöde om det sista svaret innehåller frågor.
+    pub(crate) fn detect_questions(&mut self, id: Uuid) {
+        if self.flows.contains_key(&id) || self.runs.contains_key(&id) {
+            return;
+        }
+        let last = self
+            .transcript(id)
+            .items
+            .iter()
+            .rev()
+            .find(|i| i.msg.role != Role::Info)
+            .map(|i| i.msg.clone());
+        let Some(m) = last.filter(|m| m.role == Role::Assistant) else {
+            return;
+        };
+        if self.dismissed.contains(&m.id) {
+            return;
+        }
+        if let Some(flow) = Flow::new(questions::parse(&m.body)) {
+            self.flows.insert(id, flow);
+            self.flow_message.insert(id, m.id);
+        }
+    }
+
+    fn with_flow(&mut self, f: impl FnOnce(&mut Flow) -> bool) {
+        let Some(id) = self.current else { return };
+        let Some(flow) = self.flows.get_mut(&id) else {
+            return;
+        };
+        if f(flow) {
+            self.flow_message.remove(&id);
+            let text = flow.answer_text();
+            self.flows.remove(&id);
+            if self.runs.contains_key(&id) {
+                self.queue(id, text);
+            } else {
+                self.start_turn(id, &text, &text);
+            }
+            return;
+        }
+        self.show_extras();
+    }
+
+    pub fn question_pick(&mut self, option: usize) {
+        self.with_flow(|f| f.pick(option));
+    }
+
+    pub fn question_next(&mut self, text: &str) {
+        self.with_flow(|f| f.next(text));
+    }
+
+    pub fn question_back(&mut self) {
+        self.with_flow(|f| {
+            f.back();
+            false
+        });
+    }
+
+    pub fn question_recommended(&mut self) {
+        self.with_flow(|f| {
+            f.recommended();
+            true
+        });
+    }
+
+    pub fn question_dismiss(&mut self) {
+        let Some(id) = self.current else { return };
+        self.flows.remove(&id);
+        if let Some(m) = self.flow_message.remove(&id) {
+            self.dismissed.insert(m);
+        }
+        self.show_extras();
+    }
+
+    fn question_view(&self) -> QuestionView {
+        let Some(flow) = self.current.and_then(|id| self.flows.get(&id)) else {
+            return QuestionView::default();
+        };
+        let q = flow.current();
+        let answer = &flow.answers[flow.index];
+        QuestionView {
+            active: true,
+            index: flow.index as i32,
+            total: flow.questions.len() as i32,
+            header: q.header.as_str().into(),
+            text: q.text.as_str().into(),
+            multi: q.multi,
+            options: ModelRc::new(VecModel::from(
+                q.options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| QuestionOption {
+                        label: o.label.as_str().into(),
+                        description: o.description.as_str().into(),
+                        recommended: i == 0,
+                        picked: if q.multi {
+                            flow.picked.contains(&i)
+                        } else {
+                            *answer == o.label
+                        },
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+        }
+    }
+
+    // ---- Effort och workflow ----
+
+    pub(crate) fn show_effort(&self, p: Provider, effort: Option<&str>) {
+        let levels = sc_adapters::efforts(p);
+        let names = std::iter::once("Effort: default".to_string())
+            .chain(levels.iter().map(|l| format!("Effort: {l}")));
+        self.window.set_effort_names(crate::settings::model(names));
+        let index = effort
+            .and_then(|e| levels.iter().position(|l| *l == e))
+            .map_or(0, |i| i + 1);
+        self.window.set_effort_index(index as i32);
+    }
+
+    fn set_effort(&mut self, id: Uuid, effort: Option<String>) {
+        let label = effort.clone().unwrap_or_else(|| "default".into());
+        self.update_session(id, |s| s.effort = effort);
+        self.show_toolbar();
+        self.status(format!("Effort: {label}. Applies from the next message."));
+    }
+
+    pub fn pick_effort(&mut self, index: usize) {
+        let Some(s) = self.current_session().cloned() else {
+            return;
+        };
+        let effort = index
+            .checked_sub(1)
+            .and_then(|i| sc_adapters::efforts(s.leader).get(i))
+            .map(|e| e.to_string());
+        if effort != s.effort {
+            self.set_effort(s.id, effort);
+        }
+    }
+
+    pub(crate) fn workflow_for(&self, session: &Session, id: &str) -> Option<workflow::Workflow> {
+        self.list_workflows(session)
+            .into_iter()
+            .find(|w| w.id == id)
+    }
+
+    fn list_workflows(&self, session: &Session) -> Vec<workflow::Workflow> {
+        let project =
+            (session.target == Target::Local).then(|| std::path::PathBuf::from(&session.workdir));
+        workflow::list(workflow::global_dir().as_deref(), project.as_deref())
+    }
+
+    pub(crate) fn show_workflow(&self, selected: Option<&str>) {
+        let names = std::iter::once("No workflow".to_string())
+            .chain(
+                self.workflows
+                    .iter()
+                    .map(|w| format!("Workflow: {}", w.name)),
+            )
+            .chain(["Edit workflows…".to_string()]);
+        self.window
+            .set_workflow_names(crate::settings::model(names));
+        let index = selected
+            .and_then(|id| self.workflows.iter().position(|w| w.id == id))
+            .map_or(0, |i| i + 1);
+        self.window.set_workflow_index(index as i32);
+    }
+
+    pub(crate) fn refresh_workflows(&mut self) {
+        self.workflows = match self.current_session() {
+            Some(s) => self.list_workflows(s),
+            None => Vec::new(),
+        };
+    }
+
+    fn set_workflow(&mut self, id: Uuid, workflow: Option<String>) {
+        let name = workflow
+            .as_deref()
+            .and_then(|w| self.workflows.iter().find(|x| x.id == w))
+            .map(|w| w.name.clone());
+        self.update_session(id, |s| s.workflow = workflow);
+        self.show_toolbar();
+        self.info(
+            id,
+            &match name {
+                Some(n) => format!("Workflow: {n}. The agent follows it from the next message."),
+                None => "No workflow from the next message.".into(),
+            },
+        );
+    }
+
+    pub fn pick_workflow(&mut self, index: usize) {
+        let Some(s) = self.current_session().cloned() else {
+            return;
+        };
+        if index > self.workflows.len() {
+            self.show_workflow(s.workflow.as_deref());
+            self.open_workflow_folder();
+            return;
+        }
+        let workflow = index
+            .checked_sub(1)
+            .and_then(|i| self.workflows.get(i))
+            .map(|w| w.id.clone());
+        if workflow != s.workflow {
+            self.set_workflow(s.id, workflow);
+        }
+    }
+
+    fn open_workflow_folder(&self) {
+        let Some(dir) = workflow::global_dir() else {
+            return;
+        };
+        workflow::ensure_defaults(&dir);
+        let opener = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let result = std::process::Command::new(opener).arg(&dir).spawn();
+        self.status(match result {
+            Ok(_) => format!(
+                "Workflows are Markdown files in {}. Add one, then pick it in the list. Projects can add their own in .simplecoding/workflows/.",
+                dir.display()
+            ),
+            Err(_) => format!("Workflows are Markdown files in {}", dir.display()),
+        });
+    }
+
+    // ---- Kommandoförslag, frågor, kö, sidoagent och varningar i UI:t ----
+
+    pub fn input_edited(&self, text: &str) {
+        let hints: Vec<CommandHint> = crate::commands::hints(text)
+            .into_iter()
+            .map(|(name, args, description)| CommandHint {
+                name: name.into(),
+                args: args.into(),
+                description: description.into(),
+            })
+            .collect();
+        self.window
+            .set_command_hints(ModelRc::new(VecModel::from(hints)));
+    }
+
+    /// Allt runt chattfältet som inte är själva transkriptet.
+    pub(crate) fn show_extras(&self) {
+        let w = &self.window;
+        w.set_question(self.question_view());
+        let id = self.current;
+        w.set_queued_count(
+            id.and_then(|id| self.queued.get(&id))
+                .map_or(0, |q| q.len() as i32),
+        );
+        w.set_side_running(id.is_some_and(|id| self.side_runs.contains_key(&id)));
+        w.set_side_waiting(
+            id.and_then(|id| self.side_notes.get(&id))
+                .map_or(0, |q| q.len() as i32),
+        );
+        w.set_presence_warning(
+            id.and_then(|id| self.presence.get(&id))
+                .cloned()
+                .unwrap_or_default()
+                .into(),
+        );
+        self.show_footer();
+    }
+
+    pub fn show_footer(&self) {
+        let w = &self.window;
+        let Some(s) = self.current_session() else {
+            w.set_context_label("".into());
+            w.set_context_percent(0.0);
+            w.set_limits_label("".into());
+            return;
+        };
+        let (used, window) = usage::context(self, s.id).unwrap_or((0, 0));
+        w.set_context_label(usage::context_label(used, window).into());
+        w.set_context_percent(if window > 0 {
+            (used as f32 / window as f32).min(1.0)
+        } else {
+            0.0
+        });
+        w.set_limits_label(
+            usage::limits(self, s.leader, &s.target)
+                .map(|l| usage::short_limits(&l.windows))
+                .unwrap_or_default()
+                .into(),
+        );
+    }
+
+    pub fn set_presence(&mut self, id: Uuid, text: String) {
+        if self.runs.contains_key(&id) {
+            return;
+        }
+        if text.is_empty() {
+            self.presence.remove(&id);
+        } else {
+            self.presence.insert(id, text);
+        }
+        if self.current == Some(id) {
+            self.show_extras();
+        }
+    }
+
+    pub fn recheck_presence(&mut self) {
+        if let Some(s) = self.current_session().cloned() {
+            self.presence.remove(&s.id);
+            self.show_extras();
+            crate::presence::check(self, &s);
+        }
+    }
+
+    // ---- Sidoagent ----
+
+    pub fn side_note(&mut self, note: &str) {
+        let note = note.trim().to_string();
+        if note.is_empty() {
+            return;
+        }
+        let Some(id) = self.current else {
+            self.status("Open a chat first.");
+            return;
+        };
+        self.info(id, &format!("Note for the side agent: {note}"));
+        if self.side_runs.contains_key(&id) {
+            self.side_notes.entry(id).or_default().push(note);
+            self.show_extras();
+            return;
+        }
+        self.start_side(id, &note);
+    }
+
+    fn start_side(&mut self, id: Uuid, note: &str) {
+        let Some(session) = self.session(id).cloned() else {
+            return;
+        };
+        let recent: Vec<String> = self
+            .transcript(id)
+            .items
+            .iter()
+            .rev()
+            .filter(|i| matches!(i.msg.role, Role::User | Role::Assistant))
+            .take(6)
+            .map(|i| {
+                let who = if i.msg.role == Role::User {
+                    "User"
+                } else {
+                    "Main agent"
+                };
+                let body: String = i.msg.body.chars().take(400).collect();
+                format!("{who}: {}", body.trim())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let key = format!("side_conv:{id}");
+        let resume = self
+            .store
+            .meta(&key)
+            .ok()
+            .flatten()
+            .filter(|c| !c.is_empty());
+        let spec = RunSpec {
+            session_id: side::side_id(id),
+            provider: session.leader,
+            model: side::model(session.leader),
+            workdir: session.workdir.clone(),
+            prompt: side::prompt(&session, &recent.join("\n"), note, resume.is_none()),
+            resume,
+            yolo: false,
+            delegation: false,
+            effort: Some("low".into()),
+            instructions: None,
+            edits_only: true,
+        };
+        match self.start_spec(&session.target, spec) {
+            Ok(ctl) => {
+                self.side_runs.insert(
+                    id,
+                    SideRun {
+                        ctl,
+                        text: String::new(),
+                    },
+                );
+            }
+            Err(e) => self.info(id, &format!("Side agent could not start: {e}")),
+        }
+        self.show_extras();
+    }
+
+    pub(crate) fn on_side_output(&mut self, main: Uuid, out: RunOutput) {
+        match out {
+            RunOutput::Event(AgentEvent::Started { conversation_id }) => {
+                if !conversation_id.is_empty() {
+                    let _ = self
+                        .store
+                        .set_meta(&format!("side_conv:{main}"), &conversation_id);
+                }
+            }
+            RunOutput::Event(AgentEvent::TextDelta { text }) => {
+                if let Some(r) = self.side_runs.get_mut(&main) {
+                    r.text.push_str(&text);
+                }
+            }
+            RunOutput::Event(AgentEvent::Text { text }) => {
+                if let Some(r) = self.side_runs.get_mut(&main) {
+                    r.text = text;
+                }
+            }
+            RunOutput::Event(AgentEvent::ToolCall { .. }) => {
+                if let Some(r) = self.side_runs.get_mut(&main) {
+                    r.text.clear();
+                }
+            }
+            RunOutput::Event(AgentEvent::Error { message, quota }) => {
+                let hint = if quota {
+                    " Change the chat's agent to use another quota."
+                } else {
+                    ""
+                };
+                self.info(main, &format!("Side agent error: {message}{hint}"));
+            }
+            RunOutput::Event(AgentEvent::Limits { windows }) => {
+                if let Some(s) = self.session(main) {
+                    usage::save_limits(self, s.leader, &s.target, windows);
+                }
+            }
+            RunOutput::Event(AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cost_usd,
+            }) => {
+                if let Some(s) = self.session(main) {
+                    let model = side::model(s.leader).unwrap_or_default();
+                    let _ = self.store.add_usage(
+                        main,
+                        s.leader,
+                        &model,
+                        input_tokens,
+                        output_tokens,
+                        cost_usd,
+                    );
+                }
+            }
+            RunOutput::Event(_) => {}
+            RunOutput::Exit(status) => {
+                let text = self
+                    .side_runs
+                    .remove(&main)
+                    .map(|r| r.text)
+                    .unwrap_or_default();
+                let (shown, message) = side::split_reply(&text);
+                if !shown.is_empty() {
+                    self.info(main, &format!("Side agent: {shown}"));
+                } else if status != RunStatus::Done {
+                    self.info(main, &format!("Side agent stopped ({}).", status.label()));
+                }
+                if let Some(m) = message {
+                    let text = side::to_main(&m);
+                    if self.runs.contains_key(&main) {
+                        self.queue(main, text);
+                    } else if self.session(main).is_some() {
+                        self.start_turn(main, &text, &text);
+                    }
+                }
+                let next = self.side_notes.get_mut(&main).and_then(|q| {
+                    if q.is_empty() {
+                        None
+                    } else {
+                        Some(q.remove(0))
+                    }
+                });
+                if let Some(note) = next {
+                    self.start_side(main, &note);
+                }
+                if self.current == Some(main) {
+                    self.show_extras();
+                }
+            }
+        }
+    }
+
+    // ---- Arkiv och borttagning ----
+
+    pub fn archive_chat(&mut self, id: Uuid, archived: bool) {
+        let project = self.session(id).map(|s| s.project_id);
+        self.update_session(id, |s| s.archived = archived);
+        if archived && self.current == Some(id) && !self.show_archived {
+            self.current = None;
+            match self.next_visible(project) {
+                Some(next) => self.select_chat(next),
+                None => self.show_chat(),
+            }
+        }
+        self.status(if archived {
+            "Chat archived. Show it again with Archived at the bottom of the list."
+        } else {
+            "Chat restored."
+        });
+        self.refresh_sidebar();
+    }
+
+    pub fn toggle_archived(&mut self) {
+        self.show_archived = !self.show_archived;
+        if !self.show_archived && self.current_session().is_some_and(|s| s.archived) {
+            self.current = None;
+            match self.next_visible(None) {
+                Some(next) => self.select_chat(next),
+                None => self.show_chat(),
+            }
+        }
+        self.refresh_sidebar();
+    }
+
+    pub fn delete_project(&mut self, id: Uuid) {
+        let chats: Vec<Uuid> = self
+            .sessions
+            .iter()
+            .filter(|s| s.project_id == id)
+            .map(|s| s.id)
+            .collect();
+        for chat in &chats {
+            if let Some(run) = self.runs.remove(chat) {
+                run.ctl.cancel();
+            }
+            if let Some(run) = self.side_runs.remove(chat) {
+                run.ctl.cancel();
+            }
+            self.controls.stop(*chat);
+            self.transcripts.remove(chat);
+            self.queued.remove(chat);
+            self.flows.remove(chat);
+        }
+        if let Err(e) = self.store.delete_project(id) {
+            self.status(format!("Could not delete: {e}"));
+            return;
+        }
+        self.projects.retain(|p| p.id != id);
+        self.sessions.retain(|s| s.project_id != id);
+        if self.selected_project == Some(id) {
+            self.selected_project = None;
+        }
+        if self.current.is_some_and(|c| chats.contains(&c)) {
+            self.current = None;
+            match self.next_visible(None) {
+                Some(next) => self.select_chat(next),
+                None => self.show_chat(),
+            }
+        }
+        self.status("Project removed from SimpleCoding. Files in the folder were not touched.");
+        self.refresh_sidebar();
+    }
+}

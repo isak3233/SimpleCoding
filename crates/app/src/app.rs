@@ -9,10 +9,12 @@ use sc_core::{AgentEvent, Message, Project, Provider, Role, RunStatus, Session, 
 use sc_store::Store;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 use uuid::Uuid;
+
+mod features;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -40,7 +42,7 @@ pub enum RunCtl {
 }
 
 impl RunCtl {
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         match self {
             RunCtl::Local(h) => h.cancel(),
             RunCtl::Remote(r) => r.cancel(),
@@ -51,6 +53,13 @@ impl RunCtl {
 struct Running {
     ctl: RunCtl,
     started: Instant,
+}
+
+/// En pågående sidoagentkörning för en chat.
+pub(crate) struct SideRun {
+    ctl: RunCtl,
+    /// Senaste textblocket (svaret).
+    text: String,
 }
 
 pub struct App {
@@ -71,6 +80,24 @@ pub struct App {
     pub remote: crate::remote::Remotes,
     pub desktop: crate::desktop::Desktop,
     pub controls: crate::remote_control::Controls,
+    show_archived: bool,
+    /// Pågående frågeflöden per chat.
+    flows: HashMap<Uuid, crate::questions::Flow>,
+    /// Svaret som varje frågeflöde kom från.
+    flow_message: HashMap<Uuid, Uuid>,
+    /// Svar med frågor som användaren stängt (meddelande-id).
+    dismissed: HashSet<Uuid>,
+    /// Meddelanden som skickas när chattens körning är klar.
+    queued: HashMap<Uuid, Vec<String>>,
+    /// Sidoagenter per chat, och anteckningar som väntar på dem.
+    side_runs: HashMap<Uuid, SideRun>,
+    side_notes: HashMap<Uuid, Vec<String>>,
+    /// Varning om andra agenter i projektmappen.
+    presence: HashMap<Uuid, String>,
+    /// Chattar vars pågående tur är en /compact.
+    compacting: HashSet<Uuid>,
+    /// Workflows för den visade chattens projekt.
+    workflows: Vec<crate::workflow::Workflow>,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -119,10 +146,23 @@ impl App {
             remote: Default::default(),
             desktop: Default::default(),
             controls: Default::default(),
+            show_archived: false,
+            flows: HashMap::new(),
+            flow_message: HashMap::new(),
+            dismissed: HashSet::new(),
+            queued: HashMap::new(),
+            side_runs: HashMap::new(),
+            side_notes: HashMap::new(),
+            presence: HashMap::new(),
+            compacting: HashSet::new(),
+            workflows: Vec::new(),
         };
+        if let Some(dir) = crate::workflow::global_dir() {
+            crate::workflow::ensure_defaults(&dir);
+        }
         app.refresh_targets();
         app.reload();
-        if let Some(first) = app.sessions.first().map(|s| s.id) {
+        if let Some(first) = app.sessions.iter().find(|s| !s.archived).map(|s| s.id) {
             app.select_chat(first);
         } else {
             app.show_toolbar();
@@ -165,12 +205,17 @@ impl App {
 
     pub fn refresh_sidebar(&self) {
         self.window.set_has_projects(!self.projects.is_empty());
-        self.window.set_has_chats(!self.sessions.is_empty());
+        self.window
+            .set_has_chats(self.sessions.iter().any(|s| !s.archived));
+        self.window
+            .set_archived_count(self.sessions.iter().filter(|s| s.archived).count() as i32);
+        self.window.set_show_archived(self.show_archived);
         let rows = ui::sidebar(
             &self.projects,
             &self.sessions,
             self.current,
             self.search_hits.as_deref(),
+            self.show_archived,
         );
         self.window
             .set_side_rows(ModelRc::new(VecModel::from(rows)));
@@ -281,7 +326,11 @@ impl App {
     pub fn select_project(&mut self, id: Uuid) {
         self.selected_project = Some(id);
         // Öppna projektets senaste chat, eller skapa en.
-        match self.sessions.iter().find(|s| s.project_id == id) {
+        match self
+            .sessions
+            .iter()
+            .find(|s| s.project_id == id && !s.archived)
+        {
             Some(s) => {
                 let id = s.id;
                 self.select_chat(id);
@@ -303,6 +352,7 @@ impl App {
         // Återanvänd en tom chat i samma projekt i stället för att skapa många.
         let empty = self.sessions.iter().find(|s| {
             s.project_id == project.id
+                && !s.archived
                 && s.conversation_id.is_none()
                 && !self.runs.contains_key(&s.id)
                 && self.store.messages(s.id).is_ok_and(|m| m.is_empty())
@@ -317,6 +367,8 @@ impl App {
             // Behåll valen från chatten man kom ifrån.
             session.leader = cur.leader;
             session.model = cur.model.clone();
+            session.effort = cur.effort.clone();
+            session.workflow = cur.workflow.clone();
         }
         if let Err(e) = self.store.upsert_session(&session) {
             self.status(format!("Could not create chat: {e}"));
@@ -330,6 +382,11 @@ impl App {
         if let Some(run) = self.runs.remove(&id) {
             run.ctl.cancel();
         }
+        if let Some(run) = self.side_runs.remove(&id) {
+            run.ctl.cancel();
+        }
+        self.queued.remove(&id);
+        self.flows.remove(&id);
         if let Err(e) = self.store.delete_session(id) {
             self.status(format!("Could not delete: {e}"));
             return;
@@ -339,13 +396,24 @@ impl App {
         self.sessions.retain(|s| s.id != id);
         if self.current == Some(id) {
             self.current = None;
-            if let Some(next) = self.sessions.first().map(|s| s.id) {
+            if let Some(next) = self.next_visible(None) {
                 self.select_chat(next);
                 return;
             }
             self.show_chat();
         }
         self.refresh_sidebar();
+    }
+
+    /// Första synliga chatten, helst i samma projekt.
+    fn next_visible(&self, project: Option<Uuid>) -> Option<Uuid> {
+        let visible = |s: &&Session| !s.archived || self.show_archived;
+        self.sessions
+            .iter()
+            .filter(visible)
+            .find(|s| Some(s.project_id) == project)
+            .or_else(|| self.sessions.iter().find(visible))
+            .map(|s| s.id)
     }
 
     // ---- Chat ----
@@ -367,8 +435,13 @@ impl App {
         self.selected_project = self.session(id).map(|s| s.project_id);
         self.transcript(id).dirty_from = 0;
         self.chat_model.set_vec(Vec::new());
+        self.refresh_workflows();
+        self.detect_questions(id);
         self.show_chat();
         self.refresh_sidebar();
+        if let Some(s) = self.session(id).cloned() {
+            crate::presence::check(self, &s);
+        }
     }
 
     pub(crate) fn show_toolbar(&self) {
@@ -377,6 +450,8 @@ impl App {
             Some(s) => {
                 w.set_leader_index(s.leader.index() as i32);
                 crate::agents::toolbar(self, s.leader, s.model.as_deref().unwrap_or_default());
+                self.show_effort(s.leader, s.effort.as_deref());
+                self.show_workflow(s.workflow.as_deref());
                 w.set_yolo(s.yolo);
                 w.set_remote_control(self.controls.active(s));
                 let project = self
@@ -390,6 +465,7 @@ impl App {
             None => {
                 w.set_leader_index(default_leader(&self.config).index() as i32);
                 crate::agents::toolbar(self, default_leader(&self.config), "");
+                self.show_effort(default_leader(&self.config), None);
                 w.set_yolo(false);
                 w.set_remote_control(false);
                 w.set_target_label("".into());
@@ -433,6 +509,7 @@ impl App {
         }
         t.clean();
         self.show_tasks();
+        self.show_extras();
         if grew {
             let weak = self.window.as_weak();
             slint::Timer::single_shot(std::time::Duration::from_millis(40), move || {
@@ -501,6 +578,7 @@ impl App {
             s.leader = leader;
             s.conversation_id = None;
             s.model = None;
+            s.effort = None;
         });
         if had_conversation {
             self.info(
@@ -556,34 +634,53 @@ impl App {
         if text.is_empty() {
             return;
         }
+        if let Some(cmd) = crate::commands::parse(&text)
+            && crate::commands::is_known(&cmd.name)
+        {
+            self.command(cmd);
+            return;
+        }
         if self.current.is_none() {
             self.new_chat(None);
         }
         let Some(id) = self.current else { return };
         if self.runs.contains_key(&id) {
-            self.status("Wait for the run to finish or stop it.");
+            self.queue(id, text);
             return;
         }
-        let session = self.session(id).cloned().unwrap();
-        // Ny ledare mitt i en chat: skicka historiken som text.
-        let prompt = if session.conversation_id.is_none() {
-            chat::with_history(&self.transcript(id).items, &text, 12_000)
-        } else {
-            text.clone()
+        self.start_turn(id, &text, &text);
+    }
+
+    /// Startar en tur. `shown` visas i chatten, `text` skickas (oftast samma).
+    pub(crate) fn start_turn(&mut self, id: Uuid, text: &str, shown: &str) {
+        let Some(session) = self.session(id).cloned() else {
+            return;
         };
-        let m = self.transcript(id).add(Role::User, "", &text);
+        self.flows.remove(&id);
+        // Ny ledare, /clear eller /compact: skicka historiken (och sammanfattningen) som text.
+        let prompt = if session.conversation_id.is_none() {
+            chat::with_history(&self.transcript(id).items, text, 12_000)
+        } else {
+            text.to_string()
+        };
+        let m = self.transcript(id).add(Role::User, "", shown);
         self.persist(&[m]);
         let title = if session.title == "New chat" {
-            title_from(&text)
+            title_from(shown)
         } else {
             session.title.clone()
         };
         let Some(session) = self.update_session(id, |s| {
             s.title = title;
             s.status = RunStatus::Running;
+            s.archived = false;
         }) else {
             return;
         };
+        let workflow = session
+            .workflow
+            .as_deref()
+            .and_then(|w| self.workflow_for(&session, w));
         let spec = RunSpec {
             session_id: id,
             provider: session.leader,
@@ -593,15 +690,13 @@ impl App {
             resume: session.conversation_id.clone(),
             yolo: session.yolo,
             delegation: true,
+            effort: session.effort.clone(),
+            instructions: Some(crate::workflow::instructions(workflow.as_ref())),
+            edits_only: false,
         };
         self.status("");
-        let started = match &session.target {
-            Target::Local => self.start_local(spec),
-            Target::Remote { name } => {
-                let name = name.clone();
-                crate::remote::start(self, &name, spec).map(RunCtl::Remote)
-            }
-        };
+        self.presence.remove(&id);
+        let started = self.start_spec(&session.target, spec);
         match started {
             Ok(ctl) => {
                 self.runs.insert(
@@ -625,6 +720,17 @@ impl App {
         self.refresh_sidebar();
     }
 
+    /// Startar en körning lokalt eller på VM:en.
+    pub(crate) fn start_spec(&mut self, target: &Target, spec: RunSpec) -> Result<RunCtl, String> {
+        match target {
+            Target::Local => self.start_local(spec),
+            Target::Remote { name } => {
+                let name = name.clone();
+                crate::remote::start(self, &name, spec).map(RunCtl::Remote)
+            }
+        }
+    }
+
     fn start_local(&mut self, spec: RunSpec) -> Result<RunCtl, String> {
         let mcp = if spec.delegation {
             crate::delegation::mcp_server(&spec).ok()
@@ -641,13 +747,48 @@ impl App {
     }
 
     pub fn on_output(&mut self, id: Uuid, out: RunOutput) {
+        let main = crate::side::side_id(id);
+        if self.side_runs.contains_key(&main) && !self.runs.contains_key(&id) {
+            self.on_side_output(main, out);
+            return;
+        }
         match out {
             RunOutput::Event(AgentEvent::Started { conversation_id }) => {
                 if !conversation_id.is_empty() {
                     self.update_session(id, |s| s.conversation_id = Some(conversation_id));
                 }
             }
+            RunOutput::Event(AgentEvent::Context { used, window }) => {
+                crate::usage::save_context(self, id, used, window);
+                if self.current == Some(id) {
+                    self.show_footer();
+                }
+            }
+            RunOutput::Event(AgentEvent::Limits { windows }) => {
+                if let Some(s) = self.session(id) {
+                    crate::usage::save_limits(self, s.leader, &s.target, windows);
+                }
+                if self.current == Some(id) {
+                    self.show_footer();
+                }
+            }
             RunOutput::Event(e) => {
+                if let AgentEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                } = &e
+                    && let Some(s) = self.session(id)
+                {
+                    let _ = self.store.add_usage(
+                        id,
+                        s.leader,
+                        s.model.as_deref().unwrap_or_default(),
+                        *input_tokens,
+                        *output_tokens,
+                        *cost_usd,
+                    );
+                }
                 let msgs = self.transcript(id).apply(&e);
                 self.persist(&msgs);
             }
@@ -667,6 +808,7 @@ impl App {
                     crate::desktop::notify(&title, status);
                 }
                 self.refresh_sidebar();
+                self.after_run(id, status);
                 crate::sync::start_with(self, true);
             }
         }
@@ -688,6 +830,9 @@ impl App {
     pub fn stop_all(&mut self) {
         self.controls.stop_all();
         for run in self.runs.values() {
+            run.ctl.cancel();
+        }
+        for run in self.side_runs.values() {
             run.ctl.cancel();
         }
     }
@@ -781,7 +926,7 @@ impl App {
     }
 
     pub fn has_run(&self, id: Uuid) -> bool {
-        self.runs.contains_key(&id)
+        self.runs.contains_key(&id) || self.side_runs.contains_key(&crate::side::side_id(id))
     }
 
     pub fn attach_remote(&mut self, id: Uuid, run: crate::remote::RemoteRun) {

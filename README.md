@@ -3,7 +3,7 @@
 Egen desktop-app (Rust + Slint) för att köra Claude Code, Codex och Antigravity
 från ett och samma chattfönster, lokalt eller på en VM. För eget bruk.
 
-## Vad appen gör (v0.3.0)
+## Vad appen gör (v0.4.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,
@@ -79,12 +79,55 @@ mörka/ljusa tema.
   chattens mapp (kräver att du en gång kört `claude remote-control` i en terminal och
   svarat y). Codex och agy startar maskinens remote-control. Obs: appens egen chatt
   syns inte i telefonen. Telefonen kan starta och styra sessioner i samma mapp.
+- **Projekt och chattar i sidopanelen:** projekten står i bokstavsordning och flyttar sig inte
+  när chattar skapas eller tas bort. Papperskorgen på ett projekt (syns när musen är över det)
+  tar bort projektet och dess chattar ur appen efter en bekräftelse. Mappen rörs inte.
+  Arkivknappen på en chat döljer den. **Archived (n)** längst ned visar arkiverade chattar
+  (gråa, med knapp för att återställa). En arkiverad chat återställs också när du skriver i den.
+- **Effort** per chat (listan *Effort: …* i verktygsraden): Claude och Antigravity `--effort`,
+  Codex `model_reasoning_effort` (Codex har `minimal … xhigh`, `max` blir `xhigh`).
+- **Workflows** (listan *Workflow: …*): en kort Markdown-fil som säger hur agenten ska arbeta,
+  t.ex. vilka hjälpagenter och modeller den ska använda. Se [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
+- **Frågeflöde:** när agenten behöver beslut avslutar den svaret med ett `questions`-block.
+  Appen visar frågorna en i taget med knappar (rekommenderat alternativ först), *Other answer…*,
+  **Back** och **Use recommended** som svarar rekommenderat på alla. Svaren skickas automatiskt.
+- **Kommandon** i chattfältet (skriv `/` för förslag): `/clear` (nollställ kontexten; äldre inlägg
+  döljs), `/compact` (sammanfatta, nollställ och skicka med sammanfattningen), `/new`, `/archive`,
+  `/model <id>`, `/effort <nivå>`, `/workflow <namn|none>`, `/agent <claude|codex|antigravity>`,
+  `/side <anteckning>`, `/usage`, `/context`, `/queue` (`/queue clear`) och `/help`.
+  Okända `/kommandon` skickas vidare till agenten (t.ex. Claude-skills).
+- **Kö:** medan agenten arbetar kan du skriva och trycka Enter (**Queue**). Meddelandet skickas när
+  körningen är klar. Avbryts körningen ligger kön kvar.
+- **Sidoagent** (fältet *Note for the side agent* under chattfältet): skriv en bugg eller en idé
+  medan huvudagenten arbetar. Sidoagenten (samma leverantör som chatten, Claude med Sonnet,
+  låg effort) skriver buggar i `FIXES.md` och idéer i `ROADMAP.md` i projektmappen. Den får
+  ändra filer men inte köra godtyckliga kommandon. Om huvudagenten behöver veta något skickas
+  ett meddelande till den direkt, eller köas om den arbetar. Sidoagenten minns tidigare
+  anteckningar i samma chat.
+- **Kontext och kvot** i sidfoten: *Context 45k / 1.0M (4%)* för chatten och kvoten för chattens
+  agent (*5h 31% · Week 32%*). **Usage** (mätarikonen uppe till vänster, Ctrl/Cmd+U eller
+  `/usage`) visar alla agenters kvotfönster för den valda datorn (lokalt eller VM) och tokens som
+  körts via appen senaste 7 dagarna. Codex läses ur `~/.codex/sessions`, Antigravity med
+  `agy usage`, Claude efter varje Claude-körning (**Check Claude** gör en mycket liten
+  Haiku-körning för att läsa av direkt).
+- **Andra agenter i samma mapp:** när du öppnar en chat letar appen efter andra `claude`,
+  `codex` eller `agy`-processer vars arbetsmapp är projektmappen (lokalt på Linux/macOS, och på
+  VM:en via SSH) och visar en varning, t.ex. en interaktiv Claude i tmux. Inte på Windows.
+- **Inloggningsstatus** frågar CLI:erna själva (`claude auth status`, `codex login status`,
+  `agy login --status`), lokalt och på VM:en. Tidigare räckte det att en fil fanns, vilket gav fel
+  svar för agy på Windows/macOS (token i nyckelringen) och för utloggade konton.
 - **Snabbåtkomst:** global genväg (*Global shortcut*, standard Ctrl/Cmd+Shift+Space, ändras
   med **Record**), notis när en körning över 30 s blir klar, tray-meny på Windows/macOS.
 
 ## Skärmdumpar
 
 ![Huvudvyn](docs/screenshots/main.png)
+
+![Frågeflöde](docs/screenshots/questions.png)
+
+![Usage](docs/screenshots/usage.png)
+
+![Kö, sidoagent och varning om en annan agent](docs/screenshots/presence-queue-side.png)
 
 ![Tomt läge](docs/screenshots/empty.png)
 

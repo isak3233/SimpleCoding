@@ -96,6 +96,9 @@ fn spec(prompt: &str) -> RunSpec {
         resume: None,
         yolo: false,
         delegation: false,
+        effort: None,
+        instructions: None,
+        edits_only: false,
     }
 }
 

@@ -1,4 +1,28 @@
-KLART
+# SimpleCoding v0.4.0: arbetsflöde, frågor, sidoagent, användning
+
+Senast uppdaterad 2026-12-20. Byggt i en session (Opus) på användarens begäran, utan delegering.
+
+| # | Krav | Läge |
+|---|---|---|
+| 1 | Ta bort projekt (bekräftelse, mappen rörs inte) | ✅ |
+| 2 | Projekten hoppar inte (fast ordning på namn) | ✅ |
+| 3 | Arkivera chat, visa/dölj arkiverade | ✅ |
+| 4 | Workflows (Markdown-filer, väljs per chat) | ✅ verifierat mot riktiga CLI:er (instruktionerna följs) |
+| 5 | Effort per chat | ✅ verifierat mot claude, codex och agy |
+| 6 | Inloggningsstatus via CLI:erna, även på VM | ✅ lokalt här; VM-varianten samma skript via SSH, ej testad mot en utloggad VM |
+| 7 | Sidoagent → FIXES.md/ROADMAP.md, meddelar huvudagenten | ✅ edits-only verifierat (claude, codex skrev FIXES.md); hela flödet i appen ej klickat |
+| 8 | Usage-panel (alla agenter, lokalt/VM) + kvot i sidfoten | ✅ tolkning verifierad mot riktig utdata |
+| 9 | Kommandon (/clear, /compact, /model …) med förslag | ✅ enhetstester |
+| 10 | Kontextanvändning i sidfoten | ✅ claude och codex ger fönster, agy bara tokens |
+| 11 | Varning om annan agent i samma mapp | ✅ enhetstester; Linux/macOS/VM, inte Windows |
+| 12 | Frågeflöde med knappar, "Use recommended" | ✅ Claude följer formatet (testat med Haiku) |
+| 13 | Kö: skriv medan agenten arbetar | ✅ |
+
+Ej verifierat: utseendet på en riktig skärm (bara headless-skärmdumpar), klickflöden i appen,
+sidoagent och usage mot en VM. VM-daemonen måste uppdateras för effort, workflows och sidoagent
+(en gammal daemon ignorerar dem tyst).
+
+---
 
 # SimpleCoding v0.3.0: UX-omtag
 

@@ -4,16 +4,22 @@
 mod agents;
 mod app;
 mod chat;
+mod commands;
 mod delegation;
 mod desktop;
 mod markdown;
+mod presence;
+mod questions;
 mod remote;
 mod remote_control;
 mod screenshot;
 mod settings;
+mod side;
 mod sync;
 mod ui;
+mod usage;
 mod vm_setup;
+mod workflow;
 
 use app::{App, with_app};
 use uuid::Uuid;
@@ -162,5 +168,57 @@ fn wire(w: &MainWindow) {
     });
     w.on_sync_now(|| {
         with_app(App::sync_now);
+    });
+    w.on_archive_chat(|id, on| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.archive_chat(id, on));
+        }
+    });
+    w.on_toggle_archived(|| {
+        with_app(App::toggle_archived);
+    });
+    w.on_delete_project(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.delete_project(id));
+        }
+    });
+    w.on_pick_effort(|i| {
+        with_app(|a| a.pick_effort(i.max(0) as usize));
+    });
+    w.on_pick_workflow(|i| {
+        with_app(|a| a.pick_workflow(i.max(0) as usize));
+    });
+    w.on_input_edited(|t| {
+        with_app(|a| a.input_edited(&t));
+    });
+    w.on_send_side(|t| {
+        with_app(|a| a.side_note(&t));
+    });
+    w.on_question_pick(|i| {
+        with_app(|a| a.question_pick(i.max(0) as usize));
+    });
+    w.on_question_next(|t| {
+        with_app(|a| a.question_next(&t));
+    });
+    w.on_question_back(|| {
+        with_app(App::question_back);
+    });
+    w.on_question_recommended(|| {
+        with_app(App::question_recommended);
+    });
+    w.on_question_dismiss(|| {
+        with_app(App::question_dismiss);
+    });
+    w.on_recheck_presence(|| {
+        with_app(App::recheck_presence);
+    });
+    w.on_open_usage(|| {
+        with_app(usage::open);
+    });
+    w.on_show_usage(|| {
+        with_app(|a| usage::show(a));
+    });
+    w.on_refresh_usage(|claude| {
+        with_app(|a| usage::refresh(a, claude));
     });
 }

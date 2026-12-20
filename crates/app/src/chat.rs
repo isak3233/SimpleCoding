@@ -6,6 +6,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 const MAX_DETAIL: usize = 20_000;
+/// Se `app::features::CLEAR`.
+pub const CLEAR_TITLE: &str = "clear";
+pub const SUMMARY_TITLE: &str = "summary";
 const MAX_INPUT: usize = 4_000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,9 +109,14 @@ impl Transcript {
         }
     }
 
+    /// Inlägg före den senaste `/clear`-markören visas inte och skickas inte.
     pub fn from_messages(session_id: Uuid, messages: Vec<Message>) -> Transcript {
         let mut t = Transcript::new(session_id);
-        for m in messages {
+        let start = messages
+            .iter()
+            .rposition(|m| m.role == Role::Info && m.title == CLEAR_TITLE)
+            .unwrap_or(0);
+        for m in messages.into_iter().skip(start) {
             t.last_created = t.last_created.max(m.created_at);
             t.items.push(Item {
                 msg: m,
@@ -254,7 +262,12 @@ impl Transcript {
                 self.push_item(m.clone(), false, None);
                 done.push(m);
             }
-            AgentEvent::Started { .. } | AgentEvent::Finished { .. } | AgentEvent::Log { .. } => {}
+            AgentEvent::Started { .. }
+            | AgentEvent::Finished { .. }
+            | AgentEvent::Log { .. }
+            | AgentEvent::Context { .. }
+            | AgentEvent::Limits { .. }
+            | AgentEvent::Unknown => {}
         }
         done
     }
@@ -306,6 +319,7 @@ pub fn with_history(items: &[Item], prompt: &str, max_chars: usize) -> String {
         let who = match item.msg.role {
             Role::User => "User",
             Role::Assistant => "Assistant",
+            Role::Info if item.msg.title == SUMMARY_TITLE => "Summary of the earlier conversation",
             _ => continue,
         };
         let line = format!("{who}: {}", item.msg.body.trim());
@@ -320,7 +334,7 @@ pub fn with_history(items: &[Item], prompt: &str, max_chars: usize) -> String {
     }
     lines.reverse();
     format!(
-        "Earlier in this chat (with another AI agent):\n\n{}\n\n---\n\n{prompt}",
+        "Earlier in this chat:\n\n{}\n\n---\n\n{prompt}",
         lines.join("\n\n")
     )
 }
@@ -328,6 +342,25 @@ pub fn with_history(items: &[Item], prompt: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_hides_older_messages_and_summary_is_sent() {
+        let id = Uuid::new_v4();
+        let mut msgs = vec![
+            Message::new(id, Role::User, "", "old"),
+            Message::new(id, Role::Info, CLEAR_TITLE, "Context cleared."),
+            Message::new(id, Role::Info, SUMMARY_TITLE, "We built X."),
+            Message::new(id, Role::User, "", "new"),
+        ];
+        for (i, m) in msgs.iter_mut().enumerate() {
+            m.created_at = i as i64;
+        }
+        let t = Transcript::from_messages(id, msgs);
+        assert_eq!(t.items.len(), 3);
+        let p = with_history(&t.items, "next", 1000);
+        assert!(p.contains("Summary of the earlier conversation: We built X."));
+        assert!(!p.contains("old"));
+    }
 
     #[test]
     fn history_is_prepended_newest_kept_within_budget() {
@@ -338,7 +371,7 @@ mod tests {
         let p = with_history(&t.items, "ny fråga", 25);
         assert_eq!(
             p,
-            "Earlier in this chat (with another AI agent):\n\nAssistant: svar\n\n---\n\nny fråga"
+            "Earlier in this chat:\n\nAssistant: svar\n\n---\n\nny fråga"
         );
         assert_eq!(with_history(&[], "x", 100), "x");
     }

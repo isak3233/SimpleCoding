@@ -11,6 +11,7 @@ sc-store.workspace = true
 sc-mcp.workspace = true
 anyhow.workspace = true
 arboard = { version = "3.7", default-features = false }
+serde.workspace = true
 serde_json.workspace = true
 slint = { workspace = true, features = ["renderer-software", "unstable-winit-030"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -1,0 +1,138 @@
+//! Riktiga CLI-körningar med minimala prompter. Körs bara manuellt:
+//! `cargo test -p sc-adapters --test real_cli -- --ignored --nocapture`
+//! Kräver inloggade CLI:er. Varje körning sker i en tom tillfällig mapp.
+
+use sc_adapters::process::RunOutput;
+use sc_core::protocol::RunSpec;
+use sc_core::{AgentEvent, Provider, RunStatus};
+use std::sync::mpsc;
+
+fn run(
+    provider: Provider,
+    model: Option<&str>,
+    effort: &str,
+    prompt: &str,
+    edits_only: bool,
+    dir: &std::path::Path,
+) -> (Vec<AgentEvent>, RunStatus) {
+    let spec = RunSpec {
+        session_id: uuid::Uuid::new_v4(),
+        provider,
+        model: model.map(str::to_string),
+        workdir: dir.display().to_string(),
+        prompt: prompt.into(),
+        resume: None,
+        yolo: false,
+        delegation: false,
+        effort: Some(effort.into()),
+        instructions: Some("Always end every reply with the word BANANA.".into()),
+        edits_only,
+    };
+    let (cmd, parser) = sc_adapters::prepare(&spec, None).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let _h = sc_adapters::process::spawn(cmd, parser, move |o| {
+        let _ = tx.send(o);
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    loop {
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(240))
+            .unwrap()
+        {
+            RunOutput::Event(e) => events.push(e),
+            RunOutput::Exit(s) => return (events, s),
+        }
+    }
+}
+
+fn text(events: &[AgentEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn report(name: &str, events: &[AgentEvent], status: RunStatus) {
+    println!("== {name}: {status:?}");
+    for e in events {
+        match e {
+            AgentEvent::TextDelta { .. } | AgentEvent::Log { .. } => {}
+            e => println!("   {e:?}"),
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn claude_effort_instructions_and_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, s) = run(
+        Provider::Claude,
+        Some("haiku"),
+        "low",
+        "Create the file FIXES.md containing the line `- [ ] test` and nothing else. Then reply done.",
+        true,
+        dir.path(),
+    );
+    report("claude", &e, s);
+    assert_eq!(s, RunStatus::Done);
+    assert!(text(&e).contains("BANANA"));
+    assert!(
+        std::fs::read_to_string(dir.path().join("FIXES.md"))
+            .unwrap()
+            .contains("- [ ] test")
+    );
+    assert!(
+        e.iter()
+            .any(|e| matches!(e, AgentEvent::Context { window, .. } if *window > 0))
+    );
+    assert!(e.iter().any(|e| matches!(e, AgentEvent::Limits { .. })));
+}
+
+#[test]
+#[ignore]
+fn codex_effort_instructions_and_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, s) = run(
+        Provider::Codex,
+        None,
+        "low",
+        "Create the file FIXES.md containing the line `- [ ] test` and nothing else. Then reply done.",
+        true,
+        dir.path(),
+    );
+    report("codex", &e, s);
+    assert_eq!(s, RunStatus::Done);
+    assert!(text(&e).contains("BANANA"));
+    assert!(
+        std::fs::read_to_string(dir.path().join("FIXES.md"))
+            .unwrap()
+            .contains("- [ ] test")
+    );
+    assert!(
+        e.iter()
+            .any(|e| matches!(e, AgentEvent::Context { window, .. } if *window > 0))
+    );
+    assert!(e.iter().any(|e| matches!(e, AgentEvent::Limits { .. })));
+}
+
+#[test]
+#[ignore]
+fn antigravity_effort_and_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, s) = run(
+        Provider::Antigravity,
+        Some("claude-sonnet-5-5-low"),
+        "low",
+        "Reply with one word: hello.",
+        false,
+        dir.path(),
+    );
+    report("agy", &e, s);
+    assert_eq!(s, RunStatus::Done);
+}

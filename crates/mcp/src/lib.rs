@@ -134,7 +134,8 @@ fn tools() -> Value {
                     "type": "object",
                     "properties": {
                         "task": {"type": "string", "description": "Task with all required context"},
-                        "model": {"type": "string", "description": "Optional model"},
+                        "model": {"type": "string", "description": "Optional model ID (e.g. opus, sonnet, gpt-6.3-astra)"},
+                        "effort": {"type": "string", "description": "Optional reasoning effort: low, medium, high, xhigh or max"},
                         "workdir": {"type": "string", "description": "Working folder (defaults to the project folder)"},
                         "readonly": {"type": "boolean", "description": "True for read-only tasks (no separate worktree)"},
                         "wait_seconds": {"type": "integer", "description": "Seconds to wait for the result, 0-50"}
@@ -369,6 +370,12 @@ impl Server {
             resume: None,
             yolo: self.ctx.yolo,
             delegation: false,
+            effort: args["effort"]
+                .as_str()
+                .map(str::to_string)
+                .filter(|e| !e.trim().is_empty()),
+            instructions: None,
+            edits_only: false,
         };
         let (cmd, parser) = match sc_adapters::prepare_with(&spec, None, false) {
             Ok(x) => x,
