@@ -49,6 +49,8 @@ fn newer(tag: &str, current: &str) -> Result<Option<Version>> {
         .then_some(version))
 }
 fn get(url: &str) -> Result<ureq::Body> {
+    // ring builds with the NDK alone. rustls deprecated it for lack of post-quantum support.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = ureq::Agent::config_builder()
         .user_agent("SimpleCoding-Android")
