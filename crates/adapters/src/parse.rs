@@ -247,9 +247,15 @@ pub fn codex_latest_limits() -> Option<Vec<LimitWindow>> {
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
                 dirs.push(path);
-            } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified())
+            } else if kind.is_file()
+                && entry.file_name().to_string_lossy().starts_with("rollout-")
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+                && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
                 && newest.as_ref().is_none_or(|(t, _)| modified > *t)
             {
                 newest = Some((modified, path));

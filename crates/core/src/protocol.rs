@@ -158,6 +158,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usage_defaults_to_a_free_check() {
+        let request: ClientMsg = serde_json::from_str(r#"{"type":"usage"}"#).unwrap();
+        assert_eq!(
+            request,
+            ClientMsg::Usage {
+                check_claude: false
+            }
+        );
+        let response: ServerMsg =
+            serde_json::from_str(r#"{"type":"usage","providers":[{"provider":"claude"}]}"#)
+                .unwrap();
+        let ServerMsg::Usage { providers } = response else {
+            panic!()
+        };
+        assert_eq!(providers[0].checked_at, 0);
+        assert!(providers[0].windows.is_empty());
+        assert_eq!(providers[0].tokens_7d, TokenTotals::default());
+    }
+
+    #[test]
     fn sessions_roundtrip() {
         let request = ClientMsg::Sessions;
         assert_eq!(

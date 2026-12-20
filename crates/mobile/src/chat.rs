@@ -15,6 +15,7 @@ pub struct Chat {
     pub leader: bool,
     pub quota: String,
     pub context: (u64, u64),
+    quota_after: u64,
     pub items: Vec<Item>,
     pub seq: u64,
     replies: usize,
@@ -47,6 +48,7 @@ impl Chat {
             leader,
             quota: String::new(),
             context: (0, 0),
+            quota_after: 0,
             items: vec![],
             seq: 0,
             replies: 0,
@@ -54,6 +56,14 @@ impl Chat {
             dirty_from: 0,
         }
     }
+    // A provider snapshot is newer than the events replayed on attach.
+    pub fn set_quota(&mut self, snapshot: Option<&String>) {
+        if let Some(value) = snapshot.filter(|s| !s.is_empty()) {
+            self.quota.clone_from(value);
+            self.quota_after = self.info.last_seq.max(self.seq);
+        }
+    }
+
     pub fn side_replies(&mut self, side: &crate::side::Side) {
         while let Some((after, text)) = side.replies.get(self.replies)
             && *after <= self.seq
@@ -131,7 +141,7 @@ impl Chat {
                 self.seq = seq;
                 self.info.running = true;
                 match event {
-                    E::Limits { windows } if !windows.is_empty() => {
+                    E::Limits { windows } if seq > self.quota_after && !windows.is_empty() => {
                         self.quota = crate::usage::short(&windows);
                     }
                     E::Context { used, window } => {
@@ -272,6 +282,47 @@ mod tests {
         };
         assert_eq!(run.resume.as_deref(), Some("abc"));
         assert!(run.instructions.unwrap().ends_with(LEADER));
+    }
+
+    #[test]
+    fn quota_snapshot_survives_replay_and_live_limits_replace_it() {
+        let mut c = Chat::new(crate::session("/repo", 0, "", false), true);
+        c.info.last_seq = 3;
+        c.set_quota(Some(&"5h 31%".to_string()));
+        let limits = E::Limits {
+            windows: vec![sc_core::LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 43.,
+                resets_at: None,
+            }],
+        };
+        for (i, event) in [
+            limits.clone(),
+            E::Context {
+                used: 100,
+                window: 1_000_000,
+            },
+            E::Context {
+                used: 45_000,
+                window: 0,
+            },
+            limits,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            c.apply(ServerMsg::Event {
+                session_id: c.info.session_id,
+                seq: i as u64 + 1,
+                event,
+            });
+            assert_eq!(c.quota, if i < 3 { "5h 31%" } else { "5h 43%" });
+        }
+        assert_eq!(
+            crate::usage::context(c.context.0, c.context.1),
+            "Context 45k / 1.0M"
+        );
+        assert!(c.items.is_empty());
     }
 
     #[test]

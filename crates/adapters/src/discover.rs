@@ -33,7 +33,7 @@ fn login_shell_path() -> Option<&'static str> {
     .as_deref()
 }
 
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> Option<String> {

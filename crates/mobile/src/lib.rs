@@ -198,6 +198,14 @@ impl App {
         }
         w.set_folders(ModelRc::from(folders.as_slice()));
     }
+    fn request_usage(&mut self, w: &Phone, check_claude: bool) {
+        if self.usage_pending.is_none() && w.get_online() {
+            self.usage_pending = Some(std::time::Instant::now());
+            w.set_usage_status("".into());
+            w.set_usage_busy(true);
+            self.send(ClientMsg::Usage { check_claude });
+        }
+    }
     fn refresh(&self) {
         self.send(ClientMsg::Sessions);
         if let Some(link) = &self.link {
@@ -229,11 +237,7 @@ impl App {
             c.side_replies(side);
             w.set_side_working(side.working);
         }
-        c.quota = self
-            .quotas
-            .get(&c.info.provider)
-            .cloned()
-            .unwrap_or_default();
+        c.set_quota(self.quotas.get(&c.info.provider));
         show_chat(w, &mut c);
         self.chat = Some(c);
         w.set_page(3);
@@ -267,7 +271,13 @@ impl App {
             save = side.observe_main(seq, &msg);
         }
         if let Some(c) = &mut self.chat {
+            let live_limits = id == c.info.session_id
+                && seq > c.seq.max(c.info.last_seq)
+                && matches!(&msg, ServerMsg::Event {event: sc_core::AgentEvent::Limits { windows }, ..} if !windows.is_empty());
             c.apply(msg);
+            if live_limits {
+                self.quotas.insert(c.info.provider, c.quota.clone());
+            }
             if let Some(side) = self.settings.sides.get(&c.info.session_id) {
                 c.side_replies(side);
                 w.set_side_working(side.working);
@@ -323,6 +333,9 @@ impl App {
                     }
                     self.send(ClientMsg::List);
                     self.refresh();
+                    if w.get_page() == 7 {
+                        self.request_usage(w, false);
+                    }
                     if let Some(c) = &self.chat {
                         self.send(c.attach());
                     }
@@ -409,11 +422,7 @@ impl App {
                     }
                     usage::show(w, &providers);
                     if let Some(c) = &mut self.chat {
-                        c.quota = self
-                            .quotas
-                            .get(&c.info.provider)
-                            .cloned()
-                            .unwrap_or_default();
+                        c.set_quota(self.quotas.get(&c.info.provider));
                         changed = true;
                     }
                 }
@@ -571,12 +580,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_usage, |a, ui, check_claude| {
         ui.set_page(7);
-        if a.usage_pending.is_none() && ui.get_online() {
-            a.usage_pending = Some(std::time::Instant::now());
-            ui.set_usage_status("".into());
-            ui.set_usage_busy(true);
-            a.send(ClientMsg::Usage { check_claude });
-        }
+        a.request_usage(ui, check_claude);
     });
     callback!(on_refresh, |a, ui| {
         if ui.get_online() {
