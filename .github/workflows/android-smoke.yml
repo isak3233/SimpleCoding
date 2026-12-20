@@ -1,0 +1,70 @@
+name: Android smoke test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Add Android x86_64 target
+        run: rustup target add x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-smoke
+
+      - name: Install cargo-apk
+        run: cargo apk --help >/dev/null 2>&1 || cargo install cargo-apk --locked
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          cargo apk build -p simplecoding-mobile --target x86_64-linux-android
+          apk="$(find target -name '*.apk' -path '*debug/apk*' | head -n 1)"
+          if [ -z "$apk" ] || [ ! -f "$apk" ]; then
+            echo "Error: debug APK not found under target/" >&2
+            exit 1
+          fi
+          echo "Found APK: $apk"
+          cp "$apk" "$GITHUB_WORKSPACE/app.apk"
+
+      - name: Run smoke test in Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            adb install -r app.apk
+            adb logcat -c
+            adb shell monkey -p io.github.isak3233.simplecoding -c android.intent.category.LAUNCHER 1
+            sleep 25
+            adb exec-out screencap -p > smoke-start.png || true
+            adb shell pidof io.github.isak3233.simplecoding > smoke-pid.txt || true
+            adb logcat -d > smoke-logcat.txt || true
+            test -s smoke-pid.txt
+
+      - name: Upload smoke test artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-smoke
+          if-no-files-found: warn
+          path: |
+            smoke-start.png
+            smoke-pid.txt
+            smoke-logcat.txt
