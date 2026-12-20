@@ -60,11 +60,15 @@ fn seed(store: &Store) -> Result<(Uuid, Uuid)> {
         worktree: None,
         status: RunStatus::Done,
         result: "Both tests passed.".into(),
-        log: "cargo test".into(),
+        log: "Text: I'll add a test for the default title first.\nTool: Read {\"file_path\":\"src/chat.rs\"}\nTool: Edit src/chat.rs\nText: The test is in place. Running it now.\nTool: Bash cargo test -p simplecoding chat::\nFailed: 1 test failed: title_is_new_chat\nText: Fixed the expected value; **both tests pass** now.\n".into(),
         created_at: chat.updated_at,
         updated_at: chat.updated_at,
     })?;
     Ok((id, other_id))
+}
+
+fn app_store_task(app: &App, chat: Uuid) -> Uuid {
+    app.store.tasks(chat).unwrap()[0].id
 }
 
 pub fn run(dir: &Path) -> Result<()> {
@@ -235,6 +239,27 @@ pub fn run(dir: &Path) -> Result<()> {
     w.set_deleting_project("x".into());
     save("delete-project.png")?;
     w.set_deleting_project("".into());
+    // v0.4.1: hjälpagenter, agentvy, sammanfattning, uppdatering.
+    let task = app_store_task(&app, id);
+    app.toggle_chat_tasks(id);
+    w.set_update_version("0.5.0".into());
+    w.set_update_state("available".into());
+    save("helpers.png")?;
+    app.select_task(task);
+    save("agent.png")?;
+    w.set_agent_open(false);
+    w.set_summary_open(true);
+    w.set_summary_time("Updated just now".into());
+    w.set_summary_blocks(
+        crate::ui::blocks(
+            "**Goal**\n- Show a default title for unnamed chats.\n\n**Done**\n- Changed `src/chat.rs` to use \"New chat\".\n- A Claude helper added and ran the tests; both pass.\n\n**Now**\n- Idle, waiting for your next message.\n\n**Next / blocked**\n- Quota for Codex is exhausted until 14:00.",
+        )
+        .as_slice()
+        .into(),
+    );
+    save("summary.png")?;
+    w.set_summary_open(false);
+    w.set_update_state("".into());
     app.archive_chat(other_id, true);
     app.toggle_archived();
     save("archived.png")?;

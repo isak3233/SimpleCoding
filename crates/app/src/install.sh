@@ -3,9 +3,26 @@ umask 077
 bin="$HOME/.local/bin/simplecoding-daemon"
 envfile="$HOME/.config/simplecoding/daemon.env"
 unit="$HOME/.config/systemd/user/simplecoding-daemon.service"
-# Redan installerad: starta om den om den står still och lämna ut befintlig token.
+url=https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-vm-linux-@ARCH@.tar.gz
+# Redan installerad: uppdatera till senaste versionen om den skiljer sig, starta om den
+# om den står still och lämna ut befintlig token.
 if [ -x "$bin" ] && [ -f "$envfile" ]; then
     token=$(sed -n 's/^SIMPLECODING_TOKEN=//p' "$envfile")
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    if curl -fsSL --max-time 120 "$url" -o "$tmp/vm.tar.gz" && tar -xzf "$tmp/vm.tar.gz" -C "$tmp" simplecoding-daemon \
+        && ! cmp -s "$tmp/simplecoding-daemon" "$bin"; then
+        install -m 700 "$tmp/simplecoding-daemon" "$bin.new"
+        mv -f "$bin.new" "$bin"
+        echo "updated" >&2
+        if [ -f "$unit" ]; then
+            systemctl --user restart simplecoding-daemon.service >&2
+            sleep 1
+        else
+            pkill -u "$(id -u)" -f "^$bin\$" >/dev/null 2>&1 || true
+            sleep 1
+        fi
+    fi
     if [ -f "$unit" ]; then
         loginctl enable-linger "$USER" >/dev/null 2>&1 || true
         systemctl --user enable --now simplecoding-daemon.service >&2
@@ -26,7 +43,7 @@ done
 mkdir -p "$HOME/.local/bin" "$HOME/.config/simplecoding"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --max-time 120 https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-vm-linux-@ARCH@.tar.gz -o "$tmp/vm.tar.gz"
+curl -fsSL --max-time 120 "$url" -o "$tmp/vm.tar.gz"
 tar -xzf "$tmp/vm.tar.gz" -C "$tmp" simplecoding-daemon
 token=$(openssl rand -hex 32)
 install -m 700 "$tmp/simplecoding-daemon" "$bin"

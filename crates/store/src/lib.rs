@@ -433,6 +433,20 @@ impl Store {
         q.query_map([session_id.to_string()], task_row)?.collect()
     }
 
+    /// Antal uppgifter och hur många som kör, per session.
+    pub fn task_counts(&self) -> Result<std::collections::HashMap<Uuid, (usize, usize)>> {
+        let mut q = self.0.prepare(
+            "SELECT session_id, COUNT(*), SUM(status = 'running') FROM tasks GROUP BY session_id",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                uuid_col(r, 0)?,
+                (r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize),
+            ))
+        })?;
+        rows.collect()
+    }
+
     /// Uppgifter som stod som "kör" när ingen process längre äger dem.
     pub fn fail_running_tasks(&self, session_id: Uuid, reason: &str) -> Result<usize> {
         self.0.execute(
@@ -657,7 +671,8 @@ pub(crate) mod tests {
         task.result = "klart".into();
         store.upsert_task(&task).unwrap();
         assert_eq!(store.task(task.id).unwrap().unwrap(), task);
-        assert_eq!(store.tasks(session.id).unwrap(), [task]);
+        assert_eq!(store.tasks(session.id).unwrap(), [task.clone()]);
+        assert_eq!(store.task_counts().unwrap()[&session.id], (1, 0));
     }
 
     #[test]

@@ -102,10 +102,16 @@ fn action_vm(app: &mut App, action: &str) -> Result<(), String> {
         return persist(app, i, Some(t));
     }
     let install = action == "install";
+    if install && app.has_runs_on(&t.name) {
+        return Err(
+            "A chat is running on this VM. Updating restarts the daemon and stops it; wait or stop it first."
+                .into(),
+        );
+    }
     w.set_busy(true);
     w.set_feedback(
         if install {
-            "Checking architecture and installing the daemon…"
+            "Installing or updating the daemon…"
         } else {
             "Testing SSH… "
         }
@@ -128,9 +134,11 @@ fn action_vm(app: &mut App, action: &str) -> Result<(), String> {
             a.window.set_busy(false);
             let result = result.and_then(|_| {
                 if install {
+                    a.remote.forget(&t.name);
                     persist(a, i, Some(t))?;
-                    a.window
-                        .set_settings_message("Daemon installed and VM saved.".into());
+                    a.window.set_settings_message(
+                        "Daemon installed or updated to the latest version, VM saved.".into(),
+                    );
                     Ok(())
                 } else {
                     Ok(())

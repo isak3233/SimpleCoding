@@ -229,3 +229,13 @@ och VM-paket (Linux x64/arm64) → GitHub Release. Ingen signering.
 - v0.4: `AgentEvent` har en `Unknown`-variant så att app och daemon i olika versioner tål nya
   händelser. Nya `RunSpec`-fält har `#[serde(default)]`; en gammal daemon ignorerar effort,
   workflow och sidoagentläget.
+- v0.4.1: hjälpagenternas förlopp sparas i `tasks.log` som poster `Text:`/`Tool:`/`Error:`/`Failed:`
+  (fortsättningsrader indragna två steg, högst 100 kB) och visas i agentvyn. Sidopanelen visar
+  uppgifterna under chatten; chattar med körande hjälpagenter fälls ut av sig själva.
+- v0.4.1: Summarize kör chattens leverantör med snabb modell (Claude: Haiku), effort low, utan
+  verktyg, på en sammanställning av chatten och hjälpagenterna. Resultatet sparas inte.
+- v0.4.1: automatisk uppdatering med `curl`/`tar` (finns i Windows 10+, macOS, Linux) mot GitHub
+  Releases, så att appen inte behöver ett TLS-bibliotek. Windows byter namn på den körande
+  filen till `.old.exe` (tas bort vid nästa start). VM:ens installationsskript uppdaterar en
+  befintlig daemon om filen skiljer sig och startar om den.
+

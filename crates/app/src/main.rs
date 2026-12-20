@@ -17,6 +17,7 @@ mod settings;
 mod side;
 mod sync;
 mod ui;
+mod update;
 mod usage;
 mod vm_setup;
 mod workflow;
@@ -47,7 +48,9 @@ fn main() -> anyhow::Result<()> {
         Err(e) => (Default::default(), Some(format!("{e:#}"))),
     };
 
+    update::cleanup();
     let window = MainWindow::new()?;
+    window.set_app_version(update::VERSION.into());
     wire(&window);
     let app = App::new(window.clone_strong(), store, config);
     if let Some(e) = config_error {
@@ -74,6 +77,17 @@ fn main() -> anyhow::Result<()> {
         std::time::Duration::from_secs(300),
         || {
             with_app(|a| sync::start_with(a, true));
+        },
+    );
+
+    // Ny version? Vid start och var sjätte timme.
+    with_app(|a| update::check(a, false));
+    let update_timer = slint::Timer::default();
+    update_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(6 * 3600),
+        || {
+            with_app(|a| update::check(a, false));
         },
     );
 
@@ -211,6 +225,28 @@ fn wire(w: &MainWindow) {
     });
     w.on_recheck_presence(|| {
         with_app(App::recheck_presence);
+    });
+    w.on_toggle_chat_tasks(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.toggle_chat_tasks(id));
+        }
+    });
+    w.on_select_task(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.select_task(id));
+        }
+    });
+    w.on_summarize(|| {
+        with_app(App::summarize);
+    });
+    w.on_check_update(|| {
+        with_app(|a| update::check(a, true));
+    });
+    w.on_download_update(|| {
+        with_app(|a| update::download(a));
+    });
+    w.on_restart_update(|| {
+        with_app(update::restart);
     });
     w.on_open_usage(|| {
         with_app(usage::open);

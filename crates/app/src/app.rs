@@ -15,6 +15,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 mod features;
+mod helpers;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -98,6 +99,16 @@ pub struct App {
     compacting: HashSet<Uuid>,
     /// Workflows för den visade chattens projekt.
     workflows: Vec<crate::workflow::Workflow>,
+    /// Uppgifter per chat: (antal, kör).
+    task_counts: HashMap<Uuid, (usize, usize)>,
+    /// Chattar som användaren fällt ut eller ihop i sidopanelen.
+    expanded_chats: HashSet<Uuid>,
+    collapsed_chats: HashSet<Uuid>,
+    /// Hjälpagenten som visas i agentvyn.
+    agent_view: Option<Uuid>,
+    /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
+    summaries: HashMap<Uuid, (String, String)>,
+    summary_runs: HashMap<Uuid, SideRun>,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -156,7 +167,14 @@ impl App {
             presence: HashMap::new(),
             compacting: HashSet::new(),
             workflows: Vec::new(),
+            task_counts: HashMap::new(),
+            expanded_chats: HashSet::new(),
+            collapsed_chats: HashSet::new(),
+            agent_view: None,
+            summaries: HashMap::new(),
+            summary_runs: HashMap::new(),
         };
+        app.task_counts = app.store.task_counts().unwrap_or_default();
         if let Some(dir) = crate::workflow::global_dir() {
             crate::workflow::ensure_defaults(&dir);
         }
@@ -216,6 +234,11 @@ impl App {
             self.current,
             self.search_hits.as_deref(),
             self.show_archived,
+            &ui::Helpers {
+                counts: &self.task_counts,
+                expanded: &self.expanded_tasks(),
+                selected: self.agent_view.filter(|_| self.window.get_agent_open()),
+            },
         );
         self.window
             .set_side_rows(ModelRc::new(VecModel::from(rows)));
@@ -437,6 +460,7 @@ impl App {
         self.chat_model.set_vec(Vec::new());
         self.refresh_workflows();
         self.detect_questions(id);
+        self.show_summary();
         self.show_chat();
         self.refresh_sidebar();
         if let Some(s) = self.session(id).cloned() {
@@ -752,6 +776,11 @@ impl App {
             self.on_side_output(main, out);
             return;
         }
+        let main = helpers::summary_id(id);
+        if self.summary_runs.contains_key(&main) && !self.runs.contains_key(&id) {
+            self.on_summary_output(main, out);
+            return;
+        }
         match out {
             RunOutput::Event(AgentEvent::Started { conversation_id }) => {
                 if !conversation_id.is_empty() {
@@ -832,7 +861,7 @@ impl App {
         for run in self.runs.values() {
             run.ctl.cancel();
         }
-        for run in self.side_runs.values() {
+        for run in self.side_runs.values().chain(self.summary_runs.values()) {
             run.ctl.cancel();
         }
     }
@@ -905,6 +934,7 @@ impl App {
         if self.current.is_some_and(|id| self.runs.contains_key(&id)) {
             self.show_tasks();
         }
+        self.poll_helpers();
     }
 
     pub fn store_reloaded(&mut self) {
@@ -926,7 +956,9 @@ impl App {
     }
 
     pub fn has_run(&self, id: Uuid) -> bool {
-        self.runs.contains_key(&id) || self.side_runs.contains_key(&crate::side::side_id(id))
+        self.runs.contains_key(&id)
+            || self.side_runs.contains_key(&crate::side::side_id(id))
+            || self.summary_runs.contains_key(&helpers::summary_id(id))
     }
 
     pub fn attach_remote(&mut self, id: Uuid, run: crate::remote::RemoteRun) {
@@ -940,6 +972,24 @@ impl App {
         if self.current == Some(id) {
             self.show_chat();
         }
+    }
+
+    /// Kör någon agent på den här datorn (som dör om appen startas om)?
+    pub fn has_local_runs(&self) -> bool {
+        self.runs
+            .values()
+            .map(|r| &r.ctl)
+            .chain(self.side_runs.values().map(|r| &r.ctl))
+            .chain(self.summary_runs.values().map(|r| &r.ctl))
+            .any(|c| matches!(c, RunCtl::Local(_)))
+    }
+
+    /// Kör någon chat på VM:en `name`?
+    pub fn has_runs_on(&self, name: &str) -> bool {
+        self.runs.keys().any(|id| {
+            self.session(*id)
+                .is_some_and(|s| s.target == Target::Remote { name: name.into() })
+        })
     }
 
     pub fn sessions(&self) -> &[Session] {

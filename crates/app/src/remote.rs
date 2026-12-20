@@ -36,6 +36,14 @@ pub struct Remotes {
     connections: HashMap<String, Connection>,
 }
 
+impl Remotes {
+    /// Stänger anslutningen (t.ex. efter att daemonen startats om), så att nästa körning
+    /// ansluter på nytt.
+    pub fn forget(&mut self, name: &str) {
+        self.connections.remove(name);
+    }
+}
+
 /// Handtag för en körning på VM:en.
 pub struct RemoteRun {
     session_id: Uuid,

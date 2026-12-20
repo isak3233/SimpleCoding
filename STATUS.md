@@ -1,3 +1,17 @@
+# SimpleCoding v0.4.1: Summarize, hjälpagenter i sidopanelen, automatisk uppdatering
+
+Senast uppdaterad 2026-12-20.
+
+| Krav | Läge |
+|---|---|
+| Summarize per chat (vad AI:n gör och har gjort, även medan den kör) | ✅ logik + skärmdump; körvägen är samma som sidoagentens (verifierad mot riktiga CLI:er) |
+| Fäll ut chatten och se hjälpagenterna (Codex/Claude/Antigravity) live | ✅ riktig Claude → Codex-delegering ger loggen som visas; vyn sedd i skärmdump |
+| Installation överst i README, README uppdaterad | ✅ |
+| Automatisk uppdatering av appen | ✅ versionskoll mot GitHub och filbyte testade här (Linux); nedladdning + omstart på Windows/macOS ej verifierad |
+| Uppdatera VM-daemonen från appen | ✅ skriptet syntaxkontrollerat; ej kört mot en riktig VM |
+
+---
+
 # SimpleCoding v0.4.0: arbetsflöde, frågor, sidoagent, användning
 
 Senast uppdaterad 2026-12-20. Byggt i en session (Opus) på användarens begäran, utan delegering.

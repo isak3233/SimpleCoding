@@ -238,4 +238,6 @@ fn real_leader_delegates_to_helper() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].status, RunStatus::Done);
     assert!(tasks[0].result.to_lowercase().contains("banan"));
+    // Hjälpagentens förlopp sparas i loggen och visas i appens agentvy.
+    assert!(tasks[0].log.contains("Text: "), "{}", tasks[0].log);
 }

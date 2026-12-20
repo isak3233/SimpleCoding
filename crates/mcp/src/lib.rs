@@ -393,6 +393,7 @@ impl Server {
         let state = Arc::new(Mutex::new(task.clone()));
         let text = Arc::new(Mutex::new(String::new()));
         let (st, tx) = (state.clone(), text.clone());
+        let logged = Arc::new(Mutex::new(false));
         let handle = sc_adapters::process::spawn(cmd, parser, move |out| {
             use sc_adapters::process::RunOutput;
             let mut t = st.lock().unwrap();
@@ -401,16 +402,37 @@ impl Server {
                 RunOutput::Event(AgentEvent::TextDelta { text }) => {
                     tx.lock().unwrap().push_str(&text)
                 }
-                RunOutput::Event(AgentEvent::Text { text }) => *tx.lock().unwrap() = text,
+                RunOutput::Event(AgentEvent::Text { text }) => {
+                    push_log(&mut t.log, "Text", &text);
+                    *tx.lock().unwrap() = text;
+                    *logged.lock().unwrap() = true;
+                    save = true;
+                }
                 RunOutput::Event(AgentEvent::ToolCall { name, input, .. }) => {
-                    t.log
-                        .push_str(&format!("Tool: {name} {}\n", first_line(&input)));
-                    tx.lock().unwrap().clear();
+                    // agy strömmar bara delar; logga texten innan verktyget.
+                    let mut text = tx.lock().unwrap();
+                    if !*logged.lock().unwrap() && !text.trim().is_empty() {
+                        push_log(&mut t.log, "Text", &text);
+                    }
+                    push_log(
+                        &mut t.log,
+                        "Tool",
+                        &format!("{name} {}", first_line(&input)),
+                    );
+                    text.clear();
+                    *logged.lock().unwrap() = false;
+                    save = true;
+                }
+                RunOutput::Event(AgentEvent::ToolResult {
+                    output,
+                    is_error: true,
+                    ..
+                }) => {
+                    push_log(&mut t.log, "Failed", &first_line(&output));
                     save = true;
                 }
                 RunOutput::Event(AgentEvent::Error { message, .. }) => {
-                    t.log
-                        .push_str(&format!("Error: {}\n", first_line(&message)));
+                    push_log(&mut t.log, "Error", &first_line(&message));
                     if t.result.is_empty() {
                         t.result = message;
                     }
@@ -512,6 +534,32 @@ impl Server {
         let _ = cvar
             .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.running.is_empty())
             .unwrap();
+    }
+}
+
+/// Högst så många byte logg per uppgift; äldsta posterna tas bort först.
+const MAX_LOG: usize = 100_000;
+
+/// Lägger till en post i uppgiftens logg: `Typ: rad`, följande rader indragna två steg.
+/// Appen visar loggen som hjälpagentens förlopp.
+pub fn push_log(log: &mut String, kind: &str, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let mut lines = text.lines();
+    log.push_str(&format!("{kind}: {}\n", lines.next().unwrap_or_default()));
+    for line in lines.take(80) {
+        log.push_str(&format!("  {line}\n"));
+    }
+    if log.len() > MAX_LOG {
+        let mut cut = log.len() - MAX_LOG;
+        while !log.is_char_boundary(cut) {
+            cut += 1;
+        }
+        // Börja på en hel post.
+        let start = log[cut..].find("\n").map(|i| cut + i + 1).unwrap_or(cut);
+        log.replace_range(..start, "");
     }
 }
 

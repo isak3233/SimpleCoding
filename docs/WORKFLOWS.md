@@ -39,7 +39,7 @@ Appen skickar alltid också en kort instruktion om frågeformatet (se `QUESTION_
 Hjälpagenternas modell och effort väljs av ledaren: `delegate_to_*` tar `model` och `effort`.
 Ett workflow kan därför säga t.ex. "låt Codex med effort high skriva koden".
 
-## Hur ledarflödet fungerar i dag (v0.4.0)
+## Hur ledarflödet fungerar i dag (v0.4.1)
 
 Appen byggdes för att en ledare (t.ex. Claude Opus) ska planera och låta andra agenter göra delar
 av jobbet. Så här går det till i dag:
@@ -61,7 +61,9 @@ av jobbet. Så här går det till i dag:
 6. **Gränser:** högst 3 hjälpagenter samtidigt, 30 minuter per uppgift, hjälpagenter kan inte
    delegera vidare, och de får aldrig mer behörighet än chatten (YOLO ärvs, aldrig mer).
    Stopp dödar ledaren och alla hjälpagenter.
-7. **Du ser allt i chatten:** varje delegerad uppgift blir ett kort med status, logg och resultat.
+7. **Du ser allt:** varje delegerad uppgift blir ett kort i chatten, och chatten kan fällas ut i
+   sidopanelen. Klicka på en hjälpagent för att se dess text, verktyg, fel och resultat live.
+   **Summarize** sammanfattar vad ledaren och hjälpagenterna gör.
 
 Begränsningar just nu:
 

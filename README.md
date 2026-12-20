@@ -3,7 +3,90 @@
 Egen desktop-app (Rust + Slint) för att köra Claude Code, Codex och Antigravity
 från ett och samma chattfönster, lokalt eller på en VM. För eget bruk.
 
-## Vad appen gör (v0.4.0)
+## Installera
+
+Ladda ner filen för din dator från senaste releasen:
+
+| Dator | Fil |
+|---|---|
+| Windows | [simplecoding-windows-x64.exe](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-windows-x64.exe) |
+| Mac (Apple Silicon) | [simplecoding-macos-arm64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-macos-arm64.tar.gz) |
+| Mac (Intel) | [simplecoding-macos-x64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-macos-x64.tar.gz) |
+| Linux (x64) | [simplecoding-linux-x64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-linux-x64.tar.gz) |
+| VM/server (x64) | [simplecoding-vm-linux-x64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-vm-linux-x64.tar.gz) |
+| VM/server (ARM, t.ex. Oracle Ampere) | [simplecoding-vm-linux-arm64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-vm-linux-arm64.tar.gz) |
+
+Binärerna är inte signerade:
+
+- **Windows:** SmartScreen → *Mer info* → *Kör ändå*.
+- **Mac:**
+  ```sh
+  tar -xzf simplecoding-macos-arm64.tar.gz
+  xattr -d com.apple.quarantine simplecoding
+  ./simplecoding
+  ```
+- **Linux:** `tar -xzf simplecoding-linux-x64.tar.gz && ./simplecoding`
+
+### Uppdatera
+
+Appen kollar efter en ny version vid start och var sjätte timme. Finns en, visas
+**Update to x.y.z** nere till vänster (och under **Settings → Updates**). Den laddar ner den
+nya versionen och ersätter programfilen. **Restart to update** startar den. Körningar på en VM
+fortsätter under tiden; lokala körningar måste vara klara först. Programfilen måste ligga i en
+mapp du själv kan skriva i. Automatisk uppdatering finns från v0.4.1; äldre versioner
+installeras om en sista gång.
+
+VM:ens daemon uppdateras med **Settings → Edit VM → Install or update on VM**. Den laddar ner
+senaste daemonen och startar om den om versionen skiljer sig (chattar som kör på VM:en avbryts,
+så appen vägrar om någon kör).
+
+### Förkrav
+
+Installera och logga in på de CLI:er du vill använda, på den maskin där agenterna
+körs: `claude`, `codex`, `agy`.
+
+### VM / Oracle-server
+
+Det normala sättet: **Settings → Remote machines (VMs) → Add VM**, fyll i SSH-värd,
+tryck **Test connection** och sedan **Install or update on VM**. Då installeras och
+startas daemonen utan att du behöver följa stegen nedan (se vad den gör ovan).
+Appen öppnar SSH-tunneln själv, så inga portar behöver öppnas i Oracles brandvägg.
+
+#### Manuellt (reservlösning)
+
+Kolla arkitekturen med `uname -m` (`aarch64` = ARM, `x86_64` = x64). Hämta filen
+på din dator och kopiera över den:
+
+```sh
+gh release download --repo isak3233/SimpleCoding -p 'simplecoding-vm-linux-arm64.tar.gz'
+scp simplecoding-vm-linux-arm64.tar.gz user@din-server:
+ssh user@din-server 'mkdir -p ~/simplecoding && tar -xzf simplecoding-vm-linux-arm64.tar.gz -C ~/simplecoding'
+```
+
+På servern, skapa en token och starta dataservern:
+
+```sh
+mkdir -p ~/.config/simplecoding
+(umask 077; echo "token = \"$(openssl rand -hex 32)\"" > ~/.config/simplecoding/config.toml)
+~/simplecoding/simplecoding-server    # lyssnar på 127.0.0.1:7878
+```
+
+Nå den från din dator via SSH-tunnel:
+
+```sh
+ssh -N -L 7878:127.0.0.1:7878 -L 7879:127.0.0.1:7879 user@din-server
+curl http://127.0.0.1:7878/health
+```
+
+Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml`:
+
+```sh
+~/simplecoding/simplecoding-daemon    # lyssnar på 127.0.0.1:7879
+```
+
+systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
+
+## Vad appen gör (v0.4.1)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,
@@ -53,12 +136,12 @@ mörka/ljusa tema.
   - *Agent service port (on the VM)*, standard 7879,
   - **Test connection** (icke-interaktiv SSH-kontroll med 8 sekunders timeout, visar OK eller
     felmeddelandet),
-  - **Install SimpleCoding on VM** (se nedan) och **Save VM**.
+  - **Install or update on VM** (se nedan) och **Save VM**.
 
   Befintliga VM:ar listas med **Edit** och **Remove** (tar bara bort anslutningen, inget på
   VM:en). VM-ändringar sparas direkt. Gamla inställningar (`namn ssh-värd [daemonport]`)
   migreras automatiskt. Appen öppnar själv en SSH-tunnel (`ssh -L`) och kopplar på igen efter omstart.
-- **Installera på VM med ett klick:** **Install SimpleCoding on VM** (kräver Linux på VM:en)
+- **Installera på VM med ett klick:** **Install or update on VM** (kräver Linux på VM:en)
   kör ett skript över SSH som:
   1. avbryter om `~/.local/bin/simplecoding-daemon`, systemd-enheten eller `daemon.env`
      redan finns,
@@ -104,6 +187,14 @@ mörka/ljusa tema.
   ändra filer men inte köra godtyckliga kommandon. Om huvudagenten behöver veta något skickas
   ett meddelande till den direkt, eller köas om den arbetar. Sidoagenten minns tidigare
   anteckningar i samma chat.
+- **Summarize** (uppe till höger i chatten): en snabb modell (Claude: Haiku) läser chattens
+  senaste inlägg, verktygsanrop och hjälpagenter och sammanfattar under *Goal*, *Done*, *Now*,
+  *Helper agents* och *Next / blocked*. Fungerar också medan agenten arbetar. Per chat.
+- **Hjälpagenter i sidopanelen:** när ledaren startar en annan agent (t.ex. med workflowet
+  *Leader*) får chatten en pil i sidopanelen. Fäll ut den för att se varje hjälpagent
+  (Codex, Claude, Antigravity) med status. Chattar med hjälpagenter som arbetar fälls ut av sig
+  själva. Klicka på en hjälpagent för att se uppgiften från ledaren, vad den skriver, vilka
+  verktyg den kör, fel och resultatet, live medan den arbetar.
 - **Kontext och kvot** i sidfoten: *Context 45k / 1.0M (4%)* för chatten och kvoten för chattens
   agent (*5h 31% · Week 32%*). **Usage** (mätarikonen uppe till vänster, Ctrl/Cmd+U eller
   `/usage`) visar alla agenters kvotfönster för den valda datorn (lokalt eller VM) och tokens som
@@ -123,6 +214,12 @@ mörka/ljusa tema.
 
 ![Huvudvyn](docs/screenshots/main.png)
 
+![Hjälpagenter i sidopanelen](docs/screenshots/helpers.png)
+
+![En hjälpagent](docs/screenshots/agent.png)
+
+![Summarize](docs/screenshots/summary.png)
+
 ![Frågeflöde](docs/screenshots/questions.png)
 
 ![Usage](docs/screenshots/usage.png)
@@ -136,76 +233,6 @@ mörka/ljusa tema.
 ![Add VM (ljust tema)](docs/screenshots/add-vm-light.png)
 
 ![Mörkt tema](docs/screenshots/dark.png)
-
-## Ladda ner
-
-Repot är privat, så du måste vara inloggad på GitHub i webbläsaren.
-
-| Dator | Fil |
-|---|---|
-| Windows | [simplecoding-windows-x64.exe](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-windows-x64.exe) |
-| Mac (Apple Silicon) | [simplecoding-macos-arm64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-macos-arm64.tar.gz) |
-| Mac (Intel) | [simplecoding-macos-x64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-macos-x64.tar.gz) |
-| Linux (x64) | [simplecoding-linux-x64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-linux-x64.tar.gz) |
-| VM/server (x64) | [simplecoding-vm-linux-x64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-vm-linux-x64.tar.gz) |
-| VM/server (ARM, t.ex. Oracle Ampere) | [simplecoding-vm-linux-arm64.tar.gz](https://github.com/isak3233/SimpleCoding/releases/latest/download/simplecoding-vm-linux-arm64.tar.gz) |
-
-Binärerna är inte signerade:
-
-- **Windows:** SmartScreen → *Mer info* → *Kör ändå*.
-- **Mac:**
-  ```sh
-  tar -xzf simplecoding-macos-arm64.tar.gz
-  xattr -d com.apple.quarantine simplecoding
-  ./simplecoding
-  ```
-- **Linux:** `tar -xzf simplecoding-linux-x64.tar.gz && ./simplecoding`
-
-## Förkrav
-
-Installera och logga in på de CLI:er du vill använda, på den maskin där agenterna
-körs: `claude`, `codex`, `agy`.
-
-## VM / Oracle-server
-
-Det normala sättet: **Settings → Remote machines (VMs) → Add VM**, fyll i SSH-värd,
-tryck **Test connection** och sedan **Install SimpleCoding on VM**. Då installeras och
-startas daemonen utan att du behöver följa stegen nedan (se vad den gör ovan).
-Appen öppnar SSH-tunneln själv, så inga portar behöver öppnas i Oracles brandvägg.
-
-### Manuellt (reservlösning)
-
-Kolla arkitekturen med `uname -m` (`aarch64` = ARM, `x86_64` = x64). Hämta filen
-på din dator och kopiera över den:
-
-```sh
-gh release download --repo isak3233/SimpleCoding -p 'simplecoding-vm-linux-arm64.tar.gz'
-scp simplecoding-vm-linux-arm64.tar.gz user@din-server:
-ssh user@din-server 'mkdir -p ~/simplecoding && tar -xzf simplecoding-vm-linux-arm64.tar.gz -C ~/simplecoding'
-```
-
-På servern, skapa en token och starta dataservern:
-
-```sh
-mkdir -p ~/.config/simplecoding
-(umask 077; echo "token = \"$(openssl rand -hex 32)\"" > ~/.config/simplecoding/config.toml)
-~/simplecoding/simplecoding-server    # lyssnar på 127.0.0.1:7878
-```
-
-Nå den från din dator via SSH-tunnel:
-
-```sh
-ssh -N -L 7878:127.0.0.1:7878 -L 7879:127.0.0.1:7879 user@din-server
-curl http://127.0.0.1:7878/health
-```
-
-Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml`:
-
-```sh
-~/simplecoding/simplecoding-daemon    # lyssnar på 127.0.0.1:7879
-```
-
-systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
 
 ## Bygga själv
 

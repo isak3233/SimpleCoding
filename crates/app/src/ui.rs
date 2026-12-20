@@ -107,6 +107,45 @@ pub fn chat_row(s: &Session, selected: bool, project_name: Option<&str>) -> Side
         status: s.status.id().into(),
         selected,
         archived: s.archived,
+        tasks: 0,
+        running_tasks: 0,
+        expanded: false,
+    }
+}
+
+/// Hjälpagenter i sidopanelen.
+pub struct Helpers<'a> {
+    pub counts: &'a std::collections::HashMap<uuid::Uuid, (usize, usize)>,
+    /// Utfällda chattar och deras uppgifter.
+    pub expanded: &'a std::collections::HashMap<uuid::Uuid, Vec<Task>>,
+    pub selected: Option<uuid::Uuid>,
+}
+
+pub fn task_row(t: &Task, selected: bool) -> SideRow {
+    let first = t
+        .prompt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default()
+        .trim();
+    let title: String = first.chars().take(60).collect();
+    SideRow {
+        kind: "task".into(),
+        id: t.id.to_string().into(),
+        title: title.into(),
+        subtitle: match &t.model {
+            Some(m) => format!("{} · {m}", t.status.label()),
+            None => t.status.label().to_string(),
+        }
+        .into(),
+        leader: t.provider.label().into(),
+        target: SharedString::new(),
+        status: t.status.id().into(),
+        selected,
+        archived: false,
+        tasks: 0,
+        running_tasks: 0,
+        expanded: false,
     }
 }
 
@@ -124,6 +163,9 @@ pub fn project_row(p: &Project) -> SideRow {
         status: SharedString::new(),
         selected: false,
         archived: false,
+        tasks: 0,
+        running_tasks: 0,
+        expanded: false,
     }
 }
 
@@ -136,6 +178,7 @@ pub fn sidebar(
     current: Option<uuid::Uuid>,
     filter: Option<&[uuid::Uuid]>,
     show_archived: bool,
+    helpers: &Helpers,
 ) -> Vec<SideRow> {
     let mut rows = Vec::new();
     for p in projects {
@@ -149,11 +192,18 @@ pub fn sidebar(
             continue;
         }
         rows.push(project_row(p));
-        rows.extend(
-            chats
-                .into_iter()
-                .map(|s| chat_row(s, Some(s.id) == current, None)),
-        );
+        for s in chats {
+            let mut row = chat_row(s, Some(s.id) == current, None);
+            let (total, running) = helpers.counts.get(&s.id).copied().unwrap_or((0, 0));
+            row.tasks = total as i32;
+            row.running_tasks = running as i32;
+            let tasks = helpers.expanded.get(&s.id);
+            row.expanded = tasks.is_some();
+            rows.push(row);
+            for t in tasks.into_iter().flatten() {
+                rows.push(task_row(t, helpers.selected == Some(t.id)));
+            }
+        }
     }
     rows
 }
@@ -162,6 +212,55 @@ pub fn sidebar(
 mod tests {
     use super::*;
     use sc_core::{Provider, Target};
+
+    type Empty = (
+        std::collections::HashMap<uuid::Uuid, (usize, usize)>,
+        std::collections::HashMap<uuid::Uuid, Vec<Task>>,
+    );
+
+    fn none() -> Helpers<'static> {
+        static EMPTY: std::sync::LazyLock<Empty> = std::sync::LazyLock::new(Default::default);
+        Helpers {
+            counts: &EMPTY.0,
+            expanded: &EMPTY.1,
+            selected: None,
+        }
+    }
+
+    #[test]
+    fn expanded_chat_lists_its_helper_agents() {
+        let p = Project::new("/a", Target::Local);
+        let s = Session::new(&p, Provider::Claude);
+        let task = Task {
+            id: uuid::Uuid::new_v4(),
+            session_id: s.id,
+            provider: Provider::Codex,
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "\nWrite the tests\nmore".into(),
+            workdir: "/a".into(),
+            worktree: None,
+            status: sc_core::RunStatus::Running,
+            result: String::new(),
+            log: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let counts = [(s.id, (1, 1))].into_iter().collect();
+        let expanded = [(s.id, vec![task.clone()])].into_iter().collect();
+        let h = Helpers {
+            counts: &counts,
+            expanded: &expanded,
+            selected: Some(task.id),
+        };
+        let rows = sidebar(&[p], &[s], None, None, false, &h);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1].expanded && rows[1].tasks == 1 && rows[1].running_tasks == 1);
+        assert_eq!(rows[2].kind, "task");
+        assert_eq!(rows[2].title, "Write the tests");
+        assert_eq!(rows[2].leader, "Codex");
+        assert_eq!(rows[2].subtitle, "running · gpt-6.3-astra");
+        assert!(rows[2].selected);
+    }
 
     #[test]
     fn projects_keep_their_order_and_archived_chats_are_hidden() {
@@ -176,10 +275,11 @@ mod tests {
             None,
             None,
             false,
+            &none(),
         );
         let titles: Vec<_> = rows.iter().map(|r| r.title.to_string()).collect();
         assert_eq!(titles, ["a", "b", "New chat"]);
-        let rows = sidebar(&[a, b], &[new, old], None, None, true);
+        let rows = sidebar(&[a, b], &[new, old], None, None, true, &none());
         assert_eq!(rows.len(), 4);
         assert!(rows[1].archived);
     }
@@ -198,6 +298,7 @@ mod tests {
             Some(s1.id),
             None,
             false,
+            &none(),
         );
         let kinds: Vec<_> = rows
             .iter()
@@ -213,7 +314,14 @@ mod tests {
             ]
         );
         assert!(rows[3].selected);
-        let filtered = sidebar(&[old, new], &[s2, s1.clone()], None, Some(&[s1.id]), false);
+        let filtered = sidebar(
+            &[old, new],
+            &[s2, s1.clone()],
+            None,
+            Some(&[s1.id]),
+            false,
+            &none(),
+        );
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[1].id, s1.id.to_string());
     }
