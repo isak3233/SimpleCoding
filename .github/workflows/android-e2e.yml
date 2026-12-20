@@ -72,6 +72,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           profile: pixel_7_pro
+          enable-hw-keyboard: true
           api-level: 34
           arch: x86_64
           target: google_apis

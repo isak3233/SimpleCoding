@@ -31,11 +31,7 @@ sleep 2
 message=Hello_from_phone
 adb shell input text "$message"
 sleep 2
-# Some emulator profiles still open the IME despite the hardware keyboard.
-if adb shell dumpsys input_method | grep 'mInputShown=true'; then
-    adb shell input keyevent BACK
-    sleep 2
-fi
+adb exec-out screencap -p > "$OUT/e2e-draft.png"
 adb shell input tap 1234 2810
 sleep 6
 adb exec-out screencap -p > "$OUT/e2e-3-sent.png"
