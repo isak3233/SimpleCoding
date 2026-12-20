@@ -15,3 +15,26 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: true
+      - run: cargo install cargo-apk --locked
+      - name: Build with a disposable CI signing key
+        run: |
+          export ANDROID_HOME ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK="$ANDROID_NDK_ROOT"
+          export CARGO_APK_RELEASE_KEYSTORE="$RUNNER_TEMP/ci.p12"
+          export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+          keytool -genkeypair -keystore "$CARGO_APK_RELEASE_KEYSTORE" -storepass:env CARGO_APK_RELEASE_KEYSTORE_PASSWORD -alias ci -keyalg RSA -dname "CN=SimpleCoding CI" -validity 30
+          cargo apk build -p simplecoding-mobile --release --lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: simplecoding-android
+          path: target/release/apk/simplecoding.apk
+          if-no-files-found: error

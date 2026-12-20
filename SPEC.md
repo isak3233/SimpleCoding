@@ -132,7 +132,9 @@ produktionsnycklar. Stopp-knappen måste döda hela processträdet.
 WebSocket på `127.0.0.1:7879`, JSON, `Authorization: Bearer`.
 
 ```
-→ {"type":"start","session":{…},"prompt":"…"}
+→ {"type":"start","run":{…}}
+→ {"type":"sessions"}
+← {"type":"sessions","sessions":[{…}]}
 → {"type":"cancel","session_id":"…"}
 → {"type":"attach","session_id":"…","after_seq":41}
 ← {"type":"event","session_id":"…","seq":42,"event":{…}}
@@ -140,7 +142,13 @@ WebSocket på `127.0.0.1:7879`, JSON, `Authorization: Bearer`.
 ```
 
 Daemonen äger processerna och sparar händelser, så att appen kan stängas och
-kopplas på igen med `attach`.
+kopplas på igen med `attach`. Med `after_seq: 0` hämtas hela historiken. Varje
+tur börjar med `{"type":"user","text":"…"}` i fältet `event`.
+
+`sessions` listar chattar med senast uppdaterade först. Varje post innehåller
+`session_id`, `workdir`, `provider`, `model`, `title` (första prompten, högst 80 tecken),
+`updated_at` (Unixsekunder), `running`, `last_seq`, `conversation_id` och `yolo`.
+Sidoagenter listas inte och får inga `user`-händelser.
 
 ## 10. Data och sync
 

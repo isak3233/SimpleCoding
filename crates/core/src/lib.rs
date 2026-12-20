@@ -2,7 +2,9 @@
 
 pub mod config;
 pub mod event;
+pub mod pairing;
 pub mod protocol;
+pub mod workflow_text;
 
 pub use event::{AgentEvent, LimitWindow};
 

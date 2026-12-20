@@ -61,8 +61,66 @@ jobs:
           name: vm-${{ matrix.name }}
           path: dist/*
 
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - name: Install cargo-apk
+        run: |
+          if ! cargo apk --help >/dev/null 2>&1; then
+            cargo install cargo-apk --locked
+          fi
+      - name: Build APK
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
+          cargo apk build -p simplecoding-mobile --release
+          apk="$(find target -name '*.apk' -path '*release*' | head -n 1)"
+          if [ -z "$apk" ] || [ ! -f "$apk" ]; then
+            echo "Error: release APK not found under target/" >&2
+            exit 1
+          fi
+          echo "apk=$apk" >> "$GITHUB_OUTPUT"
+      - name: Sign APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_B64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+            echo "Error: ANDROID_KEYSTORE_B64 and ANDROID_KEYSTORE_PASSWORD secrets must be set" >&2
+            exit 1
+          fi
+          keystore="$RUNNER_TEMP/release.p12"
+          aligned="$RUNNER_TEMP/aligned.apk"
+          trap 'rm -f "$keystore" "$aligned"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$keystore"
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          mkdir -p dist
+          "$build_tools/zipalign" -f -p 4 "${{ steps.build.outputs.apk }}" "$aligned"
+          "$build_tools/apksigner" sign \
+            --ks "$keystore" \
+            --ks-type PKCS12 \
+            --ks-key-alias simplecoding \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --out dist/simplecoding-android-arm64.apk \
+            "$aligned"
+          "$build_tools/apksigner" verify --print-certs dist/simplecoding-android-arm64.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64
+          path: dist/*
+
   release:
-    needs: [app, vm]
+    needs: [app, vm, android]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v8

@@ -42,11 +42,16 @@ pub enum ClientMsg {
     },
     /// Vilka sessioner kör just nu?
     List,
+    Sessions,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Sessions {
+        #[serde(default)]
+        sessions: Vec<SessionInfo>,
+    },
     Event {
         session_id: Uuid,
         seq: u64,
@@ -69,9 +74,66 @@ pub enum ServerMsg {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session_id: Uuid,
+    pub workdir: String,
+    pub provider: Provider,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub yolo: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_roundtrip() {
+        let request = ClientMsg::Sessions;
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(serde_json::to_value(&request).unwrap()).unwrap(),
+            request
+        );
+        let id = Uuid::nil();
+        for msg in [
+            ServerMsg::Sessions {
+                sessions: vec![SessionInfo {
+                    session_id: id,
+                    workdir: "/repo".into(),
+                    provider: Provider::Claude,
+                    model: Some("opus".into()),
+                    title: "hej".into(),
+                    updated_at: 123,
+                    running: true,
+                    last_seq: 1,
+                    conversation_id: Some("c1".into()),
+                    yolo: true,
+                }],
+            },
+            ServerMsg::Event {
+                session_id: id,
+                seq: 1,
+                event: AgentEvent::User { text: "hej".into() },
+            },
+        ] {
+            assert_eq!(
+                serde_json::from_value::<ServerMsg>(serde_json::to_value(&msg).unwrap()).unwrap(),
+                msg
+            );
+        }
+    }
 
     #[test]
     fn messages_use_snake_case_type_tags() {

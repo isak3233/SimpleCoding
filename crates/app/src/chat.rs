@@ -267,6 +267,7 @@ impl Transcript {
             | AgentEvent::Log { .. }
             | AgentEvent::Context { .. }
             | AgentEvent::Limits { .. }
+            | AgentEvent::User { .. }
             | AgentEvent::Unknown => {}
         }
         done

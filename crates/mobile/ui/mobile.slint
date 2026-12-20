@@ -1,0 +1,237 @@
+import { Palette, TextEdit, LineEdit, ComboBox, Switch } from "std-widgets.slint";
+
+export struct Row { title: string, detail: string, folder: string, path: string, active: bool }
+export struct Bubble { label: string, body: string, error: bool }
+
+global Theme {
+    out property <bool> dark: Palette.background.to-hsv().value < 0.5;
+    out property <color> bg: dark ? #10151e : #f3f6fa;
+    out property <color> card: dark ? #1c2431 : white;
+    out property <color> ink: dark ? #f3f6ff : #182236;
+    out property <color> muted: dark ? #a5b3ca : #586781;
+    out property <color> accent: dark ? #73e5ce : #00695d;
+    out property <color> danger: dark ? #ff9999 : #af263d;
+}
+
+component Label inherits Text {
+    color: Theme.ink;
+    font-size: 16px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Hint inherits Label {
+    color: Theme.muted;
+    font-size: 14px;
+}
+
+component Action inherits Rectangle {
+    in property <string> caption;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback tapped();
+    accessible-role: button;
+    accessible-label: caption;
+    accessible-action-default => { if enabled { tapped(); } }
+    height: 50px;
+    min-width: 54px;
+    border-radius: 15px;
+    background: primary ? Theme.accent : Theme.card;
+    opacity: !enabled ? 0.5 : touch.pressed ? 0.75 : 1;
+    Label {
+        text: root.caption;
+        horizontal-alignment: center;
+        font-weight: 600;
+        color: root.danger ? Theme.danger : root.primary ? Theme.bg : Theme.ink;
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.tapped(); } }
+}
+
+export component Phone inherits Window {
+    title: "SimpleCoding";
+    preferred-width: 412px;
+    preferred-height: 915px;
+    background: Theme.bg;
+    default-font-size: 16px;
+    forward-focus: keys;
+    public function preview-dark() { Palette.color-scheme = ColorScheme.dark; }
+    in-out property <int> page;
+    in property <string> vm;
+    in property <string> version;
+    in property <bool> online;
+    in property <string> problem;
+    in property <[Row]> rows;
+    in property <[string]> folders;
+    in property <[Bubble]> bubbles;
+    in property <bool> running;
+    in property <string> agent;
+    in property <string> project;
+    in-out property <string> draft;
+    private property <bool> confirming;
+    callback connect(string);
+    callback refresh();
+    callback open-chat(int);
+    callback create(string,int,string,bool,bool);
+    callback send();
+    callback stop();
+    callback forget();
+    callback back();
+
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.Back || e.text == Key.Escape {
+                if root.confirming { root.confirming = false; } else { root.back(); }
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding-left: 18px + root.safe-area-insets.left;
+            padding-right: 18px + root.safe-area-insets.right;
+            padding-top: 16px + root.safe-area-insets.top;
+            padding-bottom: 16px + max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
+            spacing: 14px;
+            if root.page != 0: HorizontalLayout {
+                height: 54px;
+                spacing: 8px;
+                if root.page > 1: Action { caption: "‹"; width: 54px; tapped => { root.confirming = false; root.back(); } }
+                VerticalLayout {
+                    Label {
+                        text: root.page == 1 ? root.vm : root.page == 2 ? "New chat" : root.page == 3 ? root.project : "Settings";
+                        font-size: 21px; font-weight: 700;
+                    }
+                    Hint {
+                        text: (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.running ? "Running" : "Connected");
+                        color: root.online ? Theme.accent : Theme.muted;
+                    }
+                }
+                if root.page == 1: Action { caption: "Refresh"; width: 84px; tapped => { root.refresh(); } }
+                if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
+            }
+            if root.problem != "": Hint { text: root.problem; color: Theme.danger; wrap: word-wrap; max-height: 72px; }
+            if root.page == 0: Flickable {
+                content-width: self.width;
+                content-height: pair.height;
+                pair := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    spacing: 18px;
+                    padding-top: 24px;
+                    Rectangle {
+                        height: 72px;
+                        Image { source: @image-url("../res/mipmap-xxhdpi/ic_launcher.png"); x: 0px; width: 72px; }
+                    }
+                    Label { text: "SimpleCoding"; font-size: 29px; font-weight: 700; }
+                    Label { text: "Pair your phone"; color: Theme.accent; font-weight: 600; }
+                    Label {
+                        text: "In SimpleCoding on your computer: Settings → VM → Pair phone. Scan the QR code with the camera, copy the text and paste it here.";
+                        wrap: word-wrap;
+                    }
+                    code := TextEdit { placeholder-text: "scpair1:…"; height: 160px; wrap: char-wrap; }
+                    Hint { text: "Keep this code private. It grants access to your VM."; wrap: word-wrap; }
+                    Action { caption: "Connect"; primary: true; tapped => { root.connect(code.text); } }
+                }
+            }
+            if root.page == 1: Rectangle {
+                if root.rows.length == 0: Label { text: root.online ? "No chats yet" : "Loading chats…"; horizontal-alignment: center; }
+                Flickable {
+                    content-width: self.width;
+                    content-height: groups.height;
+                    groups := VerticalLayout {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        spacing: 8px; padding-bottom: 80px;
+                        for row[i] in root.rows: VerticalLayout {
+                            spacing: 6px;
+                            if row.folder != "": VerticalLayout {
+                                padding-top: 18px; padding-bottom: 6px;
+                                Label { text: row.folder; font-size: 20px; font-weight: 700; }
+                                Hint { text: row.path; }
+                            }
+                            Rectangle {
+                                height: 76px; border-radius: 14px;
+                                background: Theme.card;
+                                HorizontalLayout {
+                                    padding: 14px; spacing: 10px;
+                                    VerticalLayout {
+                                        Label { text: row.title; font-weight: 600; }
+                                        Hint { text: row.detail; }
+                                    }
+                                    if row.active: Hint { text: "● Running"; color: Theme.accent; }
+                                }
+                                TouchArea { clicked => { root.open-chat(i); } }
+                            }
+                        }
+                    }
+                }
+                Action { x: parent.width - self.width; y: parent.height - self.height; width: 144px; caption: "+ New chat"; primary: true; tapped => { root.page = 2; } }
+            }
+            if root.page == 2: Flickable {
+                content-width: self.width;
+                content-height: form.height;
+                form := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    padding-top: 14px;
+                    spacing: 14px;
+                    Label { text: "Project folder"; font-weight: 600; }
+                    if root.folders.length > 1: ComboBox {
+                        height: 50px;
+                        model: root.folders;
+                        selected(value) => { if self.current-index > 0 { path.text = value; } }
+                    }
+                    path := LineEdit { height: 50px; placeholder-text: "/home/user/project"; }
+                    Label { text: "Agent"; font-weight: 600; }
+                    provider := ComboBox { height: 50px; model: ["Claude", "Codex", "Antigravity"]; }
+                    model := LineEdit { height: 50px; placeholder-text: "Model (optional)"; }
+                    leader := Switch { height: 50px; text: "Leader workflow"; checked: true; }
+                    Hint { text: "The leader plans, delegates work and reviews changes."; wrap: word-wrap; }
+                    full := Switch { height: 50px; text: "Full access"; checked: false; }
+                    Hint { text: "Allows the agent to run commands and modify files on the VM without asking for approval."; wrap: word-wrap; }
+                    Action { caption: "Create chat"; enabled: path.text != ""; primary: true; tapped => { root.create(path.text, provider.current-index, model.text, leader.checked, full.checked); } }
+                }
+            }
+            if root.page == 3: Flickable {
+                content-width: self.width;
+                content-height: history.height;
+                changed content-height => { self.content-y = min(0px, self.height - self.content-height); }
+                changed height => { self.content-y = min(0px, self.height - self.content-height); }
+                history := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    spacing: 12px;
+                    if root.bubbles.length == 0: Hint { text: "Send a message to begin."; }
+                    for msg in root.bubbles: Rectangle {
+                        background: msg.label == "You" ? Theme.accent.transparentize(0.87) : Theme.card;
+                        border-radius: 14px;
+                        VerticalLayout {
+                            padding: 14px; spacing: 6px;
+                            Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
+                            Label { text: msg.body; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+            if root.page == 3: HorizontalLayout {
+                spacing: 10px; height: 76px;
+                TextEdit { text <=> root.draft; placeholder-text: "Message…"; wrap: word-wrap; }
+                Action { width: 82px; caption: root.running ? "Stop" : "Send"; primary: !root.running; danger: root.running;
+                    enabled: root.online && (root.running || root.draft != "");
+                    tapped => { if root.running { root.stop(); } else { root.send(); } }
+                }
+            }
+            if root.page == 4: VerticalLayout {
+                spacing: 18px;
+                Hint { text: "Paired VM"; }
+                Label { text: root.vm; }
+                Action { caption: root.confirming ? "Confirm forget pairing" : "Forget pairing"; danger: true; tapped => {
+                    if root.confirming { root.confirming = false; root.forget(); } else { root.confirming = true; }
+                } }
+                if root.confirming: Action { caption: "Cancel"; tapped => { root.confirming = false; } }
+                Hint { text: "SimpleCoding " + root.version; }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+    }
+}

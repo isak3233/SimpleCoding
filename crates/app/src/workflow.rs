@@ -5,28 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Skickas alltid: hur agenten ställer frågor så att appen kan visa ett frågeflöde.
-pub const QUESTION_PROTOCOL: &str = r#"You are running inside SimpleCoding. The user cannot answer interactive prompts.
-When you need decisions from the user, finish your reply with a fenced block in exactly this format (valid JSON, max 6 questions):
-
-```questions
-[{"question": "Which database should we use?", "header": "Database", "options": [{"label": "SQLite", "description": "Recommended: simple, no server"}, {"label": "PostgreSQL", "description": "More setup"}], "multi": false}]
-```
-
-Put the recommended option first and say so in its description. The app shows the questions one at a time with buttons and sends the answers back as the next message. Only ask when the answer really matters; otherwise pick the recommended option yourself and continue."#;
-
-const LEADER: &str = r#"# Leader
-
-You are the project leader. Plan, review and decide; let helpers write most of the code.
-
-- Break the work into small, well-described tasks.
-- Delegate coding tasks with the `delegate_to_codex` tool (fast and cheap for code).
-  Use `delegate_to_claude` with model `sonnet` for tasks that need careful reasoning,
-  and `delegate_to_antigravity` for UI review or a second opinion.
-- Give each helper all the context it needs: files, goal, constraints, how to test.
-- Review every result yourself (read the diff, run the tests) before moving on.
-- Keep a short plan in your replies so the user can follow along.
-"#;
+pub use sc_core::workflow_text::QUESTION_PROTOCOL;
+use sc_core::workflow_text::{LEADER, OLD_LEADER};
 
 const SOLO: &str = r#"# Solo
 
@@ -63,9 +43,13 @@ fn project_dir(project: &Path) -> PathBuf {
     project.join(".simplecoding").join("workflows")
 }
 
-/// Skapar exempelfilerna första gången.
+/// Skapar exempelfilerna första gången, och uppdaterar en oförändrad gammal `leader.md`.
 pub fn ensure_defaults(dir: &Path) {
     if dir.exists() {
+        let leader = dir.join("leader.md");
+        if std::fs::read_to_string(&leader).is_ok_and(|t| t.replace("\r\n", "\n") == OLD_LEADER) {
+            let _ = std::fs::write(&leader, LEADER);
+        }
         return;
     }
     if std::fs::create_dir_all(dir).is_err() {
@@ -143,6 +127,25 @@ pub fn instructions(workflow: Option<&Workflow>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_old_leader_is_upgraded_but_edited_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("wf");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("leader.md"), OLD_LEADER.replace('\n', "\r\n")).unwrap();
+        ensure_defaults(&dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("leader.md")).unwrap(),
+            LEADER
+        );
+        std::fs::write(dir.join("leader.md"), "# Leader\nmine").unwrap();
+        ensure_defaults(&dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("leader.md")).unwrap(),
+            "# Leader\nmine"
+        );
+    }
 
     #[test]
     fn defaults_are_listed_and_project_files_override() {

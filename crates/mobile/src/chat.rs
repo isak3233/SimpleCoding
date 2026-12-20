@@ -1,0 +1,271 @@
+use sc_core::{
+    AgentEvent as E, RunStatus,
+    protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo},
+    workflow_text::{LEADER, QUESTION_PROTOCOL},
+};
+
+pub struct Item {
+    pub label: String,
+    pub text: String,
+    pub error: bool,
+    tool: Option<String>,
+}
+pub struct Chat {
+    pub info: SessionInfo,
+    pub leader: bool,
+    pub items: Vec<Item>,
+    pub seq: u64,
+    stream: Option<usize>,
+    pub dirty_from: usize,
+}
+fn summary(text: &str) -> String {
+    let json = serde_json::from_str::<serde_json::Value>(text).ok();
+    let value = json
+        .as_ref()
+        .and_then(|v| {
+            ["command", "file_path", "path", "query"]
+                .iter()
+                .find_map(|k| v[*k].as_str())
+        })
+        .unwrap_or(text);
+    value
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(100)
+        .collect()
+}
+impl Chat {
+    pub fn new(info: SessionInfo, leader: bool) -> Self {
+        Self {
+            info,
+            leader,
+            items: vec![],
+            seq: 0,
+            stream: None,
+            dirty_from: 0,
+        }
+    }
+    pub fn attach(&self) -> ClientMsg {
+        ClientMsg::Attach {
+            session_id: self.info.session_id,
+            after_seq: self.seq,
+        }
+    }
+    pub fn start(&self, prompt: String) -> ClientMsg {
+        let s = &self.info;
+        let mut instructions = QUESTION_PROTOCOL.to_string();
+        if self.leader {
+            instructions.push_str("\n\nFollow this workflow:\n");
+            instructions.push_str(LEADER);
+        }
+        ClientMsg::Start {
+            run: RunSpec {
+                session_id: s.session_id,
+                provider: s.provider,
+                model: s.model.clone(),
+                workdir: s.workdir.clone(),
+                prompt,
+                resume: s.conversation_id.clone(),
+                yolo: s.yolo,
+                delegation: true,
+                effort: None,
+                instructions: Some(instructions),
+                edits_only: false,
+            },
+        }
+    }
+    fn push(&mut self, label: &str, text: String, error: bool) {
+        self.stream = None;
+        self.items.push(Item {
+            label: label.into(),
+            text,
+            error,
+            tool: None,
+        });
+    }
+    pub fn apply(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Done {
+                session_id,
+                seq,
+                status,
+            } if session_id == self.info.session_id && seq > self.seq => {
+                self.seq = seq;
+                self.info.running = false;
+                self.push(
+                    "Run",
+                    match status {
+                        RunStatus::Done => "Completed",
+                        RunStatus::Cancelled => "Stopped",
+                        _ => "Failed",
+                    }
+                    .into(),
+                    status == RunStatus::Error,
+                );
+            }
+            ServerMsg::Error { message } => self.push("Error", message, true),
+            ServerMsg::Event {
+                session_id,
+                seq,
+                event,
+            } if session_id == self.info.session_id && seq > self.seq => {
+                self.seq = seq;
+                self.info.running = true;
+                match event {
+                    E::User { text } => self.push("You", text, false),
+                    E::Started { conversation_id } => {
+                        self.info.conversation_id = Some(conversation_id)
+                    }
+                    E::TextDelta { text } => {
+                        if let Some(i) = self.stream {
+                            self.dirty_from = self.dirty_from.min(i);
+                            self.items[i].text.push_str(&text)
+                        } else {
+                            self.push(self.info.provider.label(), text, false);
+                            self.stream = Some(self.items.len() - 1)
+                        }
+                    }
+                    E::Text { text } => {
+                        if let Some(i) = self.stream.take() {
+                            self.dirty_from = self.dirty_from.min(i);
+                            self.items[i].text = text
+                        } else {
+                            self.push(self.info.provider.label(), text, false)
+                        }
+                    }
+                    E::ToolCall { id, name, input } => {
+                        self.push(&name, summary(&input), false);
+                        self.items.last_mut().unwrap().tool = Some(id);
+                    }
+                    E::ToolResult {
+                        id,
+                        output,
+                        is_error,
+                    } => {
+                        let result = if is_error { "Failed" } else { "Done" };
+                        if let Some((index, item)) = self
+                            .items
+                            .iter_mut()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, i)| i.tool.as_ref() == Some(&id))
+                        {
+                            self.dirty_from = self.dirty_from.min(index);
+                            item.tool = None;
+                            item.error = is_error;
+                            item.label.push_str(&format!(" · {result}"));
+                            if !output.trim().is_empty() {
+                                item.text.push_str(&format!("\n{}", summary(&output)));
+                            }
+                        } else {
+                            self.push(result, summary(&output), is_error)
+                        }
+                    }
+                    E::Error { message, .. } => self.push("Error", message, true),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+    #[test]
+    fn replay_and_resume() {
+        let session_id = Uuid::nil();
+        let mut c = Chat::new(super::super::session("/repo", 0, "", false), true);
+        c.info.session_id = session_id;
+        for (i, event) in [
+            E::User {
+                text: "hello".into(),
+            },
+            E::Started {
+                conversation_id: "abc".into(),
+            },
+            E::TextDelta { text: "a".into() },
+            E::TextDelta { text: "b".into() },
+            E::Text {
+                text: "final".into(),
+            },
+            E::ToolCall {
+                id: "1".into(),
+                name: "Read".into(),
+                input: "file".into(),
+            },
+            E::ToolResult {
+                id: "1".into(),
+                output: "missing\nmore".into(),
+                is_error: true,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msg = ServerMsg::Event {
+                session_id,
+                seq: i as u64 + 1,
+                event,
+            };
+            c.apply(msg.clone());
+            c.apply(msg);
+            if i == 3 {
+                assert_eq!(c.items[1].text, "ab");
+            }
+        }
+        assert!(c.info.running);
+        assert_eq!(c.items.len(), 3);
+        assert_eq!(c.items[1].text, "final");
+        assert!(c.items[2].error);
+        assert_eq!(c.items[2].text, "file\nmissing");
+        c.apply(ServerMsg::Done {
+            session_id,
+            seq: 8,
+            status: RunStatus::Done,
+        });
+        assert!(!c.info.running);
+        assert_eq!(
+            c.attach(),
+            ClientMsg::Attach {
+                session_id,
+                after_seq: 8
+            }
+        );
+        let ClientMsg::Start { run } = c.start("next".into()) else {
+            panic!()
+        };
+        assert_eq!(run.resume.as_deref(), Some("abc"));
+        assert!(run.instructions.unwrap().ends_with(LEADER));
+    }
+
+    #[test]
+    fn existing_session_without_leader() {
+        let mut info = crate::session("/work", 1, "model", true);
+        info.conversation_id = Some("previous".into());
+        let mut chat = Chat::new(info.clone(), false);
+        chat.apply(ServerMsg::Event {
+            session_id: uuid::Uuid::new_v4(),
+            seq: 7,
+            event: E::User {
+                text: "unrelated".into(),
+            },
+        });
+        assert_eq!(chat.seq, 0);
+        assert!(chat.items.is_empty());
+        let ClientMsg::Start { run } = chat.start("continue".into()) else {
+            panic!()
+        };
+        assert_eq!(run.instructions.as_deref(), Some(QUESTION_PROTOCOL));
+        assert_eq!(run.session_id, info.session_id);
+        assert_eq!(run.provider, info.provider);
+        assert_eq!(run.workdir, info.workdir);
+        assert_eq!(run.model, info.model);
+        assert_eq!(run.resume, info.conversation_id);
+        assert!(run.yolo && run.delegation);
+    }
+}

@@ -120,7 +120,7 @@ fn run_streams_events_and_can_be_replayed_after_reconnect() {
     let (events, status) = until_done(&mut ws);
     assert_eq!(status, RunStatus::Done);
     assert!(events.contains(&(
-        1,
+        2,
         AgentEvent::Started {
             conversation_id: "c1".into()
         }
@@ -189,4 +189,67 @@ fn missing_folder_gives_error_and_done() {
     assert!(
         matches!(&events[0].1, AgentEvent::Error { message, .. } if message.contains("does not exist"))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_keep_first_title_and_replay_prompts() {
+    let addr = start_daemon();
+    let mut ws = connect(&addr, "hemlig").unwrap();
+    let mut run = spec("hej\n världen");
+    let session_id = run.session_id;
+    send(&mut ws, &ClientMsg::Start { run: run.clone() });
+    let (events, _) = until_done(&mut ws);
+    run.prompt = "igen".into();
+    send(&mut ws, &ClientMsg::Start { run });
+    let (more, _) = until_done(&mut ws);
+    assert!(matches!(&more[0].1,AgentEvent::User{text} if text=="igen"));
+    send(&mut ws, &ClientMsg::Sessions);
+    let ServerMsg::Sessions { sessions } = recv(&mut ws) else {
+        panic!()
+    };
+    assert_eq!(sessions.len(), 1);
+    let info = &sessions[0];
+    assert_eq!(info.session_id, session_id);
+    assert_eq!(info.title, "hej världen");
+    assert_eq!(info.conversation_id.as_deref(), Some("c1"));
+    assert!(!info.running);
+    assert_eq!(info.last_seq, more.last().unwrap().0 + 1);
+    send(
+        &mut ws,
+        &ClientMsg::Attach {
+            session_id,
+            after_seq: 0,
+        },
+    );
+    let (replay, _) = until_done(&mut ws);
+    assert_eq!(events, replay);
+    assert_eq!(
+        replay[0],
+        (
+            1,
+            AgentEvent::User {
+                text: "hej\n världen".into()
+            }
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn side_agent_has_no_chat_or_user_event() {
+    let addr = start_daemon();
+    let mut ws = connect(&addr, "hemlig").unwrap();
+    let mut run = spec("hej");
+    run.edits_only = true;
+    send(&mut ws, &ClientMsg::Start { run });
+    let (events, status) = until_done(&mut ws);
+    assert_eq!(status, RunStatus::Done);
+    assert!(
+        !events
+            .iter()
+            .any(|(_, e)| matches!(e, AgentEvent::User { .. }))
+    );
+    send(&mut ws, &ClientMsg::Sessions);
+    assert!(matches!(recv(&mut ws), ServerMsg::Sessions { sessions } if sessions.is_empty()));
 }

@@ -12,7 +12,7 @@ use axum::response::Response;
 use axum::{Router, routing::get};
 use rusqlite::{Connection, params};
 use sc_adapters::process::{RunHandle, RunOutput};
-use sc_core::protocol::{ClientMsg, RunSpec, ServerMsg};
+use sc_core::protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo};
 use sc_core::{AgentEvent, Project, RunStatus, Session, Target};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,9 +45,69 @@ impl EventLog {
                 seq INTEGER NOT NULL,
                 json TEXT NOT NULL,
                 PRIMARY KEY (session_id, seq)
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                session_id TEXT PRIMARY KEY, workdir TEXT NOT NULL, provider TEXT NOT NULL,
+                model TEXT, title TEXT NOT NULL, yolo INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, conversation_id TEXT
             );",
         )?;
         Ok(EventLog(c))
+    }
+
+    fn record_start(&self, run: &RunSpec) -> rusqlite::Result<()> {
+        let title: String = run
+            .prompt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect();
+        self.0.execute(
+            "INSERT INTO sessions (session_id, workdir, provider, model, title, yolo, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
+             ON CONFLICT(session_id) DO UPDATE SET workdir=excluded.workdir,
+             provider=excluded.provider, model=excluded.model, yolo=excluded.yolo,
+             updated_at=excluded.updated_at",
+            params![
+                run.session_id.to_string(),
+                run.workdir,
+                run.provider.id(),
+                run.model,
+                title,
+                run.yolo
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn sessions(&self, runs: &HashMap<Uuid, Run>) -> anyhow::Result<Vec<SessionInfo>> {
+        let mut stmt = self.0.prepare(
+            "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id,
+             (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id)
+             FROM sessions s ORDER BY updated_at DESC, rowid DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut sessions = Vec::new();
+        while let Some(row) = rows.next()? {
+            let session_id = Uuid::parse_str(&row.get::<_, String>(0)?)?;
+            let provider = sc_core::Provider::from_id(&row.get::<_, String>(2)?)
+                .ok_or_else(|| anyhow::anyhow!("Unknown provider for {session_id}"))?;
+            sessions.push(SessionInfo {
+                session_id,
+                workdir: row.get(1)?,
+                provider,
+                model: row.get(3)?,
+                title: row.get(4)?,
+                yolo: row.get(5)?,
+                updated_at: row.get(6)?,
+                conversation_id: row.get(7)?,
+                last_seq: row.get::<_, i64>(8)?.try_into()?,
+                running: runs.contains_key(&session_id),
+            });
+        }
+        Ok(sessions)
     }
 
     fn last_seq(&self, session: Uuid) -> u64 {
@@ -61,6 +121,24 @@ impl EventLog {
     }
 
     fn append(&self, session: Uuid, seq: u64, msg: &ServerMsg) {
+        match msg {
+            ServerMsg::Event {
+                event: AgentEvent::Started { conversation_id },
+                ..
+            } => {
+                let _ = self.0.execute(
+                    "UPDATE sessions SET conversation_id=?1 WHERE session_id=?2",
+                    params![conversation_id, session.to_string()],
+                );
+            }
+            ServerMsg::Done { .. } => {
+                let _ = self.0.execute(
+                    "UPDATE sessions SET updated_at=unixepoch() WHERE session_id=?1",
+                    [session.to_string()],
+                );
+            }
+            _ => {}
+        }
         let _ = self.0.execute(
             "INSERT OR REPLACE INTO events (session_id, seq, json) VALUES (?1, ?2, ?3)",
             params![
@@ -157,7 +235,8 @@ impl Daemon {
 
     pub fn start(self: &Arc<Self>, run: RunSpec) -> Result<(), String> {
         let id = run.session_id;
-        if self.runs.lock().unwrap().contains_key(&id) {
+        let mut runs = self.runs.lock().unwrap();
+        if runs.contains_key(&id) {
             return Err("Session is already running.".into());
         }
         let mcp = match (&self.mcp_exe, run.delegation) {
@@ -169,23 +248,47 @@ impl Daemon {
         };
         let (cmd, parser) = sc_adapters::prepare(&run, mcp)?;
         let me = self.clone();
-        let handle = sc_adapters::process::spawn(cmd, parser, move |out| match out {
-            RunOutput::Event(event) => me.emit(id, |seq| ServerMsg::Event {
-                session_id: id,
-                seq,
-                event,
-            }),
-            RunOutput::Exit(status) => {
-                me.runs.lock().unwrap().remove(&id);
-                me.emit(id, |seq| ServerMsg::Done {
+        // Processen kan svara direkt. Vänta på registrering och User före första utdata.
+        let (ready, wait) = std::sync::mpsc::channel();
+        let mut registered = false;
+        let handle = sc_adapters::process::spawn(cmd, parser, move |out| {
+            if !registered {
+                if wait.recv().is_err() {
+                    return;
+                }
+                registered = true;
+            }
+            match out {
+                RunOutput::Event(event) => me.emit(id, |seq| ServerMsg::Event {
                     session_id: id,
                     seq,
-                    status,
-                });
+                    event,
+                }),
+                RunOutput::Exit(status) => {
+                    let mut runs = me.runs.lock().unwrap();
+                    runs.remove(&id);
+                    me.emit(id, |seq| ServerMsg::Done {
+                        session_id: id,
+                        seq,
+                        status,
+                    });
+                }
             }
         })
         .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))?;
-        self.runs.lock().unwrap().insert(id, Run { handle });
+        if !run.edits_only {
+            if let Err(e) = self.log.lock().unwrap().record_start(&run) {
+                handle.cancel();
+                return Err(e.to_string());
+            }
+            self.emit(id, |seq| ServerMsg::Event {
+                session_id: id,
+                seq,
+                event: AgentEvent::User { text: run.prompt },
+            });
+        }
+        runs.insert(id, Run { handle });
+        let _ = ready.send(());
         Ok(())
     }
 
@@ -283,6 +386,16 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                             if !send(&mut socket, m).await { return; }
                         }
                         following.insert(session_id, last);
+                    }
+                    ClientMsg::Sessions => {
+                        let reply = {
+                            let runs = daemon.runs.lock().unwrap();
+                            match daemon.log.lock().unwrap().sessions(&runs) {
+                                Ok(sessions) => ServerMsg::Sessions { sessions },
+                                Err(e) => ServerMsg::Error { message: e.to_string() },
+                            }
+                        };
+                        if !send(&mut socket, &reply).await { break; }
                     }
                     ClientMsg::List => {
                         let sessions = daemon.running();

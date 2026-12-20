@@ -207,7 +207,9 @@ fn handle(app: &mut App, msg: ServerMsg) {
             event,
         } => {
             let _ = app.store.set_meta(&seq_key(session_id), &seq.to_string());
-            app.remote_event(session_id, RunOutput::Event(event));
+            if !matches!(event, sc_core::AgentEvent::User { .. }) {
+                app.remote_event(session_id, RunOutput::Event(event));
+            }
         }
         ServerMsg::Done {
             session_id,
@@ -224,7 +226,7 @@ fn handle(app: &mut App, msg: ServerMsg) {
             let _ = app.store.upsert_task(&task);
             app.show_tasks();
         }
-        ServerMsg::Running { .. } => {}
+        ServerMsg::Running { .. } | ServerMsg::Sessions { .. } => {}
         ServerMsg::Error { message } => app.status(format!("Daemon: {message}")),
     }
 }
