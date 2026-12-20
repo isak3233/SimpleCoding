@@ -32,11 +32,14 @@ impl client::Handler for Pin {
 }
 
 pub enum Update {
+    Synced(crate::sync::Cache),
+    SyncIssue(String),
     Online,
     Offline(String),
     Data(ServerMsg),
 }
 pub struct Link {
+    pub refresh: tokio::sync::mpsc::Sender<()>,
     pub send: UnboundedSender<ClientMsg>,
     pub updates: mpsc::Receiver<Update>,
     job: tokio::task::JoinHandle<()>,
@@ -47,16 +50,37 @@ impl Drop for Link {
     }
 }
 impl Link {
-    pub fn connect(runtime: &tokio::runtime::Runtime, p: Pairing) -> Self {
+    pub fn connect(
+        runtime: &tokio::runtime::Runtime,
+        p: Pairing,
+        path: std::path::PathBuf,
+    ) -> Self {
         let (send, mut messages) = unbounded_channel();
         let (tx, updates) = mpsc::channel();
+        let (refresh, mut pulls) = tokio::sync::mpsc::channel(1);
         let job = runtime.spawn(async move {
             loop {
                 let result = async {
-                    let (_ssh, stream) = timeout(Duration::from_secs(20), tunnel(&p))
+                    let (ssh, stream) = timeout(Duration::from_secs(20), tunnel(&p))
                         .await
                         .context("SSH connection timed out")??;
-                    websocket(stream, p.daemon_port, &p.token, &mut messages, &tx).await
+                    let sync = async {
+                        while pulls.recv().await.is_some() {
+                            let result = timeout(Duration::from_secs(90), pull(&ssh, &p, &path)).await;
+                            let update = match result {
+                                Ok(Ok(cache)) => Update::Synced(cache),
+                                Ok(Err(e)) => Update::SyncIssue(e.to_string()),
+                                Err(_) => Update::SyncIssue("Sync timed out".into()),
+                            };
+                            if tx.send(update).is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        result = websocket(stream, p.daemon_port, &p.token, &mut messages, &tx) => result,
+                        _ = sync => Ok(()),
+                    }
                 }
                 .await;
                 let reason = result
@@ -69,8 +93,42 @@ impl Link {
                 sleep(Duration::from_secs(4)).await;
             }
         });
-        Self { send, updates, job }
+        Self {
+            refresh,
+            send,
+            updates,
+            job,
+        }
     }
+}
+async fn pull(
+    ssh: &client::Handle<Pin>,
+    p: &Pairing,
+    path: &std::path::Path,
+) -> Result<crate::sync::Cache> {
+    let mut cache: crate::sync::Cache = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let start = cache.rev;
+    loop {
+        let channel = ssh
+            .channel_open_direct_tcpip("127.0.0.1", p.sync_port.into(), "127.0.0.1", 0)
+            .await
+            .context("Pair again to see chats from your computers")?;
+        if !cache
+            .pull_page(channel.into_stream(), p.sync_port, &p.token)
+            .await?
+        {
+            break;
+        }
+    }
+    if cache.rev != start {
+        let tmp = path.with_extension("partial");
+        std::fs::write(&tmp, serde_json::to_vec(&cache)?)?;
+        std::fs::rename(tmp, path)?;
+    }
+    Ok(cache)
 }
 async fn tunnel(p: &Pairing) -> Result<(client::Handle<Pin>, impl AsyncRead + AsyncWrite + Unpin)> {
     let config = client::Config {
@@ -269,6 +327,7 @@ async fn authenticated_tunnel() -> Result<()> {
         ssh_port: listener.local_addr()?.port(),
         user: "test".into(),
         daemon_port: 12345,
+        sync_port: 7878,
         token: "test".into(),
         key: key.to_openssh(Default::default())?.to_string(),
         host_key: host.public_key().to_openssh()?,

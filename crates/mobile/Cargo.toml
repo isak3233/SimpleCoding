@@ -8,6 +8,12 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+semver = "1"
+ureq = { workspace = true, features = ["rustls-no-provider","rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
+hyper = {version="1",features=["client","http1"]}
+hyper-util = {version="0.1",features=["tokio"]}
+http-body-util = "0.1"
 sc-core.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -19,6 +25,8 @@ futures-util = { version = "0.3", features = ["sink"] }
 russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-gcm"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-software"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -47,3 +55,6 @@ orientation = "portrait"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.REQUEST_INSTALL_PACKAGES"

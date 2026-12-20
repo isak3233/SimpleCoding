@@ -3,9 +3,16 @@ set -euo pipefail
 app=io.github.isak3233.simplecoding
 trap 'adb logcat -d > "$OUT/logcat.txt"' EXIT
 adb install -r app.apk
+adb shell appops set "$app" REQUEST_INSTALL_PACKAGES allow
+echo '{"url":"http://10.0.2.2:8787/latest","version":"0.0.1"}' > "$E2E/update.json"
+adb push "$E2E/update.json" /data/local/tmp/simplecoding-e2e-update.json
+adb shell chmod 644 /data/local/tmp/simplecoding-e2e-update.json
+adb shell input keyevent KEYCODE_WAKEUP
 adb push "$E2E/pairing.txt" /data/local/tmp/pairing.txt
 adb shell chmod 644 /data/local/tmp/pairing.txt
 adb shell run-as "$app" sh -c "'mkdir -p files && cat /data/local/tmp/pairing.txt > files/e2e-pairing.txt'"
+# SELinux can deny the app direct access to shell-owned files.
+adb shell run-as "$app" sh -c "'cat /data/local/tmp/simplecoding-e2e-update.json > files/simplecoding-e2e-update.json'"
 adb shell rm /data/local/tmp/pairing.txt
 adb shell wm size 1440x3120
 adb shell wm density 560
@@ -54,3 +61,45 @@ SELECT EXISTS (
     AND json_extract(d.json,'$.status')='done'
 );
 SQL
+
+adb shell input tap 150 220
+sleep 3
+adb shell input tap 720 1300
+sleep 4
+adb exec-out screencap -p > "$OUT/e2e-4-synced.png"
+adb logcat -d > "$OUT/before-update.log"
+grep -F "e2e: opened synced chat $(cat "$E2E/synced") with 2 messages" "$OUT/before-update.log"
+adb shell input tap 150 220
+sleep 2
+update_time() {
+    adb shell dumpsys package "$app" | grep lastUpdateTime
+}
+before=$(update_time)
+echo "$before"
+adb shell input tap 720 2820
+for attempt in {1..20}; do
+    sleep 3
+    adb shell uiautomator dump /sdcard/install.xml || continue
+    adb exec-out cat /sdcard/install.xml > "$OUT/install.xml"
+    if point=$(python3 .github/android-e2e/confirm.py "$OUT/install.xml"); then
+        adb exec-out screencap -p > "$OUT/installer.png"
+        adb shell input tap $point
+        confirmed=yes
+        break
+    fi
+    adb exec-out screencap -p > "$OUT/waiting.png"
+done
+test "${confirmed:-}" = yes
+for attempt in {1..30}; do
+    sleep 2
+    after=$(update_time) || continue
+    if [[ -n "$after" && "$before" != "$after" ]]; then
+        echo "$after"
+        adb shell monkey -p "$app" -c android.intent.category.LAUNCHER 1
+        sleep 6
+        adb exec-out screencap -p > "$OUT/relaunched.png"
+        adb shell pidof "$app"
+        exit 0
+    fi
+done
+exit 1

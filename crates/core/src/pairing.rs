@@ -13,9 +13,14 @@ pub struct Pairing {
     pub ssh_port: u16,
     pub user: String,
     pub daemon_port: u16,
+    #[serde(default = "sync_port")]
+    pub sync_port: u16,
     pub token: String,
     pub key: String,
     pub host_key: String,
+}
+fn sync_port() -> u16 {
+    7878
 }
 fn ssh_port() -> u16 {
     22
@@ -35,11 +40,12 @@ impl Pairing {
         let p: Self = serde_json::from_slice(&BASE64.decode(code).context("Invalid pairing code")?)
             .ok()
             .context("Incomplete pairing details")?;
-        ensure!(p.v == 1, "Unsupported pairing version");
+        ensure!(matches!(p.v, 1 | 2), "Unsupported pairing version");
         ensure!(
             !p.name.trim().is_empty()
                 && p.ssh_port != 0
                 && p.daemon_port != 0
+                && p.sync_port != 0
                 && [&p.host, &p.user, &p.token]
                     .iter()
                     .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())),
@@ -69,6 +75,7 @@ mod tests {
             ssh_port: 22,
             user: "user".into(),
             daemon_port: 1234,
+            sync_port: 7878,
             token: "test".into(),
             key: key.to_openssh(Default::default()).unwrap().to_string(),
             host_key: key.public_key().to_openssh().unwrap(),
@@ -82,6 +89,7 @@ mod tests {
         assert!(Pairing::decode(&format!("junk\n {code} \nmore")).unwrap() == p);
         let mut v = serde_json::to_value(&p).unwrap();
         v.as_object_mut().unwrap().remove("ssh_port");
+        v.as_object_mut().unwrap().remove("sync_port");
         assert!(
             Pairing::decode(&format!("scpair1:{}", BASE64.encode(v.to_string()))).unwrap() == p
         );
@@ -90,7 +98,7 @@ mod tests {
     fn rejects_invalid() {
         assert!(Pairing::decode("scpair1:%%%").is_err());
         for (field, value) in [
-            ("v", serde_json::json!(2)),
+            ("v", serde_json::json!(3)),
             ("key", "bad".into()),
             ("host_key", "bad".into()),
             ("token", "".into()),
