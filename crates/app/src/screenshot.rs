@@ -309,6 +309,20 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_feedback("Connection failed. Permission denied (publickey).".into());
         save(&format!("connection-error-{theme}.png"))?;
         w.set_feedback("".into());
+        w.set_vm_index(0);
+        w.set_saved_name(w.get_vm_name());
+        w.set_saved_host(w.get_host());
+        w.set_saved_port(w.get_port());
+        save(&format!("edit-vm-{theme}.png"))?;
+        let fake = format!("scpair1:{}", "fake-pairing-example".repeat(55));
+        w.set_pair_qr(slint::Image::from_rgb8(
+            crate::pair_phone::qr(&fake).map_err(anyhow::Error::msg)?,
+        ));
+        w.set_pair_code(fake.into());
+        save(&format!("pair-phone-{theme}.png"))?;
+        w.set_vm_index(-1);
+        w.set_pair_code(Default::default());
+        w.set_pair_qr(Default::default());
         w.set_editing(false);
         w.set_settings_open(false);
         w.set_picking(true);

@@ -4860,6 +4860,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5608,9 +5614,11 @@ dependencies = [
  "anyhow",
  "arboard",
  "fontdb",
+ "getrandom 0.4.4",
  "global-hotkey",
  "image",
  "notify-rust",
+ "qrcode",
  "rfd",
  "sc-adapters",
  "sc-core",
@@ -5620,7 +5628,9 @@ dependencies = [
  "simplecoding-mcp",
  "slint",
  "slint-build",
+ "ssh-key",
  "tempfile",
+ "time",
  "tray-icon",
  "tungstenite 0.27.0",
  "ureq",

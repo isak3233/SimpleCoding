@@ -10,6 +10,10 @@ sc-adapters.workspace = true
 sc-store.workspace = true
 sc-mcp.workspace = true
 anyhow.workspace = true
+ssh-key = { version = "0.7", features = ["ed25519"] }
+getrandom = "0.4"
+qrcode = { version = "0.14", default-features = false }
+time = "0.3"
 arboard = { version = "3.7", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

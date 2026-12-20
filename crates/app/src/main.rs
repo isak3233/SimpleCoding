@@ -8,6 +8,7 @@ mod commands;
 mod delegation;
 mod desktop;
 mod markdown;
+mod pair_phone;
 mod presence;
 mod questions;
 mod remote;
