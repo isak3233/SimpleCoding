@@ -12,6 +12,8 @@ jobs:
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Set temporary paths
         run: |
@@ -32,6 +34,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-e2e
+          cache-on-failure: true
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev pkg-config openssh-server sqlite3
 
       - name: Build daemon and pairing helper
         run: |
