@@ -313,7 +313,14 @@ export component Phone inherits Window {
                     accessible-action-default => { root.summarize(); }
                     HorizontalLayout {
                         alignment: center; spacing: 7px;
-                        Image { width: 19px; height: 19px; source: @image-url("icons/message-circle.svg"); colorize: Theme.accent; }
+                        Rectangle {
+                            width: 19px;
+                            Image {
+                                width: 19px; height: 19px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("icons/message-circle.svg"); colorize: Theme.accent;
+                            }
+                        }
                         Label { text: "Summarize"; font-size: 15px; font-weight: 600; color: Theme.accent; }
                     }
                     summarize-touch := TouchArea { clicked => { root.summarize(); } }
@@ -1175,7 +1182,7 @@ export component Phone inherits Window {
                             height: self.preferred-height;
                             spacing: 10px;
                             if root.summary-blocks.length == 0: Hint {
-                                text: root.summary-busy ? "Summarizing…" : root.online ? "Tap Refresh to try again." : "Connect to the VM to summarize.";
+                                text: root.summary-busy ? "Reviewing recent activity…" : root.online ? "Tap Refresh to try again." : "Connect to the VM to summarize.";
                             }
                             for b in root.summary-blocks: MdBlockView { block: b; }
                         }

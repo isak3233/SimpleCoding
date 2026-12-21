@@ -148,6 +148,15 @@ for attempt in {1..30}; do
 done
 test "${updated:-}" = yes
 
+# The installer can finish after the launcher intent and cover the New chat button.
+if adb shell uiautomator dump /sdcard/relaunch.xml; then
+    adb exec-out cat /sdcard/relaunch.xml > "$OUT/relaunch.xml"
+    if point=$(python3 .github/android-e2e/confirm.py "$OUT/relaunch.xml" open); then
+        adb shell input tap $point
+        sleep 3
+    fi
+fi
+
 # Start a new chat via the folder browser: ~/e2e-projects/demo
 adb shell input tap 1125 2632
 sleep 3

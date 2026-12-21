@@ -92,3 +92,30 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Settings;
+
+    #[test]
+    fn settings_keep_summaries_separate_and_read_older_files() {
+        let mut settings: Settings = serde_json::from_str(r#"{"leaders":{}}"#).unwrap();
+        assert!(settings.summaries.is_empty());
+        let chats = [Uuid::new_v4(), Uuid::new_v4()];
+        for (id, text) in chats.into_iter().zip(["First", "Second"]) {
+            settings.summaries.insert(
+                id,
+                Saved {
+                    text: text.into(),
+                    updated: 123,
+                },
+            );
+        }
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(restored.summaries[&chats[0]].text, "First");
+        assert_eq!(restored.summaries[&chats[1]].text, "Second");
+        assert_eq!(restored.summaries[&chats[1]].updated, 123);
+    }
+}

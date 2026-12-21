@@ -149,3 +149,82 @@ pub fn age(at: i64) -> String {
         _ => format!("Updated {} h ago", secs / 3600),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_run_requires_conversation_activity() {
+        let item = Activity {
+            role: Role::Info,
+            title: "",
+            body: "Completed",
+            open: false,
+        };
+        let build = |item| {
+            run(
+                Uuid::nil(),
+                "Chat",
+                Provider::Claude,
+                "/repo",
+                [item].into_iter(),
+                &[],
+                true,
+            )
+        };
+        assert_eq!(
+            build(item).unwrap_err(),
+            "Nothing has happened in this chat yet."
+        );
+        let spec = build(Activity {
+            role: Role::User,
+            title: "",
+            body: "Fix search",
+            open: false,
+        })
+        .unwrap();
+        assert_eq!(spec.session_id, summary_id(Uuid::nil()));
+        assert!(spec.hidden && !spec.edits_only && !spec.yolo && !spec.delegation);
+        assert_eq!(spec.model.as_deref(), Some("haiku"));
+        assert_eq!(spec.effort.as_deref(), Some("low"));
+        assert!(spec.prompt.contains("State: working right now"));
+        assert!(spec.prompt.contains("User: Fix search"));
+        let mut legacy = serde_json::to_value(spec).unwrap();
+        legacy.as_object_mut().unwrap().remove("hidden");
+        assert!(!serde_json::from_value::<RunSpec>(legacy).unwrap().hidden);
+    }
+
+    #[test]
+    fn stream_replaces_drafts_and_reports_errors() {
+        let mut output = String::new();
+        for part in ["some", " text"] {
+            apply(&mut output, &AgentEvent::TextDelta { text: part.into() });
+        }
+        assert_eq!(output, "some text");
+        apply(
+            &mut output,
+            &AgentEvent::Text {
+                text: "final".into(),
+            },
+        );
+        assert_eq!(output, "final");
+        apply(
+            &mut output,
+            &AgentEvent::ToolCall {
+                id: "1".into(),
+                name: "Read".into(),
+                input: String::new(),
+            },
+        );
+        assert!(output.is_empty());
+        apply(
+            &mut output,
+            &AgentEvent::Error {
+                message: "offline".into(),
+                quota: false,
+            },
+        );
+        assert_eq!(output, "Could not summarize: offline");
+    }
+}
