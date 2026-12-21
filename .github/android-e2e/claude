@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Claude stream-json fixture. The adapter passes the prompt after --."""
+"""Claude stream-json fixture. Main turns use JSON lines, hidden turns use argv."""
 import json
 import os
 import sys
 import time
 
-prompt = sys.argv[-1]
+import select
+
+stream = "--input-format" in sys.argv
+def read_prompt():
+    msg = json.loads(sys.stdin.readline())
+    assert msg["type"] == "user" and msg["message"]["role"] == "user"
+    return msg["message"]["content"]
+
+prompt = read_prompt() if stream else sys.argv[-1]
 log_path = os.environ.get("CLAUDE_LOG")
 if log_path:
     with open(log_path, "a", encoding="utf-8") as f:
@@ -23,6 +31,11 @@ else:
     reply = "Echo: " + prompt
 
 print(json.dumps({"type": "system", "subtype": "init", "session_id": "c1"}))
+sys.stdout.flush()
+if stream:
+    duration = {"Hello_from_phone": 10, "Queue_controls": 30}.get(prompt, 3)
+    if select.select([sys.stdin], [], [], duration)[0]:
+        reply = "Injected: " + read_prompt()
 print(json.dumps({"type": "assistant", "message": {
     "content": [{"type": "text", "text": reply}]
 }}))

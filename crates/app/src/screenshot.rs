@@ -177,11 +177,23 @@ pub fn run(dir: &Path) -> Result<()> {
             .into(),
     );
     w.set_running(true);
-    w.set_queued_count(1);
+    let id = app.current_session().unwrap().id;
+    let q = app.queued.entry(id).or_default();
+    q.add("Test empty searches".into(), sc_core::queue::Source::User);
+    q.add(
+        "Fix keyboard navigation".into(),
+        sc_core::queue::Source::Side,
+    );
+    app.show_extras();
+    save("desktop-queue-light.png")?;
+    w.invoke_set_dark(true);
+    save("desktop-queue-dark.png")?;
+    w.invoke_set_dark(false);
+    app.queued.remove(&id);
     w.set_side_running(true);
     save("presence-queue-side.png")?;
     w.set_running(false);
-    w.set_queued_count(0);
+    app.show_extras();
     if let Some(id) = app.current_session().map(|s| s.id) {
         app.info(
             id,
@@ -366,5 +378,58 @@ pub fn run(dir: &Path) -> Result<()> {
     w.set_adding_project(true);
     save("add-project.png")?;
     w.hide()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn local_queue_turns() -> Result<()> {
+    use sc_adapters::process::RunOutput;
+    use std::os::unix::fs::PermissionsExt;
+    // Keep Slint's global platform and the fake executable process-local.
+    if std::env::var_os("SC_LOCAL_QUEUE_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let fake = dir.path().join("claude");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+IFS= read -r line
+echo '{"type":"result","is_error":false,"usage":{}}'
+"#,
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "screenshot::local_queue_turns"])
+            .env("SC_LOCAL_QUEUE_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .env("SIMPLECODING_CLAUDE_PATH", fake)
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new(".", Target::Local);
+    store.upsert_project(&project)?;
+    let s = Session::new(&project, Provider::Claude);
+    store.upsert_session(&s)?;
+    let w = MainWindow::new()?;
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    app.send("start");
+    app.send("first");
+    app.send("second");
+    assert_eq!(w.get_queue_rows().row_count(), 2);
+    app.queued.clear();
+    app.load_queues();
+    assert_eq!(app.queued[&s.id].0[0].text, "first");
+    // The headless backend has no event loop. Dispatch process completion here.
+    app.on_output(s.id, RunOutput::Exit(RunStatus::Done));
+    assert_eq!(app.queued[&s.id].0[0].text, "second");
+    app.on_output(s.id, RunOutput::Exit(RunStatus::Cancelled));
+    assert_eq!(w.get_queue_rows().row_count(), 1);
+    app.send("/queue clear");
+    assert_eq!(w.get_queue_rows().row_count(), 0);
     Ok(())
 }

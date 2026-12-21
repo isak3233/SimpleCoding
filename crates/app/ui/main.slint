@@ -357,7 +357,7 @@ component Bubble inherits Rectangle {
             Pill { label: item.open ? "Running…" : "Finished"; status: item.open ? "running" : "done"; }
         }
         if item.role == "user" || item.role == "assistant": Text {
-            text: (item.role == "user" ? "You" : root.agent) + root.stamp;
+            text: (item.role == "user" ? (item.title == "" ? "You" : item.title) : root.agent) + root.stamp;
             font-size: Type.help; font-weight: 600; color: Ui.muted;
         }
         if item.role == "error": HorizontalLayout {
@@ -570,7 +570,11 @@ component SideItem inherits Rectangle {
         }
     }
 }
+import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
+export { QueueRow }
 export component MainWindow inherits Window {
+    in property <[QueueRow]> queue-rows;
+    callback queue-action(string,bool);
     title: has-chat ? "SimpleCoding – " + chat-title : "SimpleCoding";
     default-font-size: Type.body;
     in property <bool> has-projects;
@@ -1245,6 +1249,12 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                }
+                if root.has-chat && root.queue-rows.length > 0: QueueStrip {
+                    vertical-stretch: 0;
+                    rows: root.queue-rows;
+                    ink: Palette.foreground; accent: Ui.info; muted: Ui.muted;
+                    act(key, now) => { root.queue-action(key, now); }
                 }
                 Rectangle {
                     visible: root.has-chat;

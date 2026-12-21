@@ -203,6 +203,9 @@ pub fn sessions(all: &[Session]) -> Vec<SessionInfo> {
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Open { helpers: bool },
+    Enqueue(String, sc_core::queue::Source),
+    Remove(Uuid),
+    SendNow(Uuid),
     Send(String),
     Cancel,
 }
@@ -213,6 +216,22 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             request_id,
             session_id,
         } => (request_id, session_id, Action::Open { helpers }),
+        ServerMsg::ComputerQueueAdd {
+            request_id,
+            session_id,
+            text,
+            source,
+        } => (request_id, session_id, Action::Enqueue(text, source)),
+        ServerMsg::ComputerQueueRemove {
+            request_id,
+            session_id,
+            id,
+        } => (request_id, session_id, Action::Remove(id)),
+        ServerMsg::ComputerQueueSendNow {
+            request_id,
+            session_id,
+            id,
+        } => (request_id, session_id, Action::SendNow(id)),
         ServerMsg::ComputerSend {
             request_id,
             session_id,
@@ -241,7 +260,7 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
         .map(|i| {
             let m = &i.msg;
             let label = match m.role {
-                Role::User => "You",
+                Role::User if m.title.is_empty() => "You",
                 Role::Assistant if m.title.is_empty() => s.leader.label(),
                 _ if m.title.is_empty() => m.role.id(),
                 _ => &m.title,
@@ -281,6 +300,9 @@ pub struct Relay {
     sent_tasks: HashMap<Uuid, HashMap<Uuid, i64>>,
 }
 impl Relay {
+    pub fn watching(&self, id: Uuid) -> bool {
+        self.seq.contains_key(&id)
+    }
     pub fn watch(&mut self, id: Uuid) {
         self.seq.entry(id).or_default();
     }

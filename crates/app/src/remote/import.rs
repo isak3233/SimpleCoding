@@ -220,6 +220,7 @@ mod tests {
         let mut t = Transcript::new(id);
         let events = [
             AgentEvent::User {
+                during_work: false,
                 text: "hello".into(),
             },
             AgentEvent::TextDelta {
@@ -289,6 +290,7 @@ mod tests {
             accept(
                 1,
                 RunOutput::Event(AgentEvent::User {
+                    during_work: false,
                     text: "question".into(),
                 }),
             );

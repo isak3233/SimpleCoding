@@ -132,7 +132,11 @@ impl Cache {
                 let at = m.data["created_at"].as_i64().unwrap_or_default() / 1000;
                 let role = m.data["role"].as_str().unwrap_or("Message");
                 let label = if role == "user" {
-                    "You"
+                    if m.data["title"] == sc_core::queue::DURING_WORK {
+                        sc_core::queue::DURING_WORK
+                    } else {
+                        "You"
+                    }
                 } else {
                     m.data["title"]
                         .as_str()

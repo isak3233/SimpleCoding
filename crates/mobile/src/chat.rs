@@ -15,6 +15,7 @@ pub struct Item {
     pub tool: Option<String>,
 }
 pub struct Chat {
+    pub queue: Vec<sc_core::queue::QueuedMessage>,
     pub info: SessionInfo,
     pub leader: bool,
     pub quota: String,
@@ -48,6 +49,7 @@ fn summary(text: &str) -> String {
 impl Chat {
     pub fn new(info: SessionInfo, leader: bool) -> Self {
         Self {
+            queue: vec![],
             info,
             leader,
             quota: String::new(),
@@ -93,6 +95,29 @@ impl Chat {
         ClientMsg::Attach {
             session_id: self.info.session_id,
             after_seq: self.seq,
+        }
+    }
+    pub fn submit(&self, computer: Option<uuid::Uuid>, busy: bool, text: String) -> ClientMsg {
+        let session_id = self.info.session_id;
+        let source = sc_core::queue::Source::User;
+        match (computer, busy) {
+            (Some(computer_id), true) => ClientMsg::ComputerQueueAdd {
+                computer_id,
+                session_id,
+                text,
+                source,
+            },
+            (Some(computer_id), false) => ClientMsg::ComputerSend {
+                computer_id,
+                session_id,
+                text,
+            },
+            (None, true) => ClientMsg::QueueAdd {
+                session_id,
+                text,
+                source,
+            },
+            (None, false) => self.start(text),
         }
     }
     pub fn start(&self, prompt: String) -> ClientMsg {
@@ -194,11 +219,20 @@ impl Chat {
                             self.context.1 = window;
                         }
                     }
-                    E::User { text } => {
+                    E::User { text, during_work } => {
                         if self.info.title.is_empty() {
                             self.info.title = text.chars().take(80).collect();
                         }
-                        self.push(Role::User, "You", text, false, at)
+                        let stream = self.stream;
+                        let label = if during_work {
+                            sc_core::queue::DURING_WORK
+                        } else {
+                            "You"
+                        };
+                        self.push(Role::User, label, text, false, at);
+                        if during_work {
+                            self.stream = stream;
+                        }
                     }
                     E::Started { conversation_id } => {
                         self.info.conversation_id = Some(conversation_id)
@@ -294,6 +328,7 @@ mod tests {
         c.info.session_id = session_id;
         for (i, event) in [
             E::User {
+                during_work: false,
                 text: "hello".into(),
             },
             E::Started {
@@ -410,6 +445,7 @@ mod tests {
             seq: 7,
             at: 0,
             event: E::User {
+                during_work: false,
                 text: "unrelated".into(),
             },
         });
@@ -426,4 +462,20 @@ mod tests {
         assert_eq!(run.resume, info.conversation_id);
         assert!(run.yolo && run.delegation);
     }
+}
+
+#[test]
+fn busy_composer_routes_to_queue_owner() {
+    let c = Chat::new(crate::session("/repo", 0, "", false), false);
+    let host = uuid::Uuid::new_v4();
+    assert!(
+        matches!(c.submit(None,true,"a".into()),ClientMsg::QueueAdd{session_id,..} if session_id==c.info.session_id)
+    );
+    assert!(
+        matches!(c.submit(Some(host),true,"b".into()),ClientMsg::ComputerQueueAdd{computer_id,..} if computer_id==host)
+    );
+    assert!(matches!(
+        c.submit(None, false, "c".into()),
+        ClientMsg::Start { .. }
+    ));
 }

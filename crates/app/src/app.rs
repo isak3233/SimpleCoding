@@ -92,7 +92,8 @@ pub struct App {
     /// Svar med frågor som användaren stängt (meddelande-id).
     dismissed: HashSet<Uuid>,
     /// Meddelanden som skickas när chattens körning är klar.
-    queued: HashMap<Uuid, Vec<String>>,
+    pub(crate) queued: HashMap<Uuid, sc_core::queue::Queue>,
+    restart: HashMap<Uuid, Uuid>,
     /// Sidoagenter per chat, och anteckningar som väntar på dem.
     side_runs: HashMap<Uuid, SideRun>,
     side_notes: HashMap<Uuid, Vec<String>>,
@@ -175,6 +176,7 @@ impl App {
             flow_message: HashMap::new(),
             dismissed: HashSet::new(),
             queued: HashMap::new(),
+            restart: HashMap::new(),
             side_runs: HashMap::new(),
             side_notes: HashMap::new(),
             presence: HashMap::new(),
@@ -475,6 +477,7 @@ impl App {
             return;
         }
         self.current = Some(id);
+        crate::remote::follow_current(self);
         self.selected_project = self.session(id).map(|s| s.project_id);
         self.transcript(id).dirty_from = 0;
         self.chat_model.set_vec(Vec::new());
@@ -703,13 +706,6 @@ impl App {
             self.queue(id, text);
             return;
         }
-        // Köade meddelanden (t.ex. uppgifter från sidoagenten) följer med nästa tur.
-        if let Some(q) = self.queued.remove(&id).filter(|q| !q.is_empty()) {
-            self.save_queue(id);
-            let all = format!("{}\n\n{text}", q.join("\n\n"));
-            self.start_turn(id, &all, &all);
-            return;
-        }
         self.start_turn(id, &text, &text);
     }
 
@@ -732,6 +728,7 @@ impl App {
         } else {
             None
         };
+        self.transcript(id).quota_hit = false;
         let m = self.transcript(id).prompt(seq, shown);
         self.persist(&[m]);
         let title = if session.title == "New chat" {
@@ -759,7 +756,10 @@ impl App {
             crate::remote::publish(
                 self,
                 id,
-                &RunOutput::Event(AgentEvent::User { text: shown.into() }),
+                &RunOutput::Event(AgentEvent::User {
+                    during_work: false,
+                    text: shown.into(),
+                }),
             );
         }
         self.status("");
@@ -808,12 +808,10 @@ impl App {
         } else {
             None
         };
-        let (cmd, parser) = sc_adapters::prepare(&spec, mcp)?;
         let id = spec.session_id;
-        let handle = sc_adapters::process::spawn(cmd, parser, move |out| {
-            post(move |app| app.on_output(id, out));
-        })
-        .map_err(|e| format!("Could not start {}: {e}", spec.provider.program()))?;
+        let handle = sc_adapters::spawn_turn(&spec, mcp, move |out| {
+            post(move |app| app.on_output(id, out))
+        })?;
         Ok(RunCtl::Local(handle))
     }
 
@@ -906,7 +904,8 @@ impl App {
             self.stop_chat(id)
         }
     }
-    pub(crate) fn stop_chat(&self, id: Uuid) {
+    pub(crate) fn stop_chat(&mut self, id: Uuid) {
+        self.restart.remove(&id);
         if let Some(run) = self.runs.get(&id) {
             run.ctl.cancel();
             self.status("Stopping...");
@@ -914,6 +913,7 @@ impl App {
     }
 
     pub fn stop_all(&mut self) {
+        self.restart.clear();
         self.controls.stop_all();
         for run in self.runs.values() {
             run.ctl.cancel();
@@ -1036,6 +1036,7 @@ impl App {
     }
 
     pub fn attach_remote(&mut self, id: Uuid, run: crate::remote::RemoteRun) {
+        self.update_session(id, |s| s.status = RunStatus::Running);
         self.runs.insert(
             id,
             Running {

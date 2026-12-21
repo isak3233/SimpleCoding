@@ -170,6 +170,18 @@ fn show_sessions(
 
     sessions
 }
+fn show_queue(w: &Phone, items: &[sc_core::queue::QueuedMessage]) {
+    let rows: Vec<_> = items
+        .iter()
+        .map(|m| QueueRow {
+            key: m.id.to_string().into(),
+            badge: m.badge().into(),
+            preview: m.preview().into(),
+            time: m.time().into(),
+        })
+        .collect();
+    w.set_queue_rows(ModelRc::from(rows.as_slice()));
+}
 fn show_chat(w: &Phone, c: &mut Chat) {
     w.set_project(basename(&c.info.workdir).into());
     w.set_agent(c.info.provider.label().into());
@@ -312,6 +324,7 @@ impl App {
         }
         c.set_quota(self.quotas.get(&c.info.provider));
         self.show_helpers(w, c.info.session_id);
+        show_queue(w, &c.queue);
         show_chat(w, &mut c);
         self.chat = Some(c);
         w.set_page(3);
@@ -477,6 +490,28 @@ impl App {
                         w.set_new_prompt("".into());
                         w.set_new_full(false);
                         self.open_computer(w, session, host);
+                    }
+                }
+                Update::Data(ServerMsg::Queue { session_id, items })
+                    if self.computers.current.is_none() =>
+                {
+                    if let Some(c) = &mut self.chat
+                        && c.info.session_id == session_id
+                    {
+                        c.queue = items;
+                        show_queue(w, &c.queue);
+                    }
+                }
+                Update::Data(ServerMsg::ComputerQueue {
+                    computer_id,
+                    session_id,
+                    items,
+                }) if self.computers.current == Some(computer_id) => {
+                    if let Some(c) = &mut self.chat
+                        && c.info.session_id == session_id
+                    {
+                        c.queue = items;
+                        show_queue(w, &c.queue);
                     }
                 }
                 Update::Data(ServerMsg::Computers { computers }) => self.presence(w, computers),
@@ -938,25 +973,39 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.open(ui, chat);
         a.send(msg);
     });
+    callback!(on_queue_action, |a, ui, key, now| {
+        if ui.get_online()
+            && ui.get_readonly().is_empty()
+            && let Some(c) = &a.chat
+        {
+            let id = Uuid::parse_str(&key)?;
+            let session_id = c.info.session_id;
+            a.send(match (a.computers.current, now) {
+                (None, true) => ClientMsg::QueueSendNow { session_id, id },
+                (None, false) => ClientMsg::QueueRemove { session_id, id },
+                (Some(computer_id), true) => ClientMsg::ComputerQueueSendNow {
+                    computer_id,
+                    session_id,
+                    id,
+                },
+                (Some(computer_id), false) => ClientMsg::ComputerQueueRemove {
+                    computer_id,
+                    session_id,
+                    id,
+                },
+            });
+        }
+    });
     callback!(on_send, |a, ui| {
         let prompt = ui.get_draft();
         if let Some(c) = &a.chat
             && !prompt.trim().is_empty()
-            && !ui.get_running()
             && ui.get_online()
         {
             if !ui.get_readonly().is_empty() {
                 return Ok(());
             }
-            a.send(if let Some(computer_id) = a.computers.current {
-                ClientMsg::ComputerSend {
-                    computer_id,
-                    session_id: c.info.session_id,
-                    text: prompt.to_string(),
-                }
-            } else {
-                c.start(prompt.to_string())
-            });
+            a.send(c.submit(a.computers.current, ui.get_running(), prompt.to_string()));
             ui.set_running(true);
             ui.set_draft("".into());
         }

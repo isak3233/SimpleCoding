@@ -1,0 +1,50 @@
+import { ListView } from "std-widgets.slint";
+
+export struct QueueRow { key:string, badge:string, preview:string, time:string }
+
+component QueueButton inherits Rectangle {
+    in property <string> caption;
+    in property <color> ink;
+    callback tapped();
+    width: 82px;
+    height: 44px;
+    border-radius: 12px;
+    accessible-role: button;
+    accessible-label: caption;
+    accessible-action-default => { root.tapped(); }
+    background: ink.with-alpha(touch.pressed ? 0.24 : touch.has-hover ? 0.16 : 0.08);
+    Text { text: root.caption; horizontal-alignment: center; vertical-alignment: center;
+        font-size: 14px; font-weight: 600; color: root.ink; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.tapped(); } }
+}
+
+export component QueueStrip inherits VerticalLayout {
+    in property <[QueueRow]> rows;
+    in property <color> ink;
+    in property <color> accent;
+    in property <color> muted;
+    callback act(string, bool);
+    spacing: 4px;
+    ListView {
+        height: min(root.rows.length, 2) * 54px;
+        for row in root.rows: Rectangle {
+            height: 54px;
+            HorizontalLayout {
+                padding-top: 5px; padding-bottom: 5px; spacing: 6px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: row.badge; color: root.accent; font-weight: 600; font-size: 13px; vertical-alignment: center; }
+                        Text { text: row.time; color: root.muted; font-size: 13px; horizontal-stretch: 1; vertical-alignment: center; }
+                    }
+                    Text { text: row.preview; color: root.ink; font-size: 15px; overflow: elide; vertical-alignment: center; }
+                }
+                QueueButton { caption: "Send now"; ink: root.accent; tapped => { root.act(row.key,true); } }
+                QueueButton { caption: "Remove"; ink: root.muted; tapped => { root.act(row.key,false); } }
+            }
+        }
+    }
+    Text { text: "Claude: adds it to the current work. Codex/Antigravity: stops the current work and sends it.";
+        color: root.muted; font-size: 13px; wrap: word-wrap; }
+}

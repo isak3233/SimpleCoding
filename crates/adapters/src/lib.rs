@@ -1,5 +1,5 @@
 //! Översätter en `RunRequest` till respektive CLI:s kommandorad, tolkar utdata
-//! och kör processerna. Prompten skickas alltid som ett eget argument, aldrig via ett skal.
+//! och kör processerna. Prompten skickas via stdin eller eget argument, aldrig via ett skal.
 
 pub mod discover;
 pub mod parse;
@@ -59,12 +59,8 @@ pub fn efforts(provider: Provider) -> &'static [&'static str] {
 /// Namnet på MCP-servern som ger ledaren delegeringsverktygen.
 pub const MCP_NAME: &str = "simplecoding";
 
-impl AgentAdapter for Claude {
-    fn provider(&self) -> Provider {
-        Provider::Claude
-    }
-
-    fn run_command(&self, r: &RunRequest) -> CommandSpec {
+impl Claude {
+    fn command(r: &RunRequest, stream: bool) -> CommandSpec {
         let mut a = args(&[
             "-p",
             "--output-format",
@@ -88,10 +84,24 @@ impl AgentAdapter for Claude {
             a.push("--allowedTools".into());
             a.push(format!("mcp__{MCP_NAME}"));
         }
-        // `--` krävs: --mcp-config tar flera värden och prompten kan börja med '-'.
-        a.push("--".into());
-        a.push(r.prompt.clone());
+        if stream {
+            a.extend(args(&["--input-format", "stream-json"]));
+        } else {
+            // A positional prompt may start with a dash.
+            a.push("--".into());
+            a.push(r.prompt.clone());
+        }
         CommandSpec::new("claude", a)
+    }
+}
+
+impl AgentAdapter for Claude {
+    fn provider(&self) -> Provider {
+        Provider::Claude
+    }
+
+    fn run_command(&self, r: &RunRequest) -> CommandSpec {
+        Self::command(r, false)
     }
 
     /// Obs: `--remote-control` ignoreras tyst tillsammans med `-p` (testat i 2.1.329),
@@ -271,6 +281,25 @@ pub fn prepare_with(
     mcp: Option<McpServer>,
     own_group: bool,
 ) -> Result<(Command, Box<dyn EventParser>), String> {
+    prepare_inner(run, mcp, own_group, false)
+}
+
+pub fn spawn_turn(
+    run: &RunSpec,
+    mcp: Option<McpServer>,
+    sink: impl FnMut(process::RunOutput) + Send + 'static,
+) -> Result<process::RunHandle, String> {
+    let stream = run.provider == Provider::Claude && !run.hidden && !run.edits_only;
+    let (cmd, parser) = prepare_inner(run, mcp, true, stream)?;
+    process::spawn_input(cmd, parser, stream.then_some(run.prompt.as_str()), sink)
+        .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))
+}
+fn prepare_inner(
+    run: &RunSpec,
+    mcp: Option<McpServer>,
+    own_group: bool,
+    stream: bool,
+) -> Result<(Command, Box<dyn EventParser>), String> {
     let adapter = adapter(run.provider);
     let name = run.provider.program();
     let program = discover::find(name).ok_or_else(|| {
@@ -295,7 +324,11 @@ pub fn prepare_with(
         instructions: run.instructions.clone(),
         edits_only: run.edits_only,
     };
-    let spec = adapter.run_command(&request);
+    let spec = if stream {
+        Claude::command(&request, true)
+    } else {
+        adapter.run_command(&request)
+    };
     let cmd = if own_group {
         process::command(&program, &spec, workdir)
     } else {

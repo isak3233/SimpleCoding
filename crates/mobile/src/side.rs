@@ -22,6 +22,7 @@ pub struct Side {
     pub replies: Vec<Reply>,
     #[serde(default)]
     first_at: Option<i64>,
+    // Only messages saved by versions before daemon-side forwarding.
     pending: VecDeque<String>,
     main_seq: u64,
     #[serde(skip)]
@@ -35,10 +36,12 @@ impl Side {
             .items
             .iter()
             .rev()
-            .filter(|i| i.tool.is_none() && (i.label == "You" || i.label == s.provider.label()))
+            .filter(|i| {
+                i.tool.is_none() && (i.label.starts_with("You") || i.label == s.provider.label())
+            })
             .take(6)
             .map(|i| {
-                let who = if i.label == "You" {
+                let who = if i.label.starts_with("You") {
                     "User"
                 } else {
                     "Main agent"
@@ -111,7 +114,7 @@ impl Side {
         }
         self.main_seq = seq;
         if let ServerMsg::Event {
-            event: E::User { text },
+            event: E::User { text, .. },
             ..
         } = msg
             && self.pending.front() == Some(text)
@@ -175,9 +178,7 @@ impl Side {
                 let reply = side::split_reply(&self.text);
                 let at = self.first_at.take().unwrap_or(*at);
                 self.text.clear();
-                if reply.has_message() && *status == RunStatus::Done {
-                    self.pending.push_back(side::to_main(&reply));
-                }
+                // VM forwarding is performed by the daemon, including during replay.
                 let mut shown = reply.shown;
                 if shown.is_empty() {
                     shown = if *status == RunStatus::Done {
@@ -213,6 +214,7 @@ mod tests {
             session_id: id,
             seq: 1,
             event: E::User {
+                during_work: false,
                 text: "recent".into(),
             },
         });
@@ -264,28 +266,8 @@ mod tests {
         assert_eq!(old.2, 0);
         assert!(side.next(&c.info, true).is_none());
         let mut side: Side = serde_json::from_slice(&serde_json::to_vec(&side).unwrap()).unwrap();
-        assert_eq!(
-            side.reconnect(id),
-            [ClientMsg::Attach {
-                session_id: id,
-                after_seq: 1
-            }]
-        );
+        assert!(side.reconnect(id).is_empty());
         c.info.running = false;
-        let ClientMsg::Start { run } = side.next(&c.info, true).unwrap() else {
-            panic!()
-        };
-        assert!(run.prompt.contains("fix it") && !run.edits_only);
-        assert!(side.next(&c.info, true).is_none());
-        side.observe_main(
-            2,
-            &ServerMsg::Event {
-                at: 0,
-                session_id: id,
-                seq: 2,
-                event: E::User { text: run.prompt },
-            },
-        );
         assert!(side.next(&c.info, true).is_none());
         let ClientMsg::Start { run } = side.start(&c, "more") else {
             panic!()
@@ -295,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn immediate_forward_when_idle_and_permission_denied_note() {
+    fn daemon_forwards_when_idle_and_permission_denied_note() {
         let mut c = Chat::new(crate::session("/repo", 1, "", false), false);
         c.info.running = false;
         c.info.last_seq = 0;
@@ -339,10 +321,6 @@ mod tests {
             },
         ));
         assert!(side.replies[0].1.contains(side::FILES));
-        let ClientMsg::Start { run: forwarded } = side.next(&c.info, false).unwrap() else {
-            panic!()
-        };
-        assert!(forwarded.prompt.contains("Update typo in README."));
-        assert!(!forwarded.edits_only);
+        assert!(side.next(&c.info, false).is_none());
     }
 }

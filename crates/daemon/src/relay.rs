@@ -171,6 +171,9 @@ impl Hub {
             C::ComputerSessionsRequest { computer_id }
             | C::ComputerNewChat { computer_id, .. }
             | C::ComputerOpen { computer_id, .. }
+            | C::ComputerQueueAdd { computer_id, .. }
+            | C::ComputerQueueRemove { computer_id, .. }
+            | C::ComputerQueueSendNow { computer_id, .. }
             | C::ComputerSend { computer_id, .. }
             | C::ComputerCancel { computer_id, .. } => {
                 let Some(c) = self.computers.get(&computer_id).filter(|c| c.info.online) else {
@@ -194,6 +197,27 @@ impl Hub {
                             session_id,
                         }
                     }
+                    C::ComputerQueueAdd {
+                        session_id,
+                        text,
+                        source,
+                        ..
+                    } => S::ComputerQueueAdd {
+                        request_id,
+                        session_id,
+                        text,
+                        source,
+                    },
+                    C::ComputerQueueRemove { session_id, id, .. } => S::ComputerQueueRemove {
+                        request_id,
+                        session_id,
+                        id,
+                    },
+                    C::ComputerQueueSendNow { session_id, id, .. } => S::ComputerQueueSendNow {
+                        request_id,
+                        session_id,
+                        id,
+                    },
                     C::ComputerSend {
                         session_id, text, ..
                     } => S::ComputerSend {
@@ -280,6 +304,14 @@ impl Hub {
                         self.send(request_id, S::Error { message });
                         return;
                     }
+                    C::ComputerQueue { session_id, items } => (
+                        Some(session_id),
+                        S::ComputerQueue {
+                            computer_id,
+                            session_id,
+                            items,
+                        },
+                    ),
                     C::ComputerTask { task } => {
                         (Some(task.session_id), S::ComputerTask { computer_id, task })
                     }

@@ -96,6 +96,42 @@ pub struct RunSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    QueueAdd {
+        session_id: Uuid,
+        text: String,
+        #[serde(default)]
+        source: crate::queue::Source,
+    },
+    QueueRemove {
+        session_id: Uuid,
+        id: Uuid,
+    },
+    QueueSendNow {
+        session_id: Uuid,
+        id: Uuid,
+    },
+    ComputerQueueAdd {
+        computer_id: Uuid,
+        session_id: Uuid,
+        text: String,
+        #[serde(default)]
+        source: crate::queue::Source,
+    },
+    ComputerQueueRemove {
+        computer_id: Uuid,
+        session_id: Uuid,
+        id: Uuid,
+    },
+    ComputerQueueSendNow {
+        computer_id: Uuid,
+        session_id: Uuid,
+        id: Uuid,
+    },
+    ComputerQueue {
+        session_id: Uuid,
+        #[serde(default)]
+        items: Vec<crate::queue::QueuedMessage>,
+    },
     ComputerNewChat {
         computer_id: Uuid,
         #[serde(flatten)]
@@ -194,6 +230,34 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Queue {
+        session_id: Uuid,
+        #[serde(default)]
+        items: Vec<crate::queue::QueuedMessage>,
+    },
+    ComputerQueueAdd {
+        request_id: Uuid,
+        session_id: Uuid,
+        text: String,
+        #[serde(default)]
+        source: crate::queue::Source,
+    },
+    ComputerQueueRemove {
+        request_id: Uuid,
+        session_id: Uuid,
+        id: Uuid,
+    },
+    ComputerQueueSendNow {
+        request_id: Uuid,
+        session_id: Uuid,
+        id: Uuid,
+    },
+    ComputerQueue {
+        computer_id: Uuid,
+        session_id: Uuid,
+        #[serde(default)]
+        items: Vec<crate::queue::QueuedMessage>,
+    },
     ComputerNewChat {
         request_id: Uuid,
         #[serde(flatten)]
@@ -428,7 +492,10 @@ mod tests {
                 at: 123,
                 session_id: id,
                 seq: 1,
-                event: AgentEvent::User { text: "hej".into() },
+                event: AgentEvent::User {
+                    during_work: false,
+                    text: "hej".into(),
+                },
             },
         ] {
             assert_eq!(

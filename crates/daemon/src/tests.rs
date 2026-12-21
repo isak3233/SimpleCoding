@@ -5,7 +5,26 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::{WebSocket as Client, stream::MaybeTlsStream};
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
-case "$*" in *SOV*) sleep 30;; esac
+case "$*" in *--input-format*) IFS= read -r prompt;; esac
+case "$*" in
+  *exec*)
+    echo '{"type":"thread.started","thread_id":"thread1"}'
+    case "$*" in *SOV*) sleep 30;; *resume*thread1*) echo '{"type":"turn.completed","usage":{}}';; *) exit 1;; esac
+    exit 0;;
+  *SIDE_TASK*)
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Saved.\nTO_AGENT: check search"}]}}'
+    echo '{"type":"result","is_error":false,"usage":{}}'
+    exit 0;;
+esac
+case "$prompt" in
+  *SOV*) sleep 30;;
+  *READ_NOTE*)
+    IFS= read -r extra
+    case "$extra" in *"check search"*) ;; *) exit 1;; esac;;
+  *WAIT*) sleep 0.4;;
+  *QUOTA*) sleep 0.4; echo '{"type":"result","is_error":true,"result":"quota exhausted"}'; exit 1;;
+  *FOLLOW*) case "$*" in *"--resume c1"*) ;; *) exit 1;; esac;;
+esac
 echo '{"type":"system","subtype":"init","session_id":"c1"}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hej"}},"parent_tool_use_id":null}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hej från VM"}]},"parent_tool_use_id":null}'
@@ -18,8 +37,7 @@ fn tmp(name: &str) -> PathBuf {
     p
 }
 
-/// Startar en daemon på en ledig port med en falsk `claude`. Returnerar adressen.
-fn start_daemon() -> String {
+fn fake_agents() {
     static ENV: std::sync::Once = std::sync::Once::new();
     ENV.call_once(|| {
         let dir = tmp("bin");
@@ -31,8 +49,14 @@ fn start_daemon() -> String {
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         // Säkert: sätts en gång innan någon annan tråd läser den.
-        unsafe { std::env::set_var("SIMPLECODING_CLAUDE_PATH", &fake) };
+        unsafe {
+            std::env::set_var("SIMPLECODING_CLAUDE_PATH", &fake);
+            std::env::set_var("SIMPLECODING_CODEX_PATH", &fake);
+        }
     });
+}
+fn start_daemon() -> String {
+    fake_agents();
     let daemon = Daemon::new(&tmp("data"), None).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -204,7 +228,7 @@ fn sessions_keep_first_title_and_replay_prompts() {
     run.prompt = "igen".into();
     send(&mut ws, &ClientMsg::Start { run });
     let (more, _) = until_done(&mut ws);
-    assert!(matches!(&more[0].1,AgentEvent::User{text} if text=="igen"));
+    assert!(matches!(&more[0].1,AgentEvent::User{text,..} if text=="igen"));
     send(&mut ws, &ClientMsg::Sessions);
     let ServerMsg::Sessions { sessions } = recv(&mut ws) else {
         panic!()
@@ -230,6 +254,7 @@ fn sessions_keep_first_title_and_replay_prompts() {
         (
             1,
             AgentEvent::User {
+                during_work: false,
                 text: "hej\n världen".into()
             }
         )
@@ -459,6 +484,7 @@ fn replay_preserves_emission_time_even_for_older_event_json() {
         seq: 1,
         at: 1_700_000_000,
         event: AgentEvent::User {
+            during_work: false,
             text: "hello".into(),
         },
     };
@@ -542,6 +568,50 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
         panic!()
     };
     assert_ne!(other, request_id);
+    let mut queue = sc_core::queue::Queue::default();
+    let key = queue.add("next".into(), sc_core::queue::Source::User);
+    send(
+        &mut phone,
+        &ClientMsg::ComputerQueueAdd {
+            computer_id,
+            session_id,
+            text: "next".into(),
+            source: sc_core::queue::Source::User,
+        },
+    );
+    assert!(
+        matches!(recv(&mut desktop),ServerMsg::ComputerQueueAdd{session_id:s,text,..} if s==session_id && text=="next")
+    );
+    send(
+        &mut desktop,
+        &ClientMsg::ComputerQueue {
+            session_id,
+            items: queue.0.clone(),
+        },
+    );
+    for p in [&mut phone, &mut second] {
+        assert!(
+            matches!(recv(p),ServerMsg::ComputerQueue{computer_id:c,items,..} if c==computer_id && items==queue.0)
+        );
+    }
+    send(
+        &mut phone,
+        &ClientMsg::ComputerQueueSendNow {
+            computer_id,
+            session_id,
+            id: key,
+        },
+    );
+    assert!(matches!(recv(&mut desktop),ServerMsg::ComputerQueueSendNow{id,..} if id==key));
+    send(
+        &mut second,
+        &ClientMsg::ComputerQueueRemove {
+            computer_id,
+            session_id,
+            id: key,
+        },
+    );
+    assert!(matches!(recv(&mut desktop),ServerMsg::ComputerQueueRemove{id,..} if id==key));
     let mut task = sc_core::Task {
         id: Uuid::new_v4(),
         session_id: Uuid::new_v4(),
@@ -650,4 +720,159 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
         },
     );
     assert!(matches!(recv(&mut phone),ServerMsg::Error{message} if message=="Computer offline"));
+}
+
+#[cfg(unix)]
+mod queues {
+    use super::*;
+    use sc_core::queue::Source;
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < until,
+                "timed out waiting for fake agent"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    fn add(d: &Arc<Daemon>, session_id: Uuid, text: &str) {
+        d.change(ClientMsg::QueueAdd {
+            session_id,
+            text: text.into(),
+            source: Source::User,
+        })
+        .unwrap();
+    }
+    fn events(d: &Daemon, id: Uuid) -> Vec<ServerMsg> {
+        d.log.lock().unwrap().after(id, 0)
+    }
+    #[test]
+    fn queued_turns_resume_in_order_without_a_client() {
+        fake_agents();
+        let d = Daemon::new(&tmp("turns"), None).unwrap();
+        let run = spec("WAIT");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        add(&d, id, "FOLLOW 1");
+        add(&d, id, "FOLLOW 2");
+        wait_for(|| d.running().is_empty());
+        let order = events(&d, id)
+            .into_iter()
+            .filter_map(|m| match m {
+                ServerMsg::Event {
+                    event: AgentEvent::User { text, .. },
+                    ..
+                } => Some(text),
+                ServerMsg::Done { status, .. } => {
+                    assert_eq!(status, RunStatus::Done);
+                    Some("done".into())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            ["WAIT", "done", "FOLLOW 1", "done", "FOLLOW 2", "done"]
+        );
+        assert!(d.log.lock().unwrap().queue(id).unwrap().is_empty());
+    }
+    #[test]
+    fn stop_and_quota_keep_queue_across_reopen() {
+        fake_agents();
+        for prompt in ["SOV", "QUOTA"] {
+            let dir = tmp("pause");
+            let d = Daemon::new(&dir, None).unwrap();
+            let run = spec(prompt);
+            let id = run.session_id;
+            d.start(run).unwrap();
+            add(&d, id, "later");
+            if prompt == "SOV" {
+                d.cancel(id);
+            }
+            wait_for(|| d.running().is_empty());
+            drop(d);
+            let d = Daemon::new(&dir, None).unwrap();
+            let q = d.log.lock().unwrap().queue(id).unwrap();
+            assert_eq!(q.0[0].text, "later");
+            d.change(ClientMsg::QueueRemove {
+                session_id: id,
+                id: q.0[0].id,
+            })
+            .unwrap();
+            assert!(d.log.lock().unwrap().queue(id).unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn side_injects_into_claude_without_attached_clients() {
+        fake_agents();
+        let d = Daemon::new(&tmp("inject"), None).unwrap();
+        let run = spec("READ_NOTE");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        let mut side = spec("SIDE_TASK");
+        side.hidden = true;
+        side.edits_only = true;
+        side.session_id = sc_core::side::side_id(id);
+        d.start(side).unwrap();
+        wait_for(|| d.running().is_empty());
+        let log = events(&d, id);
+        assert!(matches!(
+            log.last(),
+            Some(ServerMsg::Done {
+                status: RunStatus::Done,
+                ..
+            })
+        ));
+        assert_eq!(log.iter().filter(|e|matches!(e,ServerMsg::Event{event:AgentEvent::User{during_work:true,text},..} if text.contains("check search"))).count(),1);
+        assert!(d.log.lock().unwrap().queue(id).unwrap().is_empty());
+    }
+    #[test]
+    fn side_waits_for_codex_and_force_interrupts_with_resume() {
+        fake_agents();
+        let d = Daemon::new(&tmp("restart"), None).unwrap();
+        let mut run = spec("SOV");
+        run.provider = Provider::Codex;
+        let id = run.session_id;
+        d.start(run).unwrap();
+        wait_for(|| {
+            events(&d, id).iter().any(|e| {
+                matches!(
+                    e,
+                    ServerMsg::Event {
+                        event: AgentEvent::Started { .. },
+                        ..
+                    }
+                )
+            })
+        });
+        let mut side = spec("SIDE_TASK");
+        side.hidden = true;
+        side.edits_only = true;
+        side.session_id = sc_core::side::side_id(id);
+        d.start(side).unwrap();
+        wait_for(|| !d.log.lock().unwrap().queue(id).unwrap().is_empty());
+        assert!(d.running().contains(&id));
+        let q = d.log.lock().unwrap().queue(id).unwrap();
+        assert_eq!(q.0[0].source, Source::Side);
+        assert!(q.0[0].text.contains("check search"));
+        d.change(ClientMsg::QueueSendNow {
+            session_id: id,
+            id: q.0[0].id,
+        })
+        .unwrap();
+        wait_for(|| d.running().is_empty());
+        let statuses = events(&d, id)
+            .into_iter()
+            .filter_map(|m| {
+                if let ServerMsg::Done { status, .. } = m {
+                    Some(status)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, [RunStatus::Cancelled, RunStatus::Done]);
+    }
 }

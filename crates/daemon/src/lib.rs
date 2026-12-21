@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod folders;
+mod queue;
 mod relay;
 mod usage;
 
@@ -66,10 +67,21 @@ impl EventLog {
             "CREATE INDEX IF NOT EXISTS usage_events ON events(usage_provider, created_at)
                          WHERE usage_provider IS NOT NULL",
         )?;
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS queues(session_id TEXT PRIMARY KEY,items TEXT NOT NULL)",
+        )?;
+        if !c.column_exists(None, "sessions", "template")? {
+            c.execute_batch("ALTER TABLE sessions ADD COLUMN template TEXT")?;
+        }
+        if !c.column_exists(None, "sessions", "paused")? {
+            c.execute_batch("ALTER TABLE sessions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(EventLog(c))
     }
 
     fn record_start(&self, run: &RunSpec) -> rusqlite::Result<()> {
+        let mut template = run.clone();
+        template.prompt.clear();
         let title: String = run
             .prompt
             .split_whitespace()
@@ -79,18 +91,20 @@ impl EventLog {
             .take(80)
             .collect();
         self.0.execute(
-            "INSERT INTO sessions (session_id, workdir, provider, model, title, yolo, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
+            "INSERT INTO sessions (session_id, workdir, provider, model, title, yolo, updated_at,template,conversation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(),?7,?8)
              ON CONFLICT(session_id) DO UPDATE SET workdir=excluded.workdir,
              provider=excluded.provider, model=excluded.model, yolo=excluded.yolo,
-             updated_at=excluded.updated_at",
+             updated_at=excluded.updated_at,template=excluded.template,paused=0,conversation_id=excluded.conversation_id",
             params![
                 run.session_id.to_string(),
                 run.workdir,
                 run.provider.id(),
                 run.model,
                 title,
-                run.yolo
+                run.yolo,
+                serde_json::to_string(&template).unwrap(),
+                run.resume
             ],
         )?;
         Ok(())
@@ -139,7 +153,7 @@ impl EventLog {
             ServerMsg::Event {
                 event: AgentEvent::Started { conversation_id },
                 ..
-            } => {
+            } if !conversation_id.is_empty() => {
                 let _ = self.0.execute(
                     "UPDATE sessions SET conversation_id=?1 WHERE session_id=?2",
                     params![conversation_id, session.to_string()],
@@ -203,6 +217,8 @@ impl EventLog {
 
 struct Run {
     handle: RunHandle,
+    provider: sc_core::Provider,
+    restart: Option<Uuid>,
 }
 
 pub struct Daemon {
@@ -232,15 +248,6 @@ impl Daemon {
         }))
     }
 
-    fn next_seq(&self, session: Uuid) -> u64 {
-        let mut seqs = self.seqs.lock().unwrap();
-        let seq = seqs
-            .entry(session)
-            .or_insert_with(|| self.log.lock().unwrap().last_seq(session));
-        *seq += 1;
-        *seq
-    }
-
     /// Sparar och sänder ett meddelande med nästa löpnummer.
     fn emit(
         &self,
@@ -248,7 +255,14 @@ impl Daemon {
         provider: sc_core::Provider,
         make: impl FnOnce(u64) -> ServerMsg,
     ) {
-        let seq = self.next_seq(session);
+        // Injection and stdout can race. Keep allocation, storage and broadcast
+        // in one critical section so followers never skip an earlier event.
+        let mut seqs = self.seqs.lock().unwrap();
+        let cursor = seqs
+            .entry(session)
+            .or_insert_with(|| self.log.lock().unwrap().last_seq(session));
+        *cursor += 1;
+        let seq = *cursor;
         let msg = make(seq);
         self.log
             .lock()
@@ -277,8 +291,14 @@ impl Daemon {
     }
 
     pub fn start(self: &Arc<Self>, run: RunSpec) -> Result<(), String> {
+        self.start_locked(run, &mut self.runs.lock().unwrap())
+    }
+    fn start_locked(
+        self: &Arc<Self>,
+        run: RunSpec,
+        runs: &mut HashMap<Uuid, Run>,
+    ) -> Result<(), String> {
         let id = run.session_id;
-        let mut runs = self.runs.lock().unwrap();
         if runs.contains_key(&id) {
             return Err("Session is already running.".into());
         }
@@ -289,12 +309,16 @@ impl Daemon {
             }
             _ => None,
         };
-        let (cmd, parser) = sc_adapters::prepare(&run, mcp)?;
+        let provider = run.provider;
+        let side = run.edits_only;
+        let main = !run.edits_only && !run.hidden;
+        let mut reply = String::new();
+        let mut quota = false;
         let me = self.clone();
         // Processen kan svara direkt. Vänta på registrering och User före första utdata.
         let (ready, wait) = std::sync::mpsc::channel();
         let mut registered = false;
-        let handle = sc_adapters::process::spawn(cmd, parser, move |out| {
+        let handle = sc_adapters::spawn_turn(&run, mcp, move |out| {
             if !registered {
                 if wait.recv().is_err() {
                     return;
@@ -302,25 +326,74 @@ impl Daemon {
                 registered = true;
             }
             match out {
-                RunOutput::Event(event) => me.emit(id, run.provider, |seq| ServerMsg::Event {
-                    at: sc_core::now(),
-                    session_id: id,
-                    seq,
-                    event,
-                }),
+                RunOutput::Event(event) => {
+                    match &event {
+                        AgentEvent::TextDelta { text } if side => reply.push_str(text),
+                        AgentEvent::Text { text } if side => reply.clone_from(text),
+                        AgentEvent::ToolCall { .. } if side => reply.clear(),
+                        AgentEvent::Error { quota: true, .. } => quota = true,
+                        _ => {}
+                    }
+                    let event = match event {
+                        AgentEvent::Error {
+                            quota: true,
+                            mut message,
+                        } if main => {
+                            message.push_str(
+                                " Automatic queue delivery paused. Queued messages are kept.",
+                            );
+                            AgentEvent::Error {
+                                quota: true,
+                                message,
+                            }
+                        }
+                        other => other,
+                    };
+                    me.emit(id, provider, |seq| ServerMsg::Event {
+                        at: sc_core::now(),
+                        session_id: id,
+                        seq,
+                        event,
+                    })
+                }
                 RunOutput::Exit(status) => {
                     let mut runs = me.runs.lock().unwrap();
-                    runs.remove(&id);
-                    me.emit(id, run.provider, |seq| ServerMsg::Done {
+                    let restart = runs.remove(&id).is_some_and(|r| r.restart.is_some());
+                    let pause = quota || (status == RunStatus::Cancelled && !restart);
+                    if main && pause {
+                        let _ = me.log.lock().unwrap().0.execute(
+                            "UPDATE sessions SET paused=1 WHERE session_id=?",
+                            [id.to_string()],
+                        );
+                    }
+                    me.emit(id, provider, |seq| ServerMsg::Done {
                         at: sc_core::now(),
                         session_id: id,
                         seq,
                         status,
                     });
+                    if main
+                        && !pause
+                        && let Err(e) = me.advance(&mut runs, id, restart)
+                    {
+                        eprintln!("Queue: {e}");
+                    }
+                    drop(runs);
+                    if side && status == RunStatus::Done {
+                        let reply = sc_core::side::split_reply(&reply);
+                        if reply.has_message()
+                            && let Err(e) = me.change(ClientMsg::QueueAdd {
+                                session_id: sc_core::side::side_id(id),
+                                text: sc_core::side::to_main(&reply),
+                                source: sc_core::queue::Source::Side,
+                            })
+                        {
+                            eprintln!("Side queue: {e}");
+                        }
+                    }
                 }
             }
-        })
-        .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))?;
+        })?;
         if !run.edits_only && !run.hidden {
             if let Err(e) = self.log.lock().unwrap().record_start(&run) {
                 handle.cancel();
@@ -330,16 +403,27 @@ impl Daemon {
                 at: sc_core::now(),
                 session_id: id,
                 seq,
-                event: AgentEvent::User { text: run.prompt },
+                event: AgentEvent::User {
+                    during_work: false,
+                    text: run.prompt,
+                },
             });
         }
-        runs.insert(id, Run { handle });
+        runs.insert(
+            id,
+            Run {
+                handle,
+                provider,
+                restart: None,
+            },
+        );
         let _ = ready.send(());
         Ok(())
     }
 
     pub fn cancel(&self, session: Uuid) {
-        if let Some(run) = self.runs.lock().unwrap().get(&session) {
+        if let Some(run) = self.runs.lock().unwrap().get_mut(&session) {
+            run.restart = None;
             run.handle.cancel();
         }
     }
@@ -352,7 +436,8 @@ impl Daemon {
     }
 
     pub fn stop_all(&self) {
-        for run in self.runs.lock().unwrap().values() {
+        for run in self.runs.lock().unwrap().values_mut() {
+            run.restart = None;
             run.handle.cancel();
         }
     }
@@ -445,6 +530,11 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                             start_failed(&daemon, id, provider, e);
                         }
                     }
+                    m @ (ClientMsg::QueueAdd { .. } | ClientMsg::QueueRemove { .. } | ClientMsg::QueueSendNow { .. }) => {
+                        if let Err(e) = daemon.change(m) {
+                            send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
+                        }
+                    }
                     ClientMsg::Cancel { session_id } => daemon.cancel(session_id),
                     ClientMsg::Attach { session_id, after_seq } => {
                         let replay = daemon.log.lock().unwrap().after(session_id, after_seq);
@@ -454,6 +544,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                             if !send(&mut socket, m).await { return; }
                         }
                         following.insert(session_id, last);
+                        if !send(&mut socket, &daemon.snapshot(session_id)).await { break; }
                     }
                     ClientMsg::Sessions => {
                         let reply = {
@@ -484,11 +575,16 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                                 if let Some((_, seq)) = session_of(m) { following.insert(id, seq); }
                                 if !send(&mut socket, m).await { return; }
                             }
+                            if !send(&mut socket,&daemon.snapshot(id)).await { return; }
                         }
                         continue;
                     }
                     Err(_) => break,
                 };
+                if let ServerMsg::Queue { session_id, .. } = &msg {
+                    if following.contains_key(session_id) && !send(&mut socket, &daemon.snapshot(*session_id)).await { break; }
+                    continue;
+                }
                 let Some((id, seq)) = session_of(&msg) else { continue };
                 match following.get(&id) {
                     Some(last) if seq > *last => {

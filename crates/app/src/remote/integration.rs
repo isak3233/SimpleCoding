@@ -45,6 +45,7 @@ fn phone_chat_reaches_another_desktop() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("claude");
         std::fs::write(&fake,r#"#!/bin/sh
+IFS= read -r prompt || exit 1
 echo '{"type":"system","subtype":"init","session_id":"conversation"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"from VM"}]},"parent_tool_use_id":null}'
 echo '{"type":"result","is_error":false,"usage":{}}'
@@ -297,7 +298,10 @@ fn computer_host() {
                     relay
                         .output(
                             id,
-                            &RunOutput::Event(AgentEvent::User { text: text.clone() }),
+                            &RunOutput::Event(AgentEvent::User {
+                                during_work: false,
+                                text: text.clone(),
+                            }),
                         )
                         .unwrap(),
                 );
@@ -322,7 +326,7 @@ fn computer_host() {
                     }
                 }
             }
-            Action::Cancel => {}
+            Action::Cancel | Action::Enqueue(..) | Action::Remove(_) | Action::SendNow(_) => {}
         }
     }
 }
