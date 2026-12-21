@@ -74,6 +74,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         hosts: vec![sc_core::protocol::ComputerInfo {
             computer_id,
             name: "Studio".into(),
+            capabilities: Default::default(),
             online: true,
             last_seen: sc_core::now(),
         }],
@@ -319,5 +320,65 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         w.set_detail_open(false);
     }
     save(7, "usage-light.png")?;
+    use sc_core::protocol::{
+        ComputerCapabilities, ComputerProject, ComputerProvider, ComputerWorkflow,
+    };
+    let mut studio = computers.hosts[0].clone();
+    studio.capabilities = ComputerCapabilities {
+        projects: recent
+            .iter()
+            .map(|p| ComputerProject {
+                project_id: Uuid::new_v4(),
+                name: p.name.to_string(),
+                path: p.path.to_string(),
+                workflows: vec![],
+            })
+            .collect(),
+        providers: vec![Provider::Claude, Provider::Codex]
+            .into_iter()
+            .map(|provider| ComputerProvider {
+                provider,
+                installed: true,
+                models: vec!["sonnet".into()],
+            })
+            .collect(),
+        workflows: vec![ComputerWorkflow {
+            id: "leader".into(),
+            name: "Leader".into(),
+        }],
+        allow_yolo: false,
+    };
+    let hosts = [
+        studio,
+        sc_core::protocol::ComputerInfo {
+            computer_id: Uuid::new_v4(),
+            name: "Laptop".into(),
+            online: false,
+            last_seen: 0,
+            capabilities: Default::default(),
+        },
+    ];
+    new_chat::destinations(&w, &hosts);
+    w.set_host_id(computer_id.to_string().into());
+    w.set_new_prompt("Review the changes to the search panel.".into());
+    for suffix in ["dark", "light"] {
+        if suffix == "dark" {
+            w.invoke_preview_dark()
+        } else {
+            w.invoke_preview_light()
+        }
+        save(8, &format!("where-{suffix}.png"))?;
+        new_chat::projects(&w, &hosts, "")?;
+        save(9, &format!("projects-{suffix}.png"))?;
+        new_chat::select(
+            &w,
+            &hosts,
+            hosts[0].capabilities.projects[0]
+                .project_id
+                .to_string()
+                .into(),
+        )?;
+        save(6, &format!("computer-new-{suffix}.png"))?;
+    }
     save(5, "folder-browser-light.png")
 }

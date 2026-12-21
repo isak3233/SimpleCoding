@@ -2,14 +2,121 @@
 use crate::chat::Transcript;
 use sc_adapters::process::RunOutput;
 use sc_core::{
-    Role, RunStatus, Session, Target,
+    Project, Provider, Role, RunStatus, Session, Target,
     protocol::{ClientMsg, HistoryItem, RunSpec, ServerMsg, SessionInfo},
+    protocol::{
+        ComputerCapabilities, ComputerProject, ComputerProvider, ComputerWorkflow, NewComputerChat,
+    },
 };
 use sc_store::Store;
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub fn registration(store: &Store) -> sc_store::Result<ClientMsg> {
+pub fn capabilities(
+    projects: &[Project],
+    agy: &crate::agents::Models,
+    allow_yolo: bool,
+) -> ComputerCapabilities {
+    let workflows = |list: Vec<crate::workflow::Workflow>| {
+        list.into_iter()
+            .map(|w| ComputerWorkflow {
+                id: w.id,
+                name: w.name,
+            })
+            .collect()
+    };
+    ComputerCapabilities {
+        projects: projects
+            .iter()
+            .filter(|p| p.target == Target::Local)
+            .map(|p| ComputerProject {
+                project_id: p.id,
+                name: p.name.clone(),
+                path: p.path.clone(),
+                workflows: workflows(crate::workflow::list(None, Some(p.path.as_ref()))),
+            })
+            .collect(),
+        providers: Provider::ALL
+            .into_iter()
+            .map(|provider| ComputerProvider {
+                provider,
+                installed: sc_adapters::discover::find(provider.program()).is_some(),
+                models: crate::agents::models(provider, agy)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect(),
+            })
+            .collect(),
+        workflows: workflows(crate::workflow::list(
+            crate::workflow::global_dir().as_deref(),
+            None,
+        )),
+        allow_yolo,
+    }
+}
+
+pub fn new_session(
+    project: Option<&Project>,
+    caps: &ComputerCapabilities,
+    chat: &NewComputerChat,
+) -> Result<Session, &'static str> {
+    let project = project
+        .filter(|p| p.target == Target::Local && p.id == chat.project_id)
+        .ok_or("Unknown local project")?;
+    let advertised = caps
+        .projects
+        .iter()
+        .find(|p| p.project_id == project.id && p.path == project.path)
+        .ok_or("Project changed")?;
+    if !caps
+        .providers
+        .iter()
+        .any(|p| p.provider == chat.provider && p.installed)
+    {
+        return Err("Agent is not installed");
+    }
+    if chat.text.trim().is_empty() {
+        return Err("Empty message");
+    }
+    if chat.yolo && !caps.allow_yolo {
+        return Err("Turn on 'Allow Full access from the phone' on the computer");
+    }
+    if let Some(id) = &chat.workflow
+        && !caps
+            .workflows
+            .iter()
+            .chain(&advertised.workflows)
+            .any(|w| w.id == *id)
+    {
+        return Err("Unknown workflow");
+    }
+    if let Some(level) = &chat.effort
+        && !sc_adapters::efforts(chat.provider).contains(&level.as_str())
+    {
+        return Err("Invalid effort");
+    }
+    let mut session = Session::new(project, chat.provider);
+    if let Some(raw) = &chat.model {
+        let model = raw.trim();
+        if model.is_empty()
+            || model.chars().count() > 100
+            || raw.chars().any(char::is_control)
+            || model.starts_with('-')
+        {
+            return Err("Invalid model ID");
+        }
+        session.model = Some(model.into());
+    }
+    session.workflow = chat.workflow.clone();
+    session.effort = chat.effort.clone();
+    session.yolo = chat.yolo;
+    Ok(session)
+}
+
+pub fn registration(
+    store: &Store,
+    capabilities: ComputerCapabilities,
+) -> sc_store::Result<ClientMsg> {
     let computer_id = match store
         .meta("computer_id")?
         .and_then(|v| Uuid::parse_str(&v).ok())
@@ -33,6 +140,7 @@ pub fn registration(store: &Store) -> sc_store::Result<ClientMsg> {
         })
         .unwrap_or_else(|| "Computer".into());
     Ok(ClientMsg::RegisterComputer {
+        capabilities,
         computer_id,
         name: name.trim().into(),
     })
@@ -135,6 +243,8 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
 
 #[derive(Default)]
 pub struct Relay {
+    pub capabilities: Option<ComputerCapabilities>,
+    pub checked: Option<std::time::Instant>,
     pub advertised: Option<Vec<SessionInfo>>,
     seq: HashMap<Uuid, u64>,
     sent_tasks: HashMap<Uuid, HashMap<Uuid, i64>>,
@@ -213,7 +323,64 @@ pub fn turn(session: &Session, prompt: String, instructions: String) -> RunSpec 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sc_core::{Project, Provider};
+    #[test]
+    fn phone_creation_policy() {
+        let mut p = Project::new(".", Target::Local);
+        let mut caps = ComputerCapabilities {
+            projects: vec![ComputerProject {
+                project_id: p.id,
+                path: p.path.clone(),
+                name: p.name.clone(),
+                workflows: vec![],
+            }],
+            providers: vec![ComputerProvider {
+                provider: Provider::Claude,
+                installed: true,
+                models: vec![],
+            }],
+            workflows: vec![ComputerWorkflow {
+                id: "leader".into(),
+                name: "Leader".into(),
+            }],
+            ..Default::default()
+        };
+        let mut chat = NewComputerChat {
+            project_id: p.id,
+            provider: Provider::Claude,
+            model: Some(" custom ".into()),
+            workflow: Some("leader".into()),
+            effort: None,
+            yolo: true,
+            text: "hello".into(),
+        };
+        assert!(
+            new_session(Some(&p), &caps, &chat)
+                .unwrap_err()
+                .contains("Allow Full access")
+        );
+        caps.allow_yolo = true;
+        let s = new_session(Some(&p), &caps, &chat).unwrap();
+        assert!(s.yolo);
+        assert_eq!(s.model.as_deref(), Some("custom"));
+        assert_eq!(s.workflow, chat.workflow);
+        assert!(new_session(None, &caps, &chat).is_err());
+        p.target = Target::Remote { name: "VM".into() };
+        assert!(new_session(Some(&p), &caps, &chat).is_err());
+        p.target = Target::Local;
+        for model in ["x".repeat(101), "x\n".into(), " ".into(), "--flag".into()] {
+            chat.model = Some(model);
+            assert!(new_session(Some(&p), &caps, &chat).is_err());
+        }
+        chat.model = None;
+        chat.workflow = Some("unknown".into());
+        assert!(new_session(Some(&p), &caps, &chat).is_err());
+        chat.workflow = None;
+        assert!(new_session(Some(&p), &caps, &chat).is_ok());
+        caps.providers[0].installed = false;
+        assert!(new_session(Some(&p), &caps, &chat).is_err());
+        chat.provider = Provider::Codex;
+        assert!(new_session(Some(&p), &caps, &chat).is_err());
+    }
     #[test]
     fn task_snapshots_follow_open_chats_and_replay_on_reopen() {
         let db = Store::in_memory().unwrap();
@@ -278,7 +445,10 @@ mod tests {
     #[test]
     fn registration_is_stable_and_history_preserves_labels_and_times() {
         let db = Store::in_memory().unwrap();
-        assert_eq!(registration(&db).unwrap(), registration(&db).unwrap());
+        assert_eq!(
+            registration(&db, Default::default()).unwrap(),
+            registration(&db, Default::default()).unwrap()
+        );
         let s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
         let mut t = Transcript::new(s.id);
         let first = t.prompt(None, "Hello");

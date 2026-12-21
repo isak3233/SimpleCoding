@@ -103,7 +103,22 @@ impl Hub {
             return;
         };
         match msg {
-            C::RegisterComputer { computer_id, name } => {
+            C::RegisterComputer {
+                computer_id,
+                name,
+                capabilities,
+            } => {
+                if let Some(c) = self
+                    .computers
+                    .get_mut(&computer_id)
+                    .filter(|c| c.owner == Some(id))
+                {
+                    c.info.capabilities = capabilities;
+                    c.info.name = name;
+                    c.info.last_seen = sc_core::now();
+                    self.announce(None);
+                    return;
+                }
                 self.unregister(id);
                 // A new tunnel can arrive before the old one detects a dropped link.
                 // Force subscribers to reopen and reset their sequence on replacement.
@@ -115,6 +130,7 @@ impl Hub {
                     Computer {
                         owner: Some(id),
                         info: ComputerInfo {
+                            capabilities,
                             computer_id,
                             name,
                             online: true,
@@ -153,6 +169,7 @@ impl Hub {
                 }
             }
             C::ComputerSessionsRequest { computer_id }
+            | C::ComputerNewChat { computer_id, .. }
             | C::ComputerOpen { computer_id, .. }
             | C::ComputerSend { computer_id, .. }
             | C::ComputerCancel { computer_id, .. } => {
@@ -168,6 +185,7 @@ impl Hub {
                 let Some(owner) = c.owner else { return };
                 let request_id = id;
                 let request = match msg {
+                    C::ComputerNewChat { chat, .. } => S::ComputerNewChat { request_id, chat },
                     C::ComputerOpen { session_id, .. } => {
                         peer.opened.insert((computer_id, session_id));
                         S::ComputerOpen {
@@ -209,6 +227,20 @@ impl Hub {
                 };
                 c.info.last_seen = sc_core::now();
                 let (session, reply) = match msg {
+                    C::ComputerChatCreated {
+                        request_id,
+                        session,
+                    } => {
+                        self.send(
+                            request_id,
+                            S::ComputerChatCreated {
+                                computer_id,
+                                request_id,
+                                session,
+                            },
+                        );
+                        return;
+                    }
                     C::ComputerSessions { sessions } => {
                         c.sessions = sessions.clone();
                         (

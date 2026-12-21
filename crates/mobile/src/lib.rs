@@ -8,6 +8,7 @@ mod helpers;
 #[cfg(target_os = "android")]
 mod installer;
 mod network;
+mod new_chat;
 #[cfg(any(test, target_os = "android"))]
 mod qr;
 mod render;
@@ -446,6 +447,27 @@ impl App {
                 {
                     self.update_task(w, task)
                 }
+                Update::Data(ServerMsg::ComputerChatCreated {
+                    computer_id,
+                    session,
+                    ..
+                }) if w.get_starting() && computer_id.to_string() == w.get_host_id().as_str() => {
+                    w.set_starting(false);
+                    if let Some(host) = self
+                        .computers
+                        .hosts
+                        .iter()
+                        .find(|h| h.computer_id == computer_id)
+                        .cloned()
+                    {
+                        #[cfg(debug_assertions)]
+                        println!("e2e: computer chat created");
+                        w.set_problem("".into());
+                        w.set_new_prompt("".into());
+                        w.set_new_full(false);
+                        self.open_computer(w, session, host);
+                    }
+                }
                 Update::Data(ServerMsg::Computers { computers }) => self.presence(w, computers),
                 Update::Data(ServerMsg::ComputerSessions {
                     computer_id,
@@ -581,7 +603,10 @@ impl App {
                     w.set_readonly(message.into());
                     w.set_running(false);
                 }
-                Update::Data(ServerMsg::Error { message }) => w.set_problem(message.into()),
+                Update::Data(ServerMsg::Error { message }) => {
+                    w.set_starting(false);
+                    w.set_problem(message.into());
+                }
                 Update::Data(msg) => {
                     if let Err(e) = self.event(w, msg) {
                         w.set_problem(e.to_string().into());
@@ -801,6 +826,28 @@ pub fn run(dir: PathBuf) -> Result<()> {
             },
         );
     });
+    callback!(on_choose_host, |a, ui, id| {
+        ui.set_problem("".into());
+        ui.set_host_id(id.clone());
+        ui.set_new_full(false);
+        ui.set_new_agent(0);
+        ui.set_new_model("".into());
+        if id.is_empty() {
+            ui.set_page(2)
+        } else {
+            new_chat::projects(ui, &a.computers.hosts, "")?;
+            ui.set_page(9);
+        }
+    });
+    callback!(on_filter_projects, |a, ui, q| {
+        new_chat::projects(ui, &a.computers.hosts, &q)?;
+    });
+    callback!(on_choose_project, |a, ui, id| {
+        new_chat::select(ui, &a.computers.hosts, id)?;
+    });
+    callback!(on_choose_agent, |a, ui, index| {
+        new_chat::agent(ui, &a.computers.hosts, index)?;
+    });
     callback!(on_select_folder, |a, ui, path| {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
@@ -858,6 +905,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
             ui.get_online() && !first.trim().is_empty(),
             "Enter a message while connected"
         );
+        if !ui.get_host_id().is_empty() {
+            let msg = new_chat::request(ui, &a.computers.hosts)?;
+            ui.set_problem("".into());
+            ui.set_starting(true);
+            a.send(msg);
+            return Ok(());
+        }
         anyhow::ensure!(!folder.trim().is_empty(), "Enter a project folder");
         let s = session(&folder, agent, &model, full);
         a.settings.leaders.insert(s.session_id, leader);
@@ -910,7 +964,16 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
     });
     callback!(on_back, |a, ui| {
-        if matches!(ui.get_page(), 5 | 6) {
+        if ui.get_starting() {
+            return Ok(());
+        }
+        if matches!(ui.get_page(), 2 | 9) {
+            ui.set_problem("".into());
+            ui.set_page(8);
+        } else if ui.get_page() == 6 && !ui.get_host_id().is_empty() {
+            new_chat::projects(ui, &a.computers.hosts, "")?;
+            ui.set_page(9);
+        } else if matches!(ui.get_page(), 5 | 6) {
             a.browsing = None;
             ui.set_page(2);
         } else if ui.get_page() > 1 {

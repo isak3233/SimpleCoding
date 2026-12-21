@@ -3,7 +3,7 @@ name: Android end-to-end test
 on:
   workflow_dispatch:
   push:
-    branches: [android-e2e, mobile-update, mobile-v07, mobile-qr, mobile-usage, mobile-summarize, computer-relay, mobile-helpers]
+    branches: [android-e2e, mobile-update, mobile-v07, mobile-qr, mobile-usage, mobile-summarize, computer-relay, computer-newchat, mobile-helpers]
 
 permissions:
   contents: read

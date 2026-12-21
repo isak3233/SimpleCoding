@@ -4,9 +4,52 @@ use crate::{AgentEvent, LimitWindow, Provider, RunStatus, Task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Allt som behövs för att köra en tur, lokalt eller på en VM.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComputerCapabilities {
+    pub projects: Vec<ComputerProject>,
+    pub providers: Vec<ComputerProvider>,
+    pub workflows: Vec<ComputerWorkflow>,
+    pub allow_yolo: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputerProject {
+    pub project_id: Uuid,
+    pub name: String,
+    pub path: String,
+    // Project workflows override global entries with the same id.
+    #[serde(default)]
+    pub workflows: Vec<ComputerWorkflow>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputerWorkflow {
+    pub id: String,
+    pub name: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputerProvider {
+    pub provider: Provider,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewComputerChat {
+    pub project_id: Uuid,
+    pub provider: Provider,
+    pub model: Option<String>,
+    pub workflow: Option<String>,
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub yolo: bool,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputerInfo {
+    #[serde(default)]
+    pub capabilities: ComputerCapabilities,
     pub computer_id: Uuid,
     pub name: String,
     #[serde(default)]
@@ -53,7 +96,18 @@ pub struct RunSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    ComputerNewChat {
+        computer_id: Uuid,
+        #[serde(flatten)]
+        chat: NewComputerChat,
+    },
+    ComputerChatCreated {
+        request_id: Uuid,
+        session: SessionInfo,
+    },
     RegisterComputer {
+        #[serde(default)]
+        capabilities: ComputerCapabilities,
         computer_id: Uuid,
         name: String,
     },
@@ -140,6 +194,16 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    ComputerNewChat {
+        request_id: Uuid,
+        #[serde(flatten)]
+        chat: NewComputerChat,
+    },
+    ComputerChatCreated {
+        computer_id: Uuid,
+        request_id: Uuid,
+        session: SessionInfo,
+    },
     Computers {
         #[serde(default)]
         computers: Vec<ComputerInfo>,

@@ -32,7 +32,9 @@ Binärerna är inte signerade:
 
 - **Hjälpagenter:** tryck på *Helpers* i chatten för att följa uppgifter, verktyg och resultat live.
 
-- Telefonen kan styra agenter på VM:en och fortsätta befintliga chattar på datorn.
+- **New chat → Where?** Välj VM:en eller en dator som är *Online*. På datorn väljer du
+  ett befintligt lokalt projekt, en installerad agent, modell och arbetsflöde. Telefonen
+  skickar projektets id och kan inte ange en egen sökväg på datorn.
   Uppdatera daemonen och håll desktopappen öppen. Välj en chatt under *datornamn · Online*
   för att se historik, skicka meddelanden och följa svaren direkt. Agenten körs på datorn
   med chattens vanliga inställningar och behörigheter.
@@ -203,6 +205,8 @@ mörka/ljusa tema.
 - **Let the phone use chats on this computer** är på som standard i Settings. Stäng av för
   att hindra parkopplade telefoner från att styra lokala chattar. Anslutningen går via
   VM:en med synk aktiverad, annars den första VM:en.
+- **Allow Full access from the phone** är av som standard. Slå på i Settings om telefonen
+  ska få starta chattar där agenten får köra kommandon och ändra filer utan godkännande.
 - **Pair phone…** (Edit VM) kopplar Android-appen till VM:en, se *Android* ovan.
 - **Sync:** Välj **Edit VM → Sync chats through this VM**. Installationen slår på synk
   om ingen annan VM är vald. Appen öppnar SSH-tunneln själv och synkar vid start, var

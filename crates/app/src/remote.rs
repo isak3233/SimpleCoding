@@ -423,6 +423,10 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
 
 fn handle(app: &mut App, name: &str, msg: ServerMsg) {
     let result = match msg {
+        ServerMsg::ComputerNewChat { request_id, chat } => {
+            create_phone_chat(app, name, request_id, chat);
+            Ok(())
+        }
         ServerMsg::ComputerClose { session_id } => {
             if let Some(c) = app.remote.connections.get_mut(name) {
                 c.relay.close(session_id);
@@ -540,14 +544,29 @@ pub fn refresh_relay(app: &mut App) {
     }
     let sessions = relay::sessions(app.sessions());
     let c = app.remote.connections.get_mut(&t.name).unwrap();
-    if c.relay.advertised.is_none() {
-        match relay::registration(&app.store) {
-            Ok(msg) => {
-                let _ = c.tx.send(msg);
-            }
-            Err(e) => {
-                app.status(e.to_string());
-                return;
+    if c.relay
+        .checked
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        || c.relay
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.allow_yolo != app.config.allow_phone_yolo)
+    {
+        c.relay.checked = Some(Instant::now());
+        let Ok(projects) = app.store.projects() else {
+            return;
+        };
+        let caps = relay::capabilities(&projects, &app.agy_models, app.config.allow_phone_yolo);
+        if c.relay.capabilities.as_ref() != Some(&caps) {
+            match relay::registration(&app.store, caps.clone()) {
+                Ok(msg) => {
+                    c.relay.capabilities = Some(caps);
+                    let _ = c.tx.send(msg);
+                }
+                Err(e) => {
+                    app.status(e.to_string());
+                    return;
+                }
             }
         }
     }
@@ -555,6 +574,52 @@ pub fn refresh_relay(app: &mut App) {
         c.relay.advertised = Some(sessions.clone());
         let _ = c.tx.send(ClientMsg::ComputerSessions { sessions });
     }
+}
+
+fn create_phone_chat(
+    app: &mut App,
+    name: &str,
+    request_id: Uuid,
+    chat: sc_core::protocol::NewComputerChat,
+) {
+    let Some(c) = app.remote.connections.get(name) else {
+        return;
+    };
+    let tx = c.tx.clone();
+    let reject = |message: &str| {
+        let _ = tx.send(ClientMsg::ComputerError {
+            request_id,
+            message: message.into(),
+        });
+    };
+    if app.config.disable_computer_relay || c.relay.advertised.is_none() {
+        return reject("Phone access is disabled");
+    }
+    let project = app.store.project(chat.project_id).ok().flatten();
+    let caps = relay::capabilities(
+        project.as_slice(),
+        &app.agy_models,
+        app.config.allow_phone_yolo,
+    );
+    let session = match relay::new_session(project.as_ref(), &caps, &chat) {
+        Ok(s) => s,
+        Err(e) => return reject(e),
+    };
+    let id = session.id;
+    if let Err(e) = app.insert_chat(session) {
+        return reject(&format!("Could not create chat: {e}"));
+    }
+    app.send_text(id, chat.text.trim().into());
+    if let Some(session) = relay::sessions(app.sessions())
+        .into_iter()
+        .find(|s| s.session_id == id)
+    {
+        let _ = tx.send(ClientMsg::ComputerChatCreated {
+            request_id,
+            session,
+        });
+    }
+    refresh_relay(app);
 }
 
 fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) {

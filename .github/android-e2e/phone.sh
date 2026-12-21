@@ -212,8 +212,45 @@ if adb shell uiautomator dump /sdcard/relaunch.xml; then
     fi
 fi
 
-# Start a new chat via the folder browser: ~/e2e-projects/demo
+# Choose the online desktop, then its seeded local project.
+desktop_db="$E2E/desktop/desktop.db"
+seed_id=$(sqlite3 "$desktop_db" "SELECT id FROM sessions WHERE title='Desktop test'")
+test -n "$seed_id"
 adb shell input tap 1125 2632
+sleep 2
+adb exec-out screencap -p > "$OUT/where.png"
+adb shell input tap 720 920
+sleep 2
+adb exec-out screencap -p > "$OUT/computer-projects.png"
+adb shell input tap 720 520
+sleep 2
+adb exec-out screencap -p > "$OUT/computer-options.png"
+adb shell input tap 720 1880
+sleep 2
+adb shell input text Hello_new_computer_chat
+sleep 2
+adb exec-out screencap -p > "$OUT/computer-prompt.png"
+adb shell input tap 720 2180
+sleep 6
+adb exec-out screencap -p > "$OUT/computer-created.png"
+adb logcat -d > "$OUT/created.log"
+grep -F 'e2e: computer chat created' "$OUT/created.log"
+sqlite3 "$desktop_db" <<SQL | grep -x 1
+SELECT EXISTS (
+  SELECT 1 FROM sessions seed JOIN sessions s ON s.project_id=seed.project_id AND s.id<>seed.id
+  JOIN messages u ON u.session_id=s.id JOIN messages a ON a.session_id=s.id
+  WHERE seed.id='$seed_id' AND s.yolo=0
+    AND u.role='user' AND u.body='Hello_new_computer_chat'
+    AND a.role='assistant' AND a.body='Echo: Hello_new_computer_chat'
+);
+SQL
+adb shell input tap 150 220
+sleep 2
+
+# Start a new chat via the VM folder browser: ~/e2e-projects/demo
+adb shell input tap 1125 2632
+sleep 2
+adb shell input tap 720 580
 sleep 3
 adb exec-out screencap -p > "$OUT/e2e-5-step1.png"
 adb shell input tap 720 1000

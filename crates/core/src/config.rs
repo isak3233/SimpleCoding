@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct Config {
     pub disable_computer_relay: bool,
+    pub allow_phone_yolo: bool,
     /// Delad hemlighet mellan app, daemon och server.
     pub token: Option<String>,
     /// Manuell synkserver när ingen VM är vald.

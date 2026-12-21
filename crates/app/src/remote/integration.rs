@@ -218,7 +218,8 @@ fn computer_host() {
     };
     let (mut ws, _tunnel) = dial(&vm, &std::env::var("SIMPLECODING_TOKEN").unwrap()).unwrap();
     let mut relay = relay::Relay::default();
-    send(&mut ws, relay::registration(&store).unwrap());
+    let caps = relay::capabilities(std::slice::from_ref(&p), &vec![], false);
+    send(&mut ws, relay::registration(&store, caps.clone()).unwrap());
     send(
         &mut ws,
         ClientMsg::ComputerSessions {
@@ -238,7 +239,41 @@ fn computer_host() {
             }
             _ => return,
         };
-        let Some((request_id, id, action)) = relay::request(msg) else {
+        let (request_id, id, action) = if let ServerMsg::ComputerNewChat { request_id, chat } = msg
+        {
+            s = match relay::new_session(Some(&p), &caps, &chat) {
+                Ok(s) => s,
+                Err(message) => {
+                    send(
+                        &mut ws,
+                        ClientMsg::ComputerError {
+                            request_id,
+                            message: message.into(),
+                        },
+                    );
+                    continue;
+                }
+            };
+            s.title = crate::app::title_from(&chat.text);
+            store.upsert_session(&s).unwrap();
+            transcript = Transcript::new(s.id);
+            send(
+                &mut ws,
+                ClientMsg::ComputerChatCreated {
+                    request_id,
+                    session: relay::sessions(std::slice::from_ref(&s)).remove(0),
+                },
+            );
+            send(
+                &mut ws,
+                ClientMsg::ComputerSessions {
+                    sessions: relay::sessions(&store.sessions().unwrap()),
+                },
+            );
+            (request_id, s.id, Action::Send(chat.text))
+        } else if let Some(req) = relay::request(msg) {
+            req
+        } else {
             continue;
         };
         if let Err(message) = relay::validate(store.session(id).unwrap().as_ref(), &action) {
@@ -368,6 +403,46 @@ fn computer_chat_roundtrip() {
     for (role, text) in [(Role::User, "hello"), (Role::Assistant, "Echo: hello")] {
         assert!(messages.iter().any(|m| m.role == role && m.body == text));
     }
+    let project_id = computers[0].capabilities.projects[0].project_id;
+    let create = |yolo| ClientMsg::ComputerNewChat {
+        computer_id,
+        chat: sc_core::protocol::NewComputerChat {
+            project_id,
+            provider: Provider::Claude,
+            model: None,
+            workflow: None,
+            effort: None,
+            yolo,
+            text: "first turn".into(),
+        },
+    };
+    send(&mut phone, create(true));
+    assert!(
+        matches!(recv(&mut phone),ServerMsg::Error{message} if message.contains("Allow Full access"))
+    );
+    send(&mut phone, create(false));
+    let ServerMsg::ComputerChatCreated { session, .. } = recv(&mut phone) else {
+        panic!()
+    };
+    assert_ne!(session.session_id, session_id);
+    assert_eq!(session.title, "first turn");
+    send(
+        &mut phone,
+        ClientMsg::ComputerOpen {
+            computer_id,
+            session_id: session.session_id,
+        },
+    );
+    assert!(
+        matches!(recv(&mut phone),ServerMsg::ComputerSessions{sessions,..} if sessions.len()==2)
+    );
+    assert!(
+        matches!(recv(&mut phone),ServerMsg::ComputerHistory{items,..} if items.iter().any(|i|i.text=="Echo: first turn"))
+    );
+    assert_eq!(
+        db.session(session.session_id).unwrap().unwrap().project_id,
+        project_id
+    );
     assert!(daemon.running().is_empty());
     child.kill().unwrap();
     child.wait().unwrap();

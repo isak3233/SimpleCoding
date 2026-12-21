@@ -407,12 +407,17 @@ impl App {
             session.effort = cur.effort.clone();
             session.workflow = cur.workflow.clone();
         }
-        if let Err(e) = self.store.upsert_session(&session) {
-            self.status(format!("Could not create chat: {e}"));
-            return;
+        let id = session.id;
+        match self.insert_chat(session) {
+            Ok(()) => self.select_chat(id),
+            Err(e) => self.status(format!("Could not create chat: {e}")),
         }
-        self.sessions.insert(0, session.clone());
-        self.select_chat(session.id);
+    }
+    pub(crate) fn insert_chat(&mut self, session: Session) -> sc_store::Result<()> {
+        self.store.upsert_session(&session)?;
+        self.sessions.insert(0, session);
+        self.refresh_sidebar();
+        Ok(())
     }
 
     pub fn delete_chat(&mut self, id: Uuid) {
@@ -935,6 +940,7 @@ impl App {
     pub fn open_settings(&mut self) {
         let c = &self.config;
         let w = &self.window;
+        w.set_phone_yolo(c.allow_phone_yolo);
         w.set_computer_relay(!c.disable_computer_relay);
         w.set_server_url(c.server_url.clone().unwrap_or_default().into());
         w.set_token(c.token.clone().unwrap_or_default().into());
@@ -968,6 +974,7 @@ impl App {
     pub fn save_settings(&mut self) {
         let w = &self.window;
         let mut c = self.config.clone();
+        c.allow_phone_yolo = w.get_phone_yolo();
         c.disable_computer_relay = !w.get_computer_relay();
         c.server_url = Some(w.get_server_url().trim().to_string()).filter(|s| !s.is_empty());
         c.token = Some(w.get_token().trim().to_string()).filter(|s| !s.is_empty());

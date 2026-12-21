@@ -75,6 +75,27 @@ impl App {
             w.set_readonly("Computer offline – reconnects automatically".into());
             w.set_running(false);
         }
+        new_chat::destinations(w, &hosts);
+        if matches!(w.get_page(), 6 | 9) && !w.get_host_id().is_empty() {
+            let selected =
+                |h: &&ComputerInfo| h.computer_id.to_string() == w.get_host_id().as_str();
+            let next = hosts.iter().find(selected);
+            if next.is_none_or(|h| !h.online)
+                || self
+                    .computers
+                    .hosts
+                    .iter()
+                    .find(selected)
+                    .map(|h| &h.capabilities)
+                    != next.map(|h| &h.capabilities)
+            {
+                w.set_starting(false);
+                w.set_page(8);
+                w.set_problem(
+                    "Computer unavailable or options changed. Choose a destination again.".into(),
+                );
+            }
+        }
         self.computers.hosts = hosts;
         self.render(w);
     }
@@ -170,6 +191,7 @@ fn live_chats_replace_synced_rows_only_while_online() {
         hosts: vec![ComputerInfo {
             computer_id,
             name: "Studio".into(),
+            capabilities: Default::default(),
             online: true,
             last_seen: 0,
         }],

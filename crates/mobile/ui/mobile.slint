@@ -1,10 +1,12 @@
-import { Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint";
+import { ComboBox, Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint";
 
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
 export struct Row { title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
 export struct Bubble { sent: string, label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
+export struct Destination { id:string, title:string, online:bool }
+export struct LocalProject { id:string, name:string, path:string }
 export struct Folder { name: string, path: string, hidden: bool, git: bool }
 
 global Theme {
@@ -268,6 +270,23 @@ export component Phone inherits Window {
     in-out property <bool> show-note;
     in property <bool> side-working;
 
+    in property <[Destination]> destinations;
+    in property <[LocalProject]> projects;
+    in property <bool> searchable;
+    in property <string> host-id;
+    in property <string> host-name;
+    in property <string> project-id;
+    in property <bool> allow-full;
+    in property <bool> starting;
+    in property <[string]> agents;
+    in property <[string]> models;
+    in-out property <int> model-index;
+    in property <[string]> workflows;
+    in-out property <int> workflow-index;
+    callback choose-host(string);
+    callback filter-projects(string);
+    callback choose-project(string);
+    callback choose-agent(int);
     // Folder browser & New chat flow state
     in-out property <string> directory;
     in property <string> parent-path;
@@ -337,6 +356,8 @@ export component Phone inherits Window {
                 VerticalLayout {
                     Label {
                         text: root.page == 1 ? root.vm
+                            : root.page == 8 ? "Where?"
+                            : root.page == 9 ? "Choose a project"
                             : root.page == 2 ? "Choose a folder"
                             : root.page == 3 ? root.project
                             : root.page == 7 ? "Usage"
@@ -347,7 +368,9 @@ export component Phone inherits Window {
                     }
                     Hint {
                         font-size: root.has-helpers ? 12px : 14px;
-                        text: root.page == 2 ? "Step 1 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
+                        text: root.page == 8 ? "Choose where the agent will run"
+                            : (root.page == 9 || (root.page == 6 && root.host-id != "")) ? root.host-name
+                            : root.page == 2 ? "Step 1 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
                             : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "Select a project folder")
                             : root.page == 6 ? "Step 2 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
                             : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer
@@ -479,7 +502,7 @@ export component Phone inherits Window {
                         }
                     }
                 }
-                Action { x: parent.width - self.width; y: parent.height - self.height; width: 144px; caption: "+ New chat"; primary: true; tapped => { root.page = 2; } }
+                Action { x: parent.width - self.width; y: parent.height - self.height; width: 144px; caption: "+ New chat"; primary: true; tapped => { root.page = 8; } }
             }
             if root.page == 1 && root.upgrade != "": Action { caption: root.upgrade; primary: true; enabled: !root.busy; tapped => { root.install(); } }
             if root.page == 1 && root.upgrade != "" && root.notice != "": Hint { text: root.notice; wrap: char-wrap; }
@@ -538,6 +561,53 @@ export component Phone inherits Window {
                 spacing: 10px;
                 Action { caption: root.usage-busy ? "Checking…" : "Refresh"; primary: true; enabled: root.online && !root.usage-busy; tapped => { root.usage(false); } }
                 Action { caption: "Check Claude"; enabled: root.online && !root.usage-busy; tapped => { root.usage(true); } }
+            }
+
+            if root.page == 8: Flickable {
+                content-width: self.width;
+                content-height: places.height;
+                places := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    spacing: 12px;
+                    Label { text: "Virtual machine"; font-weight: 600; }
+                    Action { caption: root.vm + " · VM"; tapped => { root.choose-host(""); } }
+                    if root.destinations.length > 0: Label { text: "Computers"; font-weight: 600; }
+                    for host in root.destinations: Action {
+                        caption: host.title;
+                        enabled: host.online;
+                        tapped => { root.choose-host(host.id); }
+                    }
+                }
+            }
+            if root.page == 9: Flickable {
+                content-width: self.width;
+                content-height: projects-list.height;
+                projects-list := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
+                    spacing: 12px;
+                    if root.searchable: LineEdit {
+                        height: 48px;
+                        placeholder-text: "Search projects";
+                        edited(value) => { root.filter-projects(value); }
+                    }
+                    if root.projects.length == 0: Hint {
+                        text: root.searchable ? "No matching projects" : "No local projects available. Add a project or update SimpleCoding on the computer.";
+                        wrap: word-wrap;
+                    }
+                    for project in root.projects: Rectangle {
+                        height: 76px;
+                        background: Theme.card;
+                        border-radius: 14px;
+                        VerticalLayout {
+                            padding: 14px;
+                            Label { text: project.name; font-weight: 600; }
+                            Hint { text: project.path; }
+                        }
+                        TouchArea { clicked => { root.choose-project(project.id); } }
+                    }
+                }
             }
 
             // Page 2: New chat Step 1 — Choose a folder
@@ -1147,7 +1217,7 @@ export component Phone inherits Window {
                                     font-weight: 600;
                                     horizontal-alignment: center;
                                 }
-                                change-touch := TouchArea { clicked => { root.page = 2; } }
+                                change-touch := TouchArea { clicked => { root.back(); } }
                             }
                         }
                     }
@@ -1165,7 +1235,7 @@ export component Phone inherits Window {
                             HorizontalLayout {
                                 padding: 4px;
                                 spacing: 4px;
-                                for name[idx] in ["Claude", "Codex", "Antigravity"]: Rectangle {
+                                for name[idx] in (root.host-id == "" ? ["Claude", "Codex", "Antigravity"] : root.agents): Rectangle {
                                     horizontal-stretch: 1;
                                     border-radius: 11px;
                                     background: root.new-agent == idx ? Theme.accent : transparent;
@@ -1176,13 +1246,19 @@ export component Phone inherits Window {
                                         color: root.new-agent == idx ? Theme.bg : Theme.ink;
                                         horizontal-alignment: center;
                                     }
-                                    TouchArea { clicked => { root.new-agent = idx; } }
+                                    TouchArea { clicked => { root.choose-agent(idx); } }
                                 }
                             }
                         }
                     }
 
-                    LineEdit {
+                    if root.host-id != "" && root.agents.length == 0: Hint { text: "No agents installed on this computer"; color: Theme.danger; }
+                    if root.host-id != "": ComboBox {
+                        height: 48px;
+                        model: root.models;
+                        current-index <=> root.model-index;
+                    }
+                    if root.host-id == "" || root.model-index == root.models.length - 1: LineEdit {
                         height: 50px;
                         text <=> root.new-model;
                         placeholder-text: "Model (optional)";
@@ -1196,11 +1272,17 @@ export component Phone inherits Window {
                         VerticalLayout {
                             padding: 12px;
                             spacing: 8px;
-                            Switch { height: 48px; text: "Leader workflow"; checked <=> root.new-leader; }
-                            Hint { text: "The leader plans, delegates work and reviews changes."; wrap: word-wrap; }
+                            if root.host-id != "": ComboBox {
+                                height: 48px;
+                                model: root.workflows;
+                                current-index <=> root.workflow-index;
+                            }
+                            if root.host-id == "": Switch { height: 48px; text: "Leader workflow"; checked <=> root.new-leader; }
+                            if root.host-id == "": Hint { text: "The leader plans, delegates work and reviews changes."; wrap: word-wrap; }
                             Rectangle { height: 1px; background: Theme.border; }
-                            Switch { height: 48px; text: "Full access"; checked <=> root.new-full; }
-                            Hint { text: "Allows the agent to run commands and modify files on the VM without asking for approval."; wrap: word-wrap; }
+                            if root.host-id != "" && !root.allow-full: Hint { text: "Turn on 'Allow Full access from the phone' on the computer"; wrap: word-wrap; }
+                            if root.host-id == "" || root.allow-full: Switch { height: 48px; text: "Full access"; checked <=> root.new-full; }
+                            if root.host-id == "" || root.allow-full: Hint { text: root.host-id != "" ? "Allows commands and file changes on this computer without approval." : "Allows the agent to run commands and modify files on the VM without asking for approval."; wrap: word-wrap; }
                         }
                     }
 
@@ -1217,9 +1299,9 @@ export component Phone inherits Window {
 
                     Action {
                         height: 54px;
-                        caption: "Start chat";
+                        caption: root.starting ? "Starting…" : "Start chat";
                         primary: true;
-                        enabled: root.online && root.selected-folder != "" && root.new-prompt != "";
+                        enabled: !root.starting && (root.host-id == "" || root.agents.length > 0) && root.online && root.selected-folder != "" && root.new-prompt != "";
                         tapped => {
                             root.create(
                                 root.selected-folder,

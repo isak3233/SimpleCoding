@@ -501,6 +501,7 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
         &ClientMsg::RegisterComputer {
             computer_id,
             name: "Studio".into(),
+            capabilities: Default::default(),
         },
     );
     assert!(matches!(recv(&mut phone),ServerMsg::Computers{computers} if computers[0].online));
