@@ -55,7 +55,38 @@ pub fn capabilities(
     }
 }
 
-pub fn new_session(
+// Recheck the live catalog before accepting a possibly stale phone form.
+// Store::project also returns tombstones, so use the active project list.
+pub fn prepare_session(
+    store: &Store,
+    advertised: &ComputerCapabilities,
+    agy: &crate::agents::Models,
+    allow_yolo: bool,
+    chat: &NewComputerChat,
+) -> Result<Session, &'static str> {
+    let project = store
+        .projects()
+        .map_err(|_| "Cannot read projects")?
+        .into_iter()
+        .find(|p| p.id == chat.project_id && p.target == Target::Local)
+        .ok_or("Unknown local project")?;
+    let current = capabilities(std::slice::from_ref(&project), agy, allow_yolo);
+    let session = new_session(Some(&project), &current, chat)?;
+    if !advertised
+        .projects
+        .iter()
+        .any(|p| p.project_id == project.id && p.path == project.path)
+        || !advertised
+            .providers
+            .iter()
+            .any(|p| p.provider == chat.provider && p.installed)
+    {
+        return Err("Computer options changed. Choose the project and agent again.");
+    }
+    Ok(session)
+}
+
+fn new_session(
     project: Option<&Project>,
     caps: &ComputerCapabilities,
     chat: &NewComputerChat,
@@ -363,6 +394,13 @@ mod tests {
         assert!(s.yolo);
         assert_eq!(s.model.as_deref(), Some("custom"));
         assert_eq!(s.workflow, chat.workflow);
+        let db = Store::in_memory().unwrap();
+        db.upsert_project(&p).unwrap();
+        db.delete_project(p.id).unwrap();
+        assert_eq!(
+            prepare_session(&db, &caps, &vec![], true, &chat),
+            Err("Unknown local project")
+        );
         assert!(new_session(None, &caps, &chat).is_err());
         p.target = Target::Remote { name: "VM".into() };
         assert!(new_session(Some(&p), &caps, &chat).is_err());

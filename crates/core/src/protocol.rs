@@ -364,6 +364,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn computer_creation_has_safe_defaults_and_no_path() {
+        let id = Uuid::nil();
+        let old = serde_json::json!({"type":"register_computer","computer_id":id,"name":"Studio"});
+        let ClientMsg::RegisterComputer { capabilities, .. } = serde_json::from_value(old).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(capabilities, ComputerCapabilities::default());
+        let wire = serde_json::json!({"type":"computer_new_chat","computer_id":id,"project_id":id,"provider":"claude","text":"Hello","workdir":"/ignored"});
+        let request: ClientMsg = serde_json::from_value(wire).unwrap();
+        let encoded = serde_json::to_value(request).unwrap();
+        assert_eq!(encoded["project_id"], id.to_string());
+        assert_eq!(encoded["yolo"], false);
+        assert!(encoded.get("workdir").is_none());
+        assert!(encoded.get("path").is_none());
+    }
+
+    #[test]
     fn usage_defaults_to_a_free_check() {
         let request: ClientMsg = serde_json::from_str(r#"{"type":"usage"}"#).unwrap();
         assert_eq!(

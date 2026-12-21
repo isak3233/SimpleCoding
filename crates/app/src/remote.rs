@@ -592,16 +592,21 @@ fn create_phone_chat(
             message: message.into(),
         });
     };
-    if app.config.disable_computer_relay || c.relay.advertised.is_none() {
+    let Some(advertised) = c
+        .relay
+        .capabilities
+        .as_ref()
+        .filter(|_| !app.config.disable_computer_relay)
+    else {
         return reject("Phone access is disabled");
-    }
-    let project = app.store.project(chat.project_id).ok().flatten();
-    let caps = relay::capabilities(
-        project.as_slice(),
+    };
+    let session = match relay::prepare_session(
+        &app.store,
+        advertised,
         &app.agy_models,
         app.config.allow_phone_yolo,
-    );
-    let session = match relay::new_session(project.as_ref(), &caps, &chat) {
+        &chat,
+    ) {
         Ok(s) => s,
         Err(e) => return reject(e),
     };

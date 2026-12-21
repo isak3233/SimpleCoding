@@ -213,6 +213,7 @@ struct App {
     daemon: Vec<SessionInfo>,
     cache: sync::Cache,
     updater: update::Updater,
+    creation_sent: Option<std::time::Instant>,
     usage_pending: Option<std::time::Instant>,
     quotas: HashMap<Provider, String>,
     browsing: Option<std::time::Instant>,
@@ -381,6 +382,16 @@ impl App {
             .is_some_and(|t| t.elapsed() > Duration::from_secs(8))
         {
             self.fallback(w);
+        }
+        if w.get_starting()
+            && self
+                .creation_sent
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(30))
+        {
+            w.set_starting(false);
+            w.set_problem(
+                "No response from the computer. Check the chat list before retrying.".into(),
+            );
         }
         if let Some(start) = self.usage_pending {
             if start.elapsed() >= Duration::from_secs(27) {
@@ -673,6 +684,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         daemon: vec![],
         cache: Default::default(),
         updater: update::Updater::new(),
+        creation_sent: None,
         usage_pending: None,
         quotas: Default::default(),
         browsing: None,
@@ -843,7 +855,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         new_chat::projects(ui, &a.computers.hosts, &q)?;
     });
     callback!(on_choose_project, |a, ui, id| {
-        new_chat::select(ui, &a.computers.hosts, id)?;
+        new_chat::select(ui, &a.computers.hosts, id.clone())?;
     });
     callback!(on_choose_agent, |a, ui, index| {
         new_chat::agent(ui, &a.computers.hosts, index)?;
@@ -908,6 +920,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         if !ui.get_host_id().is_empty() {
             let msg = new_chat::request(ui, &a.computers.hosts)?;
             ui.set_problem("".into());
+            a.creation_sent = Some(std::time::Instant::now());
             ui.set_starting(true);
             a.send(msg);
             return Ok(());

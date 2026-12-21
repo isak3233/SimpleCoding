@@ -241,7 +241,7 @@ fn computer_host() {
         };
         let (request_id, id, action) = if let ServerMsg::ComputerNewChat { request_id, chat } = msg
         {
-            s = match relay::new_session(Some(&p), &caps, &chat) {
+            s = match relay::prepare_session(&store, &caps, &vec![], false, &chat) {
                 Ok(s) => s,
                 Err(message) => {
                     send(
