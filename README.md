@@ -72,8 +72,11 @@ Binärerna är inte signerade:
   skrivs i `FIXES.md`/`ROADMAP.md` och vidarebefordras automatiskt vid behov, även om du
   stänger appen. Claude får meddelandet direkt, övriga agenter när turen är klar. **New chat** har en mappväljare för VM:en (senaste projekt, bläddra i mappträdet
   med brödsmulor, git-märkning, dolda mappar, **New folder**, **Use this folder**), sedan
-  agent, modell, *Leader*, *Full access* och första meddelandet. Värdnyckeln kontrolleras vid
-  varje anslutning. Appen ansluter igen av sig själv när nätet kommer tillbaka.
+  agent, modell, *Leader*, *Full access* och första meddelandet. På både VM och dator kan
+  du välja **Default model**, en viss modellversion eller **Custom model…** för ett eget
+  modell-id. Listan hämtas från maskinen som kör chatten. Med en äldre VM-tjänst visas
+  en inbyggd lista. Värdnyckeln kontrolleras vid varje anslutning. Appen ansluter igen av
+  sig själv när nätet kommer tillbaka.
 - **Uppdatera:** appen kollar GitHub vid start och var sjätte timme (och med **Check for updates**
   under Settings). Finns en ny version visas **Update to x.y.z**. Appen laddar ner APK:n och
   öppnar Androids installation, du trycker *Uppdatera*. Första gången ber Android dig tillåta
@@ -144,7 +147,7 @@ Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml
 
 systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
 
-## Vad appen gör (v0.14.0)
+## Vad appen gör (v0.15.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,
@@ -163,9 +166,11 @@ mörka/ljusa tema.
 - **Kortkommandon:** Ctrl/Cmd+N *New chat*, Ctrl/Cmd+K *Switch chats*, Ctrl/Cmd+, *Settings*,
   Enter skickar, Shift+Enter ny rad. **Stop** dödar ledaren och alla hjälpagenter.
 - **Agent och modell** per chat: listan **Agent** byter ledare (den nya ledaren får historiken
-  som text). Modellväljaren **Model** har **Default** först (CLI:n väljer), sedan kända
-  modeller för agenten (för Antigravity hämtas listan från `agy models` när det går) och
-  sist **Custom…** där du skriver ett eget modell-id. Båda är låsta medan agenten kör.
+  som text). **Default** låter CLI:n välja modell. För Claude kan du följa den senaste
+  versionen, t.ex. **Opus (latest)**, eller välja en viss version, t.ex. **Opus 5.5**.
+  Codex hämtar listan från CLI:ns `models_cache.json` och Antigravity från `agy models`.
+  Om det inte går visas en inbyggd lista. Med **Custom…** skriver du ett eget modell-id.
+  Både agent och modell är låsta medan agenten kör.
 - **Full access (YOLO)** slås på per chat. Agenten får köra kommandon, ta bort filer och
   pusha utan godkännande. Först visas en bekräftelse (*Enable full access?*, med
   *Don’t ask again this session*) och en röd banderoll visas när det är på. **Turn off**

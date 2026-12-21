@@ -219,7 +219,7 @@ fn computer_host() {
     };
     let (mut ws, _tunnel) = dial(&vm, &std::env::var("SIMPLECODING_TOKEN").unwrap()).unwrap();
     let mut relay = relay::Relay::default();
-    let caps = relay::capabilities(std::slice::from_ref(&p), &vec![], false);
+    let caps = relay::capabilities(std::slice::from_ref(&p), &Default::default(), false);
     send(&mut ws, relay::registration(&store, caps.clone()).unwrap());
     send(
         &mut ws,
@@ -242,7 +242,7 @@ fn computer_host() {
         };
         let (request_id, id, action) = if let ServerMsg::ComputerNewChat { request_id, chat } = msg
         {
-            s = match relay::prepare_session(&store, &caps, &vec![], false, &chat) {
+            s = match relay::prepare_session(&store, &caps, &Default::default(), false, &chat) {
                 Ok(s) => s,
                 Err(message) => {
                     send(

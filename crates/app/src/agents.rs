@@ -301,63 +301,41 @@ pub fn action(a: &App, i: i32, copy: bool) {
         .set_agent_message(result.unwrap_or_else(|e| e).into());
 }
 
-pub type Models = Vec<(String, String)>;
-fn parse_models(text: &str) -> Models {
-    text.lines()
-        .filter_map(|l| l.trim().split_once('\t'))
-        .filter(|(id, name)| !id.is_empty() && !name.is_empty())
-        .map(|(i, n)| (i.into(), n.into()))
-        .collect()
-}
-pub fn models(p: P, agy: &Models) -> Models {
-    match p {
-        P::Claude => {
-            parse_models("opus\tOpus\nsonnet\tSonnet\nhaiku\tHaiku\nclaude-fable-5-2\tFable")
-        }
-        P::Codex => parse_models(
-            "gpt-6.3-astra\tGPT-6.3 Astra\ngpt-6.2-astra\tGPT-6.2 Astra\ngpt-6.2-sol\tGPT-6.2 Sol\ngpt-6.1-terra\tGPT-6.1 Terra\ngpt-5.6-sol\tGPT-5.6 Sol",
-        ),
-        P::Antigravity if agy.is_empty() => parse_models(
-            "gemini-4-neon-high\tGemini Neon (High)\ngemini-4-carbon-medium\tGemini Carbon (Medium)\ngemini-helium-high\tGemini Helium (High)",
-        ),
-        P::Antigravity => agy.clone(),
-    }
-}
 pub fn fetch_models() {
     std::thread::spawn(|| {
-        if let Some(out) = discover::find("agy").and_then(|p| discover::output(&p, &["models"], 15))
-        {
-            let list = parse_models(&out);
-            if !list.is_empty() {
-                post(move |a| {
-                    a.agy_models = list;
-                    if let Some(session) = a.current_session()
-                        && session.leader == P::Antigravity
-                    {
-                        let id = session.model.as_deref().unwrap_or_default();
-                        let editing_empty = a.window.get_custom_model() && id.is_empty();
-                        toolbar(a, session.leader, id);
-                        if editing_empty {
-                            a.window.set_custom_model(true);
-                            a.window.set_model_index(a.agy_models.len() as i32 + 1);
-                        }
-                    }
-                })
-            }
-        }
+        // Warm the login shell PATH for is_installed, which never waits for it.
+        discover::search_dirs();
+        let codex = sc_core::models::codex_models();
+        post(move |a| {
+            a.catalog.codex = codex;
+            refresh_toolbar(a, P::Codex);
+        });
+        let agy = discover::agy_models(15);
+        post(move |a| {
+            a.catalog.antigravity = agy;
+            refresh_toolbar(a, P::Antigravity);
+        });
     });
 }
-fn index(list: &Models, id: &str) -> usize {
-    if id.is_empty() {
-        0
-    } else {
-        1 + list.iter().position(|(i, _)| i == id).unwrap_or(list.len())
+
+fn refresh_toolbar(a: &App, p: P) {
+    if let Some(session) = a.current_session()
+        && session.leader == p
+    {
+        let id = session.model.as_deref().unwrap_or_default();
+        let editing_empty = a.window.get_custom_model() && id.is_empty();
+        toolbar(a, p, id);
+        if editing_empty {
+            a.window.set_custom_model(true);
+            a.window.set_model_index(a.catalog.get(p).len() as i32 + 1);
+        }
     }
 }
+
 pub fn toolbar(a: &App, p: P, id: &str) {
-    let list = models(p, &a.agy_models);
+    let list = a.catalog.get(p);
     let w = &a.window;
-    let i = index(&list, id);
+    let i = sc_core::models::index(list, id);
     w.set_model_names(crate::settings::model(
         std::iter::once("Default".into())
             .chain(list.iter().map(|(_, n)| n.clone()))
@@ -370,17 +348,6 @@ pub fn toolbar(a: &App, p: P, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn mappings() {
-        let list = models(P::Claude, &vec![]);
-        assert_eq!(index(&list, ""), 0);
-        assert_eq!(index(&list, "claude-fable-5-2"), 4);
-        assert_eq!(index(&list, "legacy"), 5);
-        assert_eq!(
-            parse_models("Fetching...\nx\tFriendly\r\n"),
-            vec![("x".into(), "Friendly".into())]
-        );
-    }
     #[test]
     fn commands() {
         assert_eq!(installer(P::Codex, false), "npm i -g @openai/codex");
