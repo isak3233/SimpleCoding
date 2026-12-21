@@ -7,7 +7,7 @@ pub mod process;
 mod project;
 pub mod usage;
 
-pub use project::git_root;
+pub use project::{git_root, has_claude_settings};
 
 use sc_core::protocol::RunSpec;
 use sc_core::{AgentAdapter, CommandSpec, EventParser, McpServer, Provider, RunRequest};

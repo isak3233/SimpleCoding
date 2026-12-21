@@ -985,11 +985,27 @@ fn approval_replay_first_answer_wins_and_rule_is_chat_scoped() {
             .collect();
         assert_eq!(answers, [true]);
     }
-    send(&mut owner, &ClientMsg::Start { run });
+    send(&mut owner, &ClientMsg::Start { run: run.clone() });
     let (events, status) = until_done(&mut owner);
     assert_eq!(status, RunStatus::Done);
     assert!(
         !events
+            .iter()
+            .any(|(_, e)| matches!(e, AgentEvent::ApprovalRequested { .. }))
+    );
+    for (clear, expected) in [(false, vec!["Bash".to_string()]), (true, vec![])] {
+        send(&mut owner, &ClientMsg::AllowedTools { session_id, clear });
+        loop {
+            if let ServerMsg::AllowedTools { tools, .. } = recv(&mut owner) {
+                assert_eq!(tools, expected);
+                break;
+            }
+        }
+    }
+    send(&mut owner, &ClientMsg::Start { run });
+    let (events, _) = until_done(&mut owner);
+    assert!(
+        events
             .iter()
             .any(|(_, e)| matches!(e, AgentEvent::ApprovalRequested { .. }))
     );
@@ -1002,4 +1018,35 @@ fn approval_replay_first_answer_wins_and_rule_is_chat_scoped() {
     let (events, status) = until_done(&mut owner);
     assert_eq!(status, RunStatus::Done);
     assert!(events.iter().any(|(_,e)|matches!(e,AgentEvent::ApprovalResolved{answer,..} if !answer.allow && answer.message.as_deref()==Some("No answer from the user"))));
+}
+
+#[test]
+fn folder_trust_is_read_and_changed_per_folder() {
+    let dir = tmp("trust").canonicalize().unwrap();
+    let path = dir.display().to_string();
+    let mut ws = connect(&start_daemon(), "hemlig").unwrap();
+    let mut ask = |path: &str, set| {
+        let path = path.to_string();
+        send(&mut ws, &ClientMsg::FolderTrust { path, set });
+        match recv(&mut ws) {
+            ServerMsg::FolderTrust {
+                has_settings,
+                trusted,
+                error,
+                ..
+            } => (has_settings, trusted, error.is_some()),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(ask(&path, None), (false, false, false));
+    std::fs::write(dir.join(".mcp.json"), "{}").unwrap();
+    assert_eq!(ask(&path, None), (true, false, false));
+    assert_eq!(ask(&path, Some(true)), (true, true, false));
+    assert_eq!(ask(&path, None), (true, true, false));
+    assert_eq!(ask(&path, Some(false)), (true, false, false));
+    let file = dir.join(".mcp.json").display().to_string();
+    for bad in ["", "relative", "/no/such/folder", &file] {
+        assert_eq!(ask(bad, Some(true)), (false, false, true));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

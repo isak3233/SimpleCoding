@@ -4,7 +4,7 @@ use sc_core::{config::RemoteTarget, pairing::Pairing};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use ssh_key::{PrivateKey, private::Ed25519Keypair};
 
-fn field<'a>(output: &'a str, prefix: &str) -> Result<&'a str, String> {
+pub(crate) fn field<'a>(output: &'a str, prefix: &str) -> Result<&'a str, String> {
     let mut values = output.lines().filter_map(|line| line.strip_prefix(prefix));
     match (values.next(), values.next()) {
         (Some(value), None) if !value.is_empty() => Ok(value),

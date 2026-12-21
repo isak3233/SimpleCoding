@@ -353,3 +353,45 @@ fn real_leader_delegates_to_helper() {
     // Hjälpagentens förlopp sparas i loggen och visas i appens agentvy.
     assert!(tasks[0].log.contains("Text: "), "{}", tasks[0].log);
 }
+
+#[cfg(unix)]
+#[test]
+fn time_limit_is_explained_and_names_the_worktree() {
+    let repo = tmp("limit");
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.org",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ],
+    ] {
+        git(repo.to_str().unwrap(), args).unwrap();
+    }
+    let (mut s, session) = server(&repo, 0);
+    s.ctx.timeout = Duration::from_secs(1);
+    let (text, _) = call(&s, "delegate_to_claude", json!({"task": "SOV"}));
+    assert!(text.contains("status: cancelled"), "{text}");
+    let task = &Store::open(&s.ctx.db).unwrap().tasks(session).unwrap()[0];
+    let path = task.worktree.as_ref().unwrap().split(" (branch").next();
+    assert_eq!(
+        task.result,
+        format!(
+            "Stopped after the time limit of 1 minutes. Work so far is kept in the worktree: {}",
+            path.unwrap()
+        )
+    );
+    assert!(Path::new(path.unwrap()).is_dir());
+
+    // Utan worktree nämns inget sådant, och det agenten hann skriva finns kvar.
+    assert_eq!(
+        with_time_limit(Duration::from_secs(7200), None, "halfway"),
+        "Stopped after the time limit of 120 minutes.\n\nLast message:\nhalfway"
+    );
+}

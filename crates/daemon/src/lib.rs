@@ -452,6 +452,50 @@ impl Daemon {
         }
     }
 
+    fn folder_trust(&self, path: String, set: Option<bool>) -> ServerMsg {
+        let read = || -> anyhow::Result<(bool, bool)> {
+            let dir = Path::new(&path);
+            anyhow::ensure!(dir.is_absolute(), "Use an absolute path.");
+            anyhow::ensure!(dir.canonicalize()?.is_dir(), "Not a folder.");
+            let store = sc_store::Store::open(&self.db_path)?;
+            if let Some(trusted) = set {
+                store.set_folder_trusted(&path, trusted)?;
+            }
+            Ok((
+                sc_adapters::has_claude_settings(dir),
+                store.folder_trusted(&path),
+            ))
+        };
+        let result = read();
+        let (has_settings, trusted) = *result.as_ref().unwrap_or(&(false, false));
+        ServerMsg::FolderTrust {
+            has_settings,
+            trusted,
+            error: result.err().map(|e| e.to_string()),
+            path,
+        }
+    }
+
+    fn allowed_tools(&self, session_id: Uuid, clear: bool) -> ServerMsg {
+        // Låst även för `start`, så att en ny tur inte hinner läsa den gamla listan.
+        let runs = self.runs.lock().unwrap();
+        let result = sc_store::Store::open(&self.db_path).and_then(|store| {
+            if clear {
+                if let Some(run) = runs.get(&session_id) {
+                    run.handle.reset_allowed();
+                }
+                store.clear_allowed_tools(session_id)?;
+            }
+            Ok(store.allowed_tools(session_id))
+        });
+        match result {
+            Ok(tools) => ServerMsg::AllowedTools { session_id, tools },
+            Err(e) => ServerMsg::Error {
+                message: e.to_string(),
+            },
+        }
+    }
+
     /// Uppgifter för en session (för uppgiftskorten i appen).
     fn tasks(&self, session: Uuid) -> Vec<sc_core::Task> {
         sc_store::Store::open(&self.db_path)
@@ -552,6 +596,15 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     }
                     ClientMsg::ListDir { .. } | ClientMsg::MakeDir { .. } => {
                         let Ok(reply) = tokio::task::spawn_blocking(move || folders::request(msg)).await else { break };
+                        if !send(&mut socket, &reply).await { break; }
+                    }
+                    ClientMsg::FolderTrust { path, set } => {
+                        let d = daemon.clone();
+                        let Ok(reply) = tokio::task::spawn_blocking(move || d.folder_trust(path, set)).await else { break };
+                        if !send(&mut socket, &reply).await { break; }
+                    }
+                    ClientMsg::AllowedTools { session_id, clear } => {
+                        let reply = daemon.allowed_tools(session_id, clear);
                         if !send(&mut socket, &reply).await { break; }
                     }
                     ClientMsg::Start { run } => {

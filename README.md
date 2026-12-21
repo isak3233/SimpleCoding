@@ -326,8 +326,16 @@ datorn för lokala chattar.
   `.claude/settings.local.json` eller `.mcp.json`) hoppar appen över dem, eftersom de kan köra
   program utan att fråga. Det gäller inte med *Full access*. Antigravity startar MCP-servrar från
   `.agents/` utan att fråga, och det kan appen inte stänga av. Öppna inte okända repon med
-  Antigravity.
-- **Hjälpagenter** håller sig till chattens projekt när *Full access* är av.
+  Antigravity. Litar du på en mapp kan det sparas per dator eller VM. Telefonen kan aldrig
+  ändra det för datorns mappar.
+- ***Always allow*** gäller en chat i taget och kan nollställas, även medan agenten arbetar.
+- **Borttappad telefon:** dess nyckel kan tas bort från VM:en utan att röra andra nycklar. Dess
+  öppna anslutning stängs, liksom andra SSH-anslutningar utan terminal; datorn ansluter igen av
+  sig själv. Telefonen har också sett token. Byts även den stoppas alla agenter på VM:en, och
+  andra telefoner och datorer måste kopplas på nytt.
+- Knappar för betrodda mappar, nollställning och telefoner saknas än så länge i appen.
+- **Hjälpagenter** håller sig till chattens projekt när *Full access* är av. De stoppas efter två
+  timmar (`SIMPLECODING_TASK_TIMEOUT` i sekunder); arbetet finns kvar i deras worktree.
 - **Filer:** datamappar och databaser kan bara läsas av din användare (Linux och macOS).
 
 ## Skärmdumpar

@@ -218,7 +218,7 @@ och VM-paket (Linux x64/arm64) → GitHub Release. Ingen signering.
   eftersom `codex exec` annars avbryter MCP-anrop.
 - Hjälpagenter ligger i ledarens processgrupp så att stopp dödar dem.
 - MCP-verktyg svarar inom 50 s (Codex tidsgräns är 60 s) och ger annars `task_id`.
-- Högst 3 samtidiga hjälpagenter, 30 min tidsgräns.
+- Högst 3 samtidiga hjälpagenter, 2 timmars tidsgräns (`SIMPLECODING_TASK_TIMEOUT` i sekunder).
 - Sync: servern lagrar rader generiskt (tabell, id, updated_at, data, rev).
   Meddelanden är append-only, övrigt vinner senaste `updated_at`.
 - v0.4: workflows är Markdown-filer (globala + projektets `.simplecoding/workflows/`) som skickas
