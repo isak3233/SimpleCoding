@@ -176,7 +176,7 @@ async fn websocket(
             }
             frame = socket.next() => match frame.transpose()? {
                 Some(Message::Text(t)) => {
-                    if tx.send(Update::Data(serde_json::from_str(&t)?)).is_err() {
+                    if let Ok(msg)=serde_json::from_str(&t) && tx.send(Update::Data(msg)).is_err() {
                         return Ok(());
                     }
                 }

@@ -58,6 +58,7 @@ fn persist(app: &mut App, index: i32, target: Option<RemoteTarget>) -> Result<()
         }
     }
     app.config = c;
+    crate::remote::refresh_relay(app);
     app.refresh_targets();
     app.window.set_agent_target(0);
     app.refresh_cli();

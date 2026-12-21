@@ -456,7 +456,7 @@ impl App {
 
     // ---- Chat ----
 
-    fn transcript(&mut self, id: Uuid) -> &mut Transcript {
+    pub(crate) fn transcript(&mut self, id: Uuid) -> &mut Transcript {
         if !self.transcripts.contains_key(&id) {
             let messages = self.store.messages(id).unwrap_or_default();
             self.transcripts
@@ -691,6 +691,9 @@ impl App {
             self.new_chat(None);
         }
         let Some(id) = self.current else { return };
+        self.send_text(id, text);
+    }
+    pub(crate) fn send_text(&mut self, id: Uuid, text: String) {
         if self.runs.contains_key(&id) {
             self.queue(id, text);
             return;
@@ -742,20 +745,18 @@ impl App {
             .workflow
             .as_deref()
             .and_then(|w| self.workflow_for(&session, w));
-        let spec = RunSpec {
-            session_id: id,
-            provider: session.leader,
-            model: session.model.clone(),
-            workdir: session.workdir.clone(),
+        let spec = crate::relay::turn(
+            &session,
             prompt,
-            resume: session.conversation_id.clone(),
-            yolo: session.yolo,
-            delegation: true,
-            effort: session.effort.clone(),
-            instructions: Some(crate::workflow::instructions(workflow.as_ref())),
-            edits_only: false,
-            hidden: false,
-        };
+            crate::workflow::instructions(workflow.as_ref()),
+        );
+        if session.target == Target::Local {
+            crate::remote::publish(
+                self,
+                id,
+                &RunOutput::Event(AgentEvent::User { text: shown.into() }),
+            );
+        }
         self.status("");
         self.presence.remove(&id);
         let started = self.start_spec(&session.target, spec);
@@ -770,10 +771,13 @@ impl App {
                 );
             }
             Err(e) => {
-                let msgs = self.transcript(id).apply(&AgentEvent::Error {
+                let event = AgentEvent::Error {
                     quota: false,
                     message: e,
-                });
+                };
+                crate::remote::publish(self, id, &RunOutput::Event(event.clone()));
+                crate::remote::publish(self, id, &RunOutput::Exit(RunStatus::Error));
+                let msgs = self.transcript(id).apply(&event);
                 self.persist(&msgs);
                 self.update_session(id, |s| s.status = RunStatus::Error);
             }
@@ -822,6 +826,9 @@ impl App {
         if self.summary_runs.contains_key(&main) && !self.runs.contains_key(&id) {
             self.on_summary_output(main, out);
             return;
+        }
+        if seq.is_none() {
+            crate::remote::publish(self, id, &out);
         }
         match out {
             RunOutput::Event(AgentEvent::Started { conversation_id }) => {
@@ -890,9 +897,12 @@ impl App {
 
     /// Stoppar ledaren. Hjälpagenterna ligger i samma processgrupp och dör med den.
     pub fn stop(&mut self) {
-        if let Some(id) = self.current
-            && let Some(run) = self.runs.get(&id)
-        {
+        if let Some(id) = self.current {
+            self.stop_chat(id)
+        }
+    }
+    pub(crate) fn stop_chat(&self, id: Uuid) {
+        if let Some(run) = self.runs.get(&id) {
             run.ctl.cancel();
             self.status("Stopping...");
         }
@@ -925,6 +935,7 @@ impl App {
     pub fn open_settings(&mut self) {
         let c = &self.config;
         let w = &self.window;
+        w.set_computer_relay(!c.disable_computer_relay);
         w.set_server_url(c.server_url.clone().unwrap_or_default().into());
         w.set_token(c.token.clone().unwrap_or_default().into());
         self.show_shortcut();
@@ -957,6 +968,7 @@ impl App {
     pub fn save_settings(&mut self) {
         let w = &self.window;
         let mut c = self.config.clone();
+        c.disable_computer_relay = !w.get_computer_relay();
         c.server_url = Some(w.get_server_url().trim().to_string()).filter(|s| !s.is_empty());
         c.token = Some(w.get_token().trim().to_string()).filter(|s| !s.is_empty());
         c.hotkey = Some(w.get_hotkey().trim().to_string()).filter(|s| !s.is_empty());
@@ -968,6 +980,7 @@ impl App {
         match sc_core::config::save(&c) {
             Ok(()) => {
                 self.config = c;
+                crate::remote::refresh_relay(self);
                 self.refresh_targets();
                 let path = sc_core::config::path()
                     .map(|p| p.display().to_string())

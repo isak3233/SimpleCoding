@@ -11,6 +11,7 @@ use sc_core::markdown;
 mod pair_phone;
 mod presence;
 mod questions;
+mod relay;
 mod remote;
 mod remote_control;
 mod screenshot;

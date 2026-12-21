@@ -192,6 +192,7 @@ export component Phone inherits Window {
     in property <[Folder]> folders;
     in property <[Bubble]> bubbles;
     in property <bool> running;
+    in property <string> computer;
     in property <string> agent;
     in property <string> quota;
     in property <string> context-use;
@@ -295,6 +296,7 @@ export component Phone inherits Window {
                         text: root.page == 2 ? "Step 1 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
                             : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "Select a project folder")
                             : root.page == 6 ? "Step 2 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
+                            : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer
                             : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.running ? "Running" : "Connected");
                         color: root.online ? Theme.accent : Theme.muted;
                     }
@@ -303,7 +305,7 @@ export component Phone inherits Window {
                         font-size: 13px;
                     }
                 }
-                if root.page == 3 && root.readonly == "": Rectangle {
+                if root.page == 3 && root.computer == "" && root.readonly == "": Rectangle {
                     width: 134px; height: 48px;
                     border-radius: 15px;
                     background: Theme.accent-soft;
@@ -700,7 +702,7 @@ export component Phone inherits Window {
             }
             if root.page == 3 && root.readonly == "": HorizontalLayout {
                 spacing: 8px; height: 76px;
-                IconButton {
+                if root.computer == "": IconButton {
                     width: 50px; height: 76px;
                     icon: @image-url("icons/message-circle.svg");
                     active: root.show-note || root.side-working;

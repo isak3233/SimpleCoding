@@ -486,3 +486,93 @@ fn replay_preserves_emission_time_even_for_older_event_json() {
         [ServerMsg::Event { at: 0, .. }]
     ));
 }
+
+#[test]
+fn computer_routes_are_scoped_to_the_opening_phone() {
+    let addr = start_daemon();
+    let mut desktop = connect(&addr, "hemlig").unwrap();
+    let mut phone = connect(&addr, "hemlig").unwrap();
+    let computer_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    send(&mut phone, &ClientMsg::ListComputers);
+    assert!(matches!(recv(&mut phone),ServerMsg::Computers{computers} if computers.is_empty()));
+    send(
+        &mut desktop,
+        &ClientMsg::RegisterComputer {
+            computer_id,
+            name: "Studio".into(),
+        },
+    );
+    assert!(matches!(recv(&mut phone),ServerMsg::Computers{computers} if computers[0].online));
+    send(
+        &mut phone,
+        &ClientMsg::ComputerSessionsRequest { computer_id },
+    );
+    assert!(
+        matches!(recv(&mut phone),ServerMsg::ComputerSessions{sessions,..} if sessions.is_empty())
+    );
+    send(
+        &mut phone,
+        &ClientMsg::ComputerOpen {
+            computer_id,
+            session_id,
+        },
+    );
+    let ServerMsg::ComputerOpen { request_id, .. } = recv(&mut desktop) else {
+        panic!()
+    };
+    send(
+        &mut desktop,
+        &ClientMsg::ComputerHistory {
+            request_id,
+            session_id,
+            items: vec![],
+        },
+    );
+    assert!(matches!(
+        recv(&mut phone),
+        ServerMsg::ComputerHistory { .. }
+    ));
+    send(
+        &mut phone,
+        &ClientMsg::ComputerCancel {
+            computer_id,
+            session_id,
+        },
+    );
+    assert!(matches!(
+        recv(&mut desktop),
+        ServerMsg::ComputerCancel { .. }
+    ));
+    send(
+        &mut desktop,
+        &ClientMsg::ComputerDone {
+            session_id: Uuid::new_v4(),
+            seq: 1,
+            status: RunStatus::Error,
+        },
+    );
+    send(
+        &mut desktop,
+        &ClientMsg::ComputerDone {
+            session_id,
+            seq: 2,
+            status: RunStatus::Cancelled,
+        },
+    );
+    assert!(matches!(
+        recv(&mut phone),
+        ServerMsg::ComputerDone { seq: 2, .. }
+    ));
+    drop(desktop);
+    assert!(matches!(recv(&mut phone),ServerMsg::Computers{computers} if !computers[0].online));
+    send(
+        &mut phone,
+        &ClientMsg::ComputerSend {
+            computer_id,
+            session_id,
+            text: "no".into(),
+        },
+    );
+    assert!(matches!(recv(&mut phone),ServerMsg::Error{message} if message=="Computer offline"));
+}

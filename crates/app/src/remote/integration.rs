@@ -186,3 +186,189 @@ echo '{"type":"result","is_error":false,"usage":{}}'
         ]
     );
 }
+
+/// Test-only desktop with one local Claude chat. Run in its own process so
+/// adapter discovery and the fixture database are isolated from the real app.
+#[test]
+#[ignore = "started by computer_chat_roundtrip and Android CI"]
+fn computer_host() {
+    use crate::chat::Transcript;
+    use sc_core::{Project, Session};
+    let dir = std::path::PathBuf::from(std::env::var_os("SC_HOST_DIR").unwrap());
+    let store = Store::open(&dir.join("desktop.db")).unwrap();
+    let p = Project::new(dir.to_str().unwrap(), Target::Local);
+    store.upsert_project(&p).unwrap();
+    let mut s = Session::new(&p, Provider::Claude);
+    s.title = "Desktop test".into();
+    s.conversation_id = Some("c1".into());
+    store.upsert_session(&s).unwrap();
+    let mut transcript = Transcript::new(s.id);
+    store
+        .add_message(&transcript.prompt(None, "Desktop history"))
+        .unwrap();
+    let vm = RemoteTarget {
+        name: "CI".into(),
+        ssh_host: "-".into(),
+        identity_file: None,
+        daemon_port: std::env::var("SC_HOST_PORT").unwrap().parse().unwrap(),
+        sync: false,
+        sync_port: 0,
+        local_port: 0,
+        token: None,
+    };
+    let (mut ws, _tunnel) = dial(&vm, &std::env::var("SIMPLECODING_TOKEN").unwrap()).unwrap();
+    let mut relay = relay::Relay::default();
+    send(&mut ws, relay::registration(&store).unwrap());
+    send(
+        &mut ws,
+        ClientMsg::ComputerSessions {
+            sessions: relay::sessions(&store.sessions().unwrap()),
+        },
+    );
+    loop {
+        let msg = match ws.read() {
+            Ok(tungstenite::Message::Text(text)) => serde_json::from_str(&text).unwrap(),
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            _ => return,
+        };
+        let Some((request_id, id, action)) = relay::request(msg) else {
+            continue;
+        };
+        if let Err(message) = relay::validate(store.session(id).unwrap().as_ref(), &action) {
+            send(
+                &mut ws,
+                ClientMsg::ComputerError {
+                    request_id,
+                    message: message.into(),
+                },
+            );
+            continue;
+        }
+        assert_eq!(id, s.id);
+        relay.watch(id);
+        match action {
+            Action::Open => send(&mut ws, relay::history(request_id, &s, &transcript)),
+            Action::Send(text) => {
+                store.add_message(&transcript.prompt(None, &text)).unwrap();
+                send(
+                    &mut ws,
+                    relay
+                        .output(
+                            id,
+                            &RunOutput::Event(AgentEvent::User { text: text.clone() }),
+                        )
+                        .unwrap(),
+                );
+                let spec = relay::turn(&s, text, crate::workflow::instructions(None));
+                let (cmd, parser) = sc_adapters::prepare(&spec, None).unwrap();
+                let (tx, rx) = mpsc::channel();
+                let _run = sc_adapters::process::spawn(cmd, parser, move |out| {
+                    let _ = tx.send(out);
+                })
+                .unwrap();
+                for out in rx {
+                    let messages = match &out {
+                        RunOutput::Event(e) => transcript.apply(e),
+                        RunOutput::Exit(status) => transcript.finish(*status),
+                    };
+                    for m in messages {
+                        store.add_message(&m).unwrap();
+                    }
+                    send(&mut ws, relay.output(id, &out).unwrap());
+                    if matches!(out, RunOutput::Exit(_)) {
+                        break;
+                    }
+                }
+            }
+            Action::Cancel => {}
+        }
+    }
+}
+
+#[test]
+fn computer_chat_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let daemon = simplecoding_daemon::Daemon::new(dir.path(), None).unwrap();
+    let port = serve(&rt, simplecoding_daemon::router(daemon.clone(), TOKEN));
+    let mut phone = connect_ws(port, TOKEN).unwrap();
+    send(&mut phone, ClientMsg::ListComputers);
+    assert!(matches!(recv(&mut phone),ServerMsg::Computers{computers} if computers.is_empty()));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "remote::integration::computer_host",
+            "--nocapture",
+        ])
+        .env("SC_HOST_DIR", dir.path())
+        .env("SC_HOST_PORT", port.to_string())
+        .env("SIMPLECODING_TOKEN", TOKEN)
+        .env(
+            "SIMPLECODING_CLAUDE_PATH",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../.github/android-e2e/claude"
+            ),
+        )
+        .env_remove("CLAUDE_LOG")
+        .spawn()
+        .unwrap();
+    let ServerMsg::Computers { computers } = recv(&mut phone) else {
+        panic!()
+    };
+    let computer_id = computers[0].computer_id;
+    assert!(computers[0].online);
+    let ServerMsg::ComputerSessions { sessions, .. } = recv(&mut phone) else {
+        panic!()
+    };
+    let session_id = sessions[0].session_id;
+    send(
+        &mut phone,
+        ClientMsg::ComputerOpen {
+            computer_id,
+            session_id,
+        },
+    );
+    assert!(
+        matches!(recv(&mut phone),ServerMsg::ComputerHistory{items,..} if items[0].text=="Desktop history")
+    );
+    send(
+        &mut phone,
+        ClientMsg::ComputerSend {
+            computer_id,
+            session_id,
+            text: "hello".into(),
+        },
+    );
+    let mut reply = false;
+    loop {
+        match recv(&mut phone) {
+            ServerMsg::ComputerEvent {
+                event: AgentEvent::Text { text },
+                ..
+            } => reply = text == "Echo: hello",
+            ServerMsg::ComputerDone { status, .. } => {
+                assert_eq!(status, sc_core::RunStatus::Done);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(reply);
+    let db = Store::open(&dir.path().join("desktop.db")).unwrap();
+    let messages = db.messages(session_id).unwrap();
+    for (role, text) in [(Role::User, "hello"), (Role::Assistant, "Echo: hello")] {
+        assert!(messages.iter().any(|m| m.role == role && m.body == text));
+    }
+    assert!(daemon.running().is_empty());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}

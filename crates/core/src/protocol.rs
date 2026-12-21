@@ -6,6 +6,27 @@ use uuid::Uuid;
 
 /// Allt som behövs för att köra en tur, lokalt eller på en VM.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputerInfo {
+    pub computer_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryItem {
+    pub role: crate::Role,
+    pub label: String,
+    pub text: String,
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub streaming: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSpec {
     pub session_id: Uuid,
     pub provider: Provider,
@@ -32,6 +53,56 @@ pub struct RunSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    RegisterComputer {
+        computer_id: Uuid,
+        name: String,
+    },
+    UnregisterComputer,
+    ListComputers,
+    ComputerSessionsRequest {
+        computer_id: Uuid,
+    },
+    ComputerError {
+        request_id: Uuid,
+        message: String,
+    },
+
+    ComputerSessions {
+        #[serde(default)]
+        sessions: Vec<SessionInfo>,
+    },
+    ComputerOpen {
+        computer_id: Uuid,
+        session_id: Uuid,
+    },
+    ComputerSend {
+        computer_id: Uuid,
+        session_id: Uuid,
+        text: String,
+    },
+    ComputerCancel {
+        computer_id: Uuid,
+        session_id: Uuid,
+    },
+    ComputerHistory {
+        request_id: Uuid,
+        session_id: Uuid,
+        #[serde(default)]
+        items: Vec<HistoryItem>,
+    },
+    ComputerEvent {
+        session_id: Uuid,
+        seq: u64,
+        #[serde(default)]
+        at: i64,
+        event: AgentEvent,
+    },
+    ComputerDone {
+        session_id: Uuid,
+        seq: u64,
+        status: RunStatus,
+    },
+
     Usage {
         #[serde(default)]
         check_claude: bool,
@@ -62,6 +133,51 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Computers {
+        #[serde(default)]
+        computers: Vec<ComputerInfo>,
+    },
+
+    ComputerSessions {
+        computer_id: Uuid,
+        #[serde(default)]
+        sessions: Vec<SessionInfo>,
+    },
+    ComputerOpen {
+        request_id: Uuid,
+        session_id: Uuid,
+    },
+    ComputerSend {
+        request_id: Uuid,
+        session_id: Uuid,
+        text: String,
+    },
+    ComputerCancel {
+        request_id: Uuid,
+        session_id: Uuid,
+    },
+    ComputerHistory {
+        computer_id: Uuid,
+        request_id: Uuid,
+        session_id: Uuid,
+        #[serde(default)]
+        items: Vec<HistoryItem>,
+    },
+    ComputerEvent {
+        computer_id: Uuid,
+        session_id: Uuid,
+        seq: u64,
+        #[serde(default)]
+        at: i64,
+        event: AgentEvent,
+    },
+    ComputerDone {
+        computer_id: Uuid,
+        session_id: Uuid,
+        seq: u64,
+        status: RunStatus,
+    },
+
     Usage {
         #[serde(default)]
         providers: Vec<ProviderUsage>,

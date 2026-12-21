@@ -62,7 +62,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         s
     })
     .collect();
-    let sessions = show_sessions(&w, sessions);
+    let sessions = show_sessions(&w, sessions, &Computers::default());
     let recent = [
         folders::folder("/home/alex/code/SimpleCoding"),
         folders::folder("/home/alex/code/Notebook"),
@@ -212,6 +212,9 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     w.set_show_note(true);
     w.set_note("Check scroll position on keyboard open".into());
     save(3, "chat.png")?;
+    w.set_computer("Studio".into());
+    save(3, "computer-chat.png")?;
+    w.set_computer("".into());
 
     w.set_show_note(false);
     w.set_summary_blocks(ModelRc::from(

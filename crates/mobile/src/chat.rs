@@ -131,6 +131,27 @@ impl Chat {
             tool: None,
         });
     }
+    pub fn history(&mut self, items: Vec<sc_core::protocol::HistoryItem>) {
+        self.items.clear();
+        self.stream = None;
+        self.seq = 0;
+        self.dirty_from = 0;
+        for item in items {
+            self.push(
+                item.role,
+                &item.label,
+                item.text,
+                item.role == Role::Error,
+                item.at,
+            );
+            if item.role == Role::Tool {
+                self.items.last_mut().unwrap().tool = Some(String::new());
+            }
+            if item.streaming && item.role == Role::Assistant {
+                self.stream = Some(self.items.len() - 1);
+            }
+        }
+    }
     pub fn apply(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Done {

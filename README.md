@@ -30,7 +30,10 @@ Binärerna är inte signerade:
 
 ### Android
 
-- Telefonappen styr agenter som kör på din VM. Agenterna kan inte köra på telefonen.
+- Telefonen kan styra agenter på VM:en och fortsätta befintliga chattar på datorn.
+  Uppdatera daemonen och håll desktopappen öppen. Välj en chatt under *datornamn · Online*
+  för att se historik, skicka meddelanden och följa svaren direkt. Agenten körs på datorn
+  med chattens vanliga inställningar och behörigheter.
 - **Krav:** en VM med SimpleCoding-daemonen v0.5.0 eller nyare (Settings → Edit VM →
   **Install or update on VM** i desktopappen). Äldre daemon ger ingen chattlista. Mappväljaren
   kräver att VM:ens daemon är v0.7.0 eller nyare (**Install or update on VM**); med äldre
@@ -69,7 +72,7 @@ Binärerna är inte signerade:
   att SimpleCoding installerar appar. Inställningarna finns kvar (samma signeringsnyckel).
   v0.5.0 saknar funktionen, så den uppdateras en sista gång för hand från länken ovan.
 - **Sync:** telefonen hämtar också chattar från VM:ens synkserver, alltså även chattar som bara
-  körts lokalt på en dator. De visas skrivskyddade (*Continue it there*). Kräver en parkoppling
+  körts lokalt på en dator. När datorn är offline är de skrivskyddade. Kräver en parkoppling
   gjord med v0.6.0 eller senare. Med en äldre visar appen *Pair again to see chats from your
   computers*.
 - **Ta bort telefonens åtkomst:** ta bort raden som slutar med `simplecoding-phone-…` i VM:ens
@@ -195,6 +198,9 @@ mörka/ljusa tema.
   `systemd --user` eller `nohup`. Synkservern lyssnar på `127.0.0.1:7878` och använder
   `~/.config/simplecoding/server.env` och `~/.local/share/simplecoding-server/sync.db`.
   Befintliga tjänstefiler och chattar behålls. VM:en behöver `curl` och `openssl`.
+- **Let the phone use chats on this computer** är på som standard i Settings. Stäng av för
+  att hindra parkopplade telefoner från att styra lokala chattar. Anslutningen går via
+  VM:en med synk aktiverad, annars den första VM:en.
 - **Pair phone…** (Edit VM) kopplar Android-appen till VM:en, se *Android* ovan.
 - **Sync:** Välj **Edit VM → Sync chats through this VM**. Installationen slår på synk
   om ingen annan VM är vald. Appen öppnar SSH-tunneln själv och synkar vid start, var

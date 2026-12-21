@@ -1,0 +1,251 @@
+//! Only peers that opt in via ListComputers receive presence updates.
+//! Route IDs identify authenticated sockets, never a VM run or a stored chat.
+use super::Daemon;
+use sc_core::protocol::{ClientMsg as C, ComputerInfo, ServerMsg as S, SessionInfo};
+use std::collections::{HashMap, HashSet};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(super) struct Hub {
+    peers: HashMap<Uuid, Peer>,
+    computers: HashMap<Uuid, Computer>,
+}
+struct Peer {
+    tx: mpsc::Sender<S>,
+    watching: bool,
+    opened: HashSet<(Uuid, Uuid)>,
+}
+struct Computer {
+    info: ComputerInfo,
+    owner: Option<Uuid>,
+    sessions: Vec<SessionInfo>,
+}
+pub(super) struct Guard<'a> {
+    pub id: Uuid,
+    daemon: &'a Daemon,
+}
+pub(super) fn connect(daemon: &Daemon) -> (Guard<'_>, mpsc::Receiver<S>) {
+    let id = Uuid::new_v4();
+    let (tx, rx) = mpsc::channel(1024);
+    daemon.relay.lock().unwrap().peers.insert(
+        id,
+        Peer {
+            tx,
+            watching: false,
+            opened: Default::default(),
+        },
+    );
+    (Guard { id, daemon }, rx)
+}
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        let mut hub = self.daemon.relay.lock().unwrap();
+        hub.peers.remove(&self.id);
+        hub.unregister(self.id);
+    }
+}
+impl Hub {
+    fn send(&mut self, id: Uuid, msg: S) {
+        // Disconnect a stalled reader so it can recover with a fresh history.
+        if self
+            .peers
+            .get(&id)
+            .is_some_and(|p| p.tx.try_send(msg).is_err())
+        {
+            self.peers.remove(&id);
+            self.unregister(id);
+        }
+    }
+    fn announce(&mut self, only: Option<Uuid>) {
+        let computers: Vec<_> = self.computers.values().map(|c| c.info.clone()).collect();
+        for id in self
+            .peers
+            .iter()
+            .filter(|(id, p)| p.watching && only.is_none_or(|x| x == **id))
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>()
+        {
+            self.send(
+                id,
+                S::Computers {
+                    computers: computers.clone(),
+                },
+            );
+        }
+    }
+    fn unregister(&mut self, id: Uuid) {
+        if let Some(c) = self.computers.values_mut().find(|c| c.owner == Some(id)) {
+            c.owner = None;
+            c.info.online = false;
+            c.info.last_seen = sc_core::now();
+            self.announce(None);
+        }
+    }
+    pub fn route(&mut self, id: Uuid, msg: C) {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return;
+        };
+        match msg {
+            C::RegisterComputer { computer_id, name } => {
+                self.unregister(id);
+                self.computers.insert(
+                    computer_id,
+                    Computer {
+                        owner: Some(id),
+                        info: ComputerInfo {
+                            computer_id,
+                            name,
+                            online: true,
+                            last_seen: sc_core::now(),
+                        },
+                        sessions: vec![],
+                    },
+                );
+                self.announce(None);
+            }
+            C::UnregisterComputer => self.unregister(id),
+            C::ListComputers => {
+                peer.watching = true;
+                self.announce(Some(id));
+            }
+            C::ComputerSessionsRequest { computer_id }
+            | C::ComputerOpen { computer_id, .. }
+            | C::ComputerSend { computer_id, .. }
+            | C::ComputerCancel { computer_id, .. } => {
+                let Some(c) = self.computers.get(&computer_id).filter(|c| c.info.online) else {
+                    self.send(
+                        id,
+                        S::Error {
+                            message: "Computer offline".into(),
+                        },
+                    );
+                    return;
+                };
+                let Some(owner) = c.owner else { return };
+                let request_id = id;
+                let request = match msg {
+                    C::ComputerOpen { session_id, .. } => {
+                        peer.opened.insert((computer_id, session_id));
+                        S::ComputerOpen {
+                            request_id,
+                            session_id,
+                        }
+                    }
+                    C::ComputerSend {
+                        session_id, text, ..
+                    } => S::ComputerSend {
+                        request_id,
+                        session_id,
+                        text,
+                    },
+                    C::ComputerCancel { session_id, .. } => S::ComputerCancel {
+                        request_id,
+                        session_id,
+                    },
+                    _ => {
+                        let sessions = c.sessions.clone();
+                        self.send(
+                            id,
+                            S::ComputerSessions {
+                                computer_id,
+                                sessions,
+                            },
+                        );
+                        return;
+                    }
+                };
+                self.send(owner, request);
+            }
+            _ => {
+                let Some((&computer_id, c)) =
+                    self.computers.iter_mut().find(|(_, c)| c.owner == Some(id))
+                else {
+                    return;
+                };
+                c.info.last_seen = sc_core::now();
+                let (session, reply) = match msg {
+                    C::ComputerSessions { sessions } => {
+                        c.sessions = sessions.clone();
+                        (
+                            None,
+                            S::ComputerSessions {
+                                computer_id,
+                                sessions,
+                            },
+                        )
+                    }
+                    C::ComputerHistory {
+                        request_id,
+                        session_id,
+                        items,
+                    } => {
+                        if self
+                            .peers
+                            .get(&request_id)
+                            .is_some_and(|p| p.opened.contains(&(computer_id, session_id)))
+                        {
+                            self.send(
+                                request_id,
+                                S::ComputerHistory {
+                                    computer_id,
+                                    request_id,
+                                    session_id,
+                                    items,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                    C::ComputerError {
+                        request_id,
+                        message,
+                    } => {
+                        self.send(request_id, S::Error { message });
+                        return;
+                    }
+                    C::ComputerEvent {
+                        session_id,
+                        seq,
+                        at,
+                        event,
+                    } => (
+                        Some(session_id),
+                        S::ComputerEvent {
+                            computer_id,
+                            session_id,
+                            seq,
+                            at,
+                            event,
+                        },
+                    ),
+                    C::ComputerDone {
+                        session_id,
+                        seq,
+                        status,
+                    } => (
+                        Some(session_id),
+                        S::ComputerDone {
+                            computer_id,
+                            session_id,
+                            seq,
+                            status,
+                        },
+                    ),
+                    _ => return,
+                };
+                let targets: Vec<_> = self
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| {
+                        session.map_or(p.watching, |s| p.opened.contains(&(computer_id, s)))
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for target in targets {
+                    self.send(target, reply.clone());
+                }
+            }
+        }
+    }
+}

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub disable_computer_relay: bool,
     /// Delad hemlighet mellan app, daemon och server.
     pub token: Option<String>,
     /// Manuell synkserver när ingen VM är vald.

@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod folders;
+mod relay;
 mod usage;
 
 /// Jämför utan att avbryta vid första avvikande byte.
@@ -205,6 +206,7 @@ struct Run {
 }
 
 pub struct Daemon {
+    relay: Mutex<relay::Hub>,
     log: Mutex<EventLog>,
     /// Appens databasformat, så att MCP-servern kan spara uppgifter här.
     db_path: PathBuf,
@@ -220,6 +222,7 @@ impl Daemon {
         std::fs::create_dir_all(data_dir)?;
         let (tx, _) = broadcast::channel(4096);
         Ok(Arc::new(Daemon {
+            relay: Default::default(),
             log: Mutex::new(EventLog::open(&data_dir.join("events.db"))?),
             db_path: data_dir.join("simplecoding.db"),
             runs: Mutex::new(HashMap::new()),
@@ -392,6 +395,7 @@ async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> bool {
 }
 
 async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
+    let (peer, mut inbox) = relay::connect(&daemon);
     let mut usage_jobs = tokio::task::JoinSet::new();
     let mut rx = daemon.tx.subscribe();
     // Sessioner som klienten följer, med senast skickade seq.
@@ -400,6 +404,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
     let mut sent_tasks: HashMap<Uuid, i64> = HashMap::new();
     loop {
         tokio::select! {
+            reply = inbox.recv() => {
+                let Some(reply) = reply else { break };
+                if !send(&mut socket, &reply).await { break; }
+            }
             Some(reply) = usage_jobs.join_next(), if !usage_jobs.is_empty() => {
                 let Ok(reply) = reply else { break };
                 if !send(&mut socket, &reply).await { break; }
@@ -461,6 +469,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                         let sessions = daemon.running();
                         if !send(&mut socket, &ServerMsg::Running { sessions }).await { break; }
                     }
+                    other => daemon.relay.lock().unwrap().route(peer.id, other),
                 }
             }
             live = rx.recv() => {

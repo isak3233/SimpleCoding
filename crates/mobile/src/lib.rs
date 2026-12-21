@@ -1,6 +1,8 @@
 #[cfg(target_os = "android")]
 mod camera;
 mod chat;
+mod computers;
+use computers::Computers;
 mod folders;
 #[cfg(target_os = "android")]
 mod installer;
@@ -86,7 +88,11 @@ fn basename(folder: &str) -> &str {
         .and_then(|n| n.to_str())
         .unwrap_or(folder)
 }
-fn show_sessions(w: &Phone, mut sessions: Vec<SessionInfo>) -> Vec<SessionInfo> {
+fn show_sessions(
+    w: &Phone,
+    mut sessions: Vec<SessionInfo>,
+    computers: &Computers,
+) -> Vec<SessionInfo> {
     let mut folders = Vec::new();
     for s in &sessions {
         let path = SharedString::from(&s.workdir);
@@ -95,7 +101,13 @@ fn show_sessions(w: &Phone, mut sessions: Vec<SessionInfo>) -> Vec<SessionInfo> 
         }
     }
     sessions.sort_by_key(|s| folders.iter().position(|f| f.as_str() == s.workdir));
+    sessions.sort_by_key(|s| {
+        computers
+            .owner(s.session_id)
+            .map(|h| (h.computer_id, std::cmp::Reverse(s.updated_at)))
+    });
     let mut last = "";
+    let mut previous = None;
     let mut rows = vec![];
     for s in &sessions {
         let age = sc_core::now().saturating_sub(s.updated_at);
@@ -105,22 +117,44 @@ fn show_sessions(w: &Phone, mut sessions: Vec<SessionInfo>) -> Vec<SessionInfo> 
             3600..86400 => format!("{}h ago", age / 3600),
             _ => format!("{}d ago", age / 86400),
         };
+        let host = computers.owner(s.session_id);
+        let owner = host.map(|h| h.computer_id);
         rows.push(Row {
             title: if s.title.is_empty() {
                 "Untitled chat".into()
             } else {
                 s.title.as_str().into()
             },
-            detail: format!("{}   ·   {time}", s.provider.label()).into(),
-            folder: if s.workdir == last {
+            detail: if host.is_some() {
+                format!("{} · {} · {time}", basename(&s.workdir), s.provider.label()).into()
+            } else {
+                format!("{}   ·   {time}", s.provider.label()).into()
+            },
+            folder: if let Some(h) = host {
+                if previous == owner {
+                    "".into()
+                } else {
+                    format!(
+                        "{} · {}",
+                        h.name,
+                        if h.online { "Online" } else { "Offline" }
+                    )
+                    .into()
+                }
+            } else if s.workdir == last {
                 "".into()
             } else {
                 basename(&s.workdir).into()
             },
-            path: s.workdir.as_str().into(),
+            path: if host.is_some() {
+                "Local chats".into()
+            } else {
+                s.workdir.as_str().into()
+            },
             active: s.running,
         });
         last = &s.workdir;
+        previous = owner;
     }
     w.set_rows(ModelRc::from(rows.as_slice()));
 
@@ -165,6 +199,7 @@ struct App {
     chat: Option<Chat>,
     summary_runs: HashMap<Uuid, String>,
     tasks: HashMap<Uuid, Vec<sc_core::Task>>,
+    computers: Computers,
     daemon: Vec<SessionInfo>,
     cache: sync::Cache,
     updater: update::Updater,
@@ -180,6 +215,7 @@ impl App {
             .with_file_name(format!("sync-{}.json", self.settings.cache_id))
     }
     fn connect(&mut self, w: &Phone, p: Pairing) {
+        self.disconnect_computers(w);
         self.usage_pending = None;
         self.quotas.clear();
         w.set_usage_cards(Default::default());
@@ -197,7 +233,10 @@ impl App {
         self.link = Some(Link::connect(&self.runtime, p, path));
     }
     fn render(&mut self, w: &Phone) {
-        self.sessions = show_sessions(w, self.cache.merged(&self.daemon));
+        let merged = self
+            .computers
+            .merged(self.cache.merged(&self.daemon), &self.daemon);
+        self.sessions = show_sessions(w, merged, &self.computers);
         let mut folders = vec![];
         for s in &self.daemon {
             let path = folders::folder(&s.workdir);
@@ -216,6 +255,7 @@ impl App {
         }
     }
     fn refresh(&self) {
+        self.send(ClientMsg::ListComputers);
         self.send(ClientMsg::Sessions);
         if let Some(link) = &self.link {
             let _ = link.refresh.try_send(());
@@ -228,6 +268,8 @@ impl App {
     }
     fn list(&mut self, w: &Phone) {
         self.chat = None;
+        self.computers.current = None;
+        w.set_computer("".into());
         w.set_summary_open(false);
         w.set_note("".into());
         w.set_show_note(false);
@@ -284,7 +326,9 @@ impl App {
         } else if let Some(side) = self.settings.sides.get_mut(&id) {
             save = side.observe_main(seq, &msg);
         }
-        if let Some(c) = &mut self.chat {
+        if self.computers.current.is_none()
+            && let Some(c) = &mut self.chat
+        {
             let live_limits = id == c.info.session_id
                 && seq > c.seq.max(c.info.last_seq)
                 && matches!(&msg, ServerMsg::Event {event: sc_core::AgentEvent::Limits { windows }, ..} if !windows.is_empty());
@@ -302,6 +346,13 @@ impl App {
             self.send(ClientMsg::Sessions);
         }
         Ok(())
+    }
+    fn disconnect_computers(&mut self, w: &Phone) {
+        let mut hosts = self.computers.hosts.clone();
+        for h in &mut hosts {
+            h.online = false;
+        }
+        self.presence(w, hosts);
     }
     fn poll(&mut self, w: &Phone) {
         if self
@@ -350,11 +401,14 @@ impl App {
                     if w.get_page() == 7 {
                         self.request_usage(w, false);
                     }
-                    if let Some(c) = &self.chat {
+                    if self.computers.current.is_none()
+                        && let Some(c) = &self.chat
+                    {
                         self.send(c.attach());
                     }
                 }
                 Update::Offline(reason) => {
+                    self.disconnect_computers(w);
                     self.summary_runs.clear();
                     w.set_summary_busy(false);
                     self.usage_pending = None;
@@ -371,8 +425,38 @@ impl App {
                         tasks.sort_by_key(|t| t.created_at);
                     }
                 }
+                Update::Data(ServerMsg::Computers { computers }) => self.presence(w, computers),
+                Update::Data(ServerMsg::ComputerSessions {
+                    computer_id,
+                    sessions,
+                }) => {
+                    if self.computers.current == Some(computer_id)
+                        && let Some(c) = &mut self.chat
+                        && let Some(s) = sessions.iter().find(|s| s.session_id == c.info.session_id)
+                    {
+                        c.info = s.clone();
+                        changed = true;
+                    }
+                    self.computers.sessions.insert(computer_id, sessions);
+                    self.render(w);
+                }
+                Update::Data(
+                    msg @ (ServerMsg::ComputerHistory { .. }
+                    | ServerMsg::ComputerEvent { .. }
+                    | ServerMsg::ComputerDone { .. }),
+                ) => self.computer_message(w, msg),
+                Update::Data(ServerMsg::Error { message })
+                    if message.contains("list_computers") => {}
+                Update::Data(ServerMsg::Error { message })
+                    if self.computers.current.is_some() && message == "Computer offline" =>
+                {
+                    w.set_readonly("Computer offline – reconnects automatically".into());
+                    w.set_running(false);
+                }
                 Update::Data(ServerMsg::Sessions { sessions }) => {
-                    if let Some(c) = &mut self.chat {
+                    if self.computers.current.is_none()
+                        && let Some(c) = &mut self.chat
+                    {
                         if let Some(s) = sessions.iter().find(|s| s.session_id == c.info.session_id)
                         {
                             c.info = s.clone();
@@ -530,6 +614,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         chat: None,
         summary_runs: Default::default(),
         tasks: Default::default(),
+        computers: Default::default(),
         daemon: vec![],
         cache: Default::default(),
         updater: update::Updater::new(),
@@ -601,7 +686,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 fs::remove_file(path)?;
             }
         }
-        a.sessions = show_sessions(ui, vec![]);
+        a.computers = Default::default();
+        a.sessions = show_sessions(ui, vec![], &a.computers);
         ui.set_online(false);
         ui.set_problem("".into());
         ui.set_vm("".into());
@@ -621,6 +707,10 @@ pub fn run(dir: PathBuf) -> Result<()> {
     callback!(on_open_chat, |a, ui, index| {
         if let Some(s) = a.sessions.get(index as usize) {
             if !a.daemon.iter().any(|d| d.session_id == s.session_id) {
+                if let Some(host) = a.computers.owner(s.session_id).cloned() {
+                    a.open_computer(ui, s.clone(), host);
+                    return Ok(());
+                }
                 let (note, bubbles) = a.cache.history(s.session_id);
                 #[cfg(debug_assertions)]
                 println!(
@@ -696,11 +786,14 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
     });
     callback!(on_summarize, |a, ui| {
-        a.summarize(ui)?;
+        if a.computers.current.is_none() {
+            a.summarize(ui)?;
+        }
     });
     callback!(on_side_note, |a, ui| {
         let note = ui.get_note();
-        if ui.get_online()
+        if a.computers.current.is_none()
+            && ui.get_online()
             && !note.trim().is_empty()
             && let Some(c) = &a.chat
         {
@@ -747,7 +840,18 @@ pub fn run(dir: PathBuf) -> Result<()> {
             && !ui.get_running()
             && ui.get_online()
         {
-            a.send(c.start(prompt.to_string()));
+            if !ui.get_readonly().is_empty() {
+                return Ok(());
+            }
+            a.send(if let Some(computer_id) = a.computers.current {
+                ClientMsg::ComputerSend {
+                    computer_id,
+                    session_id: c.info.session_id,
+                    text: prompt.to_string(),
+                }
+            } else {
+                c.start(prompt.to_string())
+            });
             ui.set_running(true);
             ui.set_draft("".into());
         }
@@ -756,8 +860,14 @@ pub fn run(dir: PathBuf) -> Result<()> {
         if let Some(c) = &a.chat
             && ui.get_online()
         {
-            a.send(ClientMsg::Cancel {
-                session_id: c.info.session_id,
+            let session_id = c.info.session_id;
+            a.send(if let Some(computer_id) = a.computers.current {
+                ClientMsg::ComputerCancel {
+                    computer_id,
+                    session_id,
+                }
+            } else {
+                ClientMsg::Cancel { session_id }
             })
         }
     });

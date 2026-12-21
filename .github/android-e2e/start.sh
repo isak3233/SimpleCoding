@@ -41,3 +41,7 @@ for _ in {1..50}; do
     sleep .2
 done
 PROJECT="$E2E/project" SESSION_FILE="$E2E/session" python3 .github/android-e2e/seed.py
+
+mkdir "$E2E/desktop"
+SC_HOST_DIR="$E2E/desktop" SC_HOST_PORT=7979 PATH="$PWD/.github/android-e2e:$PATH" \
+    "$(cat "$E2E/host-bin")" --ignored --exact remote::integration::computer_host --nocapture > "$OUT/desktop.log" 2>&1 &

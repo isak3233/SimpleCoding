@@ -716,6 +716,7 @@ export component MainWindow inherits Window {
 
     // Settings
     in-out property <bool> settings-open;
+    in-out property <bool> computer-relay;
     in-out property <string> server-url;
     in-out property <string> token;
 
@@ -1753,6 +1754,9 @@ export component MainWindow inherits Window {
                             }
                             Help { text: "Applies immediately and is saved."; }
 
+                            Section { title: "Phone access"; }
+                            CheckBox { text: "Let the phone use chats on this computer"; checked <=> root.computer-relay; }
+                            Help { text: "Paired phones can read and continue local chats while this app is open. Each chat keeps its agent and permissions."; }
                             Section { title: "Chat defaults"; }
                             Text { text: "Default agent for new chats"; font-weight: 600; }
                             Tooltip {

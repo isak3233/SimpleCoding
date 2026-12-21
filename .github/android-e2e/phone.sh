@@ -114,6 +114,30 @@ adb logcat -d > "$OUT/before-update.log"
 grep -F "e2e: opened synced chat $(cat "$E2E/synced") with 2 messages" "$OUT/before-update.log"
 adb shell input tap 150 220
 sleep 2
+# The desktop section follows the VM and read-only synced rows.
+adb shell input tap 720 1850
+sleep 3
+adb exec-out screencap -p > "$OUT/computer-history.png"
+adb logcat -d > "$OUT/computer-open.log"
+grep -F 'e2e: computer history 1 messages' "$OUT/computer-open.log"
+adb shell input tap 400 2810
+sleep 2
+adb shell input text Hello_from_phone_to_computer
+sleep 2
+adb shell input tap 1234 2750
+sleep 6
+adb exec-out screencap -p > "$OUT/computer-reply.png"
+adb logcat -d > "$OUT/computer.log"
+grep -F 'e2e: computer reply' "$OUT/computer.log"
+sqlite3 "$E2E/desktop/desktop.db" <<SQL | grep -x 1
+SELECT EXISTS (
+  SELECT 1 FROM messages u JOIN messages a ON a.session_id=u.session_id
+  WHERE u.role='user' AND u.body='Hello_from_phone_to_computer'
+    AND a.role='assistant' AND a.body='Echo: Hello_from_phone_to_computer'
+);
+SQL
+adb shell input tap 150 220
+sleep 2
 update_time() {
     adb shell dumpsys package "$app" | grep lastUpdateTime
 }

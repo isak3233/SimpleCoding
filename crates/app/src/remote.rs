@@ -6,6 +6,7 @@
 
 mod import;
 use crate::app::{App, post};
+use crate::relay::{self, Action};
 use sc_adapters::process::RunOutput;
 use sc_core::AgentEvent;
 use sc_core::config::RemoteTarget;
@@ -25,6 +26,7 @@ pub struct Connection {
     id: Uuid,
     last_poll: Instant,
     imports: import::Imports,
+    relay: relay::Relay,
 }
 
 pub struct Tunnel {
@@ -154,9 +156,9 @@ fn tunnel_command(
 /// Installationen lämnar ut daemonens token även om den redan är installerad.
 const FIX_TOKEN: &str = "Open Settings, edit the VM and click Install or update on VM.";
 
-type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
 
-fn connect_ws(port: u16, token: &str) -> Result<Socket, String> {
+pub(crate) fn connect_ws(port: u16, token: &str) -> Result<Socket, String> {
     let mut req = format!("ws://127.0.0.1:{port}/ws")
         .into_client_request()
         .map_err(|e| e.to_string())?;
@@ -279,9 +281,11 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
             id,
             last_poll: Instant::now(),
             imports: Default::default(),
+            relay: Default::default(),
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
+    refresh_relay(app);
     tx
 }
 
@@ -324,6 +328,7 @@ pub fn ensure_connected(app: &mut App, t: RemoteTarget) {
 }
 
 pub fn poll(app: &mut App) {
+    refresh_relay(app);
     // Coalesce a full replay into one refresh and upload per timer tick.
     if std::mem::take(&mut app.remote.refresh) || app.remote.imported {
         app.store_reloaded();
@@ -401,6 +406,7 @@ fn attach_run(app: &mut App, id: Uuid, tx: mpsc::Sender<ClientMsg>) {
 }
 
 pub fn reattach(app: &mut App) {
+    refresh_relay(app);
     for t in app.config.targets.clone() {
         if !running_on(app, &t.name).is_empty() {
             ensure_connected(app, t);
@@ -448,8 +454,25 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             Ok(())
         }
         ServerMsg::Running { .. } | ServerMsg::Dir { .. } | ServerMsg::Usage { .. } => Ok(()),
+        ServerMsg::Error { ref message }
+            if [
+                "register_computer",
+                "computer_sessions",
+                "unregister_computer",
+            ]
+            .iter()
+            .any(|tag| message.contains(tag)) =>
+        {
+            Ok(())
+        }
         ServerMsg::Error { message } => {
             app.status(format!("Daemon: {message}"));
+            Ok(())
+        }
+        other => {
+            if let Some((request, id, action)) = relay::request(other) {
+                phone(app, name, request, id, action);
+            }
             Ok(())
         }
     };
@@ -494,4 +517,97 @@ fn sync_tunnel_forwards_loopback_only() {
     assert!(args.ends_with(&["-L", "127.0.0.1:41001:127.0.0.1:9091", "--", "user@vm"]));
     assert!(args.contains(&"ExitOnForwardFailure=yes"));
     assert!(args.contains(&"BatchMode=yes"));
+}
+
+pub fn refresh_relay(app: &mut App) {
+    let target = app
+        .config
+        .sync_target()
+        .or_else(|| app.config.targets.first())
+        .filter(|_| !app.config.disable_computer_relay)
+        .cloned();
+    for (name, c) in &mut app.remote.connections {
+        if c.relay.advertised.is_some() && target.as_ref().is_none_or(|t| t.name != *name) {
+            let _ = c.tx.send(ClientMsg::UnregisterComputer);
+            c.relay = Default::default();
+        }
+    }
+    let Some(t) = target else { return };
+    if !app.remote.connections.contains_key(&t.name) {
+        if !app.remote.reconnect.contains_key(&t.name) {
+            ensure_connected(app, t);
+        }
+        return;
+    }
+    let sessions = relay::sessions(app.sessions());
+    let c = app.remote.connections.get_mut(&t.name).unwrap();
+    if c.relay.advertised.is_none() {
+        match relay::registration(&app.store) {
+            Ok(msg) => {
+                let _ = c.tx.send(msg);
+            }
+            Err(e) => {
+                app.status(e.to_string());
+                return;
+            }
+        }
+    }
+    if c.relay.advertised.as_ref() != Some(&sessions) {
+        c.relay.advertised = Some(sessions.clone());
+        let _ = c.tx.send(ClientMsg::ComputerSessions { sessions });
+    }
+}
+
+fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) {
+    let Some(c) = app
+        .remote
+        .connections
+        .get_mut(name)
+        .filter(|c| c.relay.advertised.is_some())
+    else {
+        return;
+    };
+    let tx = c.tx.clone();
+    let stored = app.store.session(id).ok().flatten();
+    if let Err(message) = relay::validate(stored.as_ref(), &action) {
+        let _ = tx.send(ClientMsg::ComputerError {
+            request_id,
+            message: message.into(),
+        });
+        return;
+    }
+    c.relay.watch(id);
+    let Some(s) = stored else { return };
+    if !app.sessions().contains(&s) {
+        app.reload();
+    }
+    if !app.sessions().contains(&s) {
+        let _ = tx.send(ClientMsg::ComputerError {
+            request_id,
+            message: "Chat changed".into(),
+        });
+        return;
+    }
+    match action {
+        Action::Open => {
+            let _ = tx.send(relay::history(request_id, &s, app.transcript(id)));
+        }
+        Action::Send(text) => app.send_text(id, text),
+        Action::Cancel => app.stop_chat(id),
+    }
+}
+
+pub fn publish(app: &mut App, id: Uuid, out: &RunOutput) {
+    if !app
+        .sessions()
+        .iter()
+        .any(|s| s.id == id && s.target == sc_core::Target::Local && !s.archived)
+    {
+        return;
+    }
+    for c in app.remote.connections.values_mut() {
+        if let Some(msg) = c.relay.output(id, out) {
+            let _ = c.tx.send(msg);
+        }
+    }
 }
