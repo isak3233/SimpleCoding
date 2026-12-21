@@ -3,8 +3,8 @@
 use crate::discover::Program;
 #[path = "permissions.rs"]
 mod permissions;
-use permissions::Pending;
 pub use permissions::Permissions;
+use permissions::{Allowed, Pending};
 use sc_core::{AgentEvent, CommandSpec, EventParser, RunStatus};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -29,7 +29,7 @@ pub struct RunHandle {
     input: Arc<Mutex<Option<std::process::ChildStdin>>>,
     pending: Arc<Mutex<Vec<Pending>>>,
     /// Verktyg med *Always allow* i chatten.
-    allowed: Arc<Mutex<Vec<String>>>,
+    allowed: Arc<Mutex<Allowed>>,
     pid: u32,
 }
 
@@ -48,18 +48,23 @@ impl RunHandle {
             .unwrap()
             .iter_mut()
             .find(|p| p.request.id == answer.id)
-            .is_some_and(|p| p.decide(answer, by))
+            .is_some_and(|p| p.decide(answer, by, &self.allowed))
     }
 
-    /// Glömmer *Always allow* även i den pågående turen.
+    /// Glömmer *Always allow* även i den pågående turen. Ett svar som redan getts gäller
+    /// bara den här gången, även om det inte hunnit skickas än.
     pub fn reset_allowed(&self) {
-        // Ett svar som ännu inte skickats gäller bara den här gången.
-        for p in self.pending.lock().unwrap().iter_mut() {
-            if let Some((answer, _)) = &mut p.decision {
-                answer.always_for_chat = false;
-            }
-        }
-        self.allowed.lock().unwrap().clear();
+        self.allowed.lock().unwrap().reset();
+    }
+
+    /// Gäller *Always allow* för verktyget fortfarande? Fråga innan svaret sparas.
+    pub fn allows(&self, tool: &str) -> bool {
+        self.allowed.lock().unwrap().tools.iter().any(|t| t == tool)
+    }
+
+    /// Kör turen något verktyg utan att fråga?
+    pub fn has_allowed(&self) -> bool {
+        !self.allowed.lock().unwrap().tools.is_empty()
     }
 
     fn write(&self, value: serde_json::Value) -> bool {
@@ -85,6 +90,17 @@ impl RunHandle {
         if let Some(child) = self.child.lock().unwrap().as_mut() {
             let _ = child.kill();
         }
+    }
+
+    /// Dödar hela gruppen direkt. För när vår egen process strax avslutas, så att tråden i
+    /// `kill_tree` inte hinner.
+    pub fn kill_now(&self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        self.cancel();
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -211,7 +227,7 @@ pub(crate) fn spawn_input(
     let child = Arc::new(Mutex::new(Some(child)));
     let handle = RunHandle {
         pending: Default::default(),
-        allowed: Arc::new(Mutex::new(permissions.allowed)),
+        allowed: Arc::new(Mutex::new(Allowed::new(permissions.allowed))),
         input,
         child: child.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -312,11 +328,13 @@ pub(crate) fn spawn_input(
                             request: request.clone(),
                             deadline: Instant::now() + permissions.timeout,
                             decision: None,
+                            resets: 0,
                         };
-                        if h.allowed.lock().unwrap().contains(&request.tool) {
+                        if h.allows(&request.tool) {
                             p.decide(
                                 sc_core::ApprovalAnswer::new(request.id.clone(), true, false),
                                 "Chat rule",
+                                &h.allowed,
                             );
                             sink(RunOutput::Event(p.resolve(&h.allowed, |v| h.write(v))));
                             continue;
@@ -482,7 +500,9 @@ mod tests {
             }
         };
         assert_eq!(next(), "Chat rule");
+        assert!(handle.has_allowed() && handle.allows("Bash"));
         handle.reset_allowed();
+        assert!(!handle.has_allowed() && !handle.allows("Bash"));
         assert!(handle.inject("continue"));
         assert_eq!(next(), "asked");
         assert!(handle.answer(
