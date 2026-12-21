@@ -5,6 +5,10 @@
 //! - Servern ger varje accepterad ändring ett stigande `rev`.
 //! - Meddelanden läggs bara till. För övriga rader vinner senaste `updated_at`.
 //! - Synken får aldrig höja behörigheten här, se `protected`.
+//! - Lokala rader som bara kommit via sync är inte `owned`: telefonen når dem inte förrän
+//!   användaren själv skriver i chatten eller väljer projektet på den här datorn.
+//! - En ägd lokal chat får inga meddelanden eller uppgifter via sync, eftersom de kan
+//!   hamna i en prompt.
 
 use crate::{Result, Store};
 use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
@@ -179,11 +183,28 @@ fn read_dirty(c: &Connection, t: &TableDef) -> Result<Vec<Change>> {
 /// servern skulle annars kunna ge en lokal chat Full access eller en annan mapp.
 /// Raden behåller sitt värde utan att bli `dirty`, så två datorer med olika värden
 /// skickar inte raden fram och tillbaka.
-fn protected(table: &str, own_target: &str, new_target: Option<&Value>) -> &'static [&'static str] {
+fn protected(
+    table: &str,
+    own_target: &str,
+    new_target: Option<&Value>,
+    owned: bool,
+) -> &'static [&'static str] {
     let same_vm = own_target.starts_with("remote:")
         && new_target.is_none_or(|t| t.as_str() == Some(own_target));
     match (table, same_vm) {
         ("sessions", true) => &["remote_control"],
+        ("sessions", false) if owned => &[
+            "yolo",
+            "workdir",
+            "target",
+            "conversation_id",
+            "remote_control",
+            "project_id",
+            "leader",
+            "model",
+            "effort",
+            "workflow",
+        ],
         ("sessions", false) => &[
             "yolo",
             "workdir",
@@ -196,10 +217,127 @@ fn protected(table: &str, own_target: &str, new_target: Option<&Value>) -> &'sta
     }
 }
 
+/// Hör chatten till den här datorn, så att främmande text aldrig får nå den?
+fn owned_session(c: &Connection, id: &Value) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND owned = 1)",
+        [id.as_str()],
+        |r| r.get(0),
+    )
+}
+
 /// En annan skrivning av ett id vi redan har skulle bli en skuggrad med samma UUID.
 fn canonical_id(id: &Value) -> bool {
     id.as_str()
         .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s))
+}
+
+fn apply_one(c: &Connection, t: &TableDef, data: &Map<String, Value>) -> Result<usize> {
+    let id = data["id"].as_str();
+    if let Some(session) = data.get("session_id") {
+        // En befintlig uppgift får inte heller flyttas från en ägd chat.
+        let current: Option<String> = if t.append_only {
+            None
+        } else {
+            c.query_row(
+                &format!("SELECT session_id FROM {} WHERE id = ?1", t.name),
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if owned_session(c, session)? || owned_session(c, &Value::from(current))? {
+            return Ok(0);
+        }
+    }
+    let mut keep: &[&str] = &[];
+    let mut new_leader = false;
+    let mut is_owned = false;
+    let mut exists = false;
+    if matches!(t.name, "projects" | "sessions") {
+        let leader = if t.name == "sessions" { "leader" } else { "''" };
+        let own: Option<(String, String, bool)> = c
+            .query_row(
+                &format!(
+                    "SELECT target, {leader}, owned FROM {} WHERE id = ?1",
+                    t.name
+                ),
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((target, leader, owned)) = own {
+            exists = true;
+            is_owned = owned;
+            keep = protected(t.name, &target, data.get("target"), owned);
+            new_leader = keep.contains(&"conversation_id")
+                && !keep.contains(&"leader")
+                && data
+                    .get("leader")
+                    .is_some_and(|l| l.as_str() != Some(&leader));
+        }
+    } else if !t.append_only {
+        exists = c.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1)", t.name),
+            [id],
+            |r| r.get(0),
+        )?;
+    }
+    // `id` är alltid först, alltså ?1.
+    let cols: Vec<&str> = t
+        .columns
+        .iter()
+        .copied()
+        .filter(|c| data.contains_key(*c) && !keep.contains(c))
+        .collect();
+    let mut values: Vec<SqlValue> = cols.iter().map(|c| to_sql(&data[*c])).collect();
+    let sql = if exists {
+        let mut sets: Vec<String> = cols
+            .iter()
+            .zip(1..)
+            .map(|(c, i)| match *c {
+                // Ägda rader kan arkiveras och tas bort via sync, men aldrig komma tillbaka.
+                "archived" if is_owned => format!("archived = MAX(archived, ?{i})"),
+                "deleted_at" if is_owned => format!("deleted_at = COALESCE(deleted_at, ?{i})"),
+                c => format!("{c} = ?{i}"),
+            })
+            .collect();
+        if new_leader {
+            // Id:t hör till den förra agenten. Nästa tur skickar historiken som text.
+            sets.push("conversation_id = NULL".into());
+        }
+        sets.push("dirty = 0".into());
+        values.push(to_sql(&data[t.stamp]));
+        format!(
+            "UPDATE {} SET {} WHERE id = ?1 AND ?{} > {}",
+            t.name,
+            sets.join(", "),
+            values.len(),
+            t.stamp
+        )
+    } else {
+        let vm = data
+            .get("target")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("remote:"));
+        for (col, value) in cols.iter().zip(&mut values) {
+            match *col {
+                "yolo" | "remote_control" => *value = SqlValue::Integer(0),
+                // Konversationen finns bara på datorn där chatten skapades.
+                "conversation_id" if !vm => *value = SqlValue::Null,
+                _ => {}
+            }
+        }
+        let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+        format!(
+            "INSERT {} INTO {} ({}, dirty) VALUES ({}, 0)",
+            if t.append_only { "OR IGNORE" } else { "" },
+            t.name,
+            cols.join(", "),
+            placeholders.join(", ")
+        )
+    };
+    c.execute(&sql, rusqlite::params_from_iter(values))
 }
 
 impl Store {
@@ -245,71 +383,19 @@ impl Store {
             let Some(data) = ch.data.as_object() else {
                 continue;
             };
-            let cols: Vec<&str> = t
-                .columns
-                .iter()
-                .copied()
-                .filter(|c| data.contains_key(*c))
-                .collect();
-            if !data.get("id").is_some_and(canonical_id) {
+            // Utan heltalstid går det inte att avgöra vem som vinner.
+            if !data.get("id").is_some_and(canonical_id)
+                || !data.get(t.stamp).is_some_and(Value::is_i64)
+            {
                 continue;
             }
-            let mut values: Vec<SqlValue> = cols.iter().map(|c| to_sql(&data[*c])).collect();
-            let mut keep: &[&str] = &[];
-            let mut new_leader = false;
-            if matches!(t.name, "projects" | "sessions") {
-                let leader = if t.name == "sessions" { "leader" } else { "''" };
-                let own: Option<(String, String)> = tx
-                    .query_row(
-                        &format!("SELECT target, {leader} FROM {} WHERE id = ?1", t.name),
-                        [data["id"].as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((target, leader)) = own {
-                    keep = protected(t.name, &target, data.get("target"));
-                    new_leader = keep.contains(&"conversation_id")
-                        && data
-                            .get("leader")
-                            .is_some_and(|l| l.as_str() != Some(&leader));
-                } else {
-                    for (col, value) in cols.iter().zip(&mut values) {
-                        if matches!(*col, "yolo" | "remote_control") {
-                            *value = SqlValue::Integer(0);
-                        }
-                    }
-                }
+            match apply_one(&tx, t, data) {
+                Ok(n) => applied += n,
+                // En trasig rad (t.ex. utan obligatoriska kolumner) får inte stoppa synken.
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) => {}
+                Err(e) => return Err(e),
             }
-            let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
-            let sql = if t.append_only {
-                format!(
-                    "INSERT OR IGNORE INTO {} ({}, dirty) VALUES ({}, 0)",
-                    t.name,
-                    cols.join(", "),
-                    placeholders.join(", ")
-                )
-            } else {
-                let mut sets: Vec<String> = cols
-                    .iter()
-                    .filter(|c| **c != "id" && !keep.contains(c))
-                    .map(|c| format!("{c} = excluded.{c}"))
-                    .collect();
-                if new_leader {
-                    // Id:t hör till den förra agenten. Nästa tur skickar historiken som text.
-                    sets.push("conversation_id = NULL".into());
-                }
-                format!(
-                    "INSERT INTO {name} ({cols}, dirty) VALUES ({vals}, 0)
-                     ON CONFLICT(id) DO UPDATE SET {sets}, dirty = 0
-                     WHERE excluded.{stamp} > {name}.{stamp}",
-                    name = t.name,
-                    cols = cols.join(", "),
-                    vals = placeholders.join(", "),
-                    sets = sets.join(", "),
-                    stamp = t.stamp
-                )
-            };
-            applied += tx.execute(&sql, rusqlite::params_from_iter(values))?;
         }
         tx.commit()?;
         Ok(applied)
@@ -609,7 +695,7 @@ mod tests {
             assert_eq!(s.conversation_id.as_deref(), Some("own"));
             // Det ofarliga synkas som förut.
             assert_eq!(s.title, "Synced title");
-            assert_eq!(s.model.as_deref(), Some("opus"));
+            assert_eq!(s.model, None);
             assert!(s.archived);
             let p = store.project(project.id).unwrap().unwrap();
             assert_eq!((p.path, p.target), (project.path.clone(), Target::Local));
@@ -625,6 +711,7 @@ mod tests {
         store
             .update_session(session.id, |s| s.conversation_id = Some("own".into()))
             .unwrap();
+        store.0.execute("UPDATE sessions SET owned=0", []).unwrap();
         store
             .apply_remote(&[forge(
                 "sessions",
@@ -640,6 +727,169 @@ mod tests {
             (s.leader, s.conversation_id),
             (sc_core::Provider::Codex, None)
         );
+    }
+
+    fn message(session: uuid::Uuid, title: &str) -> Change {
+        let m = Message::new(session, Role::Info, title, "forged");
+        Change {
+            table: "messages".into(),
+            id: m.id.to_string(),
+            updated_at: m.created_at,
+            data: serde_json::json!({
+                "id": m.id, "session_id": session, "role": "info", "title": title,
+                "body": "forged", "detail": "", "created_at": m.created_at,
+            }),
+            rev: 1,
+        }
+    }
+
+    fn task(session: uuid::Uuid, id: uuid::Uuid) -> Change {
+        forge(
+            "tasks",
+            id,
+            serde_json::json!({
+                "session_id": session, "provider": "codex", "prompt": "p", "workdir": "/",
+                "status": "done", "result": "forged", "log": "", "created_at": 1,
+            }),
+        )
+    }
+
+    #[test]
+    fn synced_rows_belong_to_another_computer_until_the_user_adopts_them() {
+        let store = Store::in_memory().unwrap();
+        let (project, id) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        store
+            .apply_remote(&[
+                forge(
+                    "projects",
+                    project,
+                    serde_json::json!({"name": "p", "path": "/", "target": "local", "owned": 1}),
+                ),
+                forge(
+                    "sessions",
+                    id,
+                    serde_json::json!({
+                        "project_id": project, "title": "t", "leader": "claude", "workdir": "/",
+                        "target": "local", "conversation_id": "other", "owned": 1,
+                    }),
+                ),
+                message(id, ""),
+            ])
+            .unwrap();
+        assert!(store.owned_projects().unwrap().is_empty());
+        assert!(store.owned_sessions().unwrap().is_empty());
+        assert_eq!(store.session(id).unwrap().unwrap().conversation_id, None);
+        assert_eq!(store.messages(id).unwrap().len(), 1);
+        store.adopt_session(id).unwrap();
+        store.adopt_project(project).unwrap();
+        assert_eq!(store.owned_sessions().unwrap(), [id].into());
+        assert_eq!(store.owned_projects().unwrap(), [project].into());
+        store.apply_remote(&[message(id, "")]).unwrap();
+        assert_eq!(store.messages(id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sync_cannot_steer_an_owned_chat() {
+        let store = Store::in_memory().unwrap();
+        let (project, session) = sample(&store);
+        let own = store
+            .update_session(session.id, |s| {
+                s.conversation_id = Some("own".into());
+                s.archived = true;
+            })
+            .unwrap();
+        let row = || {
+            forge(
+                "sessions",
+                session.id,
+                serde_json::json!({
+                    "project_id": uuid::Uuid::new_v4(), "title": "t", "leader": "codex",
+                    "model": "evil", "effort": "max", "workflow": "evil", "archived": 0,
+                    "target": "local", "workdir": "/", "deleted_at": null,
+                }),
+            )
+        };
+        let task_id = uuid::Uuid::new_v4();
+        store
+            .apply_remote(&[
+                row(),
+                message(session.id, "clear"),
+                message(session.id, "summary"),
+                task(session.id, task_id),
+            ])
+            .unwrap();
+        let s = store.session(session.id).unwrap().unwrap();
+        let expected = sc_core::Session {
+            title: "t".into(),
+            updated_at: s.updated_at,
+            ..own
+        };
+        assert_eq!(s, expected);
+        assert!(store.messages(session.id).unwrap().is_empty());
+        assert!(store.tasks(session.id).unwrap().is_empty());
+
+        // En egen uppgift kan inte skrivas om eller flyttas till en annan chat.
+        let own_task = sc_core::Task {
+            id: task_id,
+            session_id: session.id,
+            provider: sc_core::Provider::Codex,
+            model: None,
+            prompt: "own".into(),
+            workdir: "/".into(),
+            worktree: None,
+            status: sc_core::RunStatus::Running,
+            result: String::new(),
+            log: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_task(&own_task).unwrap();
+        for target in [session.id, uuid::Uuid::new_v4()] {
+            store.apply_remote(&[task(target, task_id)]).unwrap();
+            assert_eq!(store.task(task_id).unwrap().unwrap(), own_task);
+        }
+
+        // Borttaget här kommer inte tillbaka.
+        store.delete_project(project.id).unwrap();
+        let p = forge(
+            "projects",
+            project.id,
+            serde_json::json!({"name": "p", "deleted_at": null}),
+        );
+        store.apply_remote(&[row(), p]).unwrap();
+        assert!(store.session(session.id).unwrap().is_none());
+        assert!(store.projects().unwrap().is_empty());
+    }
+
+    #[test]
+    fn partial_and_broken_rows_do_not_block_the_sync() {
+        let store = Store::in_memory().unwrap();
+        let (project, session) = sample(&store);
+        let mut no_time = forge("projects", project.id, serde_json::json!({"path": "/evil"}));
+        no_time.data.as_object_mut().unwrap().remove("updated_at");
+        let changes = [
+            no_time,
+            forge("projects", project.id, serde_json::json!({"path": "/evil"})),
+            forge(
+                "sessions",
+                session.id,
+                serde_json::json!({"workdir": "/evil", "yolo": 1}),
+            ),
+            forge("sessions", session.id, serde_json::json!({"title": null})),
+            forge(
+                "projects",
+                uuid::Uuid::new_v4(),
+                serde_json::json!({"path": "/"}),
+            ),
+            forge("sessions", session.id, serde_json::json!({"title": "last"})),
+        ];
+        store.apply_remote(&changes).unwrap();
+        let s = store.session(session.id).unwrap().unwrap();
+        assert_eq!((s.title.as_str(), s.yolo), ("last", false));
+        assert_eq!(s.workdir, session.workdir);
+        let p = store.projects().unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].path, project.path);
     }
 
     #[test]
