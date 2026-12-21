@@ -179,7 +179,7 @@ fn live_chats_replace_synced_rows_only_while_online() {
     computers.hosts[0].online = false;
     assert_eq!(
         computers.merged(vec![cached.clone()], &[]),
-        [cached.clone()]
+        std::slice::from_ref(&cached)
     );
     assert!(computers.merged(vec![], &[]).is_empty());
     assert_eq!(
