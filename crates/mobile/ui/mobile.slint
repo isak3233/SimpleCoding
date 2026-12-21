@@ -862,11 +862,18 @@ export component Phone inherits Window {
                 }
                 FocusScope {
                     horizontal-stretch: 1;
+                    height: 76px;
                     capture-key-pressed(e) => {
                         if e.text == Key.Return && !e.modifiers.shift { root.send(); return accept; }
                         return reject;
                     }
-                    TextEdit { text <=> root.draft; placeholder-text: root.running ? "Queue a message…" : "Message…"; wrap: word-wrap; }
+                    TextEdit {
+                        width: parent.width;
+                        height: parent.height;
+                        text <=> root.draft;
+                        placeholder-text: root.running ? "Queue a message…" : "Message…";
+                        wrap: word-wrap;
+                    }
                 }
                 Action {
                     width: 82px; height: 76px;
