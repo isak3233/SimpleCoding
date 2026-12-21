@@ -536,11 +536,11 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             status,
             ..
         } => output(app, name, session_id, seq, RunOutput::Exit(status)),
-        ServerMsg::Task { task } => {
-            let _ = app.store.upsert_task(&task);
-            app.show_tasks();
-            Ok(())
-        }
+        ServerMsg::Task { task } => import::save_task(&app.store, name, &task).map(|saved| {
+            if saved {
+                app.show_tasks();
+            }
+        }),
         ServerMsg::Running { .. } | ServerMsg::Dir { .. } | ServerMsg::Usage { .. } => Ok(()),
         ServerMsg::Error { ref message }
             if [
@@ -570,6 +570,9 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
 }
 
 fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_store::Result<()> {
+    if !import::belongs_to(&app.store, name, id, app.helper_run_owner(id))? {
+        return Ok(());
+    }
     // A user event following Done can start an unattended daemon turn. Give
     // it a live Stop handle, while keeping historical imports side-effect free.
     if !app.has_run(id)
@@ -675,16 +678,21 @@ pub fn refresh_relay(app: &mut App) {
     if c.relay
         .checked
         .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-        || c.relay
-            .capabilities
-            .as_ref()
-            .is_some_and(|caps| caps.allow_yolo != app.config.allow_phone_yolo)
+        || c.relay.capabilities.as_ref().is_some_and(|caps| {
+            caps.allow_yolo != app.config.allow_phone_yolo
+                || caps.allow_approvals != app.config.allow_phone_approvals
+        })
     {
         c.relay.checked = Some(Instant::now());
         let Ok(projects) = app.store.projects() else {
             return;
         };
-        let caps = relay::capabilities(&projects, &app.catalog, app.config.allow_phone_yolo);
+        let caps = relay::capabilities(
+            &projects,
+            &app.catalog,
+            app.config.allow_phone_yolo,
+            app.config.allow_phone_approvals,
+        );
         if c.relay.capabilities.as_ref() != Some(&caps) {
             match relay::registration(&app.store, caps.clone()) {
                 Ok(msg) => {
@@ -756,6 +764,7 @@ fn create_phone_chat(
 }
 
 fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) {
+    let running_yolo = app.runs_with_full_access(id);
     let Some(c) = app
         .remote
         .connections
@@ -766,7 +775,7 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
     };
     let tx = c.tx.clone();
     let stored = app.store.session(id).ok().flatten();
-    if let Err(message) = relay::validate(stored.as_ref(), &action) {
+    if let Err(message) = relay::validate(stored.as_ref(), running_yolo, &action, &app.config) {
         let _ = tx.send(ClientMsg::ComputerError {
             request_id,
             message: message.into(),

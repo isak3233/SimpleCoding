@@ -8,6 +8,7 @@ pub mod markdown;
 pub mod message_time;
 pub mod models;
 pub mod pairing;
+pub mod private;
 pub mod protocol;
 pub mod queue;
 pub mod side;
@@ -336,6 +337,8 @@ pub struct RunRequest {
     /// Får ändra filer i arbetsmappen utan att fråga, men inte köra godtyckliga kommandon
     /// (sidoagenten). Ignoreras när `yolo` är på.
     pub edits_only: bool,
+    /// Mappen har egna Claude-inställningar men är inte betrodd: läs bara användarens.
+    pub ignore_project_settings: bool,
 }
 
 /// En stdio-MCP-server som ledaren ska starta.

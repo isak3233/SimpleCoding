@@ -41,6 +41,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(dir) = std::env::var_os("SIMPLECODING_SCREENSHOT") {
         return screenshot::run(std::path::Path::new(&dir));
     }
+    sc_core::private::own_dir(&sc_core::data_dir())?;
     let store_path = delegation::db_path();
     let store = sc_store::Store::open(&store_path)
         .map_err(|e| anyhow::anyhow!("could not open {}: {e}", store_path.display()))?;

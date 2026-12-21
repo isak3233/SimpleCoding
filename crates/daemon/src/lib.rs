@@ -42,6 +42,7 @@ struct EventLog(Connection);
 
 impl EventLog {
     fn open(path: &Path) -> rusqlite::Result<EventLog> {
+        sc_core::private::database(path);
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(10))?;
         c.pragma_update(None, "journal_mode", "WAL")?;
@@ -240,7 +241,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(data_dir: &Path, mcp_exe: Option<PathBuf>) -> anyhow::Result<Arc<Daemon>> {
-        std::fs::create_dir_all(data_dir)?;
+        sc_core::private::own_dir(data_dir)?;
         let (tx, _) = broadcast::channel(4096);
         Ok(Arc::new(Daemon {
             relay: Default::default(),
@@ -308,10 +309,12 @@ impl Daemon {
         if runs.contains_key(&id) {
             return Err("Session is already running.".into());
         }
+        let store = sc_store::Store::open(&self.db_path).map_err(|e| e.to_string())?;
+        let trusted = store.folder_trusted(&run.workdir);
         let mcp = match (&self.mcp_exe, run.delegation) {
             (Some(exe), true) => {
                 self.ensure_session(&run).map_err(|e| e.to_string())?;
-                sc_mcp::server_for(&run, exe, &["mcp"], &self.db_path).ok()
+                sc_mcp::server_for(&run, trusted, exe, &["mcp"], &self.db_path).ok()
             }
             _ => None,
         };
@@ -325,9 +328,8 @@ impl Daemon {
         let (ready, wait) = std::sync::mpsc::channel();
         let mut registered = false;
         let permissions = sc_adapters::process::Permissions {
-            allowed: sc_store::Store::open(&self.db_path)
-                .map_err(|e| e.to_string())?
-                .allowed_tools(id),
+            allowed: store.allowed_tools(id),
+            trusted,
             #[cfg(test)]
             timeout: std::time::Duration::from_secs(2),
             #[cfg(not(test))]

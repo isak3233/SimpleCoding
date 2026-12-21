@@ -232,6 +232,12 @@ mod tests {
                 .unwrap()
                 .contains("EnvironmentFile=%h/.config/simplecoding/server.env")
         );
+        assert!(fs::read_to_string(&unit).unwrap().contains("UMask=0077"));
+        let data = home.join(".local/share/simplecoding-server");
+        assert_eq!(
+            fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         fs::write(&unit, "# hand-written").unwrap();
         let db = home.join(".local/share/simplecoding-server/sync.db");
         fs::write(&db, "history").unwrap();

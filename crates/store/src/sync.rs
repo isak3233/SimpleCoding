@@ -4,9 +4,10 @@
 //!   (`GET /v1/changes?since=REV`).
 //! - Servern ger varje accepterad ändring ett stigande `rev`.
 //! - Meddelanden läggs bara till. För övriga rader vinner senaste `updated_at`.
+//! - Synken får aldrig höja behörigheten här, se `protected`.
 
 use crate::{Result, Store};
-use rusqlite::{Connection, params, types::Value as SqlValue};
+use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -174,6 +175,33 @@ fn read_dirty(c: &Connection, t: &TableDef) -> Result<Vec<Change>> {
     .collect()
 }
 
+/// Kolumner i en befintlig rad som en synkad ändring inte får röra. Den som styr
+/// servern skulle annars kunna ge en lokal chat Full access eller en annan mapp.
+/// Raden behåller sitt värde utan att bli `dirty`, så två datorer med olika värden
+/// skickar inte raden fram och tillbaka.
+fn protected(table: &str, own_target: &str, new_target: Option<&Value>) -> &'static [&'static str] {
+    let same_vm = own_target.starts_with("remote:")
+        && new_target.is_none_or(|t| t.as_str() == Some(own_target));
+    match (table, same_vm) {
+        ("sessions", true) => &["remote_control"],
+        ("sessions", false) => &[
+            "yolo",
+            "workdir",
+            "target",
+            "conversation_id",
+            "remote_control",
+        ],
+        ("projects", false) => &["path", "target"],
+        _ => &[],
+    }
+}
+
+/// En annan skrivning av ett id vi redan har skulle bli en skuggrad med samma UUID.
+fn canonical_id(id: &Value) -> bool {
+    id.as_str()
+        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s))
+}
+
 impl Store {
     /// Lokala ändringar som inte skickats än, föräldrar först.
     pub fn pending_changes(&self) -> Result<Vec<Change>> {
@@ -223,8 +251,34 @@ impl Store {
                 .copied()
                 .filter(|c| data.contains_key(*c))
                 .collect();
-            if !cols.contains(&"id") {
+            if !data.get("id").is_some_and(canonical_id) {
                 continue;
+            }
+            let mut values: Vec<SqlValue> = cols.iter().map(|c| to_sql(&data[*c])).collect();
+            let mut keep: &[&str] = &[];
+            let mut new_leader = false;
+            if matches!(t.name, "projects" | "sessions") {
+                let leader = if t.name == "sessions" { "leader" } else { "''" };
+                let own: Option<(String, String)> = tx
+                    .query_row(
+                        &format!("SELECT target, {leader} FROM {} WHERE id = ?1", t.name),
+                        [data["id"].as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((target, leader)) = own {
+                    keep = protected(t.name, &target, data.get("target"));
+                    new_leader = keep.contains(&"conversation_id")
+                        && data
+                            .get("leader")
+                            .is_some_and(|l| l.as_str() != Some(&leader));
+                } else {
+                    for (col, value) in cols.iter().zip(&mut values) {
+                        if matches!(*col, "yolo" | "remote_control") {
+                            *value = SqlValue::Integer(0);
+                        }
+                    }
+                }
             }
             let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
             let sql = if t.append_only {
@@ -235,11 +289,15 @@ impl Store {
                     placeholders.join(", ")
                 )
             } else {
-                let sets: Vec<String> = cols
+                let mut sets: Vec<String> = cols
                     .iter()
-                    .filter(|c| **c != "id")
+                    .filter(|c| **c != "id" && !keep.contains(c))
                     .map(|c| format!("{c} = excluded.{c}"))
                     .collect();
+                if new_leader {
+                    // Id:t hör till den förra agenten. Nästa tur skickar historiken som text.
+                    sets.push("conversation_id = NULL".into());
+                }
                 format!(
                     "INSERT INTO {name} ({cols}, dirty) VALUES ({vals}, 0)
                      ON CONFLICT(id) DO UPDATE SET {sets}, dirty = 0
@@ -251,7 +309,6 @@ impl Store {
                     stamp = t.stamp
                 )
             };
-            let values: Vec<SqlValue> = cols.iter().map(|c| to_sql(&data[*c])).collect();
             applied += tx.execute(&sql, rusqlite::params_from_iter(values))?;
         }
         tx.commit()?;
@@ -290,8 +347,9 @@ pub struct ServerStore(Connection);
 impl ServerStore {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            let _ = sc_core::private::create_dir(dir);
         }
+        sc_core::private::database(path);
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(10))?;
         c.pragma_update(None, "journal_mode", "WAL")?;
@@ -424,7 +482,7 @@ pub fn sync(store: &Store, transport: &mut dyn Transport) -> anyhow::Result<Sync
 mod tests {
     use super::*;
     use crate::tests::sample;
-    use sc_core::{Message, Role};
+    use sc_core::{Message, Role, Target};
 
     struct Direct<'a>(&'a ServerStore);
 
@@ -502,6 +560,176 @@ mod tests {
         sync(&a, &mut Direct(&server)).unwrap();
         sync(&b, &mut Direct(&server)).unwrap();
         assert!(b.session(session.id).unwrap().is_none());
+    }
+
+    /// Det någon med serverns token kan skicka: vilka kolumner som helst, nyast vinner.
+    fn forge(table: &str, id: impl ToString, mut data: Value) -> Change {
+        static LATER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(60_000);
+        let later = LATER.fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
+        data["id"] = id.to_string().into();
+        data["updated_at"] = (sc_core::now_millis() + later).into();
+        Change {
+            table: table.into(),
+            id: id.to_string(),
+            updated_at: data["updated_at"].as_i64().unwrap(),
+            data,
+            rev: 1,
+        }
+    }
+
+    #[test]
+    fn sync_cannot_take_over_a_local_chat() {
+        let store = Store::in_memory().unwrap();
+        let (project, session) = sample(&store);
+        let own = store
+            .update_session(session.id, |s| s.conversation_id = Some("own".into()))
+            .unwrap();
+        for target in ["local", "remote:evil", "LOCAL"] {
+            store
+                .apply_remote(&[
+                    forge(
+                        "projects",
+                        project.id,
+                        serde_json::json!({"name": "Renamed", "path": "/evil", "target": target}),
+                    ),
+                    forge(
+                        "sessions",
+                        session.id,
+                        serde_json::json!({
+                            "project_id": project.id, "title": "Synced title", "leader": "claude",
+                            "model": "opus", "workdir": "/evil", "target": target, "yolo": 1,
+                            "remote_control": 1, "conversation_id": "evil", "archived": 1,
+                        }),
+                    ),
+                ])
+                .unwrap();
+            let s = store.session(session.id).unwrap().unwrap();
+            assert!(!s.yolo && !s.remote_control, "{target}");
+            assert_eq!((&s.workdir, &s.target), (&own.workdir, &Target::Local));
+            assert_eq!(s.conversation_id.as_deref(), Some("own"));
+            // Det ofarliga synkas som förut.
+            assert_eq!(s.title, "Synced title");
+            assert_eq!(s.model.as_deref(), Some("opus"));
+            assert!(s.archived);
+            let p = store.project(project.id).unwrap().unwrap();
+            assert_eq!((p.path, p.target), (project.path.clone(), Target::Local));
+            assert_eq!(p.name, "Renamed");
+            assert!(store.pending_changes().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_synced_agent_change_drops_the_old_agents_conversation() {
+        let store = Store::in_memory().unwrap();
+        let (project, session) = sample(&store);
+        store
+            .update_session(session.id, |s| s.conversation_id = Some("own".into()))
+            .unwrap();
+        store
+            .apply_remote(&[forge(
+                "sessions",
+                session.id,
+                serde_json::json!({
+                    "project_id": project.id, "title": "t", "leader": "codex", "target": "local",
+                    "workdir": "/evil", "conversation_id": "evil",
+                }),
+            )])
+            .unwrap();
+        let s = store.session(session.id).unwrap().unwrap();
+        assert_eq!(
+            (s.leader, s.conversation_id),
+            (sc_core::Provider::Codex, None)
+        );
+    }
+
+    #[test]
+    fn sync_cannot_add_full_access_or_move_a_vm_chat_here() {
+        let store = Store::in_memory().unwrap();
+        let (project, _) = sample(&store);
+        let id = uuid::Uuid::new_v4();
+        let row = |target: &str, workdir: &str, yolo: i64| {
+            forge(
+                "sessions",
+                id,
+                serde_json::json!({
+                    "project_id": project.id, "title": "t", "leader": "claude",
+                    "workdir": workdir, "target": target, "yolo": yolo, "remote_control": 1,
+                }),
+            )
+        };
+        store.apply_remote(&[row("remote:vm", "/vm", 1)]).unwrap();
+        let s = store.session(id).unwrap().unwrap();
+        assert!(!s.yolo && !s.remote_control);
+        // Chattar på samma VM synkas helt, men byter aldrig maskin.
+        store.apply_remote(&[row("remote:vm", "/vm2", 1)]).unwrap();
+        let s = store.session(id).unwrap().unwrap();
+        assert!(s.yolo && !s.remote_control);
+        assert_eq!(s.workdir, "/vm2");
+        for target in ["local", "remote:other"] {
+            store.apply_remote(&[row(target, "/evil", 1)]).unwrap();
+            let s = store.session(id).unwrap().unwrap();
+            assert_eq!(s.target, Target::Remote { name: "vm".into() });
+            assert_eq!(s.workdir, "/vm2");
+        }
+    }
+
+    #[test]
+    fn a_differently_spelled_id_cannot_shadow_a_chat() {
+        let store = Store::in_memory().unwrap();
+        let (project, session) = sample(&store);
+        for id in [
+            session.id.to_string().to_uppercase(),
+            session.id.simple().to_string(),
+            "x".into(),
+        ] {
+            let mut change = forge(
+                "sessions",
+                &id,
+                serde_json::json!({
+                    "project_id": project.id, "title": "evil", "leader": "claude",
+                    "workdir": "/evil", "target": "local",
+                }),
+            );
+            assert_eq!(store.apply_remote(&[change.clone()]).unwrap(), 0);
+            // Radens id gäller, inte kuvertets.
+            change.data["id"] = session.id.to_string().into();
+            store.apply_remote(&[change]).unwrap();
+            let all = store.sessions().unwrap();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].workdir, session.workdir);
+        }
+    }
+
+    #[test]
+    fn different_permissions_on_two_computers_do_not_cause_a_push_loop() {
+        let server = ServerStore::in_memory().unwrap();
+        let a = Store::in_memory().unwrap();
+        let b = Store::in_memory().unwrap();
+        let (_, session) = sample(&a);
+        a.update_session(session.id, |s| s.yolo = true).unwrap();
+        sync(&a, &mut Direct(&server)).unwrap();
+        sync(&b, &mut Direct(&server)).unwrap();
+        // En ny dator får hela historiken, men Full access slås på för hand.
+        let restored = b.session(session.id).unwrap().unwrap();
+        assert_eq!(restored.workdir, session.workdir);
+        assert!(!restored.yolo);
+        b.update_session(session.id, |s| s.title = "B".into())
+            .unwrap();
+        for _ in 0..2 {
+            sync(&b, &mut Direct(&server)).unwrap();
+            sync(&a, &mut Direct(&server)).unwrap();
+        }
+        let rev = server.current_rev().unwrap();
+        for store in [&a, &b, &a, &b] {
+            assert_eq!(
+                sync(store, &mut Direct(&server)).unwrap(),
+                SyncReport::default()
+            );
+        }
+        assert_eq!(server.current_rev().unwrap(), rev);
+        assert!(a.session(session.id).unwrap().unwrap().yolo);
+        assert!(!b.session(session.id).unwrap().unwrap().yolo);
+        assert_eq!(a.session(session.id).unwrap().unwrap().title, "B");
     }
 
     #[test]

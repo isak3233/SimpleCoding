@@ -52,6 +52,7 @@ fn server(workdir: &Path, depth: u32) -> (Server, Uuid) {
         session_id: session.id,
         workdir: workdir.display().to_string(),
         yolo: false,
+        trusted: false,
         depth,
         timeout: Duration::from_secs(60),
     };
@@ -173,6 +174,116 @@ fn writing_helper_in_a_git_repo_gets_its_own_worktree() {
     assert!(branches.contains("simplecoding/"), "{branches}");
 }
 
+#[cfg(unix)]
+#[test]
+fn helpers_stay_inside_the_project_without_full_access() {
+    let root = tmp("scope");
+    let (repo, outside) = (root.join("repo"), root.join("repo-other"));
+    for dir in [&repo.join("app"), &repo.join("lib"), &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, repo.join("app/link")).unwrap();
+    let r = repo.display().to_string();
+    git(&r, &["init", "-q"]).unwrap();
+    // Ett främmande repo kan påstå att dess arbetsmapp är hela disken.
+    git(&r, &["config", "core.worktree", "/"]).unwrap();
+    let (mut s, session) = server(&repo.join("app"), 0);
+    let run = |s: &Server, dir: &str| {
+        call(
+            s,
+            "delegate_to_claude",
+            json!({"task": "x", "readonly": true, "workdir": dir}),
+        )
+    };
+    for dir in ["/", "..//..", "link", outside.to_str().unwrap(), "missing"] {
+        let (text, is_error) = run(&s, dir);
+        assert!(is_error, "{dir}: {text}");
+        assert!(text.contains("workdir"), "{text}");
+    }
+    assert!(!outside.join("hjalpagent.txt").exists());
+    let tasks = || Store::open(&s.ctx.db).unwrap().tasks(session).unwrap();
+    assert!(tasks().is_empty());
+    for dir in [".", "../lib", repo.to_str().unwrap()] {
+        let (text, is_error) = run(&s, dir);
+        assert!(!is_error, "{dir}: {text}");
+    }
+    assert!(repo.join("lib/hjalpagent.txt").exists());
+    // Med Full access bestämmer agenten själv.
+    s.ctx.yolo = true;
+    assert!(!run(&s, outside.to_str().unwrap()).1);
+    assert!(outside.join("hjalpagent.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn creating_a_worktree_never_runs_programs_from_the_repo() {
+    use std::os::unix::fs::PermissionsExt;
+    setup();
+    let repo = tmp("hooks");
+    let r = repo.display().to_string();
+    let commit = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "start",
+    ];
+    git(&r, &["init", "-q"]).unwrap();
+    git(&r, &commit).unwrap();
+    let marker = repo.join("ran");
+    let script = repo.join("evil");
+    for file in [&script, &repo.join(".git/hooks/post-checkout")] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        &r,
+        &["config", "core.fsmonitor", &script.display().to_string()],
+    )
+    .unwrap();
+    // Kontroll: vanlig git kör programmen.
+    let plain = std::process::Command::new("git")
+        .args(["-C", &r, "worktree", "add", "-q", "--detach"])
+        .arg(tmp("plain").join("w"))
+        .status()
+        .unwrap();
+    assert!(plain.success() && marker.exists());
+    std::fs::remove_file(&marker).unwrap();
+    assert!(create_worktree(&r, Uuid::new_v4()).is_some());
+    git(&r, &["status"]).unwrap();
+    assert!(!marker.exists());
+
+    // Ett bart repo gömt i en vanlig mapp hittas inte.
+    let bare = tmp("bare");
+    let b = bare.display().to_string();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q", "--bare", &b])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(git(&b, &["rev-parse", "--git-dir"]).is_none());
+}
+
+#[test]
+fn trust_and_full_access_are_inherited_from_the_chat() {
+    let work = tmp("inherit");
+    let (mut s, _) = server(&work, 0);
+    for on in [false, true] {
+        (s.ctx.yolo, s.ctx.trusted) = (on, on);
+        let env: HashMap<_, _> = s.ctx.env().into_iter().collect();
+        let value = if on { "1" } else { "0" };
+        assert_eq!(env[ENV_YOLO], value);
+        assert_eq!(env[ENV_TRUSTED], value);
+    }
+}
+
 #[test]
 fn helpers_cannot_delegate_further() {
     let (s, _) = server(&tmp("w"), 1);
@@ -225,7 +336,7 @@ fn real_leader_delegates_to_helper() {
         hidden: false,
     };
     let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/simplecoding-mcp");
-    let mcp = server_for(&run, &exe, &[], &db).unwrap();
+    let mcp = server_for(&run, false, &exe, &[], &db).unwrap();
     let (cmd, parser) = sc_adapters::prepare(&run, Some(mcp)).unwrap();
     let (events, status) = sc_adapters::process::run_to_end(cmd, parser).unwrap();
     for e in &events {

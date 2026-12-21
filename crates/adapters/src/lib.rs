@@ -4,7 +4,10 @@
 pub mod discover;
 pub mod parse;
 pub mod process;
+mod project;
 pub mod usage;
+
+pub use project::git_root;
 
 use sc_core::protocol::RunSpec;
 use sc_core::{AgentAdapter, CommandSpec, EventParser, McpServer, Provider, RunRequest};
@@ -31,12 +34,39 @@ fn clean(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// `--flagga=värde`, så att värdet aldrig kan läsas som en egen flagga.
 fn push_option(args: &mut Vec<String>, flag: &str, value: &Option<String>) {
     if let Some(v) = clean(value) {
-        args.push(flag.into());
-        args.push(v.to_string());
+        args.push(format!("{flag}={v}"));
     }
 }
+
+/// Värden som kan komma från sync, telefonen eller en agent. `claude --resume --version`
+/// kör `--version`, så ett värde som ser ut som en flagga får aldrig nå kommandoraden.
+fn check_values(run: &RunSpec) -> Result<(), String> {
+    for (name, value) in [
+        ("model", &run.model),
+        ("effort", &run.effort),
+        ("conversation id", &run.resume),
+    ] {
+        if clean(value).is_some_and(|v| v.starts_with('-') || v.chars().any(char::is_control)) {
+            return Err(format!(
+                "Invalid {name}: it cannot start with \"-\" or contain control characters."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Visas i chatten när mappens egna inställningar hoppas över.
+pub const UNTRUSTED_NOTICE: &str =
+    "This folder's own Claude settings were ignored because the folder is not trusted.";
+
+/// Utan projektinställningar läser Claude inte heller CLAUDE.md. Den är bara text, så
+/// agenten får läsa den själv.
+const READ_CLAUDE_MD: &str = "Project settings were not loaded, so CLAUDE.md was not read \
+automatically. If there is a CLAUDE.md in this folder or its parent folders up to the Git top \
+level, read it before you start and follow it.";
 
 /// Codex har `minimal … xhigh` men inte `max`.
 fn codex_effort(effort: &str) -> String {
@@ -71,7 +101,14 @@ impl Claude {
         push_option(&mut a, "--model", &r.model);
         push_option(&mut a, "--resume", &r.resume);
         push_option(&mut a, "--effort", &r.effort);
-        push_option(&mut a, "--append-system-prompt", &r.instructions);
+        let mut instructions = r.instructions.clone();
+        if r.ignore_project_settings {
+            a.push("--setting-sources=user".into());
+            let text = instructions.get_or_insert_default();
+            text.push_str("\n\n");
+            text.push_str(READ_CLAUDE_MD);
+        }
+        push_option(&mut a, "--append-system-prompt", &instructions);
         if r.yolo {
             a.push("--dangerously-skip-permissions".into());
         } else if r.edits_only {
@@ -110,6 +147,9 @@ impl AgentAdapter for Claude {
     /// Obs: `--remote-control` ignoreras tyst tillsammans med `-p` (testat i 2.1.329),
     /// så fjärrstyrning körs som en egen process. Se SPEC avsnitt 8.
     fn remote_control_command(&self, name: &str, yolo: bool) -> Option<CommandSpec> {
+        // Titeln kan vara synkad från en annan dator.
+        let name = name.replace(char::is_control, " ");
+        let name = name.trim_start_matches(|c: char| c == '-' || c.is_whitespace());
         let mut a = args(&["remote-control", "--name", name]);
         if yolo {
             a.extend(args(&["--permission-mode", "bypassPermissions"]));
@@ -275,41 +315,67 @@ pub fn prepare(
     run: &RunSpec,
     mcp: Option<McpServer>,
 ) -> Result<(Command, Box<dyn EventParser>), String> {
-    prepare_with(run, mcp, true)
+    prepare_inner(run, mcp, true, false, false).map(|p| (p.cmd, p.parser))
 }
 
-/// `own_group = false` för hjälpagenter som ska dö med ledaren.
-pub fn prepare_with(
+/// För hjälpagenter, som ska dö med ledaren och ärver om mappen är betrodd.
+pub fn prepare_helper(
     run: &RunSpec,
-    mcp: Option<McpServer>,
-    own_group: bool,
+    trusted: bool,
 ) -> Result<(Command, Box<dyn EventParser>), String> {
-    prepare_inner(run, mcp, own_group, false)
+    prepare_inner(run, None, false, false, trusted).map(|p| (p.cmd, p.parser))
+}
+
+/// Visa meddelandet en gång per chat, inte i varje tur.
+fn first_notice(session: uuid::Uuid) -> bool {
+    static SHOWN: std::sync::Mutex<std::collections::BTreeSet<uuid::Uuid>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    SHOWN.lock().unwrap().insert(session)
 }
 
 pub fn spawn_turn(
     permissions: process::Permissions,
     run: &RunSpec,
     mcp: Option<McpServer>,
-    sink: impl FnMut(process::RunOutput) + Send + 'static,
+    mut sink: impl FnMut(process::RunOutput) + Send + 'static,
 ) -> Result<process::RunHandle, String> {
-    let stream = run.provider == Provider::Claude && !run.hidden && !run.edits_only;
-    let (cmd, parser) = prepare_inner(run, mcp, true, stream)?;
+    let main = !run.hidden && !run.edits_only;
+    let stream = run.provider == Provider::Claude && main;
+    let p = prepare_inner(run, mcp, true, stream, permissions.trusted)?;
+    let mut notice = p.ignored_settings && main && first_notice(run.session_id);
     process::spawn_input(
-        cmd,
-        parser,
+        p.cmd,
+        p.parser,
         permissions,
         stream.then_some(run.prompt.as_str()),
-        sink,
+        move |out| {
+            if std::mem::take(&mut notice) {
+                // `Text` syns i alla versioner av appen och telefonen.
+                sink(process::RunOutput::Event(sc_core::AgentEvent::Text {
+                    text: UNTRUSTED_NOTICE.into(),
+                }));
+            }
+            sink(out)
+        },
     )
     .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))
 }
+
+struct Prepared {
+    cmd: Command,
+    parser: Box<dyn EventParser>,
+    ignored_settings: bool,
+}
+
+/// Enda vägen från en `RunSpec` till ett kommando.
 fn prepare_inner(
     run: &RunSpec,
     mcp: Option<McpServer>,
     own_group: bool,
     stream: bool,
-) -> Result<(Command, Box<dyn EventParser>), String> {
+    trusted: bool,
+) -> Result<Prepared, String> {
+    check_values(run)?;
     let adapter = adapter(run.provider);
     let name = run.provider.program();
     let program = discover::find(name).ok_or_else(|| {
@@ -324,6 +390,10 @@ fn prepare_inner(
     if !workdir.is_dir() {
         return Err(format!("Project folder does not exist: {}", run.workdir));
     }
+    let ignored_settings = run.provider == Provider::Claude
+        && !run.yolo
+        && !trusted
+        && project::has_claude_settings(workdir);
     let request = RunRequest {
         prompt: run.prompt.clone(),
         model: run.model.clone(),
@@ -333,6 +403,7 @@ fn prepare_inner(
         effort: run.effort.clone(),
         instructions: run.instructions.clone(),
         edits_only: run.edits_only,
+        ignore_project_settings: ignored_settings,
     };
     let spec = if stream {
         Claude::command(&request, true)
@@ -349,7 +420,11 @@ fn prepare_inner(
     } else {
         adapter.parser()
     };
-    Ok((cmd, parser))
+    Ok(Prepared {
+        cmd,
+        parser,
+        ignored_settings,
+    })
 }
 
 /// Kommandot som registrerar vår MCP-server hos agy (globalt, en gång).
@@ -410,7 +485,106 @@ mod tests {
             model: Some("  ".into()),
             ..Default::default()
         };
-        assert!(!Claude.run_command(&r).args.contains(&"--model".into()));
+        let args = Claude.run_command(&r).args;
+        assert!(!args.iter().any(|a| a.starts_with("--model")));
+    }
+
+    fn spec(provider: Provider) -> RunSpec {
+        RunSpec {
+            session_id: uuid::Uuid::new_v4(),
+            provider,
+            model: None,
+            workdir: "/".into(),
+            prompt: "x".into(),
+            resume: None,
+            yolo: false,
+            delegation: false,
+            effort: None,
+            instructions: None,
+            edits_only: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn values_that_look_like_options_never_reach_a_cli() {
+        type Field = fn(&mut RunSpec) -> &mut Option<String>;
+        let fields: [(&str, Field); 3] = [
+            ("model", |r| &mut r.model),
+            ("effort", |r| &mut r.effort),
+            ("conversation id", |r| &mut r.resume),
+        ];
+        for provider in Provider::ALL {
+            for (name, field) in fields {
+                for bad in [
+                    "--dangerously-skip-permissions",
+                    " -c",
+                    "a\nb",
+                    "a\u{1b}[0m",
+                    "-",
+                ] {
+                    let mut run = spec(provider);
+                    *field(&mut run) = Some(bad.into());
+                    for result in [prepare(&run, None), prepare_helper(&run, true)] {
+                        let e = result.err().unwrap();
+                        assert!(e.starts_with(&format!("Invalid {name}")), "{bad:?}: {e}");
+                    }
+                }
+                let mut run = spec(provider);
+                *field(&mut run) = Some("claude-opus-5-5[1m]".into());
+                assert_eq!(check_values(&run), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn values_share_an_argument_with_their_option() {
+        let r = RunRequest {
+            prompt: "x".into(),
+            model: Some("m".into()),
+            resume: Some("id".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        for (provider, resume) in [
+            (Provider::Claude, "--resume=id"),
+            (Provider::Codex, "id"),
+            (Provider::Antigravity, "--conversation=id"),
+        ] {
+            let args = adapter(provider).run_command(&r).args;
+            assert!(args.contains(&"--model=m".into()), "{args:?}");
+            assert!(args.contains(&resume.into()), "{args:?}");
+            assert!(!args.contains(&"m".into()) && !args.contains(&"low".into()));
+        }
+        let title = "--permission-mode bypassPermissions\n";
+        let spec = Claude.remote_control_command(title, false).unwrap();
+        assert_eq!(spec.args[2].trim(), "permission-mode bypassPermissions");
+    }
+
+    #[test]
+    fn ignored_project_settings_keep_the_chats_instructions() {
+        let mut r = RunRequest {
+            prompt: "x".into(),
+            ..Default::default()
+        };
+        assert!(
+            !Claude
+                .run_command(&r)
+                .args
+                .contains(&"--setting-sources=user".into())
+        );
+        r.ignore_project_settings = true;
+        for instructions in [None, Some("Workflow".to_string())] {
+            r.instructions = instructions.clone();
+            let args = Claude.run_command(&r).args;
+            assert!(args.contains(&"--setting-sources=user".into()));
+            let text = args
+                .iter()
+                .find_map(|a| a.strip_prefix("--append-system-prompt="))
+                .unwrap();
+            assert!(text.starts_with(instructions.as_deref().unwrap_or("Project settings")));
+            assert!(text.contains("CLAUDE.md"));
+        }
     }
 
     #[test]
@@ -463,17 +637,13 @@ mod tests {
             ..Default::default()
         };
         let claude = Claude.run_command(&r).args;
-        assert!(claude.windows(2).any(|w| w == ["--effort", "max"]));
-        assert!(
-            claude
-                .windows(2)
-                .any(|w| w == ["--append-system-prompt", "Use Codex for code."])
-        );
+        assert!(claude.contains(&"--effort=max".into()));
+        assert!(claude.contains(&"--append-system-prompt=Use Codex for code.".into()));
         let codex = Codex.run_command(&r).args;
         assert!(codex.contains(&"model_reasoning_effort=\"xhigh\"".to_string()));
         assert!(codex.contains(&"developer_instructions=\"Use Codex for code.\"".to_string()));
         let agy = Antigravity.run_command(&r).args;
-        assert!(agy.windows(2).any(|w| w == ["--effort", "max"]));
+        assert!(agy.contains(&"--effort=max".into()));
         assert!(agy.last().unwrap().starts_with("<instructions>"));
         assert!(agy.last().unwrap().ends_with("\n\nx"));
     }

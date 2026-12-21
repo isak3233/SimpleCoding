@@ -180,6 +180,7 @@ Description=SimpleCoding server
 Environment=SIMPLECODING_DB=%h/simplecoding/data.db
 ExecStart=%h/simplecoding/simplecoding-server
 Restart=on-failure
+UMask=0077
 
 [Install]
 WantedBy=default.target

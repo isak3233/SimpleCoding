@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 pub struct Permissions {
     pub allowed: Vec<String>,
+    /// Användaren litar på mappen på den här maskinen (`Store::folder_trusted`).
+    pub trusted: bool,
     pub timeout: Duration,
 }
 
@@ -11,6 +13,7 @@ impl Default for Permissions {
     fn default() -> Self {
         Self {
             allowed: vec![],
+            trusted: false,
             timeout: Duration::from_secs(15 * 60),
         }
     }

@@ -53,6 +53,8 @@ impl RunCtl {
 
 struct Running {
     ctl: RunCtl,
+    /// Startad med Full access, även om det stängts av sedan dess.
+    yolo: bool,
     started: Instant,
 }
 
@@ -794,6 +796,7 @@ impl App {
                     id,
                     Running {
                         ctl,
+                        yolo: session.yolo,
                         started: Instant::now(),
                     },
                 );
@@ -826,14 +829,16 @@ impl App {
     }
 
     fn start_local(&mut self, spec: RunSpec) -> Result<RunCtl, String> {
+        let trusted = self.store.folder_trusted(&spec.workdir);
         let mcp = if spec.delegation {
-            crate::delegation::mcp_server(&spec).ok()
+            crate::delegation::mcp_server(&spec, trusted).ok()
         } else {
             None
         };
         let id = spec.session_id;
         let permissions = sc_adapters::process::Permissions {
             allowed: self.store.allowed_tools(id),
+            trusted,
             ..Default::default()
         };
         let handle = sc_adapters::spawn_turn(permissions, &spec, mcp, move |out| {
@@ -1110,12 +1115,27 @@ impl App {
             || self.summary_runs.contains_key(&helpers::summary_id(id))
     }
 
+    /// Kör chatten med Full access just nu, oavsett vad som gäller nästa tur?
+    pub fn runs_with_full_access(&self, id: Uuid) -> bool {
+        self.runs.get(&id).is_some_and(|r| r.yolo)
+    }
+
+    /// Chatten som en sidoagents eller sammanfattnings körning `id` hör till.
+    pub fn helper_run_owner(&self, id: Uuid) -> Option<Uuid> {
+        let (side, summary) = (crate::side::side_id(id), helpers::summary_id(id));
+        if self.side_runs.contains_key(&side) {
+            return Some(side);
+        }
+        self.summary_runs.contains_key(&summary).then_some(summary)
+    }
+
     pub fn attach_remote(&mut self, id: Uuid, run: crate::remote::RemoteRun) {
         self.update_session(id, |s| s.status = RunStatus::Running);
         self.runs.insert(
             id,
             Running {
                 ctl: RunCtl::Remote(run),
+                yolo: false,
                 started: Instant::now(),
             },
         );

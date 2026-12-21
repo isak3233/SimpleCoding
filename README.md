@@ -49,8 +49,8 @@ Binärerna är inte signerade:
   `54:1C:37:AB:17:31:B9:45:BD:6F:38:55:5F:BA:C5:E3:A8:9D:DC:AE:95:26:7C:80:D2:A9:1E:30:A4:B5:39:CA`.
 - **Parkoppla:** i desktopappen **Settings → Remote machines (VMs) → Edit → Pair phone…**.
   Appen skapar en egen SSH-nyckel för telefonen och lägger den i VM:ens `~/.ssh/authorized_keys`
-  med `restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:<port>"`, så att
-  nyckeln bara kan nå daemonen. Öppna SimpleCoding på telefonen, tryck **Scan QR code** och
+  med `restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:<port>"` och
+  `permitlisten="127.0.0.1:1"`, så att nyckeln bara kan nå daemonen och synkservern. Öppna SimpleCoding på telefonen, tryck **Scan QR code** och
   rikta kameran mot QR-koden från **Pair phone…** (appen ber om kamerabehörighet första
   gången). Det går fortfarande att klistra in texten i stället (**Copy pairing text** på
   datorn). Koden börjar nu med `SCPAIR2:` och är mycket kortare (QR 49×49 i stället för
@@ -87,7 +87,9 @@ Binärerna är inte signerade:
   gjord med v0.6.0 eller senare. Med en äldre visar appen *Pair again to see chats from your
   computers*.
 - **Ta bort telefonens åtkomst:** ta bort raden som slutar med `simplecoding-phone-…` i VM:ens
-  `~/.ssh/authorized_keys`.
+  `~/.ssh/authorized_keys`. Nya rader slutar med datum, tid (UTC) och en kort kod, så att
+  flera telefoner går att skilja åt. Telefonen känner också till daemonens token. Byt den om
+  telefonen kommit bort.
 
 ### Uppdatera
 
@@ -293,6 +295,38 @@ Det första svaret gäller på alla enheter. Utan svar nekas anropet efter 15 mi
 chatten, även efter omstart. Samma val finns för andra verktyg. Uppdatera även
 VM-tjänsten om du använder telefonen eller kör på en VM. Godkännanden i appen
 fungerar bara med Claude.
+
+## Säkerhet
+
+**Nåbart utifrån:** bara VM:ens SSH-port. Daemonen (7879) och synkservern (7878) lyssnar på
+`127.0.0.1`, kräver en token och nås genom SSH-tunnel. Datorn öppnar inga portar; den ansluter
+själv till VM:en. Den som har token kan köra agenter som din användare på VM:en.
+
+**Telefonen på VM:en:** får starta chattar i valfri mapp, även med *Full access*, och godkänna
+verktyg. Dess SSH-nyckel kan inte öppna ett skal eller nå andra portar.
+
+**Telefonen (och VM:en) på datorn:** får läsa och skriva i lokala chattar, skapa chattar i
+befintliga projekt, stoppa agenter och neka verktyg. Resten bestämmer du på datorn:
+
+| Inställning på datorn | Standard | Behövs för att telefonen ska få |
+|---|---|---|
+| *Let the phone use chats on this computer* | på | använda lokala chattar alls |
+| *Allow Full access from the phone* (`allow_phone_yolo`) | av | starta eller skriva i chattar med *Full access* |
+| *Approve tools from the phone* (`allow_phone_approvals`) | **av (nytt)** | godkänna verktyg i lokala chattar |
+
+`allow_phone_approvals` saknar än så länge knapp. Skriv `allow_phone_approvals = true` överst i
+`~/.config/simplecoding/config.toml` och starta om appen. *Always allow* går bara att välja på
+datorn för lokala chattar.
+
+- **Sync** kan inte slå på *Full access*, byta mapp eller flytta en chat mellan dator och VM. På
+  en ny dator kommer chattarna tillbaka med *Full access* av.
+- **Främmande mappar:** har projektet egna Claude-inställningar (`.claude/settings.json`,
+  `.claude/settings.local.json` eller `.mcp.json`) hoppar appen över dem, eftersom de kan köra
+  program utan att fråga. Det gäller inte med *Full access*. Antigravity startar MCP-servrar från
+  `.agents/` utan att fråga, och det kan appen inte stänga av. Öppna inte okända repon med
+  Antigravity.
+- **Hjälpagenter** håller sig till chattens projekt när *Full access* är av.
+- **Filer:** datamappar och databaser kan bara läsas av din användare (Linux och macOS).
 
 ## Skärmdumpar
 

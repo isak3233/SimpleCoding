@@ -5,7 +5,7 @@ cd "$GITHUB_WORKSPACE"
 mkdir -p "$OUT" "$E2E/project" "$E2E/home/e2e-projects/demo/.git"
 ssh-keygen -q -t ed25519 -N "" -f "$E2E/host"
 ssh-keygen -q -t ed25519 -N "" -f "$E2E/phone"
-echo "restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:7979\",permitopen=\"127.0.0.1:7878\" $(cat "$E2E/phone.pub")" > "$E2E/authorized_keys"
+echo "restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:7979\",permitopen=\"127.0.0.1:7878\",permitlisten=\"127.0.0.1:1\" $(cat "$E2E/phone.pub")" > "$E2E/authorized_keys"
 cat > "$E2E/sshd_config" <<CONFIG
 ListenAddress 0.0.0.0
 Port 2222

@@ -20,6 +20,22 @@ fn parse_response(output: &str) -> Result<(&str, &str, &str), String> {
     ))
 }
 
+/// Datum, tid (UTC) och början av nyckelns fingeravtryck, så att två telefoner kan skiljas
+/// åt i `authorized_keys`. Äldre rader har samma början men bara datumet.
+fn comment(key: &PrivateKey, now: time::OffsetDateTime) -> String {
+    let print = key.fingerprint(ssh_key::HashAlg::Sha256);
+    let print: String = print.as_bytes()[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(
+        "simplecoding-phone-{}T{:02}-{:02}-{print}",
+        now.date(),
+        now.hour(),
+        now.minute()
+    )
+}
+
 fn provision(
     t: &RemoteTarget,
     config: &str,
@@ -34,10 +50,8 @@ fn provision(
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|_| "Cannot generate phone key.")?;
     let mut key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
-    key.set_comment(format!(
-        "simplecoding-phone-{}",
-        time::OffsetDateTime::now_utc().date()
-    ));
+    let comment = comment(&key, time::OffsetDateTime::now_utc());
+    key.set_comment(comment);
     let public = key
         .public_key()
         .to_openssh()
@@ -156,6 +170,7 @@ mod tests {
             .unwrap();
         let config = "user dev\nhostname build.example.org\nport 2222\n";
         let mut keys = Vec::new();
+        let mut comments = Vec::new();
         for _ in 0..2 {
             let code = provision(&t, config, |script| {
                 assert!(!script.contains("PRIVATE KEY"));
@@ -175,7 +190,7 @@ mod tests {
                     assert!(script.contains(part), "{part}");
                 }
                 let options =
-                    r#"restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:9000",permitopen="127.0.0.1:7878" "#;
+                    r#"restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:9000",permitopen="127.0.0.1:7878",permitlisten="127.0.0.1:1" "#;
                 let line = script
                     .split_once(options)
                     .unwrap()
@@ -184,7 +199,14 @@ mod tests {
                     .unwrap()
                     .0;
                 assert!(line.starts_with("ssh-ed25519 "));
-                assert!(line.contains(" simplecoding-phone-"));
+                let comment = line.rsplit(' ').next().unwrap();
+                assert!(comment.starts_with("simplecoding-phone-20"));
+                assert!(
+                    comment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                );
+                comments.push(comment.to_string());
                 keys.push(line.to_string());
                 Ok(format!(
                     "SC_TOKEN=test\nSC_HOST_KEY={host_key}\nSC_USER=dev\n"
@@ -213,6 +235,7 @@ mod tests {
             assert!(pixels.as_slice().contains(&Rgb8Pixel::new(0, 0, 0)));
         }
         assert_ne!(keys[0], keys[1]);
+        assert_ne!(comments[0], comments[1]);
         assert!(provision(&t, "hostname build\nport 0", |_| unreachable!()).is_err());
         assert_eq!(
             provision(&t, config, |_| Err("offline".into())).unwrap_err(),

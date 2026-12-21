@@ -180,6 +180,12 @@ fn task_row(row: &Row) -> Result<Task> {
     })
 }
 
+/// Den verkliga sökvägen, så att en omdirigerad länk inte ärver förtroendet.
+fn trust_key(path: &str) -> String {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    format!("trusted:{}", real.display())
+}
+
 /// Strikt stigande tid i ms även om klockan står still mellan två anrop.
 fn stamp(previous: i64) -> i64 {
     sc_core::now_millis().max(previous + 1)
@@ -188,8 +194,9 @@ fn stamp(previous: i64) -> i64 {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            let _ = sc_core::private::create_dir(dir);
         }
+        sc_core::private::database(path);
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(10))?;
         c.pragma_update(None, "journal_mode", "WAL")?;
@@ -594,6 +601,20 @@ impl Store {
         }
         Ok(())
     }
+
+    // ---- Betrodda mappar ----
+
+    /// Får mappens egna Claude-inställningar (hooks, MCP-servrar) användas här?
+    /// Ligger i `meta`, som aldrig synkas och som inget protokollmeddelande kan ändra.
+    pub fn folder_trusted(&self, path: &str) -> bool {
+        self.meta(&trust_key(path))
+            .is_ok_and(|v| v.as_deref() == Some("1"))
+    }
+
+    pub fn set_folder_trusted(&self, path: &str, trusted: bool) -> Result<()> {
+        self.set_meta(&trust_key(path), if trusted { "1" } else { "0" })
+    }
+
     // ---- Meta ----
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -714,6 +735,20 @@ pub(crate) mod tests {
         assert!(!sessions[0].archived);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_trust_is_off_by_default_and_never_leaves_the_machine() {
+        let store = Store::in_memory().unwrap();
+        let (project, _) = sample(&store);
+        assert!(!store.folder_trusted(&project.path));
+        store.set_folder_trusted(&project.path, true).unwrap();
+        assert!(store.folder_trusted(&project.path));
+        assert!(!store.folder_trusted("/tmp"));
+        let sent = serde_json::to_string(&store.pending_changes().unwrap()).unwrap();
+        assert!(!sent.contains("trusted"), "{sent}");
+        store.set_folder_trusted(&project.path, false).unwrap();
+        assert!(!store.folder_trusted(&project.path));
     }
 
     #[test]

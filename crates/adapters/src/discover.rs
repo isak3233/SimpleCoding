@@ -22,7 +22,7 @@ fn login_shell_path() -> Option<&'static str> {
         }
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         let output = run_with_timeout(
-            std::process::Command::new(shell)
+            crate::process::clean_env(&mut std::process::Command::new(shell))
                 .args(["-lic", "printf '\\n__SC_PATH__%s\\n' \"$PATH\""]),
             std::time::Duration::from_secs(5),
         )?;
@@ -218,7 +218,9 @@ pub fn shim_target(text: &str) -> Option<String> {
 /// Version från `<program> --version`, eller `None` om programmet inte går att köra.
 pub fn version(program: &Program) -> Option<String> {
     let mut cmd = std::process::Command::new(&program.path);
-    cmd.args(&program.prefix_args).arg("--version");
+    crate::process::clean_env(&mut cmd)
+        .args(&program.prefix_args)
+        .arg("--version");
     crate::process::hide_console(&mut cmd);
     let out = run_with_timeout(&mut cmd, std::time::Duration::from_secs(15))?;
     out.lines()
@@ -230,7 +232,9 @@ pub fn version(program: &Program) -> Option<String> {
 /// Kör `program args…` och returnerar stdout+stderr, eller `None` vid fel/timeout.
 pub fn output(program: &Program, args: &[&str], timeout_secs: u64) -> Option<String> {
     let mut cmd = std::process::Command::new(&program.path);
-    cmd.args(&program.prefix_args).args(args);
+    crate::process::clean_env(&mut cmd)
+        .args(&program.prefix_args)
+        .args(args);
     crate::process::hide_console(&mut cmd);
     cmd.stderr(std::process::Stdio::null());
     run_with_timeout(&mut cmd, std::time::Duration::from_secs(timeout_secs))
@@ -249,7 +253,8 @@ pub fn agy_models(timeout_secs: u64) -> sc_core::models::Models {
 pub fn succeeds(program: &Program, args: &[&str], timeout_secs: u64) -> Option<bool> {
     use std::process::Stdio;
     let mut cmd = std::process::Command::new(&program.path);
-    cmd.args(&program.prefix_args)
+    crate::process::clean_env(&mut cmd)
+        .args(&program.prefix_args)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub disable_computer_relay: bool,
     pub allow_phone_yolo: bool,
+    /// Får telefonen godkänna verktyg i den här datorns chattar? Neka får den alltid.
+    pub allow_phone_approvals: bool,
     /// Delad hemlighet mellan app, daemon och server.
     pub token: Option<String>,
     /// Manuell synkserver när ingen VM är vald.
@@ -98,16 +100,11 @@ pub fn save(config: &Config) -> Result<()> {
 
 pub fn save_to(config: &Config, p: &Path) -> Result<()> {
     if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::private::create_dir(dir)?;
     }
     let text = toml::to_string_pretty(config)?;
     let tmp = p.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
+    crate::private::write(&tmp, text)?;
     std::fs::rename(&tmp, p)?;
     Ok(())
 }
@@ -137,6 +134,7 @@ ssh_host = "opc@vm"
 "#,
         )
         .unwrap();
+        assert!(!c.allow_phone_yolo && !c.allow_phone_approvals);
         assert_eq!(c.targets[0].daemon_port, 7879);
         assert!(!c.targets[0].sync);
         assert_eq!(c.targets[0].sync_port, 7878);

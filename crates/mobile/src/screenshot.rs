@@ -401,6 +401,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             name: "Leader".into(),
         }],
         allow_yolo: false,
+        allow_approvals: true,
     };
     let hosts = [
         studio,

@@ -79,6 +79,21 @@ impl RunHandle {
     }
 }
 
+/// Tjänsternas egna variabler. Token ger full kontroll över daemonen, så ingen agent
+/// eller annat barnprogram får ärva den.
+const PRIVATE_ENV: [&str; 3] = [
+    "SIMPLECODING_TOKEN",
+    "SIMPLECODING_LISTEN",
+    "SIMPLECODING_DB",
+];
+
+pub fn clean_env(cmd: &mut Command) -> &mut Command {
+    for name in PRIVATE_ENV {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 /// Inget konsolfönster för barnprocesser på Windows.
 pub fn hide_console(cmd: &mut Command) {
     #[cfg(windows)]
@@ -141,7 +156,9 @@ pub fn command(program: &Program, spec: &CommandSpec, workdir: &Path) -> Command
 /// hjälpagenter: när ledarens grupp dödas dör de också.
 pub fn command_in_parent_group(program: &Program, spec: &CommandSpec, workdir: &Path) -> Command {
     let mut cmd = Command::new(&program.path);
-    cmd.args(&program.prefix_args)
+    // Före `spec.env`: agy:s MCP-server får sin SIMPLECODING_DB den vägen.
+    clean_env(&mut cmd)
+        .args(&program.prefix_args)
         .args(&spec.args)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .current_dir(workdir)

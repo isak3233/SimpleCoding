@@ -84,6 +84,29 @@ pub(super) fn discover(
     }))
 }
 
+/// Hör körningen `id` till en chat på just den här VM:en? `owner` är chatten när körningen
+/// är en sidoagent eller sammanfattning. En VM får aldrig skriva i en lokal chat eller i
+/// en annan VM:s chat, vilket id den än skickar.
+pub(super) fn belongs_to(store: &Store, name: &str, id: Uuid, owner: Option<Uuid>) -> Result<bool> {
+    let chat = match (store.session(id)?, owner) {
+        (None, Some(owner)) => store.session(owner)?,
+        (chat, _) => chat,
+    };
+    Ok(chat.is_some_and(|s| matches!(&s.target, Target::Remote { name: n } if n == name)))
+}
+
+/// Sparar en uppgift om den hör till VM:en och inte tar över en annan chats uppgift.
+pub(super) fn save_task(store: &Store, name: &str, task: &sc_core::Task) -> Result<bool> {
+    let ours = belongs_to(store, name, task.session_id, None)?
+        && store
+            .task(task.id)?
+            .is_none_or(|t| t.session_id == task.session_id);
+    if ours {
+        store.upsert_task(task)?;
+    }
+    Ok(ours)
+}
+
 struct Replay {
     seq: u64,
     transcript: Transcript,
@@ -262,6 +285,65 @@ mod tests {
             .unwrap();
         assert!(store.approval_card(id).unwrap().pending.is_empty());
         assert!(store.allowed_tools(id).is_empty());
+    }
+
+    #[test]
+    fn a_vm_only_reaches_its_own_chats() {
+        use sc_core::side::side_id;
+        use sc_core::summary::summary_id;
+        let store = Store::in_memory().unwrap();
+        let chat = |target: Target, id: Uuid| {
+            let project = Project::new("/demo", target);
+            store.upsert_project(&project).unwrap();
+            let mut session = Session::new(&project, Provider::Claude);
+            session.id = id;
+            store.upsert_session(&session).unwrap();
+            id
+        };
+        let remote = |name: &str| Target::Remote { name: name.into() };
+        let local = chat(Target::Local, Uuid::new_v4());
+        let own = chat(remote("vm"), Uuid::new_v4());
+        let other = chat(remote("other"), Uuid::new_v4());
+        // En chat på VM:en vars id är valt så att den lokala chatten ser ut som dess sidoagent.
+        let trap = chat(remote("vm"), side_id(local));
+        let ours = |id, owner| belongs_to(&store, "vm", id, owner).unwrap();
+        assert!(ours(own, None));
+        assert!(ours(side_id(own), Some(own)));
+        assert!(ours(summary_id(own), Some(own)));
+        for (id, owner) in [
+            (local, None),
+            (local, Some(trap)),
+            (other, None),
+            (side_id(other), Some(other)),
+            (summary_id(local), Some(local)),
+            (Uuid::new_v4(), None),
+        ] {
+            assert!(!ours(id, owner));
+        }
+
+        let mut task = sc_core::Task {
+            id: Uuid::new_v4(),
+            session_id: local,
+            provider: Provider::Codex,
+            model: None,
+            prompt: "own".into(),
+            workdir: "/demo".into(),
+            worktree: None,
+            status: RunStatus::Done,
+            result: "real".into(),
+            log: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_task(&task).unwrap();
+        task.result = "forged".into();
+        for session_id in [local, other, own] {
+            task.session_id = session_id;
+            assert!(!save_task(&store, "vm", &task).unwrap());
+        }
+        assert_eq!(store.task(task.id).unwrap().unwrap().result, "real");
+        task.id = Uuid::new_v4();
+        assert!(save_task(&store, "vm", &task).unwrap());
     }
 
     #[test]

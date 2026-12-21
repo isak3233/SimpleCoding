@@ -10,6 +10,7 @@ async fn main() -> anyhow::Result<()> {
     let token = config
         .token
         .ok_or_else(|| anyhow::anyhow!("set SIMPLECODING_TOKEN or token in config.toml"))?;
+    sc_core::private::own_dir(&sc_core::data_dir())?;
     let data = sc_core::data_dir().join("daemon");
     let daemon = simplecoding_daemon::Daemon::new(&data, std::env::current_exe().ok())?;
     let app = simplecoding_daemon::router(daemon.clone(), &token);

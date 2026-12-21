@@ -21,6 +21,7 @@ pub const ENV_DB: &str = "SIMPLECODING_DB";
 pub const ENV_SESSION: &str = "SIMPLECODING_SESSION";
 pub const ENV_WORKDIR: &str = "SIMPLECODING_WORKDIR";
 pub const ENV_YOLO: &str = "SIMPLECODING_YOLO";
+pub const ENV_TRUSTED: &str = "SIMPLECODING_TRUSTED";
 pub const ENV_DEPTH: &str = "SIMPLECODING_DEPTH";
 
 /// Högst så många hjälpagenter samtidigt per ledare.
@@ -37,6 +38,8 @@ pub struct Context {
     pub workdir: String,
     /// Ärvs från sessionen. Hjälpagenter får aldrig mer än ledaren.
     pub yolo: bool,
+    /// Mappens egna Claude-inställningar får användas. Ärvs på samma sätt.
+    pub trusted: bool,
     /// 0 för ledarens MCP-server. Hjälpagenter får ingen MCP-server alls.
     pub depth: u32,
     /// Längsta tid en hjälpagent får köra.
@@ -51,6 +54,7 @@ impl Context {
             session_id: Uuid::parse_str(&var(ENV_SESSION)?)?,
             workdir: var(ENV_WORKDIR)?,
             yolo: std::env::var(ENV_YOLO).is_ok_and(|v| v == "1"),
+            trusted: std::env::var(ENV_TRUSTED).is_ok_and(|v| v == "1"),
             depth: std::env::var(ENV_DEPTH)
                 .ok()
                 .and_then(|d| d.parse().ok())
@@ -71,18 +75,29 @@ impl Context {
             (ENV_SESSION.into(), self.session_id.to_string()),
             (ENV_WORKDIR.into(), self.workdir.clone()),
             (ENV_YOLO.into(), if self.yolo { "1" } else { "0" }.into()),
+            (
+                ENV_TRUSTED.into(),
+                if self.trusted { "1" } else { "0" }.into(),
+            ),
             (ENV_DEPTH.into(), self.depth.to_string()),
         ]
     }
 }
 
 /// Bygger MCP-serverkonfigurationen för en tur och skriver Claudes JSON-fil.
-pub fn server_for(run: &RunSpec, exe: &Path, exe_args: &[&str], db: &Path) -> Result<McpServer> {
+pub fn server_for(
+    run: &RunSpec,
+    trusted: bool,
+    exe: &Path,
+    exe_args: &[&str],
+    db: &Path,
+) -> Result<McpServer> {
     let ctx = Context {
         db: db.to_path_buf(),
         session_id: run.session_id,
         workdir: run.workdir.clone(),
         yolo: run.yolo,
+        trusted,
         depth: 0,
         timeout: Duration::ZERO,
     };
@@ -93,9 +108,9 @@ pub fn server_for(run: &RunSpec, exe: &Path, exe_args: &[&str], db: &Path) -> Re
         config_file: None,
     };
     let dir = sc_core::data_dir().join("mcp");
-    std::fs::create_dir_all(&dir)?;
+    sc_core::private::own_dir(&dir)?;
     let file = dir.join(format!("{}.json", run.session_id));
-    std::fs::write(&file, server.claude_config_json())?;
+    sc_core::private::write(&file, server.claude_config_json())?;
     server.config_file = Some(file);
     Ok(server)
 }
@@ -136,7 +151,7 @@ fn tools() -> Value {
                         "task": {"type": "string", "description": "Task with all required context"},
                         "model": {"type": "string", "description": "Optional model ID, including specific versions (e.g. opus, sonnet, claude-opus-5-5, gpt-6.3-astra)"},
                         "effort": {"type": "string", "description": "Optional reasoning effort: low, medium, high, xhigh or max"},
-                        "workdir": {"type": "string", "description": "Working folder (defaults to the project folder)"},
+                        "workdir": {"type": "string", "description": "Working folder inside the project (defaults to the project folder)"},
                         "readonly": {"type": "boolean", "description": "True for read-only tasks (no separate worktree)"},
                         "wait_seconds": {"type": "integer", "description": "Seconds to wait for the result, 0-50"}
                     },
@@ -165,10 +180,23 @@ fn tools() -> Value {
     json!({ "tools": tools })
 }
 
-/// Kör `git` och returnerar stdout om det lyckas.
+const NO_HOOKS: &str = if cfg!(windows) {
+    "core.hooksPath=NUL"
+} else {
+    "core.hooksPath=/dev/null"
+};
+
+/// Kör `git` och returnerar stdout om det lyckas. Repots egna hooks och hjälpprogram
+/// körs inte: användaren har inte godkänt något av dem.
 fn git(dir: &str, args: &[&str]) -> Option<String> {
     let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
+    sc_adapters::process::clean_env(&mut cmd)
+        .args(["-c", NO_HOOKS])
+        .args(["-c", "safe.bareRepository=explicit"])
+        .args(["-c", "core.fsmonitor=false"])
+        .arg("-C")
+        .arg(dir)
+        .args(args);
     sc_adapters::process::hide_console(&mut cmd);
     let out = cmd.output().ok()?;
     out.status
@@ -184,7 +212,7 @@ pub fn create_worktree(dir: &str, task_id: Uuid) -> Option<(String, String)> {
     let short = &task_id.simple().to_string()[..8];
     let branch = format!("simplecoding/{short}");
     let path = sc_core::data_dir().join("worktrees").join(short);
-    std::fs::create_dir_all(path.parent()?).ok()?;
+    sc_core::private::create_dir(path.parent()?).ok()?;
     let path_s = path.display().to_string();
     git(&top, &["worktree", "add", "-b", &branch, &path_s, "HEAD"])?;
     Some((path_s, branch))
@@ -303,6 +331,35 @@ impl Server {
         Ok(lines.join("\n"))
     }
 
+    /// Mappen för en hjälpagent. Utan Full access måste den ligga i chattens mapp eller
+    /// dess git-repo, annars skulle ledaren kunna nå mappar som användaren inte valt.
+    fn helper_dir(&self, requested: Option<&str>) -> Result<String> {
+        let own = Path::new(&self.ctx.workdir);
+        let Some(requested) = requested.filter(|w| !w.trim().is_empty()) else {
+            return Ok(self.ctx.workdir.clone());
+        };
+        let dir = own.join(requested);
+        if self.ctx.yolo {
+            return Ok(dir.display().to_string());
+        }
+        let real = dir
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("Cannot use workdir {requested}: {e}"))?;
+        let allowed = match sc_adapters::git_root(own) {
+            Some(root) => root,
+            None => own.canonicalize()?,
+        };
+        if !real.starts_with(&allowed) {
+            anyhow::bail!(
+                "workdir {requested} is outside this chat's project ({}). Use a folder inside it, \
+                 or leave out workdir. Only the user can allow other folders, by turning on Full access.",
+                allowed.display()
+            );
+        }
+        // Windows-sökvägar med `\\?\` fungerar inte i alla CLI:er.
+        Ok(if cfg!(windows) { dir } else { real }.display().to_string())
+    }
+
     fn delegate(&self, provider: Provider, args: &Value) -> Result<String> {
         if self.ctx.depth > 0 {
             anyhow::bail!("Helpers cannot delegate further.");
@@ -317,11 +374,7 @@ impl Server {
                 anyhow::bail!("Already running {MAX_CONCURRENT} helpers. Wait for one to finish.");
             }
         }
-        let workdir = args["workdir"]
-            .as_str()
-            .filter(|w| !w.trim().is_empty())
-            .unwrap_or(&self.ctx.workdir)
-            .to_string();
+        let workdir = self.helper_dir(args["workdir"].as_str())?;
         let task_id = Uuid::new_v4();
         let readonly = args["readonly"].as_bool().unwrap_or(false);
         let worktree = if readonly {
@@ -378,7 +431,7 @@ impl Server {
             edits_only: false,
             hidden: true,
         };
-        let (cmd, parser) = match sc_adapters::prepare_with(&spec, None, false) {
+        let (cmd, parser) = match sc_adapters::prepare_helper(&spec, self.ctx.trusted) {
             Ok(x) => x,
             Err(e) => {
                 task.status = RunStatus::Error;

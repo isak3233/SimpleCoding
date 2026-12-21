@@ -4,13 +4,26 @@ use crate::{AgentEvent, LimitWindow, Provider, RunStatus, Task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComputerCapabilities {
     pub projects: Vec<ComputerProject>,
     pub providers: Vec<ComputerProvider>,
     pub workflows: Vec<ComputerWorkflow>,
     pub allow_yolo: bool,
+    /// May the phone approve tools? Older desktops do not send this and accept.
+    pub allow_approvals: bool,
+}
+impl Default for ComputerCapabilities {
+    fn default() -> Self {
+        Self {
+            projects: vec![],
+            providers: vec![],
+            workflows: vec![],
+            allow_yolo: false,
+            allow_approvals: true,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputerProject {
@@ -463,6 +476,10 @@ mod tests {
             panic!()
         };
         assert_eq!(capabilities, ComputerCapabilities::default());
+        assert!(capabilities.allow_approvals && !capabilities.allow_yolo);
+        let older: ComputerCapabilities =
+            serde_json::from_value(serde_json::json!({"allow_yolo":true})).unwrap();
+        assert!(older.allow_approvals);
         let wire = serde_json::json!({"type":"computer_new_chat","computer_id":id,"project_id":id,"provider":"claude","text":"Hello","workdir":"/ignored"});
         let request: ClientMsg = serde_json::from_value(wire).unwrap();
         let encoded = serde_json::to_value(request).unwrap();
