@@ -572,7 +572,6 @@ impl App {
             self.chat_rows.clear();
             self.chat_item_count = 0;
         }
-        let prev_row_count = model.row_count();
         let prev_item_count = self.chat_item_count;
         let prev_rows = std::mem::take(&mut self.chat_rows);
         let t = self.transcript(id);
@@ -618,11 +617,10 @@ impl App {
         self.chat_rows = grouped;
         let tasks_added = self.show_tasks();
         self.show_extras();
-        let row_added = model.row_count() > prev_row_count || tasks_added;
         if user_sent {
             self.window.invoke_scroll_to_bottom();
         } else if any_updated || tasks_added {
-            self.window.invoke_follow_if_pinned(row_added);
+            self.window.invoke_follow_if_pinned();
         }
     }
 

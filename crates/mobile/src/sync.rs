@@ -1,4 +1,6 @@
-use super::{Bubble, SessionInfo, Uuid, session};
+#[cfg(test)]
+use super::Bubble;
+use super::{SessionInfo, Uuid, session};
 use anyhow::{Result, ensure};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1};

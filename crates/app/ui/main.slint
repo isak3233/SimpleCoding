@@ -906,19 +906,13 @@ export component MainWindow inherits Window {
     public function scroll-to-bottom() {
         root.chat-suppress-scroll = false;
         root.chat-follow = true;
-        if root.messages.length + root.tasks.length > 0 {
-            chat-list.ensure-row-visible(root.messages.length + root.tasks.length - 1, ScrollBehavior.instant);
-        }
         root.snap-to-bottom();
         root.chat-need-snap = true;
     }
 
-    public function follow-if-pinned(row-added: bool) {
+    public function follow-if-pinned() {
         root.chat-suppress-scroll = false;
         if root.chat-follow {
-            if row-added && root.messages.length + root.tasks.length > 0 {
-                chat-list.ensure-row-visible(root.messages.length + root.tasks.length - 1, ScrollBehavior.instant);
-            }
             root.snap-to-bottom();
             root.chat-need-snap = true;
         }
@@ -1271,9 +1265,11 @@ export component MainWindow inherits Window {
                     visible: root.has-chat && root.messages.length + root.tasks.length > 0;
                     max-height: self.visible ? 100000px : 0px;
                     vertical-stretch: 1;
-                    chat-list := ListView {
+                    chat-list := ScrollView {
                         width: parent.width;
                         height: parent.height;
+                        content-width: self.visible-width;
+                        content-height: chat-history.preferred-height;
                         scrolled => {
                             root.chat-suppress-scroll = false;
                             root.chat-follow = root.near-bottom();
@@ -1296,26 +1292,32 @@ export component MainWindow inherits Window {
                         }
                         changed visible-height => {
                             if root.chat-follow {
-                                if root.messages.length + root.tasks.length > 0 {
-                                    self.ensure-row-visible(root.messages.length + root.tasks.length - 1, ScrollBehavior.instant);
-                                }
                                 root.snap-to-bottom();
                                 root.chat-need-snap = true;
                             }
                         }
-                        for index in (root.messages.length + root.tasks.length): VerticalLayout {
-                            padding-left: max(0px, (chat-list.width - 768px) / 2);
-                            padding-right: self.padding-left + Ui.sm;
-                            padding-bottom: Ui.lg;
-                            if index < root.messages.length: Bubble {
-                                agent: root.agent;
-                                item: root.messages[index];
-                                toggle => { root.toggle-run(root.messages[index].run-start); }
-                                toggle-step(item-index) => { root.toggle-item(item-index); }
+                        chat-history := VerticalLayout {
+                            width: chat-list.visible-width;
+                            alignment: start;
+                            for item in root.messages: VerticalLayout {
+                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
+                                padding-right: self.padding-left + Ui.sm;
+                                padding-bottom: Ui.lg;
+                                Bubble {
+                                    agent: root.agent;
+                                    item: item;
+                                    toggle => { root.toggle-run(item.run-start); }
+                                    toggle-step(item-index) => { root.toggle-item(item-index); }
+                                }
                             }
-                            if index >= root.messages.length: TaskView {
-                                task: root.tasks[index - root.messages.length];
-                                toggle => { root.toggle-task(index - root.messages.length); }
+                            for task[ti] in root.tasks: VerticalLayout {
+                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
+                                padding-right: self.padding-left + Ui.sm;
+                                padding-bottom: Ui.lg;
+                                TaskView {
+                                    task: task;
+                                    toggle => { root.toggle-task(ti); }
+                                }
                             }
                         }
                     }

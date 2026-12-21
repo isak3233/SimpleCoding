@@ -413,6 +413,135 @@ pub fn run(dir: &Path) -> Result<()> {
         save(&format!("remote-folder-{theme}.png"))?;
         w.set_picking(false);
     }
+    // Compact tool rows & auto-scroll button screenshots (light and dark).
+    {
+        let project = app.store.projects()?.into_iter().next().unwrap();
+        let mut compact = Session::new(&project, Provider::Claude);
+        compact.title = "Compact tool calls".into();
+        app.store.upsert_session(&compact)?;
+        let cid = compact.id;
+        for i in 1..=6 {
+            app.store.add_message(&Message::new(
+                cid,
+                Role::User,
+                "",
+                &format!("Check step {i} of the refactor."),
+            ))?;
+            app.store.add_message(&Message::new(
+                cid,
+                Role::Assistant,
+                "",
+                &format!("Reviewed step {i}.\n- Verified layout behavior\n- Checked edge cases"),
+            ))?;
+        }
+        app.store.add_message(&Message::new(
+            cid,
+            Role::User,
+            "",
+            "Run the test suite and fix the scrolling regression.",
+        ))?;
+        let run_start = 13usize;
+        let tool_specs = [
+            ("Read", "crates/app/src/app.rs", "fn show_chat(&mut self) {}"),
+            ("Read", "crates/app/ui/main.slint", "chat-list := ScrollView {}"),
+            ("Read", "crates/core/src/tools.rs", "pub fn group(...)"),
+            ("Bash", "```sh\ncargo check -p sc-core\n```", "Finished dev"),
+            ("Bash (failed)", "```sh\ncargo test -p simplecoding scroll\n```", "1 failed: desktop_scroll_stays_pinned"),
+            ("Bash", "```sh\ngit diff --stat\n```", "3 files changed"),
+            ("Edit", "crates/app/ui/main.slint\n```diff\n-chat-list := ListView {\n+chat-list := ScrollView {\n```", "Updated 2 lines"),
+            ("Bash", "```sh\ncargo test -p sc-core\n```", "41 passed"),
+            ("Bash", "```sh\ncargo test -p simplecoding\n```", "62 passed"),
+            ("Bash", "```sh\ncargo test -p simplecoding-mobile\n```", "25 passed"),
+            ("Bash", "```sh\ncargo fmt --all --check\n```", "ok"),
+            ("Bash", "```sh\ncargo clippy --all-targets\n```", "0 warnings"),
+        ];
+        for (name, body, detail) in tool_specs {
+            let mut m = Message::new(cid, Role::Tool, name, body);
+            m.detail = detail.into();
+            app.store.add_message(&m)?;
+        }
+        app.store.add_message(&Message::new(
+            cid,
+            Role::Assistant,
+            "",
+            "Fixed the scrolling regression by replacing the virtualized list with `ScrollView` and grouping consecutive tool calls into one row.",
+        ))?;
+        app.reload();
+        app.select_chat(cid);
+        slint::platform::update_timers_and_animations();
+        let _ = w.window().take_snapshot()?;
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-compact-finished-{theme}.png"))?;
+        }
+
+        // Expanded run with Edit step opened to show diff/output.
+        app.toggle_run(run_start);
+        app.toggle_item(run_start + 6);
+        w.invoke_scroll_to_bottom();
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-compact-expanded-{theme}.png"))?;
+        }
+        app.toggle_item(run_start + 6);
+        app.toggle_run(run_start);
+
+        // Scrolled up with round down-arrow button above composer.
+        w.invoke_scroll_to_bottom();
+        let _ = w.window().take_snapshot()?;
+        let list_pos = slint::LogicalPosition::new(700.0, 420.0);
+        for _ in 0..6 {
+            w.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: list_pos,
+                delta_x: 0.0,
+                delta_y: 160.0,
+            });
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-scrolled-up-{theme}.png"))?;
+        }
+
+        // Collapsed while running: "Bash · cargo test" + "12 steps".
+        w.invoke_scroll_to_bottom();
+        app.transcript(cid).add(Role::User, "", "Run all checks again.");
+        for _ in 0..11 {
+            app.transcript(cid).apply(&sc_core::AgentEvent::ToolCall {
+                id: "done".into(),
+                name: "Read".into(),
+                input: r#"{"file_path":"src/main.rs"}"#.into(),
+            });
+            app.transcript(cid).apply(&sc_core::AgentEvent::ToolResult {
+                id: "done".into(),
+                output: "ok".into(),
+                is_error: false,
+            });
+        }
+        app.transcript(cid).apply(&sc_core::AgentEvent::ToolCall {
+            id: "live".into(),
+            name: "Bash".into(),
+            input: r#"{"command":"cargo test"}"#.into(),
+        });
+        app.show_chat();
+        let msgs = w.get_messages();
+        let last_idx = msgs.row_count() - 1;
+        let mut live_row = msgs.row_data(last_idx).unwrap();
+        live_row.open = true;
+        live_row.title = "Bash · cargo test".into();
+        live_row.step_label = "12 steps".into();
+        msgs.set_row_data(last_idx, live_row);
+        w.set_running(true);
+        w.invoke_scroll_to_bottom();
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-compact-running-{theme}.png"))?;
+        }
+        w.set_running(false);
+        app.select_chat(id);
+    }
+
     w.invoke_set_dark(false);
     w.set_search_text("missing".into());
     app.search("missing");
@@ -487,5 +616,279 @@ echo '{"type":"result","is_error":false,"usage":{}}'
     assert_eq!(w.get_queue_rows().row_count(), 1);
     app.send("/queue clear");
     assert_eq!(w.get_queue_rows().row_count(), 0);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_chat_scrolling_and_tool_rows() -> Result<()> {
+    if std::env::var_os("SC_DESKTOP_SCROLL_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "screenshot::desktop_chat_scrolling_and_tool_rows"])
+            .env("SC_DESKTOP_SCROLL_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let pump = |w: &MainWindow| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+    let assert_at_bottom = |w: &MainWindow, label: &str| {
+        let pos = w.invoke_chat_scroll_pos();
+        let bottom = w.invoke_chat_scroll_bottom();
+        assert!(
+            bottom < -100.0,
+            "{label}: expected scrollable chat, got bottom={bottom}"
+        );
+        assert!(
+            (pos - bottom).abs() <= 4.0,
+            "{label}: expected at bottom ({bottom}), got pos={pos}"
+        );
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/scroll", Target::Local);
+    store.upsert_project(&project)?;
+
+    let mut long_chat = Session::new(&project, Provider::Claude);
+    long_chat.title = "Long chat".into();
+    store.upsert_session(&long_chat)?;
+    for i in 0..14 {
+        store.add_message(&Message::new(
+            long_chat.id,
+            Role::User,
+            "",
+            &format!("Question {i}: check scrolling behavior."),
+        ))?;
+        store.add_message(&Message::new(
+            long_chat.id,
+            Role::Assistant,
+            "",
+            &format!(
+                "### Reply {i}\n\nLine 1 of reply {i} with details.\n- Bullet A for {i}\n- Bullet B for {i}\n\n```rust\nfn step_{i}() -> usize {{ {i} }}\n```"
+            ),
+        ))?;
+    }
+    // Consecutive tool calls at the end to test collapsing and expanding without jump.
+    let tool_run_start = 28;
+    for (idx, (name, body, detail)) in [
+        ("Read", "src/app.rs", "fn show_chat() {}"),
+        ("Read", "ui/main.slint", "chat-list := ListView {}"),
+        ("Bash (failed)", "```sh\ncargo test\n```", "1 test failed"),
+        (
+            "Edit",
+            "src/app.rs\n```diff\n-old\n+new\n```",
+            "Updated src/app.rs",
+        ),
+        ("Bash", "```sh\ncargo test\n```", "all tests passed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = Message::new(long_chat.id, Role::Tool, name, body);
+        m.detail = format!("{detail}\nline 2 for tool {idx}\nline 3\nline 4");
+        store.add_message(&m)?;
+    }
+    store.add_message(&Message::new(
+        long_chat.id,
+        Role::Assistant,
+        "",
+        "All tool calls finished and tests are green.",
+    ))?;
+
+    let mut delayed_chat = Session::new(&project, Provider::Claude);
+    delayed_chat.title = "Delayed history".into();
+    store.upsert_session(&delayed_chat)?;
+
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+
+    // 1. Open long chat -> lands at very bottom.
+    app.select_chat(long_chat.id);
+    pump(&w)?;
+    assert_at_bottom(&w, "open long chat");
+    assert!(w.get_chat_following(), "should follow after open");
+    assert!(
+        !w.get_show_scroll_down(),
+        "scroll-down button should be hidden at bottom"
+    );
+    // Verify the 5 consecutive tool calls collapsed into 1 row.
+    let msgs = w.get_messages();
+    assert_eq!(msgs.row_count(), 30); // 28 text + 1 tool run + 1 final assistant
+    let run_row = msgs.row_data(28).unwrap();
+    assert_eq!(run_row.role.as_str(), "tool");
+    assert_eq!(run_row.title.as_str(), "5 steps · Read 2, Bash 2, Edit 1");
+    assert_eq!(run_row.failed_label.as_str(), "1 failed");
+    assert!(!run_row.expanded);
+
+    // 2. Append & stream while at bottom -> follows automatically.
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "Streaming reply part 1.\n\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "stream chunk 1 while at bottom");
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "Streaming reply part 2 with more lines:\n- one\n- two\n- three\n- four\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "stream chunk 2 while at bottom");
+
+    // 3. Scroll up -> button appears; appending/streaming while scrolled up stays put.
+    let list_pos = slint::LogicalPosition::new(700.0, 350.0);
+    for _ in 0..6 {
+        w.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: list_pos,
+            delta_x: 0.0,
+            delta_y: 180.0,
+        });
+        pump(&w)?;
+    }
+    let scrolled_pos = w.invoke_chat_scroll_pos();
+    let bottom_before_append = w.invoke_chat_scroll_bottom();
+    assert!(
+        scrolled_pos > bottom_before_append + 100.0,
+        "expected scrolled up, pos={scrolled_pos}, bottom={bottom_before_append}"
+    );
+    assert!(
+        !w.get_chat_following(),
+        "should stop following after scroll up"
+    );
+    assert!(
+        w.get_show_scroll_down(),
+        "scroll-down button should be visible when scrolled up"
+    );
+
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "\nMore streamed text while user reads older messages.\nExtra line 1\nExtra line 2\nExtra line 3\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    let pos_after_stream = w.invoke_chat_scroll_pos();
+    assert!(
+        (pos_after_stream - scrolled_pos).abs() <= 4.0,
+        "scrolled-up view jumped on stream: before={scrolled_pos}, after={pos_after_stream}"
+    );
+    assert!(w.get_show_scroll_down());
+
+    // 4. Scroll-down button jumps back to bottom.
+    // Button is 36x36 at x = parent.width - 60, y = parent.height - 48 inside the chat area.
+    w.invoke_scroll_to_bottom();
+    pump(&w)?;
+    assert_at_bottom(&w, "after scroll-down button");
+    assert!(w.get_chat_following());
+    assert!(!w.get_show_scroll_down());
+
+    // 5. Expanding a tool row must not make the view jump (and survives streaming).
+    let pos_before_expand = w.invoke_chat_scroll_pos();
+    app.toggle_run(tool_run_start);
+    pump(&w)?;
+    let pos_after_expand = w.invoke_chat_scroll_pos();
+    assert!(
+        (pos_after_expand - pos_before_expand).abs() <= 4.0,
+        "expanding tool run jumped view: before={pos_before_expand}, after={pos_after_expand}"
+    );
+    assert!(w.get_messages().row_data(28).unwrap().expanded);
+
+    // Expanding an individual tool call inside the run must also not jump.
+    let pos_before_step = w.invoke_chat_scroll_pos();
+    app.toggle_item(tool_run_start + 3);
+    pump(&w)?;
+    let pos_after_step = w.invoke_chat_scroll_pos();
+    assert!(
+        (pos_after_step - pos_before_step).abs() <= 4.0,
+        "expanding individual step jumped view: before={pos_before_step}, after={pos_after_step}"
+    );
+    assert!(
+        w.get_messages()
+            .row_data(28)
+            .unwrap()
+            .steps
+            .row_data(3)
+            .unwrap()
+            .expanded
+    );
+
+    // Expanded state survives streaming a new tool call into an active run.
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::ToolCall {
+            id: "t1".into(),
+            name: "Bash".into(),
+            input: r#"{"command":"cargo test"}"#.into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    let new_run_idx = w.get_messages().row_count() - 1;
+    let new_run_start = w.get_messages().row_data(new_run_idx).unwrap().run_start as usize;
+    app.toggle_run(new_run_start);
+    pump(&w)?;
+    assert!(w.get_messages().row_data(new_run_idx).unwrap().expanded);
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::ToolCall {
+            id: "t2".into(),
+            name: "Read".into(),
+            input: r#"{"file_path":"src/lib.rs"}"#.into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    let expanded_after_stream = w.get_messages().row_data(new_run_idx).unwrap();
+    assert!(
+        expanded_after_stream.expanded,
+        "expanded state must survive streaming new tool calls"
+    );
+    assert_eq!(expanded_after_stream.steps.row_count(), 2);
+
+    // 6. Sending a message while scrolled up jumps to bottom.
+    for _ in 0..5 {
+        w.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: list_pos,
+            delta_x: 0.0,
+            delta_y: 200.0,
+        });
+        pump(&w)?;
+    }
+    assert!(!w.get_chat_following());
+    app.transcript(long_chat.id)
+        .add(Role::User, "", "New user message");
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "after user sends message");
+
+    // 7. Opening a chat whose history arrives later lands at bottom.
+    app.select_chat(delayed_chat.id);
+    pump(&w)?;
+    for i in 0..16 {
+        app.transcript(delayed_chat.id)
+            .add(Role::User, "", &format!("Delayed prompt {i}"));
+        app.transcript(delayed_chat.id).add(
+            Role::Assistant,
+            "",
+            &format!("Delayed reply {i}\n- item 1\n- item 2\n- item 3"),
+        );
+    }
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "delayed history arrival");
+
+    // Keep PointerEventButton used for real click check if needed
+    let _ = PointerEventButton::Left;
+    w.hide()?;
     Ok(())
 }

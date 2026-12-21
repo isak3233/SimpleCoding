@@ -538,7 +538,9 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
         } => output(app, name, session_id, seq, RunOutput::Exit(status)),
         ServerMsg::Task { task } => {
             let _ = app.store.upsert_task(&task);
-            app.show_tasks();
+            if app.show_tasks() {
+                app.window.invoke_follow_if_pinned();
+            }
             Ok(())
         }
         ServerMsg::Running { .. } | ServerMsg::Dir { .. } | ServerMsg::Usage { .. } => Ok(()),
