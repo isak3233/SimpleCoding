@@ -157,7 +157,9 @@ och viktiga inställningar har en kort hjälptext under sig. Appen följer syste
 mörka/ljusa tema.
 
 - **Chatta** med Claude Code, Codex eller Antigravity som ledare i en projektmapp.
-  Svaren strömmar, verktygsanrop visas hopfällda med diff för filändringar.
+  Flera verktygsanrop i rad samlas i en kompakt rad på både dator och Android som går
+  att fälla ut vid behov (på datorn öppnar varje steg fortfarande med full indata, utdata och diff).
+  Chatten öppnar längst ner, följer nya svar när du är längst ner och visar en pil-ner-knapp när du har skrollat upp.
   Historiken sparas lokalt i SQLite: Linux `~/.local/share/simplecoding`,
   Mac `~/Library/Application Support/simplecoding`, Windows `%APPDATA%\simplecoding`.
 - **Projekt:** **Add project** (nere till vänster eller på startsidan) öppnar en dialog där du

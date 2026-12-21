@@ -3,13 +3,28 @@ import { CheckBox, ComboBox, LineEdit as NativeEdit, ListView, ScrollView, Palet
 // Ett block i ett inlägg. kind: p, h, li, quote, code, add, del, ctx
 export struct MdBlock { kind: string, text: string, styled: styled-text }
 
+export struct ToolStep {
+    item-index: int,
+    name: string,
+    summary: string,
+    open: bool,
+    failed: bool,
+    expanded: bool,
+    blocks: [MdBlock],
+    detail: [MdBlock],
+}
+
 // role: user, assistant, tool, error, info
 export struct ChatItem {
     sent: string,
     role: string,
     title: string,
+    step-label: string,
+    failed-label: string,
+    run-start: int,
     blocks: [MdBlock],
     detail: [MdBlock],
+    steps: [ToolStep],
     open: bool,
     expanded: bool,
 }
@@ -330,6 +345,7 @@ component Bubble inherits Rectangle {
     in property <string> agent;
     in property <ChatItem> item;
     callback toggle();
+    callback toggle-step(int);
     property <string> stamp: item.sent == "" ? "" : "  ·  " + item.sent;
     property <bool> is-tool: item.role == "tool";
     background: item.role == "user" ? Ui.info.with-alpha(Ui.dark ? 0.2 : 0.08)
@@ -338,23 +354,41 @@ component Bubble inherits Rectangle {
     : transparent;
     border-radius: Ui.round;
     border-width: is-tool || item.role == "user" || item.role == "error" ? 1px : 0px;
-    border-color: item.role == "user" ? Ui.info.with-alpha(0.4) : item.role == "error" ? Ui.danger.with-alpha(0.4) : Ui.line;
+    border-color: item.role == "user" ? Ui.info.with-alpha(0.4)
+    : item.role == "error" ? Ui.danger.with-alpha(0.4)
+    : is-tool && item.failed-label != "" ? Ui.danger.with-alpha(0.4)
+    : Ui.line;
 
     VerticalLayout {
-        padding: item.role == "info" ? 0px : Ui.md;
+        padding-left: item.role == "info" ? 0px : Ui.md;
+        padding-right: item.role == "info" ? 0px : Ui.md;
+        padding-top: item.role == "info" ? 0px : is-tool ? Ui.sm : Ui.md;
+        padding-bottom: item.role == "info" ? 0px : is-tool ? Ui.sm : Ui.md;
         spacing: Ui.xs;
 
-        if is-tool: HorizontalLayout {
-            spacing: Ui.sm;
-            Glyph { y: (parent.height - self.height) / 2; source: item.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); }
-            Text {
-                text: item.title; vertical-alignment: center;
-                font-weight: 600;
-                color: Ui.muted;
+        if is-tool: Tooltip {
+            hint: "Show or hide the tool calls.";
+            mouse-cursor: pointer;
+            clicked => { root.toggle(); }
+            HorizontalLayout {
+                spacing: Ui.sm;
+                Glyph {
+                    y: (parent.height - self.height) / 2;
+                    source: item.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    colorize: Ui.muted;
+                }
+                Text {
+                    text: item.title;
+                    vertical-alignment: center;
+                    font-size: Type.help;
+                    font-weight: item.open ? 600 : 500;
+                    color: item.open ? Palette.foreground : Ui.muted;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if item.failed-label != "": Pill { label: item.failed-label; status: "error"; }
+                if item.open: Pill { label: item.step-label; status: "running"; }
             }
-
-            Rectangle { horizontal-stretch: 1; }
-            Pill { label: item.open ? "Running…" : "Finished"; status: item.open ? "running" : "done"; }
         }
         if item.role == "user" || item.role == "assistant": Text {
             text: (item.role == "user" ? (item.title == "" ? "You" : item.title) : root.agent) + root.stamp;
@@ -372,9 +406,70 @@ component Bubble inherits Rectangle {
         }
 
         if is-tool && item.expanded: VerticalLayout {
-            spacing: Ui.sm;
-            for b in item.blocks: Block { block: b; literal: true; }
-            for b in item.detail: Block { block: b; }
+            spacing: Ui.xs;
+            padding-top: Ui.xs;
+            Rule {}
+            for step in item.steps: VerticalLayout {
+                spacing: Ui.xs;
+                Rectangle {
+                    border-radius: Ui.radius;
+                    background: step-touch.has-hover ? Ui.hover : transparent;
+                    HorizontalLayout {
+                        padding-left: Ui.xs;
+                        padding-right: Ui.xs;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: Ui.sm;
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: step.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                            colorize: Ui.muted;
+                        }
+                        Text {
+                            text: step.name;
+                            font-size: Type.help;
+                            font-weight: 600;
+                            color: step.failed ? Ui.danger : Palette.foreground;
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                        }
+                        Text {
+                            text: step.summary;
+                            font-size: Type.help;
+                            font-family: "monospace";
+                            color: Ui.muted;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if step.open: HorizontalLayout {
+                            spacing: Ui.xs;
+                            StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
+                            Text { text: "Running…"; font-size: Type.caption; color: Ui.info; vertical-alignment: center; }
+                        }
+                        if !step.open && step.failed: Text {
+                            text: "Failed";
+                            font-size: Type.caption;
+                            font-weight: 600;
+                            color: Ui.danger;
+                            vertical-alignment: center;
+                        }
+                    }
+                    step-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-step(step.item-index); }
+                    }
+                }
+                if step.expanded: VerticalLayout {
+                    padding-left: 22px;
+                    padding-bottom: Ui.xs;
+                    spacing: Ui.sm;
+                    for b in step.blocks: Block { block: b; literal: true; }
+                    for b in step.detail: Block { block: b; }
+                }
+            }
         }
         if item.role != "info" && !is-tool: VerticalLayout {
             spacing: Ui.xs;
@@ -402,12 +497,6 @@ component Bubble inherits Rectangle {
                 for b in item.blocks: Block { block: b; }
             }
         }
-    }
-    if is-tool: Tooltip { hint: "Show or hide the tool output.";
-        y: 0;
-        height: 40px;
-        mouse-cursor: pointer;
-        clicked => { root.toggle(); }
     }
 }
 
@@ -663,6 +752,7 @@ export component MainWindow inherits Window {
     in property <string> chat-title;
     in property <[ChatItem]> messages;
     in property <[TaskCard]> tasks;
+    callback toggle-run(int);
     callback toggle-item(int);
     callback toggle-task(int);
     in property <bool> running;
@@ -792,13 +882,63 @@ export component MainWindow inherits Window {
 
     callback hide-window();
 
+    private property <bool> chat-follow: true;
+    private property <bool> chat-suppress-scroll: false;
+    private property <length> chat-prev-y: 0px;
+    private property <bool> chat-need-snap: false;
+    out property <bool> chat-following: root.chat-follow;
+    out property <bool> show-scroll-down: root.has-chat
+        && (root.messages.length + root.tasks.length > 0)
+        && !root.chat-follow
+        && chat-list.content-height > chat-list.visible-height + 4px
+        && chat-list.content-y > chat-list.visible-height - chat-list.content-height + 48px;
+
     // Följer bara med när man redan är (nästan) längst ner.
     public function near-bottom() -> bool {
-        return chat-list.content-y <= chat-list.visible-height - chat-list.content-height + 64px;
+        return chat-list.content-y <= min(0px, chat-list.visible-height - chat-list.content-height) + 48px;
+    }
+
+    function snap-to-bottom() {
+        chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
+        root.chat-prev-y = chat-list.content-y;
     }
 
     public function scroll-to-bottom() {
-        chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
+        root.chat-suppress-scroll = false;
+        root.chat-follow = true;
+        root.snap-to-bottom();
+        root.chat-need-snap = true;
+    }
+
+    public function follow-if-pinned() {
+        root.chat-suppress-scroll = false;
+        if root.chat-follow {
+            root.snap-to-bottom();
+            root.chat-need-snap = true;
+        }
+    }
+
+    public function suppress-next-scroll() {
+        root.chat-suppress-scroll = true;
+    }
+
+    public function chat-scroll-pos() -> length {
+        return chat-list.content-y;
+    }
+
+    public function chat-scroll-bottom() -> length {
+        return min(0px, chat-list.visible-height - chat-list.content-height);
+    }
+
+    Timer {
+        interval: 0ms;
+        running: root.chat-need-snap;
+        triggered => {
+            root.chat-need-snap = false;
+            if root.chat-follow && !root.chat-suppress-scroll {
+                root.snap-to-bottom();
+            }
+        }
     }
 
     public function focus-input() {
@@ -1121,22 +1261,92 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                chat-list := ListView {
+                Rectangle {
                     visible: root.has-chat && root.messages.length + root.tasks.length > 0;
                     max-height: self.visible ? 100000px : 0px;
                     vertical-stretch: 1;
-                    for index in (root.messages.length + root.tasks.length): VerticalLayout {
-                        padding-left: max(0px, (chat-list.width - 768px) / 2);
-                        padding-right: self.padding-left + Ui.sm;
-                        padding-bottom: Ui.lg;
-                        if index < root.messages.length: Bubble {
-                            agent: root.agent;
-                            item: root.messages[index];
-                            toggle => { root.toggle-item(index); }
+                    chat-list := ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.visible-width;
+                        content-height: chat-history.preferred-height;
+                        scrolled => {
+                            root.chat-suppress-scroll = false;
+                            root.chat-follow = root.near-bottom();
+                            root.chat-prev-y = self.content-y;
                         }
-                        if index >= root.messages.length: TaskView {
-                            task: root.tasks[index - root.messages.length];
-                            toggle => { root.toggle-task(index - root.messages.length); }
+                        changed content-y => {
+                            if !root.near-bottom() && self.content-y > root.chat-prev-y {
+                                root.chat-follow = false;
+                            } else if !root.chat-follow && !root.chat-suppress-scroll && root.near-bottom() {
+                                root.chat-follow = true;
+                            }
+                            root.chat-prev-y = self.content-y;
+                        }
+                        changed content-height => {
+                            if root.chat-suppress-scroll {
+                                root.chat-follow = root.near-bottom();
+                            } else if root.chat-follow {
+                                root.snap-to-bottom();
+                            }
+                        }
+                        changed visible-height => {
+                            if root.chat-follow {
+                                root.snap-to-bottom();
+                                root.chat-need-snap = true;
+                            }
+                        }
+                        chat-history := VerticalLayout {
+                            width: chat-list.visible-width;
+                            alignment: start;
+                            for item in root.messages: VerticalLayout {
+                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
+                                padding-right: self.padding-left + Ui.sm;
+                                padding-bottom: Ui.lg;
+                                Bubble {
+                                    agent: root.agent;
+                                    item: item;
+                                    toggle => { root.toggle-run(item.run-start); }
+                                    toggle-step(item-index) => { root.toggle-item(item-index); }
+                                }
+                            }
+                            for task[ti] in root.tasks: VerticalLayout {
+                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
+                                padding-right: self.padding-left + Ui.sm;
+                                padding-bottom: Ui.lg;
+                                TaskView {
+                                    task: task;
+                                    toggle => { root.toggle-task(ti); }
+                                }
+                            }
+                        }
+                    }
+                    if root.show-scroll-down: Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        x: parent.width - self.width - 24px;
+                        y: parent.height - self.height - 12px;
+                        border-radius: 18px;
+                        background: scroll-down-tip.has-hover ? (Ui.dark ? #363636 : #f0f2f5) : Ui.card;
+                        border-width: 1px;
+                        border-color: Ui.line;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-color: Ui.veil;
+                        accessible-role: button;
+                        accessible-label: "Scroll to bottom";
+                        accessible-action-default => { root.scroll-to-bottom(); }
+                        Image {
+                            width: 16px;
+                            height: 16px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/down.svg");
+                            colorize: Palette.foreground;
+                        }
+                        scroll-down-tip := Tooltip {
+                            hint: "Jump to bottom";
+                            mouse-cursor: pointer;
+                            clicked => { root.scroll-to-bottom(); }
                         }
                     }
                 }

@@ -436,5 +436,518 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         w.set_model_index(1);
         save(6, &format!("computer-new-{suffix}.png"))?;
     }
-    save(5, "folder-browser-light.png")
+    save(5, "folder-browser-light.png")?;
+
+    // Compact tool rows & scrolled-up down-arrow button screenshots (light and dark).
+    {
+        let mut mc = Chat::new(sessions[0].clone(), true);
+        let mut seq = 0u64;
+        let mut push = |c: &mut Chat, event: E| {
+            seq += 1;
+            c.apply(ServerMsg::Event {
+                at: sc_core::now() - 240 + seq as i64 * 10,
+                session_id: c.info.session_id,
+                seq,
+                event,
+            });
+        };
+        for i in 1..=6 {
+            push(
+                &mut mc,
+                E::User {
+                    during_work: false,
+                    text: format!("Check step {i} of the mobile refactor."),
+                },
+            );
+            push(
+                &mut mc,
+                E::Text {
+                    text: format!("Verified step {i}.\n- Layout checked\n- Scroll behavior tested"),
+                },
+            );
+        }
+        push(
+            &mut mc,
+            E::User {
+                during_work: false,
+                text: "Run the test suite and fix the scrolling regression.".into(),
+            },
+        );
+        let run_start = mc.items.len();
+        let specs = [
+            (
+                "Read",
+                r#"{"file_path":"crates/mobile/src/lib.rs"}"#,
+                "ok",
+                false,
+            ),
+            (
+                "Read",
+                r#"{"file_path":"crates/mobile/ui/mobile.slint"}"#,
+                "ok",
+                false,
+            ),
+            (
+                "Read",
+                r#"{"file_path":"crates/core/src/tools.rs"}"#,
+                "ok",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo check -p sc-core"}"#,
+                "Finished",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test -p simplecoding-mobile"}"#,
+                "1 failed",
+                true,
+            ),
+            (
+                "Bash",
+                r#"{"command":"git diff --stat"}"#,
+                "3 files changed",
+                false,
+            ),
+            (
+                "Edit",
+                r#"{"file_path":"crates/mobile/ui/mobile.slint"}"#,
+                "Updated Flickable",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test -p sc-core"}"#,
+                "41 passed",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test -p simplecoding"}"#,
+                "62 passed",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test -p simplecoding-mobile"}"#,
+                "25 passed",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo fmt --all --check"}"#,
+                "ok",
+                false,
+            ),
+            ("Bash", r#"{"command":"cargo clippy"}"#, "0 warnings", false),
+        ];
+        for (idx, (name, input, out, err)) in specs.into_iter().enumerate() {
+            let id = format!("c{idx}");
+            push(
+                &mut mc,
+                E::ToolCall {
+                    id: id.clone(),
+                    name: name.into(),
+                    input: input.into(),
+                },
+            );
+            push(
+                &mut mc,
+                E::ToolResult {
+                    id,
+                    output: out.into(),
+                    is_error: err,
+                },
+            );
+        }
+        push(
+            &mut mc,
+            E::Text {
+                text: "Fixed scrolling and collapsed consecutive tool calls into one row.".into(),
+            },
+        );
+        mc.info.running = false;
+        w.set_bubbles(ModelRc::new(VecModel::default()));
+        helpers::cards(&w, &[]);
+        show_chat(&w, &mut mc);
+        w.invoke_stick_to_bottom();
+        w.set_page(3);
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-compact-finished-{theme}.png"))?;
+        }
+
+        // Expanded run.
+        toggle_tool_run(&w, &mut mc, run_start);
+        w.invoke_stick_to_bottom();
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-compact-expanded-{theme}.png"))?;
+        }
+        toggle_tool_run(&w, &mut mc, run_start);
+
+        // Scrolled up with round down-arrow button above composer.
+        w.invoke_stick_to_bottom();
+        for _ in 0..2 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        let pos = slint::LogicalPosition::new(200.0, 400.0);
+        for _ in 0..6 {
+            w.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: pos,
+                delta_x: 0.0,
+                delta_y: 160.0,
+            });
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-scrolled-up-{theme}.png"))?;
+        }
+
+        // Collapsed while running: "Bash · cargo test" + "12 steps".
+        w.invoke_stick_to_bottom();
+        push(
+            &mut mc,
+            E::User {
+                during_work: false,
+                text: "Run all checks again.".into(),
+            },
+        );
+        for idx in 0..11 {
+            let id = format!("r{idx}");
+            push(
+                &mut mc,
+                E::ToolCall {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: r#"{"file_path":"src/main.rs"}"#.into(),
+                },
+            );
+            push(
+                &mut mc,
+                E::ToolResult {
+                    id,
+                    output: "ok".into(),
+                    is_error: false,
+                },
+            );
+        }
+        push(
+            &mut mc,
+            E::ToolCall {
+                id: "rlive".into(),
+                name: "Bash".into(),
+                input: r#"{"command":"cargo test"}"#.into(),
+            },
+        );
+        mc.info.running = true;
+        show_chat(&w, &mut mc);
+        w.invoke_stick_to_bottom();
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-compact-running-{theme}.png"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
+    if std::env::var_os("SC_MOBILE_SCROLL_TEST").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "screenshot::mobile_chat_scrolling_and_tool_rows"])
+            .env("SC_MOBILE_SCROLL_TEST", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let pump = |w: &Phone| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+    let assert_at_bottom = |w: &Phone, label: &str| {
+        let y = w.get_chat_content_y();
+        let h = w.get_chat_content_height();
+        let v = w.get_chat_visible_height();
+        let bottom = (v - h).min(0.0);
+        assert!(
+            bottom < -100.0,
+            "{label}: expected scrollable chat, got h={h}, v={v}, bottom={bottom}"
+        );
+        assert!(
+            (y - bottom).abs() <= 4.0,
+            "{label}: expected at bottom ({bottom}), got y={y} (h={h}, v={v})"
+        );
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let w = Phone::new()?;
+    w.invoke_preview_dark();
+    w.show()?;
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+
+    // 1. Open chat with preloaded history -> lands at bottom.
+    let info = session("/home/alex/code/SimpleCoding", 0, "", false);
+    let mut c = Chat::new(info, true);
+    let mut seq = 0u64;
+    let mut push = |c: &mut Chat, event: E| {
+        seq += 1;
+        c.apply(ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: c.info.session_id,
+            seq,
+            event,
+        });
+    };
+    for i in 0..10 {
+        push(
+            &mut c,
+            E::User {
+                during_work: false,
+                text: format!("Mobile message {i}"),
+            },
+        );
+        push(
+            &mut c,
+            E::Text {
+                text: format!(
+                    "Reply {i} with several lines of content.\n- Point A\n- Point B\n- Point C"
+                ),
+            },
+        );
+    }
+    let tool_run_start = c.items.len();
+    for (idx, (name, input, err)) in [
+        ("Read", r#"{"file_path":"src/lib.rs"}"#, false),
+        ("Bash", r#"{"command":"cargo test"}"#, true),
+        ("Edit", r#"{"file_path":"src/lib.rs"}"#, false),
+        ("Bash", r#"{"command":"cargo test"}"#, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("t{idx}");
+        push(
+            &mut c,
+            E::ToolCall {
+                id: id.clone(),
+                name: name.into(),
+                input: input.into(),
+            },
+        );
+        push(
+            &mut c,
+            E::ToolResult {
+                id,
+                output: if err { "1 failed" } else { "ok" }.into(),
+                is_error: err,
+            },
+        );
+    }
+    push(
+        &mut c,
+        E::Text {
+            text: "Done checking everything on mobile.".into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    w.invoke_stick_to_bottom();
+    w.set_page(3);
+    pump(&w)?;
+    assert_at_bottom(&w, "open preloaded mobile chat");
+    assert!(w.get_chat_follow());
+    assert!(!w.get_chat_scroll_down_visible());
+
+    // Verify tool calls collapsed into one row with failure badge.
+    let tool_bubble = w.get_bubbles().row_data(20).unwrap();
+    assert!(tool_bubble.tool);
+    assert_eq!(
+        tool_bubble.label.as_str(),
+        "4 steps · Bash 2, Read 1, Edit 1"
+    );
+    assert_eq!(tool_bubble.failed_label.as_str(), "1 failed");
+
+    // 2. Append/stream while at bottom -> follows.
+    push(
+        &mut c,
+        E::TextDelta {
+            text: "Streaming mobile chunk 1.\n\n".into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    assert_at_bottom(&w, "stream chunk 1 while at bottom");
+    push(
+        &mut c,
+        E::TextDelta {
+            text: "Streaming mobile chunk 2.\n- line a\n- line b\n- line c\n".into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    assert_at_bottom(&w, "stream chunk 2 while at bottom");
+
+    // 3. Android keyboard opening shrinks available height -> keeps bottom visible.
+    w.window().set_size(slint::PhysicalSize::new(412, 560));
+    pump(&w)?;
+    assert_at_bottom(&w, "keyboard opened while at bottom");
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    pump(&w)?;
+    assert_at_bottom(&w, "keyboard closed while at bottom");
+
+    // 4. Scroll up -> button appears; append while scrolled up stays put.
+    let list_pos = slint::LogicalPosition::new(200.0, 400.0);
+    for _ in 0..6 {
+        w.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: list_pos,
+            delta_x: 0.0,
+            delta_y: 160.0,
+        });
+        pump(&w)?;
+    }
+    let scrolled_y = w.get_chat_content_y();
+    let bottom_now = (w.get_chat_visible_height() - w.get_chat_content_height()).min(0.0);
+    assert!(
+        scrolled_y > bottom_now + 100.0,
+        "expected scrolled up, y={scrolled_y}, bottom={bottom_now}"
+    );
+    assert!(!w.get_chat_follow());
+    assert!(w.get_chat_scroll_down_visible());
+
+    push(
+        &mut c,
+        E::TextDelta {
+            text: "\nMore streamed text while scrolled up.\nExtra 1\nExtra 2\nExtra 3\n".into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    let y_after_stream = w.get_chat_content_y();
+    assert!(
+        (y_after_stream - scrolled_y).abs() <= 4.0,
+        "mobile scrolled-up view jumped: before={scrolled_y}, after={y_after_stream}"
+    );
+    assert!(w.get_chat_scroll_down_visible());
+
+    // 5. Down-arrow button jumps back to bottom.
+    w.invoke_stick_to_bottom();
+    pump(&w)?;
+    assert_at_bottom(&w, "after mobile down-arrow button");
+    assert!(w.get_chat_follow());
+    assert!(!w.get_chat_scroll_down_visible());
+
+    // 6. Expanding a tool row does not make the view jump (and survives streaming).
+    let y_before_expand = w.get_chat_content_y();
+    toggle_tool_run(&w, &mut c, tool_run_start);
+    pump(&w)?;
+    let y_after_expand = w.get_chat_content_y();
+    assert!(
+        (y_after_expand - y_before_expand).abs() <= 4.0,
+        "expanding mobile tool row jumped view: before={y_before_expand}, after={y_after_expand}"
+    );
+    assert!(w.get_bubbles().row_data(20).unwrap().expanded);
+
+    // Expanded state survives streaming new tool calls into an active run.
+    push(
+        &mut c,
+        E::ToolCall {
+            id: "live1".into(),
+            name: "Bash".into(),
+            input: r#"{"command":"cargo test"}"#.into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    let live_idx = w.get_bubbles().row_count() - 1;
+    let live_start = w.get_bubbles().row_data(live_idx).unwrap().run_start as usize;
+    toggle_tool_run(&w, &mut c, live_start);
+    pump(&w)?;
+    assert!(w.get_bubbles().row_data(live_idx).unwrap().expanded);
+    push(
+        &mut c,
+        E::ToolCall {
+            id: "live2".into(),
+            name: "Read".into(),
+            input: r#"{"file_path":"src/main.rs"}"#.into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    let live_row = w.get_bubbles().row_data(live_idx).unwrap();
+    assert!(live_row.expanded, "expanded state must survive streaming");
+    assert_eq!(live_row.steps.row_count(), 2);
+
+    // 7. History arriving later (like ComputerHistory) lands at bottom.
+    let mut delayed = Chat::new(session("/home/alex/code/Delayed", 0, "", false), false);
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+    show_chat(&w, &mut delayed);
+    w.invoke_stick_to_bottom();
+    pump(&w)?;
+    let mut history_items = Vec::new();
+    for i in 0..14 {
+        history_items.push(sc_core::protocol::HistoryItem {
+            role: sc_core::Role::User,
+            label: "You".into(),
+            text: format!("Delayed question {i}"),
+            at: sc_core::now(),
+            streaming: false,
+        });
+        history_items.push(sc_core::protocol::HistoryItem {
+            role: sc_core::Role::Assistant,
+            label: "Claude Code".into(),
+            text: format!("Delayed answer {i}\n- detail 1\n- detail 2"),
+            at: sc_core::now(),
+            streaming: false,
+        });
+    }
+    delayed.history(history_items);
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+    show_chat(&w, &mut delayed);
+    w.invoke_stick_to_bottom();
+    pump(&w)?;
+    assert_at_bottom(&w, "mobile delayed history arrival");
+
+    let _ = PointerEventButton::Left;
+    w.hide()?;
+    Ok(())
 }

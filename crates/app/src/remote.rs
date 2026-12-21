@@ -537,8 +537,8 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             ..
         } => output(app, name, session_id, seq, RunOutput::Exit(status)),
         ServerMsg::Task { task } => import::save_task(&app.store, name, &task).map(|saved| {
-            if saved {
-                app.show_tasks();
+            if saved && app.show_tasks() {
+                app.window.invoke_follow_if_pinned();
             }
         }),
         ServerMsg::Running { .. } | ServerMsg::Dir { .. } | ServerMsg::Usage { .. } => Ok(()),

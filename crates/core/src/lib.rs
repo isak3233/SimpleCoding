@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod queue;
 pub mod side;
 pub mod summary;
+pub mod tools;
 pub mod workflow_text;
 
 pub use event::{AgentEvent, LimitWindow};

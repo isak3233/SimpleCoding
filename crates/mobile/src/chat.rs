@@ -4,11 +4,12 @@ use sc_core::{
     summary::Activity,
     workflow_text::{LEADER, QUESTION_PROTOCOL},
 };
+use std::collections::HashSet;
 
 pub struct Item {
     pub at: i64,
-    role: Role,
-    open: bool,
+    pub(crate) role: Role,
+    pub(crate) open: bool,
     pub label: String,
     pub text: String,
     pub error: bool,
@@ -23,6 +24,9 @@ pub struct Chat {
     pub context: (u64, u64),
     quota_after: u64,
     pub items: Vec<Item>,
+    pub expanded_runs: HashSet<usize>,
+    pub rows: Vec<sc_core::tools::Row>,
+    pub rendered_items: usize,
     pub seq: u64,
     replies: usize,
     stream: Option<usize>,
@@ -58,11 +62,37 @@ impl Chat {
             context: (0, 0),
             quota_after: 0,
             items: vec![],
+            expanded_runs: HashSet::new(),
+            rows: vec![],
+            rendered_items: 0,
             seq: 0,
             replies: 0,
             stream: None,
             dirty_from: 0,
         }
+    }
+
+    pub fn toggle_run(&mut self, start: usize) {
+        if !self.expanded_runs.remove(&start) {
+            self.expanded_runs.insert(start);
+        }
+        self.dirty_from = self.dirty_from.min(start);
+    }
+
+    pub fn tool_entries(&self) -> Vec<sc_core::tools::Entry<'_>> {
+        self.items
+            .iter()
+            .map(|i| {
+                let (_, suffix_failed) = sc_core::tools::parse_name(&i.label);
+                sc_core::tools::Entry {
+                    is_tool: i.tool.is_some(),
+                    name: &i.label,
+                    body: &i.text,
+                    open: i.open,
+                    failed: i.error || suffix_failed,
+                }
+            })
+            .collect()
     }
     // A provider snapshot is newer than the events replayed on attach.
     pub fn set_quota(&mut self, snapshot: Option<&String>) {
@@ -160,22 +190,26 @@ impl Chat {
     }
     pub fn history(&mut self, items: Vec<sc_core::protocol::HistoryItem>) {
         self.items.clear();
+        self.expanded_runs.clear();
+        self.rows.clear();
+        self.rendered_items = 0;
         self.stream = None;
         self.seq = 0;
         self.dirty_from = 0;
         for item in items {
-            self.push(
-                item.role,
-                &item.label,
-                item.text,
-                item.role == Role::Error,
-                item.at,
-            );
+            let failed = item.role == Role::Error
+                || (item.role == Role::Tool && sc_core::tools::parse_name(&item.label).1);
+            self.push(item.role, &item.label, item.text, failed, item.at);
             if item.role == Role::Tool {
-                self.items.last_mut().unwrap().tool = Some(String::new());
+                let last = self.items.last_mut().unwrap();
+                last.tool = Some(String::new());
+                last.open = item.streaming;
             }
-            if item.streaming && item.role == Role::Assistant {
-                self.stream = Some(self.items.len() - 1);
+            if item.streaming {
+                self.info.running = true;
+                if item.role == Role::Assistant {
+                    self.stream = Some(self.items.len() - 1);
+                }
             }
         }
     }
@@ -189,6 +223,12 @@ impl Chat {
             } if session_id == self.info.session_id && seq > self.seq => {
                 self.seq = seq;
                 self.info.running = false;
+                for (idx, item) in self.items.iter_mut().enumerate() {
+                    if item.open {
+                        item.open = false;
+                        self.dirty_from = self.dirty_from.min(idx);
+                    }
+                }
                 self.push(
                     Role::Info,
                     "Run",

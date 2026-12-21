@@ -1,6 +1,6 @@
-use crate::{Bubble, MdBlock};
+use crate::{Bubble, MdBlock, ToolStep};
 use sc_core::markdown::{self, Kind};
-use slint::{ModelRc, StyledText, VecModel};
+use slint::{ModelRc, SharedString, StyledText, VecModel};
 
 pub fn blocks(body: &str) -> Vec<MdBlock> {
     markdown::parse(body)
@@ -50,7 +50,72 @@ pub fn bubble(label: &str, body: &str, error: bool, tool: bool, at: i64) -> Bubb
         .into(),
         error,
         tool,
+        running: false,
+        expanded: false,
+        run_start: -1,
+        step_label: SharedString::new(),
+        failed_label: SharedString::new(),
+        steps: ModelRc::new(VecModel::from(Vec::<ToolStep>::new())),
         blocks: ModelRc::new(VecModel::from(blocks)),
+    }
+}
+
+pub fn tool_run(
+    run: &sc_core::tools::ToolRun,
+    items: &[crate::chat::Item],
+    expanded: bool,
+) -> Bubble {
+    let steps = if expanded {
+        run.range
+            .clone()
+            .filter_map(|idx| {
+                let item = items.get(idx)?;
+                let (name, suffix_failed) = sc_core::tools::parse_name(&item.label);
+                let summary = sc_core::tools::one_line_summary(&item.text);
+                let detail = second_line_summary(&item.text);
+                Some(ToolStep {
+                    name: name.into(),
+                    summary: summary.into(),
+                    detail: detail.into(),
+                    running: item.open,
+                    failed: item.error || suffix_failed,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Bubble {
+        sent: SharedString::new(),
+        label: run.summary.as_str().into(),
+        body: SharedString::new(),
+        error: run.failed > 0,
+        tool: true,
+        running: run.running,
+        expanded,
+        run_start: run.range.start as i32,
+        step_label: run.step_label.as_str().into(),
+        failed_label: run.failed_label.as_str().into(),
+        steps: ModelRc::new(VecModel::from(steps)),
+        blocks: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
+    }
+}
+
+fn second_line_summary(text: &str) -> String {
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"));
+    let _first = lines.next();
+    let Some(second) = lines.next() else {
+        return String::new();
+    };
+    let mut chars = second.chars();
+    let short: String = chars.by_ref().take(100).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
     }
 }
 

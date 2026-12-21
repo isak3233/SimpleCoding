@@ -307,13 +307,7 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
                 at: m.created_at / 1000,
                 streaming: i.open,
                 text: if m.role == Role::Tool {
-                    m.body
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(160)
-                        .collect()
+                    sc_core::tools::one_line_summary(&m.body)
                 } else {
                     m.body.clone()
                 },
