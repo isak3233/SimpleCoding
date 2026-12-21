@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -63,7 +64,7 @@ impl Context {
                 std::env::var("SIMPLECODING_TASK_TIMEOUT")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(30 * 60),
+                    .unwrap_or(2 * 60 * 60),
             ),
         })
     }
@@ -220,6 +221,21 @@ pub fn create_worktree(dir: &str, task_id: Uuid) -> Option<(String, String)> {
 
 fn clamp_wait(v: &Value) -> Duration {
     Duration::from_secs(v.as_u64().unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS))
+}
+
+/// Förklarar tidsgränsen först, och behåller det som hjälpagenten hann svara.
+fn with_time_limit(limit: Duration, worktree: Option<&str>, answer: &str) -> String {
+    let mut s = format!(
+        "Stopped after the time limit of {} minutes.",
+        limit.as_secs().div_ceil(60)
+    );
+    if let Some(path) = worktree {
+        s.push_str(&format!(" Work so far is kept in the worktree: {path}"));
+    }
+    if !answer.is_empty() {
+        s.push_str(&format!("\n\nLast message:\n{answer}"));
+    }
+    s
 }
 
 fn describe(t: &Task) -> String {
@@ -447,6 +463,10 @@ impl Server {
         let state = Arc::new(Mutex::new(task.clone()));
         let text = Arc::new(Mutex::new(String::new()));
         let (st, tx) = (state.clone(), text.clone());
+        let timeout = self.ctx.timeout;
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let stopped = timed_out.clone();
+        let kept = worktree.map(|(path, _)| path);
         let logged = Arc::new(Mutex::new(false));
         let handle = sc_adapters::process::spawn(cmd, parser, move |out| {
             use sc_adapters::process::RunOutput;
@@ -498,6 +518,9 @@ impl Server {
                     let final_text = tx.lock().unwrap().trim().to_string();
                     if !final_text.is_empty() {
                         t.result = final_text;
+                    }
+                    if status == RunStatus::Cancelled && stopped.load(Ordering::SeqCst) {
+                        t.result = with_time_limit(timeout, kept.as_deref(), &t.result);
                     } else if t.result.is_empty() {
                         t.result = format!("(no response, status {})", status.id());
                     }
@@ -530,7 +553,6 @@ impl Server {
             }
         }
         // Tidsgräns.
-        let timeout = self.ctx.timeout;
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let (lock, cvar) = &*shared;
@@ -540,6 +562,7 @@ impl Server {
                 .unwrap();
             drop(guard);
             if result.timed_out() {
+                timed_out.store(true, Ordering::SeqCst);
                 handle.cancel();
             }
         });
