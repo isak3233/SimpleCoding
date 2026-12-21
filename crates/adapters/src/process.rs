@@ -21,10 +21,25 @@ pub enum RunOutput {
 pub struct RunHandle {
     child: Arc<Mutex<Option<Child>>>,
     cancelled: Arc<AtomicBool>,
+    input: Arc<Mutex<Option<std::process::ChildStdin>>>,
     pid: u32,
 }
 
 impl RunHandle {
+    pub fn inject(&self, text: &str) -> bool {
+        use std::io::Write;
+        let mut input = self.input.lock().unwrap();
+        let Some(pipe) = input.as_mut() else {
+            return false;
+        };
+        !self.is_cancelled()
+            && writeln!(
+                pipe,
+                "{}",
+                serde_json::json!({"type":"user","message":{"role":"user","content":text}})
+            )
+            .is_ok()
+    }
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -120,21 +135,41 @@ pub fn command_in_parent_group(program: &Program, spec: &CommandSpec, workdir: &
 /// Startar processen och skickar `RunOutput` till `sink` från en bakgrundstråd.
 /// Sista anropet är alltid `RunOutput::Exit`.
 pub fn spawn(
-    mut cmd: Command,
-    mut parser: Box<dyn EventParser>,
+    cmd: Command,
+    parser: Box<dyn EventParser>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
+    spawn_input(cmd, parser, None, sink)
+}
+pub(crate) fn spawn_input(
+    mut cmd: Command,
+    mut parser: Box<dyn EventParser>,
+    prompt: Option<&str>,
+    sink: impl FnMut(RunOutput) + Send + 'static,
+) -> std::io::Result<RunHandle> {
+    if prompt.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = cmd.spawn()?;
+    let input = Arc::new(Mutex::new(child.stdin.take()));
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let child = Arc::new(Mutex::new(Some(child)));
     let handle = RunHandle {
+        input,
         child: child.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
         pid,
     };
 
+    if let Some(text) = prompt
+        && !handle.inject(text)
+    {
+        handle.cancel();
+        let _ = child.lock().unwrap().take().unwrap().wait();
+        return Err(std::io::ErrorKind::BrokenPipe.into());
+    }
     enum Line {
         Out(String),
         Err(String),
@@ -208,7 +243,10 @@ pub fn spawn(
             };
             for e in events {
                 match &e {
-                    AgentEvent::Finished { ok } => finished = Some(*ok),
+                    AgentEvent::Finished { ok } => {
+                        h.input.lock().unwrap().take();
+                        finished = Some(*ok)
+                    }
                     AgentEvent::Error { .. } => had_error = true,
                     _ => {}
                 }

@@ -570,7 +570,11 @@ component SideItem inherits Rectangle {
         }
     }
 }
+import { QueueStrip, QueueRow } from "../../queue.slint";
+export { QueueRow }
 export component MainWindow inherits Window {
+    in property <[QueueRow]> queue-rows;
+    callback queue-action(string,bool);
     title: has-chat ? "SimpleCoding – " + chat-title : "SimpleCoding";
     default-font-size: Type.body;
     in property <bool> has-projects;
@@ -1246,6 +1250,11 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            if root.has-chat && root.queue-rows.length > 0: QueueStrip {
+                rows: root.queue-rows;
+                ink: Palette.foreground; accent: Ui.info; muted: Ui.muted;
+                act(key, now) => { root.queue-action(key, now); }
+            }
                 Rectangle {
                     visible: root.has-chat;
                     height: root.has-chat ? compose.preferred-height : 0px;

@@ -19,24 +19,103 @@ impl App {
     // ---- Kö ----
 
     pub(crate) fn queue(&mut self, id: Uuid, text: String) {
-        let q = self.queued.entry(id).or_default();
-        q.push(text);
-        let n = q.len();
+        self.enqueue(id, text, sc_core::queue::Source::User);
+    }
+    pub(crate) fn enqueue(&mut self, id: Uuid, text: String, source: sc_core::queue::Source) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Some(Target::Remote { name }) = self.session(id).map(|s| s.target.clone()) {
+            crate::remote::queue_request(
+                self,
+                &name,
+                sc_core::protocol::ClientMsg::QueueAdd {
+                    session_id: id,
+                    text,
+                    source,
+                },
+            );
+            return;
+        }
+        let key = self.queued.entry(id).or_default().add(text, source);
         self.save_queue(id);
-        self.status(format!(
-            "{n} message{} queued. {} when the agent finishes.",
-            if n == 1 { "" } else { "s" },
-            if n == 1 {
-                "It is sent"
-            } else {
-                "They are sent"
+        if !self.runs.contains_key(&id) {
+            if self
+                .session(id)
+                .is_some_and(|s| s.status != RunStatus::Cancelled)
+                && !self.transcript(id).quota_hit
+            {
+                self.advance(id)
             }
-        ));
+        } else if source == sc_core::queue::Source::Side
+            && self
+                .session(id)
+                .is_some_and(|s| s.leader == Provider::Claude)
+        {
+            self.queue_action(id, key, true);
+        }
         self.show_extras();
     }
-
+    fn advance(&mut self, id: Uuid) {
+        if let Some(item) = self.queued.get_mut(&id).and_then(|q| q.take_next()) {
+            self.start_turn(id, &item.text, &item.text);
+            if !self.runs.contains_key(&id) {
+                self.queued.entry(id).or_default().0.insert(0, item);
+            }
+            self.save_queue(id);
+        }
+    }
+    pub(crate) fn queue_action(&mut self, session_id: Uuid, id: Uuid, now: bool) {
+        use sc_core::protocol::ClientMsg;
+        if let Some(Target::Remote { name }) = self.session(session_id).map(|s| s.target.clone()) {
+            crate::remote::queue_request(
+                self,
+                &name,
+                if now {
+                    ClientMsg::QueueSendNow { session_id, id }
+                } else {
+                    ClientMsg::QueueRemove { session_id, id }
+                },
+            );
+            return;
+        }
+        let claude = self
+            .session(session_id)
+            .is_some_and(|s| s.leader == Provider::Claude);
+        let Some(q) = self.queued.get_mut(&session_id) else {
+            return;
+        };
+        if !now {
+            q.remove(id);
+            if self.restart.get(&session_id) == Some(&id) {
+                self.restart.remove(&session_id);
+            }
+        } else if let Some(run) = self.runs.get(&session_id) {
+            if claude {
+                if let RunCtl::Local(handle) = &run.ctl
+                    && let Some(m) = q.0.iter().find(|m| m.id == id)
+                    && handle.inject(&m.text)
+                {
+                    let text = sc_core::queue::injected(&m.text);
+                    q.remove(id);
+                    self.on_output(session_id, RunOutput::Event(AgentEvent::User { text }));
+                }
+            } else if q.force(id) {
+                self.restart.insert(session_id, id);
+                run.ctl.cancel();
+            }
+        } else if q.force(id) {
+            self.advance(session_id);
+        }
+        self.save_queue(session_id);
+        self.show_extras();
+    }
     /// Kön sparas i databasen, så att den finns kvar om appen startas om.
     pub(crate) fn save_queue(&self, id: Uuid) {
+        if self.session(id).is_some_and(|s| s.target != Target::Local) {
+            return;
+        }
+        crate::remote::publish_queue(self, id);
         let q = self.queued.get(&id).filter(|q| !q.is_empty());
         let json = q.map_or(String::new(), |q| {
             serde_json::to_string(q).unwrap_or_default()
@@ -46,8 +125,17 @@ impl App {
 
     pub(crate) fn load_queues(&mut self) {
         for s in &self.sessions {
-            if let Ok(Some(json)) = self.store.meta(&format!("queue:{}", s.id))
-                && let Ok(q) = serde_json::from_str::<Vec<String>>(&json)
+            if s.target == Target::Local
+                && let Ok(Some(json)) = self.store.meta(&format!("queue:{}", s.id))
+                && let Ok(q) = serde_json::from_str::<sc_core::queue::Queue>(&json).or_else(|_| {
+                    serde_json::from_str::<Vec<String>>(&json).map(|old| {
+                        let mut q = sc_core::queue::Queue::default();
+                        for text in old {
+                            q.add(text, sc_core::queue::Source::User);
+                        }
+                        q
+                    })
+                })
                 && !q.is_empty()
             {
                 self.queued.insert(s.id, q);
@@ -61,14 +149,16 @@ impl App {
             self.finish_compact(id, status);
         }
         self.detect_questions(id);
-        // Skickas även efter ett fel; bara Stop behåller kön.
-        if status != RunStatus::Cancelled
-            && let Some(q) = self.queued.remove(&id)
-            && !q.is_empty()
-        {
-            self.save_queue(id);
-            let text = q.join("\n\n");
-            self.start_turn(id, &text, &text);
+        if self.session(id).is_some_and(|s| s.target == Target::Local) {
+            let forced = self.restart.remove(&id).is_some();
+            if (forced || status != RunStatus::Cancelled)
+                && !self.transcript(id).quota_hit
+                && self.queued.get(&id).is_some_and(|q| !q.is_empty())
+            {
+                self.advance(id);
+                return;
+            }
+        } else {
             return;
         }
         if self.queued.get(&id).is_some_and(|q| !q.is_empty()) {
@@ -136,8 +226,9 @@ impl App {
                 self.info(id, &text);
             }
             "/queue" if arg == "clear" => {
-                self.queued.remove(&id);
-                self.save_queue(id);
+                for m in self.queued.get(&id).cloned().unwrap_or_default().0 {
+                    self.queue_action(id, m.id, false);
+                }
                 self.status("Queue cleared.");
                 self.show_extras();
             }
@@ -149,8 +240,8 @@ impl App {
                 } else {
                     format!(
                         "Queued messages (sent when the agent finishes, /queue clear to drop):\n{}",
-                        q.iter()
-                            .map(|m| format!("- {}", title_from(m)))
+                        q.0.iter()
+                            .map(|m| format!("- {}: {}", m.badge(), title_from(&m.text)))
                             .collect::<Vec<_>>()
                             .join("\n")
                     )
@@ -522,9 +613,21 @@ impl App {
         let w = &self.window;
         w.set_question(self.question_view());
         let id = self.current;
+        let rows: Vec<_> = id
+            .and_then(|id| self.queued.get(&id))
+            .into_iter()
+            .flat_map(|q| &q.0)
+            .map(|m| crate::QueueRow {
+                key: m.id.to_string().into(),
+                badge: m.badge().into(),
+                preview: m.preview().into(),
+                time: m.time().into(),
+            })
+            .collect();
+        w.set_queue_rows(ModelRc::from(rows.as_slice()));
         w.set_queued_count(
             id.and_then(|id| self.queued.get(&id))
-                .map_or(0, |q| q.len() as i32),
+                .map_or(0, |q| q.0.len() as i32),
         );
         w.set_side_running(id.is_some_and(|id| self.side_runs.contains_key(&id)));
         w.set_side_waiting(
@@ -752,23 +855,13 @@ impl App {
                     };
                     self.info(main, &hint);
                 }
-                if reply.has_message() {
-                    let text = side::to_main(&reply);
-                    let what = match reply.tasks.len() {
-                        0 => "a message".to_string(),
-                        1 => "1 task".to_string(),
-                        n => format!("{n} tasks"),
-                    };
-                    if self.runs.contains_key(&main) {
-                        self.queue(main, text);
-                        self.info(
-                            main,
-                            &format!("Side agent queued {what} for the main agent. It is sent when the current run finishes."),
-                        );
-                    } else if self.session(main).is_some() {
-                        self.info(main, &format!("Side agent sent {what} to the main agent."));
-                        self.start_turn(main, &text, &text);
-                    }
+                if status == RunStatus::Done
+                    && reply.has_message()
+                    && self
+                        .session(main)
+                        .is_some_and(|s| s.target == Target::Local)
+                {
+                    self.enqueue(main, side::to_main(&reply), sc_core::queue::Source::Side);
                 }
                 let next = self.side_notes.get_mut(&main).and_then(|q| {
                     if q.is_empty() {

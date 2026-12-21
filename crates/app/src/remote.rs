@@ -375,6 +375,24 @@ fn connection(app: &mut App, name: &str) -> Result<mpsc::Sender<ClientMsg>, Stri
     Ok(tx)
 }
 
+pub fn queue_request(app: &mut App, name: &str, msg: ClientMsg) {
+    if let Err(e) = connection(app, name)
+        .and_then(|tx| tx.send(msg).map_err(|_| "Daemon connection closed.".into()))
+    {
+        app.status(e);
+    }
+}
+pub fn publish_queue(app: &App, session_id: Uuid) {
+    for c in app
+        .remote
+        .connections
+        .values()
+        .filter(|c| c.relay.watching(session_id))
+    {
+        let items = app.queued.get(&session_id).cloned().unwrap_or_default().0;
+        let _ = c.tx.send(ClientMsg::ComputerQueue { session_id, items });
+    }
+}
 pub fn start(app: &mut App, name: &str, run: RunSpec) -> Result<RemoteRun, String> {
     let tx = connection(app, name)?;
     let session_id = run.session_id;
@@ -423,6 +441,15 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
 
 fn handle(app: &mut App, name: &str, msg: ServerMsg) {
     let result = match msg {
+        ServerMsg::Queue { session_id, items } => {
+            if app.sessions().iter().any(|s| {
+                s.id == session_id && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
+            }) {
+                app.queued.insert(session_id, sc_core::queue::Queue(items));
+                app.show_extras();
+            }
+            Ok(())
+        }
         ServerMsg::ComputerNewChat { request_id, chat } => {
             create_phone_chat(app, name, request_id, chat);
             Ok(())
@@ -496,7 +523,8 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         if seq <= stored_seq(&app.store, id)? {
             return Ok(());
         }
-        let own = app.remote.started.contains(&id);
+        let own = matches!(out, RunOutput::Event(AgentEvent::User { .. }))
+            && app.remote.started.remove(&id);
         if matches!(out, RunOutput::Exit(_)) {
             app.remote.started.remove(&id);
         }
@@ -663,8 +691,11 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
                 c.relay.watch_tasks(id);
             }
             let _ = tx.send(relay::history(request_id, &s, app.transcript(id)));
+            publish_queue(app, id);
         }
         Action::Send(text) => app.send_text(id, text),
+        Action::Enqueue(text, source) => app.enqueue(id, text, source),
+        Action::QueueAction(key, now) => app.queue_action(id, key, now),
         Action::Cancel => app.stop_chat(id),
     }
 }

@@ -271,6 +271,25 @@ pub fn prepare_with(
     mcp: Option<McpServer>,
     own_group: bool,
 ) -> Result<(Command, Box<dyn EventParser>), String> {
+    prepare_inner(run, mcp, own_group, false)
+}
+
+pub fn spawn_turn(
+    run: &RunSpec,
+    mcp: Option<McpServer>,
+    sink: impl FnMut(process::RunOutput) + Send + 'static,
+) -> Result<process::RunHandle, String> {
+    let stream = run.provider == Provider::Claude && !run.hidden && !run.edits_only;
+    let (cmd, parser) = prepare_inner(run, mcp, true, stream)?;
+    process::spawn_input(cmd, parser, stream.then_some(run.prompt.as_str()), sink)
+        .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))
+}
+fn prepare_inner(
+    run: &RunSpec,
+    mcp: Option<McpServer>,
+    own_group: bool,
+    stream: bool,
+) -> Result<(Command, Box<dyn EventParser>), String> {
     let adapter = adapter(run.provider);
     let name = run.provider.program();
     let program = discover::find(name).ok_or_else(|| {
@@ -295,7 +314,11 @@ pub fn prepare_with(
         instructions: run.instructions.clone(),
         edits_only: run.edits_only,
     };
-    let spec = adapter.run_command(&request);
+    let mut spec = adapter.run_command(&request);
+    if stream {
+        spec.args.truncate(spec.args.len() - 2);
+        spec.args.extend(args(&["--input-format", "stream-json"]));
+    }
     let cmd = if own_group {
         process::command(&program, &spec, workdir)
     } else {

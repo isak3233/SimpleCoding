@@ -322,7 +322,7 @@ fn computer_host() {
                     }
                 }
             }
-            Action::Cancel => {}
+            Action::Cancel | Action::Enqueue(..) | Action::QueueAction(..) => {}
         }
     }
 }

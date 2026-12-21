@@ -5,7 +5,8 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::{WebSocket as Client, stream::MaybeTlsStream};
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
-case "$*" in *SOV*) sleep 30;; esac
+case "$*" in *--input-format*) IFS= read -r prompt;; esac
+case "$* $prompt" in *SOV*) sleep 30;; esac
 echo '{"type":"system","subtype":"init","session_id":"c1"}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hej"}},"parent_tool_use_id":null}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hej från VM"}]},"parent_tool_use_id":null}'

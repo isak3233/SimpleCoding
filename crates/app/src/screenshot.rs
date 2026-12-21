@@ -177,11 +177,23 @@ pub fn run(dir: &Path) -> Result<()> {
             .into(),
     );
     w.set_running(true);
-    w.set_queued_count(1);
+    let id = app.current_session().unwrap().id;
+    let q = app.queued.entry(id).or_default();
+    q.add("Test empty searches".into(), sc_core::queue::Source::User);
+    q.add(
+        "Fix keyboard navigation".into(),
+        sc_core::queue::Source::Side,
+    );
+    app.show_extras();
+    save("desktop-queue-light.png")?;
+    w.invoke_set_dark(true);
+    save("desktop-queue-dark.png")?;
+    w.invoke_set_dark(false);
+    app.queued.remove(&id);
     w.set_side_running(true);
     save("presence-queue-side.png")?;
     w.set_running(false);
-    w.set_queued_count(0);
+    app.show_extras();
     if let Some(id) = app.current_session().map(|s| s.id) {
         app.info(
             id,

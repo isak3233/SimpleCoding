@@ -203,6 +203,8 @@ pub fn sessions(all: &[Session]) -> Vec<SessionInfo> {
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Open { helpers: bool },
+    Enqueue(String, sc_core::queue::Source),
+    QueueAction(Uuid, bool),
     Send(String),
     Cancel,
 }
@@ -213,6 +215,22 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             request_id,
             session_id,
         } => (request_id, session_id, Action::Open { helpers }),
+        ServerMsg::ComputerQueueAdd {
+            request_id,
+            session_id,
+            text,
+            source,
+        } => (request_id, session_id, Action::Enqueue(text, source)),
+        ServerMsg::ComputerQueueRemove {
+            request_id,
+            session_id,
+            id,
+        } => (request_id, session_id, Action::QueueAction(id, false)),
+        ServerMsg::ComputerQueueSendNow {
+            request_id,
+            session_id,
+            id,
+        } => (request_id, session_id, Action::QueueAction(id, true)),
         ServerMsg::ComputerSend {
             request_id,
             session_id,
@@ -281,6 +299,9 @@ pub struct Relay {
     sent_tasks: HashMap<Uuid, HashMap<Uuid, i64>>,
 }
 impl Relay {
+    pub fn watching(&self, id: Uuid) -> bool {
+        self.seq.contains_key(&id)
+    }
     pub fn watch(&mut self, id: Uuid) {
         self.seq.entry(id).or_default();
     }

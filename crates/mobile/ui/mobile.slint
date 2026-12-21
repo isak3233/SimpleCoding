@@ -215,7 +215,11 @@ component HelperCard inherits Rectangle {
     touch := TouchArea { clicked => { root.tapped(); } }
 }
 
+import { QueueStrip, QueueRow } from "../../queue.slint";
+export { QueueRow }
 export component Phone inherits Window {
+    in property <[QueueRow]> queue-rows;
+    callback queue-action(string,bool);
     title: "SimpleCoding";
     preferred-width: 412px;
     preferred-height: 915px;
@@ -842,6 +846,11 @@ export component Phone inherits Window {
                     }
                 }
             }
+            if root.page == 3 && root.readonly == "" && root.queue-rows.length > 0: QueueStrip {
+                rows: root.queue-rows;
+                ink: Theme.ink; accent: Theme.accent; muted: Theme.muted;
+                act(key, now) => { root.queue-action(key, now); }
+            }
             if root.page == 3 && root.readonly == "": HorizontalLayout {
                 spacing: 8px; height: 76px;
                 if root.computer == "": IconButton {
@@ -851,14 +860,21 @@ export component Phone inherits Window {
                     label: "Note for the side agent";
                     tapped => { root.show-note = !root.show-note; }
                 }
-                TextEdit { text <=> root.draft; placeholder-text: "Message…"; wrap: word-wrap; }
+                FocusScope {
+                    horizontal-stretch: 1;
+                    capture-key-pressed(e) => {
+                        if e.text == Key.Return && !e.modifiers.shift { root.send(); return accept; }
+                        return reject;
+                    }
+                    TextEdit { text <=> root.draft; placeholder-text: root.running ? "Queue a message…" : "Message…"; wrap: word-wrap; }
+                }
                 Action {
                     width: 82px; height: 76px;
-                    caption: root.running ? "Stop" : "Send";
-                    primary: !root.running;
-                    danger: root.running;
+                    caption: root.running ? (root.draft == "" ? "Stop" : "Queue") : "Send";
+                    primary: !root.running || root.draft != "";
+                    danger: root.running && root.draft == "";
                     enabled: root.online && (root.running || root.draft != "");
-                    tapped => { if root.running { root.stop(); } else { root.send(); } }
+                    tapped => { if root.running && root.draft == "" { root.stop(); } else { root.send(); } }
                 }
             }
 

@@ -64,9 +64,13 @@ Binärerna är inte signerade:
 - **I appen:** chattlista per projektmapp (alla chattar som körts via daemonen, även från
   datorn), chatten med svar som strömmar och visas formaterade (rubriker, fetstil,
   punktlistor, numrerade listor, citat, kodblock), verktygsanrop och **Stop**.
-  **Sidoagenten** finns i chatten (pratbubbla-knappen bredvid meddelandefältet): en anteckning
-  skrivs i `FIXES.md`/`ROADMAP.md` och vidarebefordras till huvudagenten när det behövs, som
-  på datorn. **New chat** har en mappväljare för VM:en (senaste projekt, bläddra i mappträdet
+  **Kö** fungerar i både VM-chattar och datorchattar på Android. Tryck på **Queue** medan
+  agenten arbetar. Ovanför skrivfältet kan du ta bort ett meddelande med **Remove** eller
+  skicka det direkt med **Send now**. Claude tar med det i pågående arbete. Codex och
+  Antigravity avbryter arbetet och fortsätter med meddelandet i en ny tur.
+  **Sidoagenten** finns i VM-chatten (pratbubbla-knappen bredvid meddelandefältet): en anteckning
+  skrivs i `FIXES.md`/`ROADMAP.md` och vidarebefordras automatiskt vid behov, även om du
+  stänger appen. Claude får meddelandet direkt, övriga agenter när turen är klar. **New chat** har en mappväljare för VM:en (senaste projekt, bläddra i mappträdet
   med brödsmulor, git-märkning, dolda mappar, **New folder**, **Use this folder**), sedan
   agent, modell, *Leader*, *Full access* och första meddelandet. Värdnyckeln kontrolleras vid
   varje anslutning. Appen ansluter igen av sig själv när nätet kommer tillbaka.
@@ -237,13 +241,18 @@ mörka/ljusa tema.
   `/model <id>`, `/effort <nivå>`, `/workflow <namn|none>`, `/agent <claude|codex|antigravity>`,
   `/side <anteckning>`, `/usage`, `/context`, `/queue` (`/queue clear`) och `/help`.
   Okända `/kommandon` skickas vidare till agenten (t.ex. Claude-skills).
-- **Kö:** medan agenten arbetar kan du skriva och trycka Enter (**Queue**). Meddelandet skickas när
-  körningen är klar. Avbryts körningen ligger kön kvar.
+- **Kö:** medan agenten arbetar kan du skriva och trycka Enter (**Queue**). Meddelandena visas
+  ovanför skrivfältet och skickas i ordning, ett per tur. **Remove** tar bort ett meddelande.
+  **Send now** skickar direkt till Claude under arbetet. För Codex och Antigravity stoppas
+  arbetet och en ny tur startar med meddelandet i samma chatt. **Stop** och förbrukad kvot
+  lämnar kön kvar. VM-kön finns på VM:en och fortsätter även med appen stängd. Datorn
+  sköter kön för lokala chattar, även när du styr dem från telefonen.
 - **Sidoagent** (fältet *Note for the side agent* under chattfältet): skriv en bugg eller en idé
   medan huvudagenten arbetar. Sidoagenten (samma leverantör som chatten, Claude med Sonnet,
   låg effort) skriver buggar i `FIXES.md` och idéer i `ROADMAP.md` i projektmappen. Den får
   ändra filer men inte köra godtyckliga kommandon. Om huvudagenten behöver veta något skickas
-  ett meddelande till den direkt, eller köas om den arbetar. Sidoagenten minns tidigare
+  meddelandet automatiskt. Claude tar emot det under arbetet. Hos Codex och Antigravity
+  väntar det i kön tills pågående tur är klar. Sidoagenten minns tidigare
   anteckningar i samma chat.
 - **Summarize** (uppe till höger i chatten): en snabb modell (Claude: Haiku) läser chattens
   senaste inlägg, verktygsanrop och hjälpagenter och sammanfattar under *Goal*, *Done*, *Now*,

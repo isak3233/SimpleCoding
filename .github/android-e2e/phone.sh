@@ -116,7 +116,61 @@ adb exec-out screencap -p > "$OUT/e2e-draft.png"
 # The hardware keyboard toolbar shifts Send up 84px on focus.
 # Both positions include y=2750 (overlap 2716..2804).
 adb shell input tap 1234 2750
-sleep 6
+sleep 1
+# The first prompt stays active long enough to enqueue another turn.
+db="$E2E/data/daemon/events.db"
+sid=$(cat "$E2E/session")
+send_draft() {
+    adb shell input tap 400 2750
+    adb shell input text "$1"
+    sleep 0.5
+    adb shell input tap 1234 2750
+    sleep 1
+}
+wait_queue() {
+    for attempt in {1..20}; do
+        if sqlite3 -cmd '.timeout 3000' "$db" "SELECT items FROM queues WHERE session_id='$sid'" | grep -F "$1"; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+send_draft Auto_next
+wait_queue Auto_next
+adb exec-out screencap -p > "$OUT/queue-auto.png"
+for attempt in {1..35}; do
+    if sqlite3 "$db" "SELECT json FROM events WHERE session_id='$sid'" | grep -F 'Echo: Auto_next'; then break; fi
+    sleep 1
+done
+sleep 1
+send_draft Queue_controls
+send_draft Remove_me
+wait_queue Remove_me
+adb exec-out screencap -p > "$OUT/queue-remove.png"
+adb shell input tap 1210 2350
+wait_queue '[]'
+send_draft Inject_me
+wait_queue Inject_me
+adb exec-out screencap -p > "$OUT/queue-force.png"
+adb shell input tap 900 2350
+wait_queue '[]'
+sleep 4
+adb exec-out screencap -p > "$OUT/queue-injected.png"
+python3 - "$db" "$sid" <<'PY'
+import json, sqlite3, sys
+events = [json.loads(row[0]) for row in sqlite3.connect(sys.argv[1]).execute(
+    "SELECT json FROM events WHERE session_id=? ORDER BY seq", (sys.argv[2],))]
+def index(kind, text):
+    return next(i for i, row in enumerate(events) if row.get("event", {}).get("type") == kind and row["event"]["text"] == text)
+first = index("user", "Hello_from_phone")
+second = index("user", "Auto_next")
+third = index("user", "Queue_controls")
+assert first < second < third
+assert any(row["type"] == "done" and row["status"] == "done" for row in events[first+1:second])
+assert not any("Remove_me" in str(row) for row in events)
+echo = index("text", "Injected: Inject_me")
+assert third < echo and all(row["type"] != "done" for row in events[third:echo])
+PY
+
 adb exec-out screencap -p > "$OUT/e2e-3-sent.png"
 adb shell pidof "$app"
 fingerprint=$(ssh-keygen -lf "$E2E/phone.pub" | awk '{print $2}')

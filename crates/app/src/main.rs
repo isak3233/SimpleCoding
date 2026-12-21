@@ -136,6 +136,15 @@ fn wire(w: &MainWindow) {
     w.on_toggle_task(|i| {
         with_app(|a| a.toggle_task(i.max(0) as usize));
     });
+    w.on_queue_action(|key, now| {
+        with_app(|app| {
+            if let Some(s) = app.current_session()
+                && let Some(key) = uuid(&key)
+            {
+                app.queue_action(s.id, key, now);
+            }
+        });
+    });
     w.on_send(|text| {
         with_app(|a| a.send(&text));
     });

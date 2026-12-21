@@ -201,6 +201,19 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     w.set_computer("Studio".into());
     show_chat(&w, &mut c);
     save(3, "computer-chat.png")?;
+    let mut queue = sc_core::queue::Queue::default();
+    queue.add("Test empty searches".into(), sc_core::queue::Source::User);
+    queue.add(
+        "Fix keyboard navigation".into(),
+        sc_core::queue::Source::Side,
+    );
+    show_queue(&w, &queue.0);
+    w.set_running(true);
+    save(3, "mobile-queue-dark.png")?;
+    w.invoke_preview_light();
+    save(3, "mobile-queue-light.png")?;
+    w.invoke_preview_dark();
+    show_queue(&w, &[]);
     w.set_computer("".into());
     c.dirty_from = 0;
     let mut side = side::Side::default();
