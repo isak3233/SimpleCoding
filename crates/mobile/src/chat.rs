@@ -134,6 +134,7 @@ impl Chat {
     pub fn apply(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Done {
+                at,
                 session_id,
                 seq,
                 status,
@@ -150,7 +151,7 @@ impl Chat {
                     }
                     .into(),
                     status == RunStatus::Error,
-                    0,
+                    at,
                 );
             }
             ServerMsg::Error { message } => self.push(Role::Error, "Error", message, true, 0),
@@ -292,11 +293,13 @@ mod tests {
         assert!(c.items[2].error);
         assert_eq!(c.items[2].text, "file\nmissing");
         c.apply(ServerMsg::Done {
+            at: 108,
             session_id,
             seq: 8,
             status: RunStatus::Done,
         });
         assert!(!c.info.running);
+        assert_eq!(c.items.last().unwrap().at, 108);
         assert_eq!(
             c.attach(),
             ClientMsg::Attach {

@@ -120,14 +120,16 @@ impl Side {
             self.sending = false;
             return true;
         }
-        if matches!(msg, ServerMsg::Done { .. }) && !self.pending.is_empty() {
+        if let ServerMsg::Done { at, .. } = msg
+            && !self.pending.is_empty()
+        {
             if self.sending {
                 self.sending = false;
                 self.pending.pop_front();
                 self.replies.push(Reply(
                     seq,
                     "Could not forward the message to the main agent.".into(),
-                    0,
+                    *at,
                 ));
             }
             return true;
@@ -168,12 +170,11 @@ impl Side {
                 }
                 _ => {}
             },
-            ServerMsg::Done { status, .. } => {
+            ServerMsg::Done { status, at, .. } => {
                 self.working = false;
                 let reply = side::split_reply(&self.text);
-                let at = self.first_at.unwrap_or_default();
+                let at = self.first_at.take().unwrap_or(*at);
                 self.text.clear();
-                self.first_at = None;
                 if reply.has_message() && *status == RunStatus::Done {
                     self.pending.push_back(side::to_main(&reply));
                 }
@@ -250,6 +251,7 @@ mod tests {
             );
         }
         let done = ServerMsg::Done {
+            at: 456,
             session_id: run.session_id,
             seq: 3,
             status: RunStatus::Done,
@@ -330,6 +332,7 @@ mod tests {
         assert!(side.observe_side(
             3,
             &ServerMsg::Done {
+                at: 456,
                 session_id: run.session_id,
                 seq: 3,
                 status: RunStatus::Done,

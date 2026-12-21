@@ -161,16 +161,16 @@ impl EventLog {
         };
         let _ = self.0.execute(
             "INSERT OR REPLACE INTO events (session_id, seq, json, created_at, usage_provider)
-             VALUES (?1, ?2, ?3, ?5, ?4)",
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 session.to_string(),
                 seq as i64,
                 serde_json::to_string(msg).unwrap_or_default(),
-                usage_provider,
                 match msg {
-                    ServerMsg::Event { at, .. } => *at,
+                    ServerMsg::Event { at, .. } | ServerMsg::Done { at, .. } => *at,
                     _ => sc_core::now(),
-                }
+                },
+                usage_provider
             ],
         );
     }
@@ -189,7 +189,7 @@ impl EventLog {
                 .filter_map(|(json, created_at)| {
                     let mut msg = serde_json::from_str(&json).ok()?;
                     // Older rows stored the time only in the SQLite column.
-                    if let ServerMsg::Event { at, .. } = &mut msg {
+                    if let ServerMsg::Event { at, .. } | ServerMsg::Done { at, .. } = &mut msg {
                         *at = created_at;
                     }
                     Some(msg)
@@ -309,6 +309,7 @@ impl Daemon {
                     let mut runs = me.runs.lock().unwrap();
                     runs.remove(&id);
                     me.emit(id, run.provider, |seq| ServerMsg::Done {
+                        at: sc_core::now(),
                         session_id: id,
                         seq,
                         status,
@@ -366,6 +367,7 @@ fn start_failed(daemon: &Daemon, session: Uuid, provider: sc_core::Provider, mes
         },
     });
     daemon.emit(session, provider, |seq| ServerMsg::Done {
+        at: sc_core::now(),
         session_id: session,
         seq,
         status: RunStatus::Error,

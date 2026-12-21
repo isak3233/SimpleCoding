@@ -200,6 +200,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     side.observe_side(
         2,
         &ServerMsg::Done {
+            at: sc_core::now(),
             session_id: sc_core::side::side_id(c.info.session_id),
             seq: 2,
             status: sc_core::RunStatus::Done,

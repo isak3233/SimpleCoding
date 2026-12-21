@@ -89,7 +89,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.select_chat(id);
     app.toggle_item(2);
     w.show()?;
-    w.window().set_size(PhysicalSize::new(1160, 840));
+    w.window().set_size(PhysicalSize::new(1160, 900));
     let save = |name: &str| -> Result<()> {
         slint::platform::update_timers_and_animations();
         let pixels = w.window().take_snapshot()?;

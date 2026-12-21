@@ -440,6 +440,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             session_id,
             seq,
             status,
+            ..
         } => output(app, name, session_id, seq, RunOutput::Exit(status)),
         ServerMsg::Task { task } => {
             let _ = app.store.upsert_task(&task);

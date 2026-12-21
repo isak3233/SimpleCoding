@@ -89,6 +89,9 @@ pub enum ServerMsg {
         event: AgentEvent,
     },
     Done {
+        /// Unix seconds at completion, or zero when unknown.
+        #[serde(default)]
+        at: i64,
         session_id: Uuid,
         seq: u64,
         status: RunStatus,
@@ -237,6 +240,7 @@ mod tests {
         assert!(matches!(
             done,
             ServerMsg::Done {
+                at: 0,
                 status: RunStatus::Cancelled,
                 ..
             }
