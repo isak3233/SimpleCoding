@@ -260,6 +260,29 @@ impl Chat {
         }
     }
 }
+#[test]
+fn computer_history_can_resume_a_partial_reply() {
+    use sc_core::protocol::HistoryItem;
+    let mut c = Chat::new(crate::session("p", 0, "", false), false);
+    c.seq = 250;
+    c.history(vec![HistoryItem {
+        role: Role::Assistant,
+        label: "Claude".into(),
+        text: "Hel".into(),
+        at: 123,
+        streaming: true,
+    }]);
+    c.apply(ServerMsg::Event {
+        session_id: c.info.session_id,
+        at: 124,
+        seq: 1,
+        event: E::TextDelta { text: "lo".into() },
+    });
+    assert_eq!(c.items.len(), 1);
+    assert_eq!(c.items[0].text, "Hello");
+    assert_eq!(c.items[0].at, 123);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

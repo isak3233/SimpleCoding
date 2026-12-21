@@ -71,6 +71,10 @@ pub enum ClientMsg {
         #[serde(default)]
         sessions: Vec<SessionInfo>,
     },
+    ComputerClose {
+        computer_id: Uuid,
+        session_id: Uuid,
+    },
     ComputerOpen {
         computer_id: Uuid,
         session_id: Uuid,
@@ -142,6 +146,9 @@ pub enum ServerMsg {
         computer_id: Uuid,
         #[serde(default)]
         sessions: Vec<SessionInfo>,
+    },
+    ComputerClose {
+        session_id: Uuid,
     },
     ComputerOpen {
         request_id: Uuid,

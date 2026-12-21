@@ -69,6 +69,20 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     ];
     w.set_folders(ModelRc::from(recent.as_slice()));
     save(1, "chats.png")?;
+    let computer_id = Uuid::new_v4();
+    let computers = Computers {
+        hosts: vec![sc_core::protocol::ComputerInfo {
+            computer_id,
+            name: "Studio".into(),
+            online: true,
+            last_seen: sc_core::now(),
+        }],
+        sessions: HashMap::from([(computer_id, sessions[2..].to_vec())]),
+        current: None,
+    };
+    show_sessions(&w, sessions.clone(), &computers);
+    save(1, "computers.png")?;
+    show_sessions(&w, sessions.clone(), &Computers::default());
     let providers = Provider::ALL
         .into_iter()
         .enumerate()
@@ -182,6 +196,12 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             event,
         });
     }
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+    w.set_computer("Studio".into());
+    show_chat(&w, &mut c);
+    save(3, "computer-chat.png")?;
+    w.set_computer("".into());
+    c.dirty_from = 0;
     let mut side = side::Side::default();
     let _ = side.start(&c, "Also log empty search queries in FIXES.md");
     side.observe_side(
@@ -212,9 +232,6 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     w.set_show_note(true);
     w.set_note("Check scroll position on keyboard open".into());
     save(3, "chat.png")?;
-    w.set_computer("Studio".into());
-    save(3, "computer-chat.png")?;
-    w.set_computer("".into());
 
     w.set_show_note(false);
     w.set_summary_blocks(ModelRc::from(

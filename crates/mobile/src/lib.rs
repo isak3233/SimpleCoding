@@ -134,12 +134,7 @@ fn show_sessions(
                 if previous == owner {
                     "".into()
                 } else {
-                    format!(
-                        "{} · {}",
-                        h.name,
-                        if h.online { "Online" } else { "Offline" }
-                    )
-                    .into()
+                    computers::heading(h).into()
                 }
             } else if s.workdir == last {
                 "".into()
@@ -156,6 +151,17 @@ fn show_sessions(
         last = &s.workdir;
         previous = owner;
     }
+    let empty: Vec<SharedString> = computers
+        .hosts
+        .iter()
+        .filter(|host| {
+            !sessions
+                .iter()
+                .any(|s| computers.owner(s.session_id) == Some(*host))
+        })
+        .map(|host| computers::heading(host).into())
+        .collect();
+    w.set_empty_computers(ModelRc::from(empty.as_slice()));
     w.set_rows(ModelRc::from(rows.as_slice()));
 
     sessions
@@ -267,8 +273,15 @@ impl App {
         }
     }
     fn list(&mut self, w: &Phone) {
+        if let Some(computer_id) = self.computers.current.take()
+            && let Some(chat) = &self.chat
+        {
+            self.send(ClientMsg::ComputerClose {
+                computer_id,
+                session_id: chat.info.session_id,
+            });
+        }
         self.chat = None;
-        self.computers.current = None;
         w.set_computer("".into());
         w.set_summary_open(false);
         w.set_note("".into());
@@ -530,7 +543,9 @@ impl App {
                         self.quotas.insert(p.provider, usage::short(&p.windows));
                     }
                     usage::show(w, &providers);
-                    if let Some(c) = &mut self.chat {
+                    if self.computers.current.is_none()
+                        && let Some(c) = &mut self.chat
+                    {
                         c.set_quota(self.quotas.get(&c.info.provider));
                         changed = true;
                     }
@@ -550,6 +565,13 @@ impl App {
                 }
                 Update::Data(ServerMsg::Error { .. }) if self.browsing.is_some() => {
                     self.fallback(w)
+                }
+                Update::Data(ServerMsg::Error { message })
+                    if self.computers.current.is_some()
+                        && matches!(message.as_str(), "Unknown local chat" | "Chat changed") =>
+                {
+                    w.set_readonly(message.into());
+                    w.set_running(false);
                 }
                 Update::Data(ServerMsg::Error { message }) => w.set_problem(message.into()),
                 Update::Data(msg) => {

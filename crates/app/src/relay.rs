@@ -141,6 +141,9 @@ impl Relay {
     pub fn watch(&mut self, id: Uuid) {
         self.seq.entry(id).or_default();
     }
+    pub fn close(&mut self, id: Uuid) {
+        self.seq.remove(&id);
+    }
     pub fn output(&mut self, session_id: Uuid, out: &RunOutput) -> Option<ClientMsg> {
         let n = self.seq.get_mut(&session_id)?;
         *n += 1;
@@ -195,5 +198,38 @@ mod tests {
         s.target = Target::Remote { name: "VM".into() };
         assert!(validate(Some(&s), &send).is_err());
         assert!(validate(Some(&s), &Action::Cancel).is_err());
+    }
+
+    #[test]
+    fn registration_is_stable_and_history_preserves_labels_and_times() {
+        let db = Store::in_memory().unwrap();
+        assert_eq!(registration(&db).unwrap(), registration(&db).unwrap());
+        let s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
+        let mut t = Transcript::new(s.id);
+        let first = t.prompt(None, "Hello");
+        t.add(Role::Assistant, "", "Hi");
+        t.add(Role::Tool, "Read", "file.rs\ncontents");
+        let ClientMsg::ComputerHistory { items, .. } = history(Uuid::new_v4(), &s, &t) else {
+            panic!()
+        };
+        assert_eq!(items[0].at, first.created_at / 1000);
+        assert_eq!(items[0].label, "You");
+        assert_eq!(items[1].label, s.leader.label());
+        assert_eq!(items[2].text, "file.rs");
+    }
+
+    #[test]
+    fn local_output_only_streams_while_watched() {
+        let id = Uuid::new_v4();
+        let out = RunOutput::Exit(RunStatus::Done);
+        let mut r = Relay::default();
+        assert!(r.output(id, &out).is_none());
+        r.watch(id);
+        assert!(matches!(
+            r.output(id, &out),
+            Some(ClientMsg::ComputerDone { seq: 1, .. })
+        ));
+        r.close(id);
+        assert!(r.output(id, &out).is_none());
     }
 }

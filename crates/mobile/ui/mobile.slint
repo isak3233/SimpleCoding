@@ -189,6 +189,7 @@ export component Phone inherits Window {
     in property <bool> online;
     in property <string> problem;
     in property <[Row]> rows;
+    in property <[string]> empty-computers;
     in property <[Folder]> folders;
     in property <[Bubble]> bubbles;
     in property <bool> running;
@@ -377,7 +378,7 @@ export component Phone inherits Window {
             }
             if root.page == 1 && root.sync-issue != "": Hint { text: root.sync-issue; wrap: word-wrap; }
             if root.page == 1: Rectangle {
-                if root.rows.length == 0: Label { text: root.online ? "No chats yet" : "Loading chats…"; horizontal-alignment: center; }
+                if root.rows.length == 0 && root.empty-computers.length == 0: Label { text: root.online ? "No chats yet" : "Loading chats…"; horizontal-alignment: center; }
                 Flickable {
                     content-width: self.width;
                     content-height: groups.height;
@@ -405,6 +406,11 @@ export component Phone inherits Window {
                                 }
                                 TouchArea { clicked => { root.open-chat(i); } }
                             }
+                        }
+                        for heading in root.empty-computers: VerticalLayout {
+                            padding-top: 18px; padding-bottom: 6px;
+                            Label { text: heading; font-size: 20px; font-weight: 700; }
+                            Hint { text: "No chats available"; }
                         }
                     }
                 }

@@ -1,6 +1,14 @@
 use super::*;
 use sc_core::protocol::ComputerInfo;
 
+pub(super) fn heading(h: &ComputerInfo) -> String {
+    format!(
+        "{} · {}",
+        h.name,
+        if h.online { "Online" } else { "Offline" }
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Computers {
     pub hosts: Vec<ComputerInfo>,
@@ -102,13 +110,6 @@ impl App {
                     at,
                     event,
                 });
-                #[cfg(debug_assertions)]
-                if c.items
-                    .last()
-                    .is_some_and(|i| i.text.contains("Echo: Hello_from_phone_to_computer"))
-                {
-                    println!("e2e: computer reply");
-                }
             }
             ServerMsg::ComputerDone {
                 computer_id,
@@ -126,6 +127,13 @@ impl App {
             _ => return,
         }
         show_chat(w, c);
+        #[cfg(debug_assertions)]
+        if c.items
+            .last()
+            .is_some_and(|i| i.text == "Echo: Hello_from_phone_to_computer")
+        {
+            println!("e2e: computer reply");
+        }
     }
     pub(super) fn open_computer(&mut self, w: &Phone, s: SessionInfo, host: ComputerInfo) {
         let computer_id = host.computer_id;
@@ -149,4 +157,33 @@ impl App {
         self.chat = Some(c);
         w.set_page(3);
     }
+}
+
+#[test]
+fn live_chats_replace_synced_rows_only_while_online() {
+    let computer_id = Uuid::new_v4();
+    let cached = session("Project", 0, "", false);
+    let mut live = cached.clone();
+    live.title = "Fresh".into();
+    let mut computers = Computers {
+        hosts: vec![ComputerInfo {
+            computer_id,
+            name: "Studio".into(),
+            online: true,
+            last_seen: 0,
+        }],
+        sessions: HashMap::from([(computer_id, vec![live.clone()])]),
+        current: None,
+    };
+    assert_eq!(computers.merged(vec![cached.clone()], &[]), [live]);
+    computers.hosts[0].online = false;
+    assert_eq!(
+        computers.merged(vec![cached.clone()], &[]),
+        [cached.clone()]
+    );
+    assert!(computers.merged(vec![], &[]).is_empty());
+    assert_eq!(
+        heading(computers.owner(cached.session_id).unwrap()),
+        "Studio · Offline"
+    );
 }

@@ -41,11 +41,28 @@ pub(super) fn connect(daemon: &Daemon) -> (Guard<'_>, mpsc::Receiver<S>) {
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         let mut hub = self.daemon.relay.lock().unwrap();
-        hub.peers.remove(&self.id);
-        hub.unregister(self.id);
+        hub.disconnect(self.id);
     }
 }
 impl Hub {
+    fn disconnect(&mut self, id: Uuid) {
+        if let Some(peer) = self.peers.remove(&id) {
+            self.unregister(id);
+            for (computer, session) in peer.opened {
+                self.stop_if_idle(computer, session);
+            }
+        }
+    }
+    fn stop_if_idle(&mut self, computer_id: Uuid, session_id: Uuid) {
+        if !self
+            .peers
+            .values()
+            .any(|p| p.opened.contains(&(computer_id, session_id)))
+            && let Some(owner) = self.computers.get(&computer_id).and_then(|c| c.owner)
+        {
+            self.send(owner, S::ComputerClose { session_id });
+        }
+    }
     fn send(&mut self, id: Uuid, msg: S) {
         // Disconnect a stalled reader so it can recover with a fresh history.
         if self
@@ -53,8 +70,7 @@ impl Hub {
             .get(&id)
             .is_some_and(|p| p.tx.try_send(msg).is_err())
         {
-            self.peers.remove(&id);
-            self.unregister(id);
+            self.disconnect(id);
         }
     }
     fn announce(&mut self, only: Option<Uuid>) {
@@ -89,6 +105,11 @@ impl Hub {
         match msg {
             C::RegisterComputer { computer_id, name } => {
                 self.unregister(id);
+                // A new tunnel can arrive before the old one detects a dropped link.
+                // Force subscribers to reopen and reset their sequence on replacement.
+                if let Some(old) = self.computers.get(&computer_id).and_then(|c| c.owner) {
+                    self.unregister(old);
+                }
                 self.computers.insert(
                     computer_id,
                     Computer {
@@ -108,6 +129,28 @@ impl Hub {
             C::ListComputers => {
                 peer.watching = true;
                 self.announce(Some(id));
+                // A newly connected phone can group cached, read-only sync rows
+                // even if the desktop disconnected before the phone arrived.
+                let offline: Vec<_> = self
+                    .computers
+                    .values()
+                    .filter(|c| !c.info.online && !c.sessions.is_empty())
+                    .map(|c| S::ComputerSessions {
+                        computer_id: c.info.computer_id,
+                        sessions: c.sessions.clone(),
+                    })
+                    .collect();
+                for msg in offline {
+                    self.send(id, msg);
+                }
+            }
+            C::ComputerClose {
+                computer_id,
+                session_id,
+            } => {
+                if peer.opened.remove(&(computer_id, session_id)) {
+                    self.stop_if_idle(computer_id, session_id);
+                }
             }
             C::ComputerSessionsRequest { computer_id }
             | C::ComputerOpen { computer_id, .. }

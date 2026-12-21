@@ -423,6 +423,12 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
 
 fn handle(app: &mut App, name: &str, msg: ServerMsg) {
     let result = match msg {
+        ServerMsg::ComputerClose { session_id } => {
+            if let Some(c) = app.remote.connections.get_mut(name) {
+                c.relay.close(session_id);
+            }
+            Ok(())
+        }
         ServerMsg::Sessions { sessions } => {
             for info in sessions {
                 match import::discover(&app.store, name, &info, app.has_run(info.session_id)) {
@@ -502,21 +508,6 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         app.remote.imported |= c.imports.accept(&app.store, name, id, seq, out)?;
     }
     Ok(())
-}
-
-#[cfg(all(test, unix))]
-mod integration;
-
-#[test]
-fn sync_tunnel_forwards_loopback_only() {
-    let t = sc_core::config::targets_from_text("one user@vm")
-        .unwrap()
-        .remove(0);
-    let command = tunnel_command(&t, 41001, 9091).unwrap();
-    let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
-    assert!(args.ends_with(&["-L", "127.0.0.1:41001:127.0.0.1:9091", "--", "user@vm"]));
-    assert!(args.contains(&"ExitOnForwardFailure=yes"));
-    assert!(args.contains(&"BatchMode=yes"));
 }
 
 pub fn refresh_relay(app: &mut App) {
@@ -610,4 +601,19 @@ pub fn publish(app: &mut App, id: Uuid, out: &RunOutput) {
             let _ = c.tx.send(msg);
         }
     }
+}
+
+#[cfg(all(test, unix))]
+mod integration;
+
+#[test]
+fn sync_tunnel_forwards_loopback_only() {
+    let t = sc_core::config::targets_from_text("one user@vm")
+        .unwrap()
+        .remove(0);
+    let command = tunnel_command(&t, 41001, 9091).unwrap();
+    let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+    assert!(args.ends_with(&["-L", "127.0.0.1:41001:127.0.0.1:9091", "--", "user@vm"]));
+    assert!(args.contains(&"ExitOnForwardFailure=yes"));
+    assert!(args.contains(&"BatchMode=yes"));
 }

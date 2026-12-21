@@ -521,6 +521,21 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
     let ServerMsg::ComputerOpen { request_id, .. } = recv(&mut desktop) else {
         panic!()
     };
+    let mut second = connect(&addr, "hemlig").unwrap();
+    send(
+        &mut second,
+        &ClientMsg::ComputerOpen {
+            computer_id,
+            session_id,
+        },
+    );
+    let ServerMsg::ComputerOpen {
+        request_id: other, ..
+    } = recv(&mut desktop)
+    else {
+        panic!()
+    };
+    assert_ne!(other, request_id);
     send(
         &mut desktop,
         &ClientMsg::ComputerHistory {
@@ -564,6 +579,28 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
         recv(&mut phone),
         ServerMsg::ComputerDone { seq: 2, .. }
     ));
+    // History was private, but the live completion went to both phones.
+    assert!(matches!(
+        recv(&mut second),
+        ServerMsg::ComputerDone { seq: 2, .. }
+    ));
+    send(
+        &mut second,
+        &ClientMsg::ComputerClose {
+            computer_id,
+            session_id,
+        },
+    );
+    send(&mut second, &ClientMsg::List);
+    assert!(matches!(recv(&mut second),ServerMsg::Running{sessions} if sessions.is_empty()));
+    send(
+        &mut phone,
+        &ClientMsg::ComputerClose {
+            computer_id,
+            session_id,
+        },
+    );
+    assert!(matches!(recv(&mut desktop),ServerMsg::ComputerClose{session_id:s} if s==session_id));
     drop(desktop);
     assert!(matches!(recv(&mut phone),ServerMsg::Computers{computers} if !computers[0].online));
     send(
