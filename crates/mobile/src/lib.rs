@@ -788,10 +788,46 @@ fn android_main(app: slint::android::AndroidApp) {
     run(dir).unwrap();
 }
 
+/// Nyckeln, token och chattarna får inte följa med i Androids säkerhetskopia.
+/// `no_backup` bredvid `files` är Androids egen mapp för det (`getNoBackupFilesDir`).
+fn private_dir(files: &Path) -> Result<PathBuf> {
+    if !cfg!(target_os = "android") {
+        return Ok(files.into());
+    }
+    let private = files
+        .parent()
+        .context("Private storage unavailable")?
+        .join("no_backup");
+    move_private(files, &private)?;
+    Ok(private)
+}
+
+/// Flyttar filer från äldre versioner. `settings.json` sist, så att ett avbrott görs om.
+fn move_private(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    let mut names: Vec<_> = fs::read_dir(from)?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n == "settings.json" || (n.starts_with("sync-") && n.ends_with(".json")))
+        .collect();
+    names.sort_by_key(|n| n == "settings.json");
+    for name in names {
+        let (old, new) = (from.join(&name), to.join(&name));
+        if new.exists() {
+            fs::remove_file(old)?;
+        } else {
+            fs::rename(old, new)?;
+        }
+    }
+    // Kan finnas kvar efter en avbruten sparning.
+    let _ = fs::remove_file(from.join("settings.tmp"));
+    Ok(())
+}
+
 pub fn run(dir: PathBuf) -> Result<()> {
     use std::{cell::RefCell, rc::Rc};
     fs::create_dir_all(&dir)?;
-    let path = dir.join("settings.json");
+    let private = private_dir(&dir)?;
+    let path = private.join("settings.json");
     let settings = if path.exists() {
         serde_json::from_slice(&fs::read(&path)?)
             .ok()
@@ -1220,3 +1256,33 @@ pub fn run(dir: PathBuf) -> Result<()> {
 mod screenshot;
 #[cfg(not(target_os = "android"))]
 pub use screenshot::screenshots;
+
+#[cfg(test)]
+mod private_files {
+    use super::*;
+
+    #[test]
+    fn older_files_leave_the_backed_up_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (files, private) = (tmp.path().join("files"), tmp.path().join("no_backup"));
+        fs::create_dir(&files).unwrap();
+        move_private(&files, &private).unwrap();
+        for name in [
+            "settings.json",
+            "settings.tmp",
+            "sync-1.json",
+            "e2e-pairing.txt",
+        ] {
+            fs::write(files.join(name), "old").unwrap();
+        }
+        fs::write(private.join("sync-1.json"), "new").unwrap();
+        move_private(&files, &private).unwrap();
+        let read = |name| fs::read_to_string(private.join(name)).unwrap();
+        assert_eq!([read("settings.json"), read("sync-1.json")], ["old", "new"]);
+        let left: Vec<_> = fs::read_dir(&files)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["e2e-pairing.txt"]);
+    }
+}
