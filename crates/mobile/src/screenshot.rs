@@ -474,17 +474,72 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         );
         let run_start = mc.items.len();
         let specs = [
-            ("Read", r#"{"file_path":"crates/mobile/src/lib.rs"}"#, "ok", false),
-            ("Read", r#"{"file_path":"crates/mobile/ui/mobile.slint"}"#, "ok", false),
-            ("Read", r#"{"file_path":"crates/core/src/tools.rs"}"#, "ok", false),
-            ("Bash", r#"{"command":"cargo check -p sc-core"}"#, "Finished", false),
-            ("Bash", r#"{"command":"cargo test -p simplecoding-mobile"}"#, "1 failed", true),
-            ("Bash", r#"{"command":"git diff --stat"}"#, "3 files changed", false),
-            ("Edit", r#"{"file_path":"crates/mobile/ui/mobile.slint"}"#, "Updated Flickable", false),
-            ("Bash", r#"{"command":"cargo test -p sc-core"}"#, "41 passed", false),
-            ("Bash", r#"{"command":"cargo test -p simplecoding"}"#, "62 passed", false),
-            ("Bash", r#"{"command":"cargo test -p simplecoding-mobile"}"#, "25 passed", false),
-            ("Bash", r#"{"command":"cargo fmt --all --check"}"#, "ok", false),
+            (
+                "Read",
+                r#"{"file_path":"crates/mobile/src/lib.rs"}"#,
+                "ok",
+                false,
+            ),
+            (
+                "Read",
+                r#"{"file_path":"crates/mobile/ui/mobile.slint"}"#,
+                "ok",
+                false,
+            ),
+            (
+                "Read",
+                r#"{"file_path":"crates/core/src/tools.rs"}"#,
+                "ok",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo check -p sc-core"}"#,
+                "Finished",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test -p simplecoding-mobile"}"#,
+                "1 failed",
+                true,
+            ),
+            (
+                "Bash",
+                r#"{"command":"git diff --stat"}"#,
+                "3 files changed",
+                false,
+            ),
+            (
+                "Edit",
+                r#"{"file_path":"crates/mobile/ui/mobile.slint"}"#,
+                "Updated Flickable",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test -p sc-core"}"#,
+                "41 passed",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test -p simplecoding"}"#,
+                "62 passed",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo test -p simplecoding-mobile"}"#,
+                "25 passed",
+                false,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cargo fmt --all --check"}"#,
+                "ok",
+                false,
+            ),
             ("Bash", r#"{"command":"cargo clippy"}"#, "0 warnings", false),
         ];
         for (idx, (name, input, out, err)) in specs.into_iter().enumerate() {
@@ -745,7 +800,10 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
     // Verify tool calls collapsed into one row with failure badge.
     let tool_bubble = w.get_bubbles().row_data(20).unwrap();
     assert!(tool_bubble.tool);
-    assert_eq!(tool_bubble.label.as_str(), "4 steps · Bash 2, Read 1, Edit 1");
+    assert_eq!(
+        tool_bubble.label.as_str(),
+        "4 steps · Bash 2, Read 1, Edit 1"
+    );
     assert_eq!(tool_bubble.failed_label.as_str(), "1 failed");
 
     // 2. Append/stream while at bottom -> follows.

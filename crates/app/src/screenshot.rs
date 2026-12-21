@@ -442,18 +442,46 @@ pub fn run(dir: &Path) -> Result<()> {
         ))?;
         let run_start = 13usize;
         let tool_specs = [
-            ("Read", "crates/app/src/app.rs", "fn show_chat(&mut self) {}"),
-            ("Read", "crates/app/ui/main.slint", "chat-list := ScrollView {}"),
+            (
+                "Read",
+                "crates/app/src/app.rs",
+                "fn show_chat(&mut self) {}",
+            ),
+            (
+                "Read",
+                "crates/app/ui/main.slint",
+                "chat-list := ScrollView {}",
+            ),
             ("Read", "crates/core/src/tools.rs", "pub fn group(...)"),
             ("Bash", "```sh\ncargo check -p sc-core\n```", "Finished dev"),
-            ("Bash (failed)", "```sh\ncargo test -p simplecoding scroll\n```", "1 failed: desktop_scroll_stays_pinned"),
+            (
+                "Bash (failed)",
+                "```sh\ncargo test -p simplecoding scroll\n```",
+                "1 failed: desktop_scroll_stays_pinned",
+            ),
             ("Bash", "```sh\ngit diff --stat\n```", "3 files changed"),
-            ("Edit", "crates/app/ui/main.slint\n```diff\n-chat-list := ListView {\n+chat-list := ScrollView {\n```", "Updated 2 lines"),
+            (
+                "Edit",
+                "crates/app/ui/main.slint\n```diff\n-chat-list := ListView {\n+chat-list := ScrollView {\n```",
+                "Updated 2 lines",
+            ),
             ("Bash", "```sh\ncargo test -p sc-core\n```", "41 passed"),
-            ("Bash", "```sh\ncargo test -p simplecoding\n```", "62 passed"),
-            ("Bash", "```sh\ncargo test -p simplecoding-mobile\n```", "25 passed"),
+            (
+                "Bash",
+                "```sh\ncargo test -p simplecoding\n```",
+                "62 passed",
+            ),
+            (
+                "Bash",
+                "```sh\ncargo test -p simplecoding-mobile\n```",
+                "25 passed",
+            ),
             ("Bash", "```sh\ncargo fmt --all --check\n```", "ok"),
-            ("Bash", "```sh\ncargo clippy --all-targets\n```", "0 warnings"),
+            (
+                "Bash",
+                "```sh\ncargo clippy --all-targets\n```",
+                "0 warnings",
+            ),
         ];
         for (name, body, detail) in tool_specs {
             let mut m = Message::new(cid, Role::Tool, name, body);
@@ -506,7 +534,8 @@ pub fn run(dir: &Path) -> Result<()> {
 
         // Collapsed while running: "Bash · cargo test" + "12 steps".
         w.invoke_scroll_to_bottom();
-        app.transcript(cid).add(Role::User, "", "Run all checks again.");
+        app.transcript(cid)
+            .add(Role::User, "", "Run all checks again.");
         for _ in 0..11 {
             app.transcript(cid).apply(&sc_core::AgentEvent::ToolCall {
                 id: "done".into(),
@@ -625,7 +654,10 @@ fn desktop_chat_scrolling_and_tool_rows() -> Result<()> {
     if std::env::var_os("SC_DESKTOP_SCROLL_TEST").is_none() {
         let dir = tempfile::tempdir()?;
         let status = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "screenshot::desktop_chat_scrolling_and_tool_rows"])
+            .args([
+                "--exact",
+                "screenshot::desktop_chat_scrolling_and_tool_rows",
+            ])
             .env("SC_DESKTOP_SCROLL_TEST", "1")
             .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
             .env("SIMPLECODING_DATA_DIR", dir.path())
