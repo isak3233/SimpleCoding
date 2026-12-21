@@ -303,6 +303,8 @@ pub fn action(a: &App, i: i32, copy: bool) {
 
 pub fn fetch_models() {
     std::thread::spawn(|| {
+        // Warm the login shell PATH for is_installed, which never waits for it.
+        discover::search_dirs();
         let codex = sc_core::models::codex_models();
         post(move |a| {
             a.catalog.codex = codex;

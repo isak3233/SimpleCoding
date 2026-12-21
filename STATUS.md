@@ -4,7 +4,7 @@ Senast uppdaterad 2026-12-21. Kod: Codex. En gemensam modellista (`sc_core::mode
 *Opus/Sonnet/Haiku (latest)* plus varje version (Fable 5–5.2, Opus 4.6–5.6, Sonnet 4.6–5.6, Haiku 4.5–5.5). Codex-listan läses
 ur CLI:ns `models_cache.json` och Antigravitys ur `agy models`, med inbyggd reservlista. Telefonens New chat har samma väljare
 för VM-chattar (ny begäran `model_catalog`, äldre daemon ger reservlistan) och visar namn i stället för id för datorns chattar.
-Verifierat: alla Claude-id:n mot riktiga claude (Fable kräver usage credits på kontot), workspace-tester, skärmdumpar.
+Granskat av Antigravity. Verifierat: emulator-e2e, alla Claude-id:n mot riktiga claude (Fable kräver usage credits på kontot), workspace-tester, skärmdumpar.
 Ej verifierat: riktig Pixel. VM:ens egen lista på telefonen kräver daemon v0.15.0.
 
 ---

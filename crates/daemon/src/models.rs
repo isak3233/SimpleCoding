@@ -13,7 +13,7 @@ pub(super) async fn request(daemon: Arc<Daemon>) -> ServerMsg {
         let antigravity = match cached.as_ref() {
             Some((at, list)) if at.elapsed() < Duration::from_secs(300) => list.clone(),
             _ => {
-                let list = sc_adapters::discover::agy_models(4);
+                let list = sc_adapters::discover::agy_models(10);
                 *cached = Some((Instant::now(), list.clone()));
                 list
             }
@@ -24,7 +24,8 @@ pub(super) async fn request(daemon: Arc<Daemon>) -> ServerMsg {
             ..Default::default()
         }
     });
-    let catalog = match tokio::time::timeout(Duration::from_secs(6), probe).await {
+    // Longer than the login shell (5 s) plus agy. The phone shows its own list meanwhile.
+    let catalog = match tokio::time::timeout(Duration::from_secs(16), probe).await {
         Ok(Ok(catalog)) => catalog,
         _ => Catalog::default(),
     };
