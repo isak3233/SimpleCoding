@@ -1,3 +1,12 @@
+# SimpleCoding v0.12.0: starta chattar på datorn från telefonen
+
+Senast uppdaterad 2026-12-21. Kod: Codex. Telefonen: New chat → välj VM eller en dator som är online. Datorn annonserar sina
+projekt, agenter, modeller och workflows; telefonen väljer bland dem (aldrig en egen sökväg). Full access från telefonen kräver
+*Allow Full access from the phone* på datorn (av som standard). Verifierat: 163 tester, emulator-e2e (ny chatt skapad på
+datorn, svar sparat), avvisad Full access. Ej verifierat: riktig Pixel mot riktig dator.
+
+---
+
 # SimpleCoding v0.11.0: hjälpagenter på telefonen
 
 Senast uppdaterad 2026-12-21. Kod: Codex (avbröts av kvoten och fortsatte efter återställning). Telefonen visar hjälpagenterna
