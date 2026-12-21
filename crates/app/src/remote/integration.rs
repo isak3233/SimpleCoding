@@ -436,9 +436,24 @@ fn computer_chat_roundtrip() {
     assert!(
         matches!(recv(&mut phone),ServerMsg::ComputerSessions{sessions,..} if sessions.len()==2)
     );
-    assert!(
-        matches!(recv(&mut phone),ServerMsg::ComputerHistory{items,..} if items.iter().any(|i|i.text=="Echo: first turn"))
-    );
+    // The hub subscribes immediately. The host can still be finishing
+    // the first turn when the open request reaches its socket.
+    loop {
+        match recv(&mut phone) {
+            ServerMsg::ComputerHistory {
+                session_id, items, ..
+            } => {
+                assert_eq!(session_id, session.session_id);
+                assert!(items.iter().any(|i| i.text == "Echo: first turn"));
+                break;
+            }
+            ServerMsg::ComputerEvent { session_id, .. }
+            | ServerMsg::ComputerDone { session_id, .. } => {
+                assert_eq!(session_id, session.session_id)
+            }
+            other => panic!("Unexpected reply: {other:?}"),
+        }
+    }
     assert_eq!(
         db.session(session.session_id).unwrap().unwrap().project_id,
         project_id
