@@ -1,3 +1,14 @@
+# SimpleCoding v0.10.0: chatta i datorns chattar från telefonen
+
+Senast uppdaterad 2026-12-21. Kod: Codex. Plan: docs/COMPUTER-RELAY-PLAN.md. Datorn anmäler sig hos daemonen på VM:en
+(den som har sync på, annars första VM:en). Daemonen växlar mellan telefon och dator. Telefonen skickar bara chatt-id + text;
+datorn kör turen med chattens egna inställningar och bara för egna lokala chattar. Av/på: Settings på datorn.
+Verifierat: 159 tester, integrationstest (riktig daemon + desktop-relä + falsk agent + falsk telefon), emulator-e2e
+(lista, historik, skicka, svar live, sparat i datorns databas). Ej verifierat: riktig Pixel, riktig dator mot riktig VM.
+Kräver daemon v0.10.0 och desktopapp v0.10.0.
+
+---
+
 # SimpleCoding v0.9.0: Summarize och sändtider på telefonen
 
 Senast uppdaterad 2026-12-21. Kod: Codex. Summarize på telefonen (samma prompt och logik som desktop, nu i sc-core).

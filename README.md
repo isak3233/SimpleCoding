@@ -136,7 +136,7 @@ Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml
 
 systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
 
-## Vad appen gör (v0.9.0)
+## Vad appen gör (v0.10.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,
