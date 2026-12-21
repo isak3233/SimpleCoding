@@ -320,6 +320,48 @@ mod tests {
     }
 
     #[test]
+    fn claude_json_lines_and_eof_after_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = sh(r#"
+            IFS= read -r first
+            IFS= read -r second
+            printf '%s\n' "$first" "$second" > prompts
+            echo '{"type":"result","is_error":false,"usage":{}}'
+            if read -r extra; then exit 1; fi
+        "#);
+        cmd.current_dir(dir.path());
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_input(
+            cmd,
+            Box::new(ClaudeParser::default()),
+            Some("first\nline"),
+            move |out| {
+                if let RunOutput::Exit(status) = out {
+                    tx.send(status).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(handle.inject("Also say \"BANANA\""));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            RunStatus::Done
+        );
+        assert!(!handle.inject("too late"));
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(dir.path().join("prompts"))
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            ["first\nline", "Also say \"BANANA\""].map(
+                |text| serde_json::json!({"type":"user","message":{"role":"user","content":text}})
+            )
+        );
+    }
+
+    #[test]
     fn streams_events_and_reports_done() {
         let (events, status) = run_to_end(
             sh(r#"echo '{"type":"system","subtype":"init","session_id":"s1"}'; echo '{"type":"result","is_error":false,"usage":{}}'"#),

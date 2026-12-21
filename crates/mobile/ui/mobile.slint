@@ -215,7 +215,7 @@ component HelperCard inherits Rectangle {
     touch := TouchArea { clicked => { root.tapped(); } }
 }
 
-import { QueueStrip, QueueRow } from "../../queue.slint";
+import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
 export { QueueRow }
 export component Phone inherits Window {
     in property <[QueueRow]> queue-rows;

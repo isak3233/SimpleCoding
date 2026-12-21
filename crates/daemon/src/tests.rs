@@ -6,7 +6,22 @@ use tungstenite::{WebSocket as Client, stream::MaybeTlsStream};
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 case "$*" in *--input-format*) IFS= read -r prompt;; esac
-case "$* $prompt" in *SOV*) sleep 30;; esac
+case "$*" in
+  *exec*)
+    echo '{"type":"thread.started","thread_id":"thread1"}'
+    case "$*" in *SOV*) sleep 30;; *resume*thread1*) echo '{"type":"turn.completed","usage":{}}';; *) exit 1;; esac
+    exit 0;;
+  *SIDE_TASK*)
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Saved.\nTO_AGENT: check search"}]}}'
+    echo '{"type":"result","is_error":false,"usage":{}}'
+    exit 0;;
+esac
+case "$prompt" in
+  *SOV*) sleep 30;;
+  *WAIT*) sleep 0.4;;
+  *QUOTA*) sleep 0.4; echo '{"type":"result","is_error":true,"result":"quota exhausted"}'; exit 1;;
+  *FOLLOW*) case "$*" in *"--resume c1"*) ;; *) exit 1;; esac;;
+esac
 echo '{"type":"system","subtype":"init","session_id":"c1"}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hej"}},"parent_tool_use_id":null}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hej från VM"}]},"parent_tool_use_id":null}'
@@ -20,7 +35,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 /// Startar en daemon på en ledig port med en falsk `claude`. Returnerar adressen.
-fn start_daemon() -> String {
+fn fake_agents() {
     static ENV: std::sync::Once = std::sync::Once::new();
     ENV.call_once(|| {
         let dir = tmp("bin");
@@ -32,8 +47,14 @@ fn start_daemon() -> String {
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         // Säkert: sätts en gång innan någon annan tråd läser den.
-        unsafe { std::env::set_var("SIMPLECODING_CLAUDE_PATH", &fake) };
+        unsafe {
+            std::env::set_var("SIMPLECODING_CLAUDE_PATH", &fake);
+            std::env::set_var("SIMPLECODING_CODEX_PATH", &fake);
+        }
     });
+}
+fn start_daemon() -> String {
+    fake_agents();
     let daemon = Daemon::new(&tmp("data"), None).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -651,4 +672,135 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
         },
     );
     assert!(matches!(recv(&mut phone),ServerMsg::Error{message} if message=="Computer offline"));
+}
+
+#[cfg(unix)]
+mod queues {
+    use super::*;
+    use sc_core::queue::Source;
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < until,
+                "timed out waiting for fake agent"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    fn add(d: &Arc<Daemon>, session_id: Uuid, text: &str) {
+        d.change(ClientMsg::QueueAdd {
+            session_id,
+            text: text.into(),
+            source: Source::User,
+        })
+        .unwrap();
+    }
+    fn events(d: &Daemon, id: Uuid) -> Vec<ServerMsg> {
+        d.log.lock().unwrap().after(id, 0)
+    }
+    #[test]
+    fn queued_turns_resume_in_order_without_a_client() {
+        fake_agents();
+        let d = Daemon::new(&tmp("turns"), None).unwrap();
+        let run = spec("WAIT");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        add(&d, id, "FOLLOW 1");
+        add(&d, id, "FOLLOW 2");
+        wait_for(|| d.running().is_empty());
+        let order = events(&d, id)
+            .into_iter()
+            .filter_map(|m| match m {
+                ServerMsg::Event {
+                    event: AgentEvent::User { text },
+                    ..
+                } => Some(text),
+                ServerMsg::Done { status, .. } => {
+                    assert_eq!(status, RunStatus::Done);
+                    Some("done".into())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            ["WAIT", "done", "FOLLOW 1", "done", "FOLLOW 2", "done"]
+        );
+        assert!(d.log.lock().unwrap().queue(id).unwrap().is_empty());
+    }
+    #[test]
+    fn stop_and_quota_keep_queue_across_reopen() {
+        fake_agents();
+        for prompt in ["SOV", "QUOTA"] {
+            let dir = tmp("pause");
+            let d = Daemon::new(&dir, None).unwrap();
+            let run = spec(prompt);
+            let id = run.session_id;
+            d.start(run).unwrap();
+            add(&d, id, "later");
+            if prompt == "SOV" {
+                d.cancel(id);
+            }
+            wait_for(|| d.running().is_empty());
+            drop(d);
+            let d = Daemon::new(&dir, None).unwrap();
+            let q = d.log.lock().unwrap().queue(id).unwrap();
+            assert_eq!(q.0[0].text, "later");
+            d.change(ClientMsg::QueueRemove {
+                session_id: id,
+                id: q.0[0].id,
+            })
+            .unwrap();
+            assert!(d.log.lock().unwrap().queue(id).unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn side_waits_for_codex_and_force_interrupts_with_resume() {
+        fake_agents();
+        let d = Daemon::new(&tmp("restart"), None).unwrap();
+        let mut run = spec("SOV");
+        run.provider = Provider::Codex;
+        let id = run.session_id;
+        d.start(run).unwrap();
+        wait_for(|| {
+            events(&d, id).iter().any(|e| {
+                matches!(
+                    e,
+                    ServerMsg::Event {
+                        event: AgentEvent::Started { .. },
+                        ..
+                    }
+                )
+            })
+        });
+        let mut side = spec("SIDE_TASK");
+        side.hidden = true;
+        side.edits_only = true;
+        side.session_id = sc_core::side::side_id(id);
+        d.start(side).unwrap();
+        wait_for(|| !d.log.lock().unwrap().queue(id).unwrap().is_empty());
+        assert!(d.running().contains(&id));
+        let q = d.log.lock().unwrap().queue(id).unwrap();
+        assert_eq!(q.0[0].source, Source::Side);
+        assert!(q.0[0].text.contains("check search"));
+        d.change(ClientMsg::QueueSendNow {
+            session_id: id,
+            id: q.0[0].id,
+        })
+        .unwrap();
+        wait_for(|| d.running().is_empty());
+        let statuses = events(&d, id)
+            .into_iter()
+            .filter_map(|m| {
+                if let ServerMsg::Done { status, .. } = m {
+                    Some(status)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(statuses, [RunStatus::Cancelled, RunStatus::Done]);
+    }
 }
