@@ -14,3 +14,10 @@ kommandokörning.
 - **Av/på på datorn:** Settings → *Let the phone use chats on this computer* (på som standard, gäller
   parkopplade telefoner via VM:en).
 - **Offline:** är datorn inte ansluten visas chatten skrivskyddad som i dag (från sync), med "Computer offline".
+
+## v0.12.0: starta nya chattar på datorn från telefonen
+- Datorn annonserar sina **lokala projekt** (namn + sökväg) och vilka agenter/modeller/workflows den har.
+  Telefonen väljer bland dem; den kan aldrig ange en egen sökväg.
+- `ComputerNewChat { computer_id, project_id, provider, model, workflow, effort, yolo, text }`: datorn skapar
+  chatten precis som **New chat** i fönstret och kör första turen; sedan fungerar den som andra datorchattar.
+- **Full access från telefonen** kräver inställningen *Allow Full access from the phone* på datorn (av som standard).
