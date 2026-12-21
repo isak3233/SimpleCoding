@@ -8,18 +8,23 @@ pub(super) fn running(tasks: &[Task]) -> i32 {
         .count() as i32
 }
 
-fn card(task: &Task, now: i64) -> Helper {
+fn duration(task: &Task, now: i64) -> SharedString {
     let end = if task.status == RunStatus::Running {
         now
     } else {
         task.updated_at
     };
     let seconds = end.saturating_sub(task.created_at).max(0) / 1000;
-    let duration = match seconds {
+    match seconds {
         ..60 => format!("{seconds}s"),
         60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),
         _ => format!("{}h {}m", seconds / 3600, seconds / 60 % 60),
-    };
+    }
+    .into()
+}
+
+fn card(task: &Task, now: i64) -> Helper {
+    let summary = task.short_prompt();
     let status = match task.status {
         RunStatus::Error => "Failed".to_owned(),
         status => {
@@ -33,9 +38,11 @@ fn card(task: &Task, now: i64) -> Helper {
         agent: task.provider.label().into(),
         model: task.model.as_deref().unwrap_or("default model").into(),
         status: status.into(),
-        summary: task.short_prompt().into(),
+        preview: slint::StyledText::from_markdown(&summary)
+            .unwrap_or_else(|_| slint::StyledText::from_plain_text(&summary)),
+        summary: summary.into(),
         started: sc_core::message_time::label(task.created_at / 1000).into(),
-        duration: duration.into(),
+        duration: duration(task, now),
     }
 }
 
@@ -43,11 +50,22 @@ pub(super) fn cards(w: &Phone, tasks: &[Task]) {
     let now = sc_core::now_millis();
     let rows: Vec<_> = tasks.iter().map(|t| card(t, now)).collect();
     w.set_running_helpers(running(tasks));
-    w.set_helpers(rows.as_slice().into());
-    if w.get_detail_open()
-        && let Some(row) = rows.iter().find(|r| r.id == w.get_helper().id)
-    {
-        w.set_helper(row.clone());
+    w.set_helpers(ModelRc::new(VecModel::from(rows)));
+}
+
+pub(super) fn tick(w: &Phone, tasks: &[Task]) {
+    let rows = w.get_helpers();
+    let now = sc_core::now_millis();
+    for (index, task) in tasks.iter().enumerate() {
+        if task.status == RunStatus::Running
+            && let Some(mut row) = rows.row_data(index)
+        {
+            row.duration = duration(task, now);
+            if w.get_detail_open() && row.id == w.get_helper().id {
+                w.set_helper(row.clone());
+            }
+            rows.set_row_data(index, row);
+        }
     }
 }
 

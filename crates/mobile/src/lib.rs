@@ -937,9 +937,11 @@ pub fn run(dir: PathBuf) -> Result<()> {
                     && let Some(c) = &a.chat
                 {
                     let now = sc_core::now();
-                    if now != last_second {
+                    if now != last_second
+                        && let Some(tasks) = a.tasks.get(&c.info.session_id)
+                    {
                         last_second = now;
-                        a.show_helpers(w, c.info.session_id);
+                        helpers::tick(w, tasks);
                     }
                 }
                 Ok(())

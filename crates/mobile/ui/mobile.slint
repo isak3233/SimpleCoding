@@ -173,7 +173,7 @@ component MdBlockView inherits VerticalLayout {
     }
 }
 
-export struct Helper { id: string, agent: string, model: string, summary: string, started: string, status: string, duration: string }
+export struct Helper { id: string, agent: string, model: string, summary: string, preview: styled-text, started: string, status: string, duration: string }
 
 component StatusChip inherits Rectangle {
     in property <string> status;
@@ -199,7 +199,10 @@ component HelperCard inherits Rectangle {
             Label { text: root.item.agent + " helper"; font-weight: 700; }
             StatusChip { status: root.item.status; }
         }
-        Label { text: root.item.summary; font-size: 15px; }
+        StyledText {
+            text: root.item.preview; default-font-size: 15px; max-lines: 1;
+            default-color: Theme.ink; link-color: Theme.accent;
+        }
         HorizontalLayout {
             spacing: 6px;
             Hint { text: root.item.model; font-size: 13px; horizontal-stretch: 1; }
@@ -231,6 +234,8 @@ export component Phone inherits Window {
     in property <[Bubble]> bubbles;
     in property <[Helper]> helpers;
     in property <int> running-helpers;
+    property <bool> has-helpers: page == 3 && helpers.length > 0;
+    property <string> usage-line: quota + (quota != "" && context-use != "" ? "  ·  " : "") + context-use;
     in-out property <bool> helpers-open;
     callback open-helper(string);
     in-out property <bool> detail-open;
@@ -326,7 +331,7 @@ export component Phone inherits Window {
             padding-bottom: 16px + max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
             spacing: 14px;
             if root.page != 0: HorizontalLayout {
-                height: root.page == 3 && (root.quota != "" || root.context-use != "") ? 76px : 54px;
+                height: root.page == 3 && !root.has-helpers && root.usage-line != "" ? 76px : 54px;
                 spacing: 8px;
                 if root.page > 1: Action { caption: "‹"; width: 54px; tapped => { root.confirming = false; root.back(); } }
                 VerticalLayout {
@@ -341,6 +346,7 @@ export component Phone inherits Window {
                         font-size: 21px; font-weight: 700;
                     }
                     Hint {
+                        font-size: root.has-helpers ? 12px : 14px;
                         text: root.page == 2 ? "Step 1 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
                             : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "Select a project folder")
                             : root.page == 6 ? "Step 2 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
@@ -348,12 +354,12 @@ export component Phone inherits Window {
                             : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.running ? "Running" : "Connected");
                         color: root.online ? Theme.accent : Theme.muted;
                     }
-                    if root.page == 3 && (root.quota != "" || root.context-use != ""): Hint {
-                        text: root.quota + (root.quota != "" && root.context-use != "" ? "  ·  " : "") + root.context-use;
+                    if root.page == 3 && !root.has-helpers && root.usage-line != "": Hint {
+                        text: root.usage-line;
                         font-size: 13px;
                     }
                 }
-                if root.page == 3 && root.helpers.length > 0: Action {
+                if root.has-helpers: Action {
                     width: 106px; height: 48px; background: Theme.accent-soft;
                     caption: "Helpers (" + root.running-helpers + ")";
                     tapped => { root.helpers-open = true; }
@@ -383,6 +389,9 @@ export component Phone inherits Window {
                 if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(false); } }
                 if root.page == 1: Action { caption: "Refresh"; width: 84px; tapped => { root.refresh(); } }
                 if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
+            }
+            if root.has-helpers && root.usage-line != "": Hint {
+                text: root.usage-line; font-size: 13px;
             }
             if root.problem != "": Hint { text: root.problem; color: Theme.danger; wrap: word-wrap; max-height: 72px; }
             if root.scanning: VerticalLayout {
