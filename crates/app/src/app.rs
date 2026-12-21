@@ -1007,6 +1007,7 @@ impl App {
             self.show_tasks();
         }
         self.poll_helpers();
+        crate::remote::poll_helpers(self);
     }
 
     pub fn store_reloaded(&mut self) {

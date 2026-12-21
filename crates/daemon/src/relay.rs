@@ -171,6 +171,7 @@ impl Hub {
                     C::ComputerOpen { session_id, .. } => {
                         peer.opened.insert((computer_id, session_id));
                         S::ComputerOpen {
+                            helpers: true,
                             request_id,
                             session_id,
                         }
@@ -246,6 +247,9 @@ impl Hub {
                     } => {
                         self.send(request_id, S::Error { message });
                         return;
+                    }
+                    C::ComputerTask { task } => {
+                        (Some(task.session_id), S::ComputerTask { computer_id, task })
                     }
                     C::ComputerEvent {
                         session_id,

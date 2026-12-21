@@ -4,6 +4,7 @@ mod chat;
 mod computers;
 use computers::Computers;
 mod folders;
+mod helpers;
 #[cfg(target_os = "android")]
 mod installer;
 mod network;
@@ -92,6 +93,7 @@ fn show_sessions(
     w: &Phone,
     mut sessions: Vec<SessionInfo>,
     computers: &Computers,
+    tasks: &HashMap<Uuid, Vec<sc_core::Task>>,
 ) -> Vec<SessionInfo> {
     let mut folders = Vec::new();
     for s in &sessions {
@@ -147,6 +149,7 @@ fn show_sessions(
                 s.workdir.as_str().into()
             },
             active: s.running,
+            running_helpers: tasks.get(&s.session_id).map_or(0, |v| helpers::running(v)),
         });
         last = &s.workdir;
         previous = owner;
@@ -242,7 +245,7 @@ impl App {
         let merged = self
             .computers
             .merged(self.cache.merged(&self.daemon), &self.daemon);
-        self.sessions = show_sessions(w, merged, &self.computers);
+        self.sessions = show_sessions(w, merged, &self.computers, &self.tasks);
         let mut folders = vec![];
         for s in &self.daemon {
             let path = folders::folder(&s.workdir);
@@ -282,6 +285,9 @@ impl App {
             });
         }
         self.chat = None;
+        w.set_detail_open(false);
+        w.set_helpers_open(false);
+        helpers::cards(w, &[]);
         w.set_computer("".into());
         w.set_summary_open(false);
         w.set_note("".into());
@@ -303,6 +309,7 @@ impl App {
             w.set_side_working(side.working);
         }
         c.set_quota(self.quotas.get(&c.info.provider));
+        self.show_helpers(w, c.info.session_id);
         show_chat(w, &mut c);
         self.chat = Some(c);
         w.set_page(3);
@@ -429,14 +436,15 @@ impl App {
                     w.set_online(false);
                     w.set_problem(reason.into());
                 }
-                Update::Data(ServerMsg::Task { task }) => {
-                    let tasks = self.tasks.entry(task.session_id).or_default();
-                    if let Some(old) = tasks.iter_mut().find(|t| t.id == task.id) {
-                        *old = task;
-                    } else {
-                        tasks.push(task);
-                        tasks.sort_by_key(|t| t.created_at);
-                    }
+                Update::Data(ServerMsg::Task { task }) => self.update_task(w, task),
+                Update::Data(ServerMsg::ComputerTask { computer_id, task })
+                    if self.computers.current == Some(computer_id)
+                        && self
+                            .chat
+                            .as_ref()
+                            .is_some_and(|c| c.info.session_id == task.session_id) =>
+                {
+                    self.update_task(w, task)
                 }
                 Update::Data(ServerMsg::Computers { computers }) => self.presence(w, computers),
                 Update::Data(ServerMsg::ComputerSessions {
@@ -709,11 +717,19 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }
         }
         a.computers = Default::default();
-        a.sessions = show_sessions(ui, vec![], &a.computers);
+        a.sessions = show_sessions(ui, vec![], &a.computers, &a.tasks);
         ui.set_online(false);
         ui.set_problem("".into());
         ui.set_vm("".into());
         ui.set_page(0);
+    });
+    callback!(on_open_helper, |a, ui, id| {
+        if let Some(c) = &a.chat
+            && let Some(tasks) = a.tasks.get(&c.info.session_id)
+            && let Some(task) = tasks.iter().find(|t| id == t.id.to_string())
+        {
+            helpers::detail(ui, task);
+        }
     });
     callback!(on_usage, |a, ui, check_claude| {
         ui.set_page(7);
@@ -903,6 +919,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             slint::quit_event_loop()?
         }
     });
+    let mut last_second = 0;
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
@@ -916,6 +933,15 @@ pub fn run(dir: PathBuf) -> Result<()> {
                     a.connect(w, p)
                 }
                 a.poll(w);
+                if w.get_running_helpers() > 0
+                    && let Some(c) = &a.chat
+                {
+                    let now = sc_core::now();
+                    if now != last_second {
+                        last_second = now;
+                        a.show_helpers(w, c.info.session_id);
+                    }
+                }
                 Ok(())
             })
         },

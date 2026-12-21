@@ -63,16 +63,17 @@ pub fn sessions(all: &[Session]) -> Vec<SessionInfo> {
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
-    Open,
+    Open { helpers: bool },
     Send(String),
     Cancel,
 }
 pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
     Some(match msg {
         ServerMsg::ComputerOpen {
+            helpers,
             request_id,
             session_id,
-        } => (request_id, session_id, Action::Open),
+        } => (request_id, session_id, Action::Open { helpers }),
         ServerMsg::ComputerSend {
             request_id,
             session_id,
@@ -136,6 +137,7 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
 pub struct Relay {
     pub advertised: Option<Vec<SessionInfo>>,
     seq: HashMap<Uuid, u64>,
+    sent_tasks: HashMap<Uuid, HashMap<Uuid, i64>>,
 }
 impl Relay {
     pub fn watch(&mut self, id: Uuid) {
@@ -143,6 +145,33 @@ impl Relay {
     }
     pub fn close(&mut self, id: Uuid) {
         self.seq.remove(&id);
+        self.sent_tasks.remove(&id);
+    }
+
+    pub fn watch_tasks(&mut self, id: Uuid) {
+        // A second phone needs the full snapshot too.
+        self.sent_tasks.insert(id, HashMap::new());
+    }
+
+    pub fn task_updates(&mut self, store: &Store) -> Vec<ClientMsg> {
+        let mut updates = Vec::new();
+        for (&id, sent) in &mut self.sent_tasks {
+            if !store
+                .session(id)
+                .ok()
+                .flatten()
+                .as_ref()
+                .is_some_and(visible)
+            {
+                continue;
+            }
+            for task in store.tasks(id).unwrap_or_default() {
+                if sent.insert(task.id, task.updated_at) != Some(task.updated_at) {
+                    updates.push(ClientMsg::ComputerTask { task });
+                }
+            }
+        }
+        updates
     }
     pub fn output(&mut self, session_id: Uuid, out: &RunOutput) -> Option<ClientMsg> {
         let n = self.seq.get_mut(&session_id)?;
@@ -186,6 +215,52 @@ mod tests {
     use super::*;
     use sc_core::{Project, Provider};
     #[test]
+    fn task_snapshots_follow_open_chats_and_replay_on_reopen() {
+        let db = Store::in_memory().unwrap();
+        let project = Project::new(".", Target::Local);
+        let s = Session::new(&project, Provider::Claude);
+        db.upsert_project(&project).unwrap();
+        db.upsert_session(&s).unwrap();
+        let mut task = sc_core::Task {
+            id: Uuid::new_v4(),
+            session_id: s.id,
+            provider: Provider::Codex,
+            model: None,
+            prompt: "Check search".into(),
+            workdir: ".".into(),
+            worktree: None,
+            status: RunStatus::Running,
+            result: String::new(),
+            log: "Tool: Read search.rs".into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        db.upsert_task(&task).unwrap();
+        let mut relay = Relay::default();
+        relay.watch(s.id);
+        assert!(relay.task_updates(&db).is_empty());
+        relay.watch_tasks(s.id);
+        assert_eq!(
+            relay.task_updates(&db),
+            [ClientMsg::ComputerTask { task: task.clone() }]
+        );
+        assert!(relay.task_updates(&db).is_empty());
+        task.status = RunStatus::Done;
+        task.updated_at += 1;
+        db.upsert_task(&task).unwrap();
+        assert_eq!(
+            relay.task_updates(&db),
+            [ClientMsg::ComputerTask { task: task.clone() }]
+        );
+        relay.watch_tasks(s.id);
+        assert_eq!(relay.task_updates(&db).len(), 1);
+        relay.close(s.id);
+        task.updated_at += 1;
+        db.upsert_task(&task).unwrap();
+        assert!(relay.task_updates(&db).is_empty());
+    }
+
+    #[test]
     fn only_existing_visible_local_chats_accept_text() {
         let mut s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
         let send = Action::Send("hello".into());
@@ -193,7 +268,7 @@ mod tests {
         assert!(validate(Some(&s), &send).is_ok());
         assert!(validate(Some(&s), &Action::Send(" ".into())).is_err());
         s.archived = true;
-        assert!(validate(Some(&s), &Action::Open).is_err());
+        assert!(validate(Some(&s), &Action::Open { helpers: true }).is_err());
         s.archived = false;
         s.target = Target::Remote { name: "VM".into() };
         assert!(validate(Some(&s), &send).is_err());

@@ -2,7 +2,7 @@ import { Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint";
 
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
-export struct Row { title: string, detail: string, folder: string, path: string, active: bool }
+export struct Row { title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
 export struct Bubble { sent: string, label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
 export struct Folder { name: string, path: string, hidden: bool, git: bool }
@@ -173,6 +173,43 @@ component MdBlockView inherits VerticalLayout {
     }
 }
 
+export struct Helper { id: string, agent: string, model: string, summary: string, started: string, status: string, duration: string }
+
+component StatusChip inherits Rectangle {
+    in property <string> status;
+    property <color> tint: status == "Running" ? (Theme.dark ? #90baff : #235bb3)
+        : status == "Done" ? Theme.success : status == "Failed" ? Theme.danger : Theme.muted;
+    height: 26px; width: 86px; border-radius: 13px;
+    background: tint.with-alpha(0.13);
+    Label { text: root.status; color: root.tint; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
+}
+
+component HelperCard inherits Rectangle {
+    in property <Helper> item;
+    callback tapped();
+    accessible-role: button;
+    accessible-label: item.agent + " · " + item.status + " · " + item.summary;
+    accessible-action-default => { tapped(); }
+    background: touch.pressed ? Theme.accent-soft : Theme.card;
+    border-width: 1px; border-color: Theme.border; border-radius: 15px;
+    VerticalLayout {
+        padding: 14px; spacing: 7px;
+        HorizontalLayout {
+            spacing: 8px;
+            Label { text: root.item.agent + " helper"; font-weight: 700; }
+            StatusChip { status: root.item.status; }
+        }
+        Label { text: root.item.summary; font-size: 15px; }
+        HorizontalLayout {
+            spacing: 6px;
+            Hint { text: root.item.model; font-size: 13px; horizontal-stretch: 1; }
+            Hint { text: root.item.started + "  ·  " + root.item.duration; font-size: 13px; horizontal-stretch: 0; }
+            Label { text: "›"; color: Theme.accent; width: 12px; horizontal-alignment: right; }
+        }
+    }
+    touch := TouchArea { clicked => { root.tapped(); } }
+}
+
 export component Phone inherits Window {
     title: "SimpleCoding";
     preferred-width: 412px;
@@ -192,6 +229,16 @@ export component Phone inherits Window {
     in property <[string]> empty-computers;
     in property <[Folder]> folders;
     in property <[Bubble]> bubbles;
+    in property <[Helper]> helpers;
+    in property <int> running-helpers;
+    in-out property <bool> helpers-open;
+    callback open-helper(string);
+    in-out property <bool> detail-open;
+    in property <Helper> helper;
+    in property <[MdBlock]> helper-prompt;
+    in property <[Bubble]> helper-log;
+    in property <[MdBlock]> helper-result;
+    in property <string> worktree;
     in property <bool> running;
     in property <string> computer;
     in property <string> agent;
@@ -267,7 +314,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.summary-open { root.summary-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.detail-open { root.detail-open = false; } else if root.helpers-open { root.helpers-open = false; } else if root.summary-open { root.summary-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -306,8 +353,13 @@ export component Phone inherits Window {
                         font-size: 13px;
                     }
                 }
+                if root.page == 3 && root.helpers.length > 0: Action {
+                    width: 106px; height: 48px; background: Theme.accent-soft;
+                    caption: "Helpers (" + root.running-helpers + ")";
+                    tapped => { root.helpers-open = true; }
+                }
                 if root.page == 3 && root.computer == "" && root.readonly == "": Rectangle {
-                    width: 134px; height: 48px;
+                    width: root.helpers.length > 0 ? 48px : 134px; height: 48px;
                     border-radius: 15px;
                     background: Theme.accent-soft;
                     opacity: summarize-touch.pressed ? 0.7 : 1;
@@ -324,7 +376,7 @@ export component Phone inherits Window {
                                 source: @image-url("icons/message-circle.svg"); colorize: Theme.accent;
                             }
                         }
-                        Label { text: "Summarize"; font-size: 15px; font-weight: 600; color: Theme.accent; }
+                        if root.helpers.length == 0: Label { text: "Summarize"; font-size: 15px; font-weight: 600; color: Theme.accent; }
                     }
                     summarize-touch := TouchArea { clicked => { root.summarize(); } }
                 }
@@ -401,6 +453,10 @@ export component Phone inherits Window {
                                     VerticalLayout {
                                         Label { text: row.title; font-weight: 600; }
                                         Hint { text: row.detail; }
+                                        if row.running-helpers > 0: Hint {
+                                            text: row.running-helpers + (row.running-helpers == 1 ? " helper running" : " helpers running");
+                                            font-size: 12px; color: Theme.accent;
+                                        }
                                     }
                                     if row.active: Hint { text: "● Running"; color: Theme.accent; }
                                 }
@@ -581,7 +637,7 @@ export component Phone inherits Window {
                     width: parent.width;
                     height: self.preferred-height;
                     spacing: 12px;
-                    if root.bubbles.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
+                    if root.bubbles.length == 0 && root.helpers.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
                     for msg in root.bubbles: VerticalLayout {
                         if msg.tool: Rectangle {
                             background: Theme.surface;
@@ -646,6 +702,7 @@ export component Phone inherits Window {
                             }
                         }
                     }
+                    for entry in root.helpers: HelperCard { item: entry; tapped => { root.open-helper(entry.id); } }
                 }
             }
             if root.page == 3 && root.readonly != "": Label { text: root.readonly; wrap: word-wrap; }
@@ -1163,6 +1220,105 @@ export component Phone inherits Window {
                                 root.new-full,
                                 root.new-prompt
                             );
+                        }
+                    }
+                }
+            }
+        }
+        if root.helpers-open && root.page == 3: Rectangle {
+            background: #0008;
+            TouchArea { clicked => { root.helpers-open = false; } }
+            Rectangle {
+                x: 12px + root.safe-area-insets.left;
+                width: parent.width - self.x - 12px - root.safe-area-insets.right;
+                height: min(helper-list.preferred-height + 100px, parent.height - 60px - root.safe-area-insets.top - root.safe-area-insets.bottom);
+                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
+                background: Theme.surface; border-radius: 22px;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 16px; spacing: 12px;
+                    HorizontalLayout {
+                        height: 50px;
+                        Label { text: "Helpers"; font-size: 22px; font-weight: 700; }
+                        Hint { text: root.running-helpers + " running"; color: Theme.accent; }
+                        IconButton { icon: @image-url("icons/x.svg"); label: "Close"; tapped => { root.helpers-open = false; } }
+                    }
+                    Flickable {
+                        content-width: self.width;
+                        content-height: helper-list.height;
+                        helper-list := VerticalLayout {
+                            width: parent.width; height: self.preferred-height; spacing: 10px;
+                            for entry in root.helpers: HelperCard { item: entry; tapped => { root.open-helper(entry.id); } }
+                        }
+                    }
+                }
+            }
+        }
+        if root.detail-open && root.page == 3: Rectangle {
+            background: Theme.bg;
+            TouchArea {}
+            VerticalLayout {
+                padding-left: 18px + root.safe-area-insets.left;
+                padding-right: 18px + root.safe-area-insets.right;
+                padding-top: 16px + root.safe-area-insets.top;
+                padding-bottom: 16px + root.safe-area-insets.bottom;
+                spacing: 16px;
+                HorizontalLayout {
+                    height: 54px; spacing: 10px;
+                    Action { caption: "‹"; width: 50px; tapped => { root.detail-open = false; } }
+                    VerticalLayout {
+                        Label { text: root.helper.agent + " helper"; font-size: 19px; font-weight: 700; }
+                        Hint { text: root.helper.model + "  ·  " + root.helper.duration; }
+                    }
+                    StatusChip { status: root.helper.status; y: (parent.height - self.height) / 2; }
+                }
+                Flickable {
+                    content-width: self.width;
+                    content-height: detail.height;
+                    property <length> previous-height: 0px;
+                    changed content-height => {
+                        if self.content-y + self.previous-height <= self.height + 24px {
+                            self.content-y = min(0px, self.height - self.content-height);
+                        }
+                        self.previous-height = self.content-height;
+                    }
+                    detail := VerticalLayout {
+                        width: parent.width; height: self.preferred-height; spacing: 14px;
+                        Rectangle {
+                            background: Theme.accent-soft; border-radius: 14px;
+                            VerticalLayout {
+                                padding: 14px; spacing: 8px;
+                                Hint { text: "Task from the leader"; color: Theme.accent; font-weight: 700; }
+                                for b in root.helper-prompt: MdBlockView { block: b; }
+                            }
+                        }
+                        if root.worktree != "": Hint { text: "Worktree · " + root.worktree; wrap: char-wrap; }
+                        Hint { text: "Activity  ·  Started " + root.helper.started; font-weight: 600; }
+                        for entry in root.helper-log: VerticalLayout {
+                            spacing: 6px;
+                            if entry.tool: Rectangle {
+                                background: Theme.surface; border-radius: 10px; height: 40px;
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px;
+                                    Hint { text: "›  " + entry.body; font-family: "monospace"; font-size: 13px; }
+                                }
+                            }
+                            if entry.error: Label { text: entry.label + " · " + entry.body; color: Theme.danger; wrap: word-wrap; }
+                            if !entry.error && !entry.tool: VerticalLayout {
+                                spacing: 6px;
+                                for b in entry.blocks: MdBlockView { block: b; }
+                            }
+                        }
+                        if root.helper.status == "Running": Hint {
+                            text: root.online && root.readonly == "" ? "Updating live…" : "Waiting for connection…"; color: Theme.accent;
+                        }
+                        if root.helper-result.length > 0: Rectangle {
+                            background: Theme.card; border-radius: 14px;
+                            VerticalLayout {
+                                padding: 14px; spacing: 8px;
+                                Hint { text: "Result"; color: Theme.accent; font-weight: 700; }
+                                for b in root.helper-result: MdBlockView { block: b; }
+                            }
                         }
                     }
                 }

@@ -6,7 +6,7 @@ from websockets.sync.client import connect
 
 run = dict(session_id=str(uuid.uuid4()), provider="claude", model=None,
            workdir=os.environ["PROJECT"], prompt="Seeded chat from CI",
-           resume=None, yolo=False, delegation=False)
+           resume=None, yolo=False, delegation=True)
 headers = {"Authorization": "Bearer " + os.environ["SIMPLECODING_TOKEN"]}
 with connect("ws://127.0.0.1:7979/ws", additional_headers=headers) as ws:
     ws.send(json.dumps({"type": "start", "run": run}))

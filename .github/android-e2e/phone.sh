@@ -75,6 +75,37 @@ sleep 2
 adb shell input tap 720 780
 sleep 5
 adb exec-out screencap -p > "$OUT/e2e-2-chat.png"
+wait_helper() {
+    for attempt in {1..20}; do
+        adb logcat -d > "$OUT/helpers.log"
+        if grep -F "e2e: helper $1" "$OUT/helpers.log"; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+wait_helper 'card running'
+# Header chip, then the single helper in the bottom sheet.
+adb shell input tap 990 230
+sleep 2
+adb exec-out screencap -p > "$OUT/helpers.png"
+adb shell input tap 720 2790
+wait_helper 'detail log 2'
+adb exec-out screencap -p > "$OUT/helper-running.png"
+sqlite3 "$E2E/data/daemon/simplecoding.db" <<SQL
+.timeout 5000
+UPDATE tasks SET status='done', result='**All tests passed.**',
+  log=log || char(10) || 'Text: Finished tests.', updated_at=unixepoch()*1000
+  WHERE id='ab817e32-113f-4ee9-8c77-a58196063500';
+SQL
+wait_helper 'card done'
+wait_helper 'detail log 3'
+sleep 1
+adb exec-out screencap -p > "$OUT/helper-done.png"
+adb shell input tap 150 220
+sleep 1
+adb shell input tap 720 800
+sleep 1
+adb exec-out screencap -p > "$OUT/helper-chat-done.png"
 # Composer center is 16 + 38dp above the navigation inset. Send is 59dp from right.
 adb shell input tap 400 2810
 sleep 2

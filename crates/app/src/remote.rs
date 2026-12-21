@@ -510,6 +510,14 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
     Ok(())
 }
 
+pub fn poll_helpers(app: &mut App) {
+    for c in app.remote.connections.values_mut() {
+        for msg in c.relay.task_updates(&app.store) {
+            let _ = c.tx.send(msg);
+        }
+    }
+}
+
 pub fn refresh_relay(app: &mut App) {
     let target = app
         .config
@@ -580,7 +588,10 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         return;
     }
     match action {
-        Action::Open => {
+        Action::Open { helpers } => {
+            if helpers && let Some(c) = app.remote.connections.get_mut(name) {
+                c.relay.watch_tasks(id);
+            }
             let _ = tx.send(relay::history(request_id, &s, app.transcript(id)));
         }
         Action::Send(text) => app.send_text(id, text),

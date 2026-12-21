@@ -301,6 +301,19 @@ pub struct Task {
     pub updated_at: i64,
 }
 
+impl Task {
+    pub fn short_prompt(&self) -> String {
+        self.prompt
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .chars()
+            .take(60)
+            .collect()
+    }
+}
+
 /// Allt en adapter behöver för att köra en prompt.
 #[derive(Debug, Clone, Default)]
 pub struct RunRequest {

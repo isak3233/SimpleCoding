@@ -45,3 +45,14 @@ PROJECT="$E2E/project" SESSION_FILE="$E2E/session" python3 .github/android-e2e/s
 mkdir "$E2E/desktop"
 SC_HOST_DIR="$E2E/desktop" SC_HOST_PORT=7979 PATH="$PWD/.github/android-e2e:$PATH" \
     "$(cat "$E2E/host-bin")" --ignored --exact remote::integration::computer_host --nocapture > "$OUT/desktop.log" 2>&1 &
+
+# The delegated seed turn creates the session in the daemon's task store.
+sqlite3 "$E2E/data/daemon/simplecoding.db" <<SQL
+.timeout 5000
+PRAGMA foreign_keys=ON;
+INSERT INTO tasks(id,session_id,provider,model,prompt,workdir,status,log,created_at,updated_at)
+VALUES ('ab817e32-113f-4ee9-8c77-a58196063500','$(cat "$E2E/session")','codex','gpt-5',
+        'Test the search panel','$E2E/project','running',
+        'Text: Checking **search**.' || char(10) || 'Tool: Read src/search.rs',
+        unixepoch()*1000,unixepoch()*1000);
+SQL

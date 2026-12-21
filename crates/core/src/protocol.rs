@@ -94,6 +94,9 @@ pub enum ClientMsg {
         #[serde(default)]
         items: Vec<HistoryItem>,
     },
+    ComputerTask {
+        task: Task,
+    },
     ComputerEvent {
         session_id: Uuid,
         seq: u64,
@@ -151,6 +154,9 @@ pub enum ServerMsg {
         session_id: Uuid,
     },
     ComputerOpen {
+        // Old relays cannot route ComputerTask.
+        #[serde(default)]
+        helpers: bool,
         request_id: Uuid,
         session_id: Uuid,
     },
@@ -169,6 +175,10 @@ pub enum ServerMsg {
         session_id: Uuid,
         #[serde(default)]
         items: Vec<HistoryItem>,
+    },
+    ComputerTask {
+        computer_id: Uuid,
+        task: Task,
     },
     ComputerEvent {
         computer_id: Uuid,

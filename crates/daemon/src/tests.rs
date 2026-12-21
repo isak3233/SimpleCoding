@@ -518,7 +518,12 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
             session_id,
         },
     );
-    let ServerMsg::ComputerOpen { request_id, .. } = recv(&mut desktop) else {
+    let ServerMsg::ComputerOpen {
+        request_id,
+        helpers: true,
+        ..
+    } = recv(&mut desktop)
+    else {
         panic!()
     };
     let mut second = connect(&addr, "hemlig").unwrap();
@@ -536,6 +541,38 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
         panic!()
     };
     assert_ne!(other, request_id);
+    let mut task = sc_core::Task {
+        id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        provider: Provider::Codex,
+        model: None,
+        prompt: "Test".into(),
+        workdir: ".".into(),
+        worktree: None,
+        status: RunStatus::Running,
+        result: String::new(),
+        log: "Text: Testing".into(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    send(
+        &mut desktop,
+        &ClientMsg::ComputerTask { task: task.clone() },
+    );
+    task.session_id = session_id;
+    send(
+        &mut desktop,
+        &ClientMsg::ComputerTask { task: task.clone() },
+    );
+    for client in [&mut phone, &mut second] {
+        assert_eq!(
+            recv(client),
+            ServerMsg::ComputerTask {
+                computer_id,
+                task: task.clone()
+            }
+        );
+    }
     send(
         &mut desktop,
         &ClientMsg::ComputerHistory {

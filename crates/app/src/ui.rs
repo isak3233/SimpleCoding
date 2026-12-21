@@ -136,13 +136,7 @@ pub struct Helpers<'a> {
 }
 
 pub fn task_row(t: &Task, selected: bool) -> SideRow {
-    let first = t
-        .prompt
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or_default()
-        .trim();
-    let title: String = first.chars().take(60).collect();
+    let title = t.short_prompt();
     SideRow {
         kind: "task".into(),
         id: t.id.to_string().into(),

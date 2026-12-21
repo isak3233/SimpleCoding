@@ -62,7 +62,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         s
     })
     .collect();
-    let sessions = show_sessions(&w, sessions, &Computers::default());
+    let sessions = show_sessions(&w, sessions, &Computers::default(), &HashMap::new());
     let recent = [
         folders::folder("/home/alex/code/SimpleCoding"),
         folders::folder("/home/alex/code/Notebook"),
@@ -80,9 +80,9 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         sessions: HashMap::from([(computer_id, sessions[2..].to_vec())]),
         current: None,
     };
-    show_sessions(&w, sessions.clone(), &computers);
+    show_sessions(&w, sessions.clone(), &computers, &HashMap::new());
     save(1, "computers.png")?;
-    show_sessions(&w, sessions.clone(), &Computers::default());
+    show_sessions(&w, sessions.clone(), &Computers::default(), &HashMap::new());
     let providers = Provider::ALL
         .into_iter()
         .enumerate()
@@ -253,6 +253,71 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     save(3, "summary-light.png")?;
     w.set_summary_open(false);
     save(3, "chat-light.png")?;
+    let now = sc_core::now_millis();
+    let done = sc_core::Task {
+        id: Uuid::new_v4(), session_id: c.info.session_id,
+        provider: Provider::Codex, model: Some("GPT-5".into()),
+        prompt: "Test **keyboard navigation** in the search panel.\n\n- Check the empty query\n- Verify selection after clearing the field".into(),
+        workdir: c.info.workdir.clone(), worktree: Some("fix/search-focus".into()),
+        status: sc_core::RunStatus::Done, result: "**Both tests passed.** Clearing the field now resets the selection.".into(),
+        log: "Text: I’ll check how `reset_selection()` handles an empty query.\nTool: Read src/search.rs\nTool: Shell cargo test search\nError: Expected index 0, found 3.\nText: I moved the reset before filtering and reran **both tests**.\nTool: Shell cargo test search".into(),
+        created_at: now-155000, updated_at: now-35000,
+    };
+    let active = sc_core::Task {
+        id: Uuid::new_v4(),
+        provider: Provider::Claude,
+        model: Some("Sonnet".into()),
+        prompt: "Review focus behavior on Android".into(),
+        status: sc_core::RunStatus::Running,
+        created_at: now - 67000,
+        updated_at: now,
+        result: String::new(),
+        worktree: None,
+        log: "Text: Checking the mobile view.\nTool: Read mobile.slint".into(),
+        ..done.clone()
+    };
+    let tasks = [done, active];
+    show_sessions(
+        &w,
+        sessions.clone(),
+        &Computers::default(),
+        &HashMap::from([(c.info.session_id, tasks.to_vec())]),
+    );
+    w.set_bubbles(ModelRc::from(
+        [
+            render::bubble(
+                "You",
+                "Review the search panel. Delegate the keyboard and Android checks.",
+                false,
+                false,
+                now / 1000 - 180,
+            ),
+            render::bubble(
+                "Claude Code",
+                "I started two helpers. I’ll review the **empty query** behavior while they work.",
+                false,
+                false,
+                now / 1000 - 160,
+            ),
+        ]
+        .as_slice(),
+    ));
+    helpers::cards(&w, &tasks);
+    for suffix in ["", "-light"] {
+        if suffix.is_empty() {
+            w.invoke_preview_dark();
+        } else {
+            w.invoke_preview_light();
+        }
+        save(1, &format!("helper-list{suffix}.png"))?;
+        save(3, &format!("helper-chat{suffix}.png"))?;
+        w.set_helpers_open(true);
+        save(3, &format!("helpers{suffix}.png"))?;
+        w.set_helpers_open(false);
+        helpers::detail(&w, &tasks[0]);
+        save(3, &format!("helper-detail{suffix}.png"))?;
+        w.set_detail_open(false);
+    }
     save(7, "usage-light.png")?;
     save(5, "folder-browser-light.png")
 }

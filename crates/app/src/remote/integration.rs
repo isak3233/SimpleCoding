@@ -254,7 +254,7 @@ fn computer_host() {
         assert_eq!(id, s.id);
         relay.watch(id);
         match action {
-            Action::Open => send(&mut ws, relay::history(request_id, &s, &transcript)),
+            Action::Open { .. } => send(&mut ws, relay::history(request_id, &s, &transcript)),
             Action::Send(text) => {
                 store.add_message(&transcript.prompt(None, &text)).unwrap();
                 send(

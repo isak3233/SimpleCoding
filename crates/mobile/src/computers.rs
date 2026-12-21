@@ -142,6 +142,7 @@ impl App {
         let session_id = s.session_id;
         let mut c = Chat::new(s, false);
         w.set_bubbles(ModelRc::new(VecModel::default()));
+        self.show_helpers(w, c.info.session_id);
         show_chat(w, &mut c);
         if host.online && w.get_online() {
             w.set_readonly("Loading history…".into());

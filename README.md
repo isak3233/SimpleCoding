@@ -30,6 +30,8 @@ Binärerna är inte signerade:
 
 ### Android
 
+- **Hjälpagenter:** tryck på *Helpers* i chatten för att följa uppgifter, verktyg och resultat live.
+
 - Telefonen kan styra agenter på VM:en och fortsätta befintliga chattar på datorn.
   Uppdatera daemonen och håll desktopappen öppen. Välj en chatt under *datornamn · Online*
   för att se historik, skicka meddelanden och följa svaren direkt. Agenten körs på datorn
