@@ -3,4 +3,8 @@
 - [x] Temaval i Settings: System / Ljust / Mörkt (System som standard). Sparas och slår igenom direkt.
 - [x] Usage på mobilen, även för en VM (v0.8.0: daemonen läser kvoten och svarar på `Usage`, så telefonen behöver inte köra kommandon).
 - [ ] Köra godtyckliga kommandon på VM:en från telefonen. Väntar på beslut: telefonens nyckel är i dag begränsad (`command="/bin/false"`, bara daemonporten), och en generell kommandokörning tar bort den spärren.
-- [ ] Summarize-knappen ska finnas även i mobilappen (samma funktion som på datorn).
+- [x] Summarize-knappen ska finnas även i mobilappen (samma funktion som på datorn). (v0.9.0)
+- [x] Visa sändtid (klockslag) för varje meddelande i mobilappen, och på desktop om det inte redan finns. (v0.9.0, desktop saknade det och har fått det)
+- [ ] Chatta från mobilen i en chatt som körs på datorn (datorn måste vara igång): mobilen ska kunna öppna en befintlig chatt, se historiken, skicka meddelanden och se svaren live.
+- [ ] Visa sub agents som huvudagenten har startat i mobilappen, på samma sätt som på desktop.
+- [ ] Starta nya chattar från mobilen: välj en dator som just nu kör SimpleCode (datorn måste vara igång) och starta en ny chatt där.

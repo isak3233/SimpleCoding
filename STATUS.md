@@ -1,3 +1,13 @@
+# SimpleCoding v0.9.0: Summarize och sändtider på telefonen
+
+Senast uppdaterad 2026-12-21. Kod: Codex. Summarize på telefonen (samma prompt och logik som desktop, nu i sc-core).
+Sammanfattningskörningar är dolda (`RunSpec.hidden`) och syns inte längre som chattar i daemonen.
+Sändtid per meddelande på telefon och desktop (desktop saknade det); daemonen sparar och skickar händelsens tid.
+Verifierat: 152 tester, emulator-e2e (Summarize, dold session, tidsstämplar), skärmdumpar. Ej verifierat: riktig Pixel.
+Daemon v0.9.0 krävs för tider på VM-meddelanden (äldre daemon: ingen tid visas).
+
+---
+
 # SimpleCoding v0.8.0: Usage på telefonen
 
 Senast uppdaterad 2026-12-21. Kod: Codex. Daemonen svarar på `Usage` (kvotfönster per agent, senast kända
