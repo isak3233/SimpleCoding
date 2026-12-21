@@ -277,6 +277,18 @@ mörka/ljusa tema.
 - **Snabbåtkomst:** global genväg (*Global shortcut*, standard Ctrl/Cmd+Shift+Space, ändras
   med **Record**), notis när en körning över 30 s blir klar, tray-meny på Windows/macOS.
 
+## Godkänn verktyg på datorn och Android
+
+När **Full access** är avstängt kan Claude be om lov direkt i chatten.
+På datorn får du en avisering och på Android markeras chatten med **Needs approval**.
+Öppna **Details** för att granska hela anropet och välj **Approve** eller **Deny**.
+Det första svaret gäller på alla enheter. Utan svar nekas anropet efter 15 minuter.
+
+**Always allow Bash in this chat** gäller alla framtida Bash-kommandon i just den
+chatten, även efter omstart. Samma val finns för andra verktyg. Uppdatera även
+VM-tjänsten om du använder telefonen eller kör på en VM. Godkännanden i appen
+fungerar bara med Claude.
+
 ## Skärmdumpar
 
 ![Huvudvyn](docs/screenshots/main.png)

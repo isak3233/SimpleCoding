@@ -85,6 +85,9 @@ impl Claude {
             a.push(format!("mcp__{MCP_NAME}"));
         }
         if stream {
+            if !r.yolo {
+                a.extend(args(&["--permission-prompt-tool", "stdio"]));
+            }
             a.extend(args(&["--input-format", "stream-json"]));
         } else {
             // A positional prompt may start with a dash.
@@ -285,14 +288,21 @@ pub fn prepare_with(
 }
 
 pub fn spawn_turn(
+    permissions: process::Permissions,
     run: &RunSpec,
     mcp: Option<McpServer>,
     sink: impl FnMut(process::RunOutput) + Send + 'static,
 ) -> Result<process::RunHandle, String> {
     let stream = run.provider == Provider::Claude && !run.hidden && !run.edits_only;
     let (cmd, parser) = prepare_inner(run, mcp, true, stream)?;
-    process::spawn_input(cmd, parser, stream.then_some(run.prompt.as_str()), sink)
-        .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))
+    process::spawn_input(
+        cmd,
+        parser,
+        permissions,
+        stream.then_some(run.prompt.as_str()),
+        sink,
+    )
+    .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))
 }
 fn prepare_inner(
     run: &RunSpec,
@@ -334,7 +344,12 @@ fn prepare_inner(
     } else {
         process::command_in_parent_group(&program, &spec, workdir)
     };
-    Ok((cmd, adapter.parser()))
+    let parser = if stream {
+        Box::new(parse::ClaudeParser::for_session(run.session_id)) as Box<dyn EventParser>
+    } else {
+        adapter.parser()
+    };
+    Ok((cmd, parser))
 }
 
 /// Kommandot som registrerar vår MCP-server hos agy (globalt, en gång).

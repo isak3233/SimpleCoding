@@ -15,6 +15,7 @@ pub struct Item {
     pub tool: Option<String>,
 }
 pub struct Chat {
+    pub approvals: sc_core::Approvals,
     pub queue: Vec<sc_core::queue::QueuedMessage>,
     pub info: SessionInfo,
     pub leader: bool,
@@ -49,6 +50,7 @@ fn summary(text: &str) -> String {
 impl Chat {
     pub fn new(info: SessionInfo, leader: bool) -> Self {
         Self {
+            approvals: Default::default(),
             queue: vec![],
             info,
             leader,
@@ -209,6 +211,16 @@ impl Chat {
             } if session_id == self.info.session_id && seq > self.seq => {
                 self.seq = seq;
                 self.info.running = true;
+                self.approvals.apply(&event);
+                #[cfg(debug_assertions)]
+                match &event {
+                    E::ApprovalRequested { .. } => println!("e2e: approval requested"),
+                    E::ApprovalResolved { answer, .. } => println!(
+                        "e2e: approval {}",
+                        if answer.allow { "approved" } else { "denied" }
+                    ),
+                    _ => {}
+                }
                 match event {
                     E::Limits { windows } if seq > self.quota_after && !windows.is_empty() => {
                         self.quota = crate::usage::short(&windows);
@@ -321,6 +333,51 @@ fn computer_history_can_resume_a_partial_reply() {
 mod tests {
     use super::*;
     use uuid::Uuid;
+    #[test]
+    fn approval_replay_cannot_reopen_a_resolved_card() {
+        let mut chat = Chat::new(crate::session("/repo", 0, "", false), false);
+        let session_id = chat.info.session_id;
+        let request = sc_core::ApprovalRequest {
+            id: "req".into(),
+            session_id,
+            tool: "Bash".into(),
+            summary: "gh --version".into(),
+            input_json: "{}".into(),
+            created_at: 123,
+        };
+        let msg = ServerMsg::Event {
+            session_id,
+            seq: 1,
+            at: 123,
+            event: E::ApprovalRequested {
+                request: request.clone(),
+            },
+        };
+        chat.apply(msg.clone());
+        assert_eq!(chat.approvals.card(), Some((&request, "")));
+        let answer = sc_core::ApprovalAnswer::new(request.id.clone(), true, true);
+        chat.apply(ServerMsg::Event {
+            session_id,
+            seq: 2,
+            at: 124,
+            event: E::ApprovalResolved {
+                request: Box::new(request),
+                answer,
+                by: "Desktop".into(),
+                at: 124,
+            },
+        });
+        chat.apply(msg);
+        assert!(chat.approvals.pending.is_empty());
+        assert!(
+            chat.approvals
+                .card()
+                .unwrap()
+                .1
+                .starts_with("Approved · Desktop")
+        );
+    }
+
     #[test]
     fn replay_and_resume() {
         let session_id = Uuid::nil();

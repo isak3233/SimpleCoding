@@ -59,6 +59,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         s.title = title.into();
         s.updated_at -= [50, 720, 3600, 14400, 86400][i];
         s.running = i == 0;
+        s.needs_approval = s.running;
         s
     })
     .collect();
@@ -69,6 +70,10 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     ];
     w.set_folders(ModelRc::from(recent.as_slice()));
     save(1, "chats.png")?;
+    save(1, "mobile-approval-list-dark.png")?;
+    w.invoke_preview_light();
+    save(1, "mobile-approval-list-light.png")?;
+    w.invoke_preview_dark();
     let computer_id = Uuid::new_v4();
     let computers = Computers {
         hosts: vec![sc_core::protocol::ComputerInfo {
@@ -201,6 +206,23 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     w.set_computer("Studio".into());
     show_chat(&w, &mut c);
     save(3, "computer-chat.png")?;
+    c.approvals.apply(&E::ApprovalRequested {
+        request: sc_core::ApprovalRequest {
+            id: "request".into(),
+            session_id: c.info.session_id,
+            tool: "Bash".into(),
+            summary: "gh --version".into(),
+            input_json: r#"{"command":"gh --version"}"#.into(),
+            created_at: sc_core::now(),
+        },
+    });
+    show_chat(&w, &mut c);
+    save(3, "mobile-approval-dark.png")?;
+    w.invoke_preview_light();
+    save(3, "mobile-approval-light.png")?;
+    w.invoke_preview_dark();
+    c.approvals = Default::default();
+    show_chat(&w, &mut c);
     let mut queue = sc_core::queue::Queue::default();
     queue.add("Test empty searches".into(), sc_core::queue::Source::User);
     queue.add(

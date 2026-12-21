@@ -69,6 +69,7 @@ impl Settings {
 }
 fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
     SessionInfo {
+        needs_approval: false,
         session_id: Uuid::new_v4(),
         provider: Provider::ALL
             .get(agent as usize)
@@ -123,6 +124,7 @@ fn show_sessions(
         let host = computers.owner(s.session_id);
         let owner = host.map(|h| h.computer_id);
         rows.push(Row {
+            needs_approval: s.needs_approval,
             title: if s.title.is_empty() {
                 "Untitled chat".into()
             } else {
@@ -183,6 +185,18 @@ fn show_queue(w: &Phone, items: &[sc_core::queue::QueuedMessage]) {
     w.set_queue_rows(ModelRc::from(rows.as_slice()));
 }
 fn show_chat(w: &Phone, c: &mut Chat) {
+    w.set_approval(
+        c.approvals
+            .card()
+            .map(|(r, status)| ApprovalView {
+                key: r.id.as_str().into(),
+                tool: r.tool.as_str().into(),
+                summary: r.summary.as_str().into(),
+                input: r.input_json.as_str().into(),
+                status: status.into(),
+            })
+            .unwrap_or_default(),
+    );
     w.set_project(basename(&c.info.workdir).into());
     w.set_agent(c.info.provider.label().into());
     w.set_quota(c.quota.as_str().into());
@@ -973,6 +987,24 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.open(ui, chat);
         a.send(msg);
     });
+    callback!(on_answer_approval, |a, ui, key, allow, always| {
+        if ui.get_online()
+            && ui.get_readonly().is_empty()
+            && let Some(c) = &a.chat
+        {
+            let session_id = c.info.session_id;
+            let answer = sc_core::ApprovalAnswer::new(key.to_string(), allow, always);
+            a.send(if let Some(computer_id) = a.computers.current {
+                ClientMsg::ComputerApprovalAnswer {
+                    computer_id,
+                    session_id,
+                    answer,
+                }
+            } else {
+                ClientMsg::ApprovalAnswer { session_id, answer }
+            });
+        }
+    });
     callback!(on_queue_action, |a, ui, key, now| {
         if ui.get_online()
             && ui.get_readonly().is_empty()
@@ -1045,6 +1077,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
     });
     let mut last_second = 0;
+    let mut last_list_refresh = std::time::Instant::now();
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
@@ -1058,6 +1091,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
                     a.connect(w, p)
                 }
                 a.poll(w);
+                if w.get_page() == 1
+                    && w.get_online()
+                    && last_list_refresh.elapsed() >= Duration::from_secs(5)
+                {
+                    last_list_refresh = std::time::Instant::now();
+                    a.send(ClientMsg::Sessions);
+                }
                 if w.get_running_helpers() > 0
                     && let Some(c) = &a.chat
                 {

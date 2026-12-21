@@ -32,7 +32,25 @@ else:
 
 print(json.dumps({"type": "system", "subtype": "init", "session_id": "c1"}))
 sys.stdout.flush()
-if stream:
+if prompt == "From_folder_browser":
+    assert sys.argv[sys.argv.index("--permission-prompt-tool")+1] == "stdio"
+    for request_id in ["first", "second"]:
+        tool_input = {"command": "gh --version", "description": "Print GitHub CLI version"}
+        print(json.dumps({"type": "control_request", "request_id": request_id, "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": tool_input
+        }}), flush=True)
+        msg = json.loads(sys.stdin.readline())
+        assert msg["type"] == "control_response"
+        response = msg["response"]
+        assert response["request_id"] == request_id and response["subtype"] == "success"
+        result = response["response"]
+        if result["behavior"] == "allow":
+            assert result["updatedInput"] == tool_input
+        else:
+            assert result["message"] == "The user denied this in SimpleCoding."
+        with open(log_path + ".approvals", "a", encoding="utf-8") as f:
+            print(result["behavior"], file=f)
+elif stream:
     duration = {"Hello_from_phone": 10, "Queue_controls": 30}.get(prompt, 3)
     if select.select([sys.stdin], [], [], duration)[0]:
         reply = "Injected: " + read_prompt()

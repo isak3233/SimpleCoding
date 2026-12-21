@@ -26,6 +26,7 @@ pub struct Connection {
     id: Uuid,
     last_poll: Instant,
     imports: import::Imports,
+    replay_through: HashMap<Uuid, u64>,
     following: HashSet<Uuid>,
     relay: relay::Relay,
 }
@@ -163,6 +164,8 @@ pub(crate) fn connect_ws(port: u16, token: &str) -> Result<Socket, String> {
     let mut req = format!("ws://127.0.0.1:{port}/ws")
         .into_client_request()
         .map_err(|e| e.to_string())?;
+    req.headers_mut()
+        .insert("x-simplecoding-client", "desktop".parse().unwrap());
     req.headers_mut().insert(
         "Authorization",
         format!("Bearer {token}")
@@ -282,6 +285,7 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
             id,
             last_poll: Instant::now(),
             imports: Default::default(),
+            replay_through: Default::default(),
             following: Default::default(),
             relay: Default::default(),
         },
@@ -501,6 +505,16 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             for info in sessions {
                 match import::discover(&app.store, name, &info, app.has_run(info.session_id)) {
                     Ok(Some(attach)) => {
+                        let c = app.remote.connections.get_mut(name).unwrap();
+                        c.replay_through.insert(info.session_id, info.last_seq);
+                        if info.needs_approval
+                            && app
+                                .store
+                                .approval_card(info.session_id)
+                                .is_ok_and(|a| a.pending.is_empty())
+                        {
+                            crate::desktop::notify_pending(&info.title);
+                        }
                         app.remote.refresh = true;
                         let _ = app.remote.connections[name].tx.send(attach);
                     }
@@ -606,6 +620,20 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         if matches!(out, RunOutput::Exit(_)) {
             app.remote.started.remove(&id);
         }
+        if let RunOutput::Event(
+            e @ (AgentEvent::ApprovalRequested { .. } | AgentEvent::ApprovalResolved { .. }),
+        ) = &out
+        {
+            if let AgentEvent::ApprovalRequested { request } = e
+                && seq > c.replay_through.get(&id).copied().unwrap_or_default()
+                && app.store.session(id)?.is_some_and(|s| {
+                    !s.archived && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
+                })
+            {
+                crate::desktop::notify_approval(request);
+            }
+            app.remote.refresh = true;
+        }
         app.remote.imported |= c.imports.accept(&app.store, name, id, seq, out)?;
     }
     Ok(())
@@ -639,7 +667,10 @@ pub fn refresh_relay(app: &mut App) {
         }
         return;
     }
-    let sessions = relay::sessions(app.sessions());
+    let mut sessions = relay::sessions(app.sessions());
+    for s in &mut sessions {
+        s.needs_approval = app.needs_approval(s.session_id);
+    }
     let c = app.remote.connections.get_mut(&t.name).unwrap();
     if c.relay
         .checked
@@ -762,6 +793,7 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
             let _ = tx.send(relay::history(request_id, &s, app.transcript(id)));
             publish_queue(app, id);
         }
+        Action::Answer(answer) => app.answer_approval(id, answer, "Phone"),
         Action::Send(text) => app.send_text(id, text),
         Action::Enqueue(text, source) => app.enqueue(id, text, source),
         Action::Remove(key) => app.queue_action(id, key, false),

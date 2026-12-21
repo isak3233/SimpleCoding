@@ -570,9 +570,12 @@ component SideItem inherits Rectangle {
         }
     }
 }
+import { ApprovalView, ApprovalCard } from "../../core/ui/approval.slint";
 import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
 export { QueueRow }
 export component MainWindow inherits Window {
+    in property <ApprovalView> approval;
+    callback answer-approval(string, bool, bool);
     in property <[QueueRow]> queue-rows;
     callback queue-action(string,bool);
     title: has-chat ? "SimpleCoding – " + chat-title : "SimpleCoding";
@@ -1002,7 +1005,7 @@ export component MainWindow inherits Window {
                     }
                     Tooltip {
                         width: 192px;
-                        hint: root.running ? root.locked : "Allow commands, file deletion and pushes without approval. Trust this folder first.";
+                        hint: root.running ? root.locked : "Allow commands, file deletion and pushes without approval. Trust this folder first. In-app approvals work only with Claude.";
                         Toggle {
                             label: "Full access (YOLO)";
                             checked: root.yolo;
@@ -1250,7 +1253,12 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if root.has-chat && root.queue-rows.length > 0: QueueStrip {
+                if root.has-chat && root.approval.key != "": ApprovalCard {
+                data: root.approval;
+                ink: Palette.foreground; accent: Ui.info; danger: Ui.danger;
+                answer(key, allow, always) => { root.answer-approval(key,allow,always); }
+            }
+            if root.has-chat && root.queue-rows.length > 0: QueueStrip {
                     vertical-stretch: 0;
                     rows: root.queue-rows;
                     ink: Palette.foreground; accent: Ui.info; muted: Ui.muted;

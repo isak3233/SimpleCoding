@@ -106,6 +106,7 @@ impl App {
         let Some(c) = &mut self.chat else { return };
         match msg {
             ServerMsg::ComputerHistory {
+                approvals,
                 computer_id,
                 session_id,
                 items,
@@ -113,6 +114,7 @@ impl App {
             } if id == computer_id && c.info.session_id == session_id => {
                 #[cfg(debug_assertions)]
                 println!("e2e: computer history {} messages", items.len());
+                c.approvals = *approvals;
                 c.history(items);
                 w.set_bubbles(ModelRc::new(VecModel::default()));
                 w.set_readonly("".into());

@@ -186,6 +186,7 @@ pub fn sessions(all: &[Session]) -> Vec<SessionInfo> {
         .filter(|s| visible(s))
         .take(200)
         .map(|s| SessionInfo {
+            needs_approval: false,
             session_id: s.id,
             workdir: s.workdir.clone(),
             provider: s.leader,
@@ -206,6 +207,7 @@ pub enum Action {
     Enqueue(String, sc_core::queue::Source),
     Remove(Uuid),
     SendNow(Uuid),
+    Answer(sc_core::ApprovalAnswer),
     Send(String),
     Cancel,
 }
@@ -232,6 +234,11 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             session_id,
             id,
         } => (request_id, session_id, Action::SendNow(id)),
+        ServerMsg::ComputerApprovalAnswer {
+            request_id,
+            session_id,
+            answer,
+        } => (request_id, session_id, Action::Answer(answer)),
         ServerMsg::ComputerSend {
             request_id,
             session_id,
@@ -285,6 +292,7 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
         })
         .collect();
     ClientMsg::ComputerHistory {
+        approvals: Box::new(t.approvals.clone()),
         request_id,
         session_id: s.id,
         items,
@@ -521,6 +529,45 @@ mod tests {
         assert_eq!(items[0].label, "You");
         assert_eq!(items[1].label, s.leader.label());
         assert_eq!(items[2].text, "file.rs");
+    }
+
+    #[test]
+    fn approval_survives_computer_history_and_phone_answer() {
+        let s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
+        let mut t = Transcript::new(s.id);
+        let r = sc_core::ApprovalRequest {
+            id: "req".into(),
+            session_id: s.id,
+            tool: "Bash".into(),
+            summary: "gh --version".into(),
+            input_json: r#"{"command":"gh --version"}"#.into(),
+            created_at: 123,
+        };
+        t.apply(&sc_core::AgentEvent::ApprovalRequested { request: r.clone() });
+        let request_id = Uuid::new_v4();
+        let ClientMsg::ComputerHistory { approvals, .. } = history(request_id, &s, &t) else {
+            panic!()
+        };
+        assert_eq!(approvals.card(), Some((&r, "")));
+        let answer = sc_core::ApprovalAnswer::new(r.id.clone(), false, true);
+        assert!(!answer.always_for_chat);
+        assert_eq!(
+            request(ServerMsg::ComputerApprovalAnswer {
+                session_id: s.id,
+                request_id,
+                answer: answer.clone()
+            }),
+            Some((request_id, s.id, Action::Answer(answer.clone())))
+        );
+        t.apply(&sc_core::AgentEvent::ApprovalResolved {
+            request: Box::new(r),
+            answer,
+            by: "Phone".into(),
+            at: 124,
+        });
+        assert!(t.approvals.card().unwrap().1.starts_with("Denied · Phone"));
+        t.prompt(None, "next turn");
+        assert!(t.approvals.card().is_none());
     }
 
     #[test]

@@ -17,6 +17,14 @@ case "$*" in
     exit 0;;
 esac
 case "$prompt" in
+  *APPROVAL*)
+    echo '{"type":"control_request","request_id":"ask","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"gh --version"}}}'
+    IFS= read -r decision || exit 1
+    case "$prompt:$decision" in
+        *TIMEOUT*'"behavior":"deny"'*'"message":"No answer from the user"'*) ;;
+        *ALLOW*'"behavior":"allow"'*'"updatedInput":{"command":"gh --version"}'*) ;;
+        *) exit 1;;
+    esac;;
   *SOV*) sleep 30;;
   *READ_NOTE*)
     IFS= read -r extra
@@ -647,6 +655,7 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
     send(
         &mut desktop,
         &ClientMsg::ComputerHistory {
+            approvals: Default::default(),
             request_id,
             session_id,
             items: vec![],
@@ -656,6 +665,23 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
         recv(&mut phone),
         ServerMsg::ComputerHistory { .. }
     ));
+    let answer = sc_core::ApprovalAnswer::new("req".into(), true, false);
+    send(
+        &mut phone,
+        &ClientMsg::ComputerApprovalAnswer {
+            computer_id,
+            session_id,
+            answer: answer.clone(),
+        },
+    );
+    assert_eq!(
+        recv(&mut desktop),
+        ServerMsg::ComputerApprovalAnswer {
+            request_id,
+            session_id,
+            answer
+        }
+    );
     send(
         &mut phone,
         &ClientMsg::ComputerCancel {
@@ -875,4 +901,79 @@ mod queues {
             .collect::<Vec<_>>();
         assert_eq!(statuses, [RunStatus::Cancelled, RunStatus::Done]);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn approval_replay_first_answer_wins_and_rule_is_chat_scoped() {
+    let addr = start_daemon();
+    let mut owner = connect(&addr, "hemlig").unwrap();
+    let mut phone = connect(&addr, "hemlig").unwrap();
+    let run = spec("APPROVAL ALLOW");
+    let session_id = run.session_id;
+    send(&mut owner, &ClientMsg::Start { run: run.clone() });
+    while !matches!(
+        recv(&mut owner),
+        ServerMsg::Event {
+            event: AgentEvent::ApprovalRequested { .. },
+            ..
+        }
+    ) {}
+    send(&mut phone, &ClientMsg::Sessions);
+    assert!(matches!(recv(&mut phone),ServerMsg::Sessions{sessions} if sessions[0].needs_approval));
+    send(
+        &mut phone,
+        &ClientMsg::Attach {
+            session_id,
+            after_seq: 0,
+        },
+    );
+    loop {
+        if let ServerMsg::Event {
+            event: AgentEvent::ApprovalRequested { request },
+            ..
+        } = recv(&mut phone)
+        {
+            assert_eq!(request.session_id, session_id);
+            for allow in [true, false] {
+                send(
+                    &mut phone,
+                    &ClientMsg::ApprovalAnswer {
+                        session_id,
+                        answer: sc_core::ApprovalAnswer::new(request.id.clone(), allow, true),
+                    },
+                );
+            }
+            break;
+        }
+    }
+    for ws in [&mut owner, &mut phone] {
+        let (events, status) = until_done(ws);
+        assert_eq!(status, RunStatus::Done);
+        let answers: Vec<_> = events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                AgentEvent::ApprovalResolved { answer, .. } => Some(answer.allow),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [true]);
+    }
+    send(&mut owner, &ClientMsg::Start { run });
+    let (events, status) = until_done(&mut owner);
+    assert_eq!(status, RunStatus::Done);
+    assert!(
+        !events
+            .iter()
+            .any(|(_, e)| matches!(e, AgentEvent::ApprovalRequested { .. }))
+    );
+    send(
+        &mut owner,
+        &ClientMsg::Start {
+            run: spec("APPROVAL TIMEOUT"),
+        },
+    );
+    let (events, status) = until_done(&mut owner);
+    assert_eq!(status, RunStatus::Done);
+    assert!(events.iter().any(|(_,e)|matches!(e,AgentEvent::ApprovalResolved{answer,..} if !answer.allow && answer.message.as_deref()==Some("No answer from the user"))));
 }

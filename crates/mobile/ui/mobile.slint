@@ -2,7 +2,7 @@ import { ComboBox, Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint
 
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
-export struct Row { title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
+export struct Row { needs-approval: bool, title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
 export struct Bubble { sent: string, label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
 export struct Destination { id:string, title:string, online:bool }
@@ -215,9 +215,12 @@ component HelperCard inherits Rectangle {
     touch := TouchArea { clicked => { root.tapped(); } }
 }
 
+import { ApprovalView, ApprovalCard } from "../../core/ui/approval.slint";
 import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
 export { QueueRow }
 export component Phone inherits Window {
+    in property <ApprovalView> approval;
+    callback answer-approval(string, bool, bool);
     in property <[QueueRow]> queue-rows;
     callback queue-action(string,bool);
     title: "SimpleCoding";
@@ -494,7 +497,13 @@ export component Phone inherits Window {
                                             font-size: 12px; color: Theme.accent;
                                         }
                                     }
-                                    if row.active: Hint { text: "● Running"; color: Theme.accent; }
+                                    if row.needs-approval: Rectangle {
+                                        width: 124px; height: 30px; border-radius: 10px;
+                                        background: Theme.accent-soft;
+                                        Text { text: "Needs approval"; color: Theme.accent; font-weight: 600; font-size: 13px;
+                                            horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    if row.active && !row.needs-approval: Hint { text: "● Running"; color: Theme.accent; }
                                 }
                                 TouchArea { clicked => { root.open-chat(i); } }
                             }
@@ -789,6 +798,11 @@ export component Phone inherits Window {
                 }
             }
             if root.page == 3 && root.readonly != "": Label { text: root.readonly; wrap: word-wrap; }
+            if root.page == 3 && root.readonly == "" && root.approval.key != "": ApprovalCard {
+                data: root.approval;
+                ink: Theme.ink; accent: Theme.accent; danger: Theme.danger;
+                answer(key, allow, always) => { root.answer-approval(key,allow,always); }
+            }
             if root.page == 3 && root.readonly == "" && root.side-working: Rectangle {
                 height: 36px;
                 border-radius: 10px;
@@ -1305,7 +1319,7 @@ export component Phone inherits Window {
                             Rectangle { height: 1px; background: Theme.border; }
                             if root.host-id != "" && !root.allow-full: Hint { text: "Turn on 'Allow Full access from the phone' on the computer"; wrap: word-wrap; }
                             if root.host-id == "" || root.allow-full: Switch { height: 48px; text: "Full access"; checked <=> root.new-full; }
-                            if root.host-id == "" || root.allow-full: Hint { text: root.host-id != "" ? "Allows commands and file changes on this computer without approval." : "Allows the agent to run commands and modify files on the VM without asking for approval."; wrap: word-wrap; }
+                            if root.host-id == "" || root.allow-full: Hint { text: root.host-id != "" ? "Skip prompts on this computer. In-app approvals work only with Claude." : "Skip prompts on the VM. In-app approvals work only with Claude."; wrap: word-wrap; }
                         }
                     }
 

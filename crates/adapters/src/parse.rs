@@ -41,9 +41,19 @@ fn error(message: impl Into<String>) -> AgentEvent {
 /// `claude -p --output-format stream-json --verbose --include-partial-messages`
 #[derive(Default)]
 pub struct ClaudeParser {
+    session_id: uuid::Uuid,
     started: bool,
     model: String,
     context: u64,
+}
+
+impl ClaudeParser {
+    pub(crate) fn for_session(session_id: uuid::Uuid) -> Self {
+        Self {
+            session_id,
+            ..Default::default()
+        }
+    }
 }
 
 /// Namn på kvotfönster ur fönstrets längd.
@@ -84,6 +94,41 @@ impl EventParser for ClaudeParser {
         let from_subagent = !v["parent_tool_use_id"].is_null();
         let mut out = Vec::new();
         match v["type"].as_str().unwrap_or_default() {
+            "control_request" if v["request"]["subtype"] == "can_use_tool" => {
+                let r = &v["request"];
+                let input = &r["input"];
+                if let (Some(id), Some(tool), Some(_)) = (
+                    v["request_id"].as_str(),
+                    r["tool_name"].as_str(),
+                    input.as_object(),
+                ) {
+                    let input_json = input.to_string();
+                    let summary = [
+                        "command",
+                        "file_path",
+                        "path",
+                        "notebook_path",
+                        "query",
+                        "url",
+                    ]
+                    .iter()
+                    .find_map(|k| input[*k].as_str())
+                    .unwrap_or(&input_json)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                    out.push(AgentEvent::ApprovalRequested {
+                        request: sc_core::ApprovalRequest {
+                            id: id.into(),
+                            session_id: self.session_id,
+                            tool: tool.into(),
+                            summary,
+                            input_json,
+                            created_at: sc_core::now(),
+                        },
+                    });
+                }
+            }
             "system" if v["subtype"] == "init" => {
                 self.model = str_of(&v["model"]);
                 if !self.started {

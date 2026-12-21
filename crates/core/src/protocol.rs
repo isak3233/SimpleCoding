@@ -96,6 +96,15 @@ pub struct RunSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    ApprovalAnswer {
+        session_id: Uuid,
+        answer: crate::ApprovalAnswer,
+    },
+    ComputerApprovalAnswer {
+        computer_id: Uuid,
+        session_id: Uuid,
+        answer: crate::ApprovalAnswer,
+    },
     QueueAdd {
         session_id: Uuid,
         text: String,
@@ -179,6 +188,8 @@ pub enum ClientMsg {
         session_id: Uuid,
     },
     ComputerHistory {
+        #[serde(default)]
+        approvals: Box<crate::Approvals>,
         request_id: Uuid,
         session_id: Uuid,
         #[serde(default)]
@@ -230,6 +241,11 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    ComputerApprovalAnswer {
+        request_id: Uuid,
+        session_id: Uuid,
+        answer: crate::ApprovalAnswer,
+    },
     Queue {
         session_id: Uuid,
         #[serde(default)]
@@ -298,6 +314,8 @@ pub enum ServerMsg {
         session_id: Uuid,
     },
     ComputerHistory {
+        #[serde(default)]
+        approvals: Box<crate::Approvals>,
         computer_id: Uuid,
         request_id: Uuid,
         session_id: Uuid,
@@ -404,6 +422,8 @@ pub struct DirEntry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
+    #[serde(default)]
+    pub needs_approval: bool,
     pub session_id: Uuid,
     pub workdir: String,
     pub provider: Provider,
@@ -476,6 +496,7 @@ mod tests {
         for msg in [
             ServerMsg::Sessions {
                 sessions: vec![SessionInfo {
+                    needs_approval: false,
                     session_id: id,
                     workdir: "/repo".into(),
                     provider: Provider::Claude,

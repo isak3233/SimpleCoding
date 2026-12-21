@@ -1,6 +1,10 @@
 //! Kör en agent som barnprocess, strömmar händelser och kan döda hela processträdet.
 
 use crate::discover::Program;
+#[path = "permissions.rs"]
+mod permissions;
+use permissions::Pending;
+pub use permissions::Permissions;
 use sc_core::{AgentEvent, CommandSpec, EventParser, RunStatus};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -8,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Det köraren skickar: händelser och till sist en slutstatus.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,11 +27,29 @@ pub struct RunHandle {
     child: Arc<Mutex<Option<Child>>>,
     cancelled: Arc<AtomicBool>,
     input: Arc<Mutex<Option<std::process::ChildStdin>>>,
+    pending: Arc<Mutex<Vec<Pending>>>,
     pid: u32,
 }
 
 impl RunHandle {
     pub fn inject(&self, text: &str) -> bool {
+        self.write(serde_json::json!({"type":"user","message":{"role":"user","content":text}}))
+    }
+
+    pub fn needs_approval(&self) -> bool {
+        !self.pending.lock().unwrap().is_empty()
+    }
+
+    pub fn answer(&self, answer: sc_core::ApprovalAnswer, by: &'static str) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p.request.id == answer.id)
+            .is_some_and(|p| p.decide(answer, by))
+    }
+
+    fn write(&self, value: serde_json::Value) -> bool {
         use std::io::Write;
         let mut input = self.input.lock().unwrap();
         let Some(pipe) = input.as_mut() else {
@@ -35,8 +58,7 @@ impl RunHandle {
         if self.is_cancelled() {
             return false;
         }
-        let mut line =
-            serde_json::json!({"type":"user","message":{"role":"user","content":text}}).to_string();
+        let mut line = value.to_string();
         line.push('\n');
         pipe.write_all(line.as_bytes()).is_ok()
     }
@@ -139,11 +161,12 @@ pub fn spawn(
     parser: Box<dyn EventParser>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
-    spawn_input(cmd, parser, None, sink)
+    spawn_input(cmd, parser, Permissions::default(), None, sink)
 }
 pub(crate) fn spawn_input(
     mut cmd: Command,
     mut parser: Box<dyn EventParser>,
+    mut permissions: Permissions,
     prompt: Option<&str>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
@@ -157,6 +180,7 @@ pub(crate) fn spawn_input(
     let stderr = child.stderr.take();
     let child = Arc::new(Mutex::new(Some(child)));
     let handle = RunHandle {
+        pending: Default::default(),
         input,
         child: child.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -211,6 +235,17 @@ pub(crate) fn spawn_input(
         // att agenten avslutats; därför väntar vi på processen, inte på att strömmen stängs.
         let mut exited_at: Option<std::time::Instant> = None;
         loop {
+            let ready: Vec<_> = h
+                .pending
+                .lock()
+                .unwrap()
+                .extract_if(.., |p| p.decision.is_some() || Instant::now() >= p.deadline)
+                .collect();
+            for p in ready {
+                sink(RunOutput::Event(
+                    p.resolve(&mut permissions, |v| h.write(v)),
+                ));
+            }
             let line = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
                 Ok(line) => line,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -243,6 +278,24 @@ pub(crate) fn spawn_input(
             };
             for e in events {
                 match &e {
+                    AgentEvent::ApprovalRequested { request } => {
+                        let mut p = Pending {
+                            request: request.clone(),
+                            deadline: Instant::now() + permissions.timeout,
+                            decision: None,
+                        };
+                        if permissions.allowed.contains(&request.tool) {
+                            p.decide(
+                                sc_core::ApprovalAnswer::new(request.id.clone(), true, false),
+                                "Chat rule",
+                            );
+                            sink(RunOutput::Event(
+                                p.resolve(&mut permissions, |v| h.write(v)),
+                            ));
+                            continue;
+                        }
+                        h.pending.lock().unwrap().push(p);
+                    }
                     AgentEvent::Finished { ok } => {
                         h.input.lock().unwrap().take();
                         finished = Some(*ok)
@@ -252,6 +305,10 @@ pub(crate) fn spawn_input(
                 }
                 sink(RunOutput::Event(e));
             }
+        }
+        let abandoned = std::mem::take(&mut *h.pending.lock().unwrap());
+        for p in abandoned {
+            sink(RunOutput::Event(p.resolve(&mut permissions, |_| false)));
         }
         drop(readers);
         let exit = child.lock().unwrap().take().map(|mut c| c.wait());
@@ -334,6 +391,7 @@ mod tests {
         let handle = spawn_input(
             cmd,
             Box::new(ClaudeParser::default()),
+            Permissions::default(),
             Some("first\nline"),
             move |out| {
                 if let RunOutput::Exit(status) = out {

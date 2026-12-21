@@ -466,8 +466,14 @@ impl App {
     pub(crate) fn transcript(&mut self, id: Uuid) -> &mut Transcript {
         if !self.transcripts.contains_key(&id) {
             let messages = self.store.messages(id).unwrap_or_default();
-            self.transcripts
-                .insert(id, Transcript::from_messages(id, messages));
+            let mut t = Transcript::from_messages(id, messages);
+            t.approvals = self.store.approval_card(id).unwrap_or_default();
+            if !self.runs.contains_key(&id)
+                && self.session(id).is_some_and(|s| s.target == Target::Local)
+            {
+                t.approvals.pending.clear();
+            }
+            self.transcripts.insert(id, t);
         }
         self.transcripts.get_mut(&id).unwrap()
     }
@@ -539,6 +545,19 @@ impl App {
         self.window.set_has_chat(true);
         self.window.set_running(running);
         self.window.set_chat_title(title.into());
+        let approval = self
+            .transcript(id)
+            .approvals
+            .card()
+            .map(|(r, status)| crate::ApprovalView {
+                key: r.id.as_str().into(),
+                tool: r.tool.as_str().into(),
+                summary: r.summary.as_str().into(),
+                input: r.input_json.as_str().into(),
+                status: status.into(),
+            })
+            .unwrap_or_default();
+        self.window.set_approval(approval);
         let model = self.chat_model.clone();
         // Följ bara med om man redan är längst ner, eller om man själv just skrev.
         let follow = self.window.invoke_near_bottom();
@@ -729,7 +748,11 @@ impl App {
             None
         };
         self.transcript(id).quota_hit = false;
+        let clear = self.transcript(id).approvals.card().is_some();
         let m = self.transcript(id).prompt(seq, shown);
+        if clear {
+            self.save_card(id);
+        }
         self.persist(&[m]);
         let title = if session.title == "New chat" {
             title_from(shown)
@@ -809,12 +832,45 @@ impl App {
             None
         };
         let id = spec.session_id;
-        let handle = sc_adapters::spawn_turn(&spec, mcp, move |out| {
+        let permissions = sc_adapters::process::Permissions {
+            allowed: self.store.allowed_tools(id),
+            ..Default::default()
+        };
+        let handle = sc_adapters::spawn_turn(permissions, &spec, mcp, move |out| {
             post(move |app| app.on_output(id, out))
         })?;
         Ok(RunCtl::Local(handle))
     }
 
+    fn save_card(&self, id: Uuid) {
+        if let Some(t) = self.transcripts.get(&id)
+            && let Err(e) = self.store.save_approval_card(id, &t.approvals)
+        {
+            self.status(e.to_string());
+        }
+    }
+
+    pub fn needs_approval(&self, id: Uuid) -> bool {
+        self.transcripts
+            .get(&id)
+            .is_some_and(|t| !t.approvals.pending.is_empty())
+    }
+    pub fn answer_approval(&mut self, id: Uuid, answer: sc_core::ApprovalAnswer, by: &'static str) {
+        if let Some(Target::Remote { name }) = self.session(id).map(|s| s.target.clone()) {
+            crate::remote::queue_request(
+                self,
+                &name,
+                sc_core::protocol::ClientMsg::ApprovalAnswer {
+                    session_id: id,
+                    answer,
+                },
+            );
+        } else if let Some(run) = self.runs.get(&id)
+            && let RunCtl::Local(handle) = &run.ctl
+        {
+            handle.answer(answer, by);
+        }
+    }
     pub fn on_output(&mut self, id: Uuid, out: RunOutput) {
         self.output_at(id, None, out);
     }
@@ -854,6 +910,14 @@ impl App {
                 }
             }
             RunOutput::Event(e) => {
+                if let AgentEvent::ApprovalRequested { request } = &e {
+                    crate::desktop::notify_approval(request);
+                }
+                if seq.is_none()
+                    && let Err(e) = self.store.remember_approval(&e)
+                {
+                    self.status(e.to_string());
+                }
                 if let AgentEvent::Usage {
                     input_tokens,
                     output_tokens,
@@ -871,6 +935,17 @@ impl App {
                     );
                 }
                 let msgs = self.transcript(id).apply_at(seq, &e);
+                if matches!(
+                    e,
+                    AgentEvent::ApprovalResolved { .. }
+                        | AgentEvent::ApprovalRequested { .. }
+                        | AgentEvent::User {
+                            during_work: false,
+                            ..
+                        }
+                ) {
+                    self.save_card(id);
+                }
                 self.persist(&msgs);
             }
             RunOutput::Exit(status) => {
