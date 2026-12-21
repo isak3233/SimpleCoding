@@ -306,7 +306,7 @@ impl Daemon {
             }
         })
         .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))?;
-        if !run.edits_only {
+        if !run.edits_only && !run.hidden {
             if let Err(e) = self.log.lock().unwrap().record_start(&run) {
                 handle.cancel();
                 return Err(e.to_string());

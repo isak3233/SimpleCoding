@@ -648,6 +648,7 @@ impl App {
             effort: Some("low".into()),
             instructions: None,
             edits_only: true,
+            hidden: true,
         };
         match self.start_spec(&session.target, spec) {
             Ok(ctl) => {

@@ -210,9 +210,25 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     w.set_note("Check scroll position on keyboard open".into());
     save(3, "chat.png")?;
 
+    w.set_show_note(false);
+    w.set_summary_blocks(ModelRc::from(
+        render::blocks(concat!(
+            "**Goal**\n- Review the new search flow.\n\n",
+            "**Done**\n- Checked empty queries and keyboard navigation in `src/search.rs`.\n\n",
+            "**Now**\n- Testing selection after clearing the search field.\n\n",
+            "**Helper agents**\n- Added a checklist to **FIXES.md**.\n\n",
+            "**Next / blocked**\n- Verify focus when the keyboard opens."
+        ))
+        .as_slice(),
+    ));
+    w.set_summary_time("Updated 2 min ago".into());
+    w.set_summary_open(true);
+    save(3, "summary.png")?;
+
     // Light theme checks
     w.invoke_preview_light();
-    w.set_show_note(false);
+    save(3, "summary-light.png")?;
+    w.set_summary_open(false);
     save(3, "chat-light.png")?;
     save(7, "usage-light.png")?;
     save(5, "folder-browser-light.png")

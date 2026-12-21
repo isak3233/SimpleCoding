@@ -11,7 +11,11 @@ if log_path:
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}) + "\n")
 
-if "You are the side agent" in prompt:
+if "Summarize for the user what the AI agent" in prompt:
+    reply = ("**Goal**\n- Test the phone\n\n**Done**\n- Opened a folder\n\n"
+             "**Now**\n- Checking summaries\n\n**Helper agents**\n- Recorded a note\n\n"
+             "**Next / blocked**\n- Verify hidden sessions")
+elif "You are the side agent" in prompt:
     reply = "Added to **FIXES.md**.\n- Recorded user note"
 elif "From_folder" in prompt:
     reply = "Echo: " + prompt + "\n\n**Bold** and\n- item one\n- item two"

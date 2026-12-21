@@ -9,6 +9,7 @@ mod network;
 mod qr;
 mod render;
 mod side;
+mod summary;
 mod sync;
 mod update;
 mod usage;
@@ -38,6 +39,8 @@ struct Settings {
     cache_id: Uuid,
     #[serde(default)]
     sides: HashMap<Uuid, side::Side>,
+    #[serde(default)]
+    summaries: HashMap<Uuid, summary::Saved>,
     leaders: HashMap<Uuid, bool>,
 }
 impl Settings {
@@ -156,6 +159,8 @@ struct App {
     link: Option<Link>,
     sessions: Vec<SessionInfo>,
     chat: Option<Chat>,
+    summary_runs: HashMap<Uuid, String>,
+    tasks: HashMap<Uuid, Vec<sc_core::Task>>,
     daemon: Vec<SessionInfo>,
     cache: sync::Cache,
     updater: update::Updater,
@@ -219,6 +224,7 @@ impl App {
     }
     fn list(&mut self, w: &Phone) {
         self.chat = None;
+        w.set_summary_open(false);
         w.set_note("".into());
         w.set_show_note(false);
         w.set_side_working(false);
@@ -263,6 +269,10 @@ impl App {
             } => (*session_id, *seq),
             _ => return Ok(()),
         };
+        let main = sc_core::summary::summary_id(id);
+        if self.summary_runs.contains_key(&main) {
+            return self.summary_event(w, main, msg);
+        }
         let main = sc_core::side::side_id(id);
         let mut save = false;
         if let Some(side) = self.settings.sides.get_mut(&main) {
@@ -341,10 +351,21 @@ impl App {
                     }
                 }
                 Update::Offline(reason) => {
+                    self.summary_runs.clear();
+                    w.set_summary_busy(false);
                     self.usage_pending = None;
                     w.set_usage_busy(false);
                     w.set_online(false);
                     w.set_problem(reason.into());
+                }
+                Update::Data(ServerMsg::Task { task }) => {
+                    let tasks = self.tasks.entry(task.session_id).or_default();
+                    if let Some(old) = tasks.iter_mut().find(|t| t.id == task.id) {
+                        *old = task;
+                    } else {
+                        tasks.push(task);
+                        tasks.sort_by_key(|t| t.created_at);
+                    }
                 }
                 Update::Data(ServerMsg::Sessions { sessions }) => {
                     if let Some(c) = &mut self.chat {
@@ -503,6 +524,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
         link: None,
         sessions: vec![],
         chat: None,
+        summary_runs: Default::default(),
+        tasks: Default::default(),
         daemon: vec![],
         cache: Default::default(),
         updater: update::Updater::new(),
@@ -562,6 +585,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
     callback!(on_forget, |a, ui| {
         let cache = a.cache_path();
         a.settings = Settings::default();
+        a.tasks.clear();
+        a.summary_runs.clear();
         a.settings.save(&a.path)?;
         a.link = None;
         a.cache = Default::default();
@@ -659,6 +684,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
             Ok(path) => a.browse(ui, ClientMsg::MakeDir { path }),
             Err(e) => ui.set_folder_error(e.to_string().into()),
         }
+    });
+    callback!(on_summarize, |a, ui| {
+        a.summarize(ui)?;
     });
     callback!(on_side_note, |a, ui| {
         let note = ui.get_note();

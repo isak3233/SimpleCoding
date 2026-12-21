@@ -113,6 +113,7 @@ echo '{"type":"result","is_error":false,"usage":{}}'
                     effort: None,
                     instructions: None,
                     edits_only: false,
+                    hidden: false,
                 },
             },
         );

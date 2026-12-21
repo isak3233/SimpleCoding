@@ -754,6 +754,7 @@ impl App {
             effort: session.effort.clone(),
             instructions: Some(crate::workflow::instructions(workflow.as_ref())),
             edits_only: false,
+            hidden: false,
         };
         self.status("");
         self.presence.remove(&id);

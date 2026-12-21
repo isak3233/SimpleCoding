@@ -24,6 +24,9 @@ pub struct RunSpec {
     /// Sidoagenten: får ändra filer men inte köra kommandon.
     #[serde(default)]
     pub edits_only: bool,
+    /// Intern körning utan chattpost eller användarmeddelande.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

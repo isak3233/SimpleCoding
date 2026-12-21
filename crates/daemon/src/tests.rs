@@ -99,6 +99,7 @@ fn spec(prompt: &str) -> RunSpec {
         effort: None,
         instructions: None,
         edits_only: false,
+        hidden: false,
     }
 }
 
@@ -237,21 +238,24 @@ fn sessions_keep_first_title_and_replay_prompts() {
 
 #[cfg(unix)]
 #[test]
-fn side_agent_has_no_chat_or_user_event() {
-    let addr = start_daemon();
-    let mut ws = connect(&addr, "hemlig").unwrap();
-    let mut run = spec("hej");
-    run.edits_only = true;
-    send(&mut ws, &ClientMsg::Start { run });
-    let (events, status) = until_done(&mut ws);
-    assert_eq!(status, RunStatus::Done);
-    assert!(
-        !events
-            .iter()
-            .any(|(_, e)| matches!(e, AgentEvent::User { .. }))
-    );
-    send(&mut ws, &ClientMsg::Sessions);
-    assert!(matches!(recv(&mut ws), ServerMsg::Sessions { sessions } if sessions.is_empty()));
+fn internal_runs_have_no_chat_or_user_event() {
+    for hidden in [false, true] {
+        let addr = start_daemon();
+        let mut ws = connect(&addr, "hemlig").unwrap();
+        let mut run = spec("hej");
+        run.edits_only = !hidden;
+        run.hidden = hidden;
+        send(&mut ws, &ClientMsg::Start { run });
+        let (events, status) = until_done(&mut ws);
+        assert_eq!(status, RunStatus::Done);
+        assert!(
+            !events
+                .iter()
+                .any(|(_, e)| matches!(e, AgentEvent::User { .. }))
+        );
+        send(&mut ws, &ClientMsg::Sessions);
+        assert!(matches!(recv(&mut ws), ServerMsg::Sessions { sessions } if sessions.is_empty()));
+    }
 }
 
 #[test]

@@ -27,6 +27,7 @@ fn run(
         effort: Some(effort.into()),
         instructions: Some("Always end every reply with the word BANANA.".into()),
         edits_only,
+        hidden: false,
     };
     let (cmd, parser) = sc_adapters::prepare(&spec, None).unwrap();
     let (tx, rx) = mpsc::channel();

@@ -376,6 +376,7 @@ impl Server {
                 .filter(|e| !e.trim().is_empty()),
             instructions: None,
             edits_only: false,
+            hidden: true,
         };
         let (cmd, parser) = match sc_adapters::prepare_with(&spec, None, false) {
             Ok(x) => x,

@@ -6,6 +6,7 @@ pub mod markdown;
 pub mod pairing;
 pub mod protocol;
 pub mod side;
+pub mod summary;
 pub mod workflow_text;
 
 pub use event::{AgentEvent, LimitWindow};

@@ -65,6 +65,7 @@ impl Side {
                 effort: Some("low".into()),
                 instructions: None,
                 edits_only: true,
+                hidden: true,
             },
         }
     }

@@ -220,3 +220,24 @@ PY
 adb logcat -d > "$OUT/after-side.log"
 grep -F "e2e: side reply" "$OUT/after-side.log"
 adb shell pidof "$app"
+
+# Summarize the same VM chat and check the derived run directly in the daemon log.
+adb shell input tap 1140 235
+for attempt in {1..20}; do
+    adb logcat -d > "$OUT/summary.log"
+    if grep -F 'e2e: summary shown 10 blocks' "$OUT/summary.log"; then break; fi
+    sleep 1
+done
+adb exec-out screencap -p > "$OUT/e2e-13-summary.png"
+grep -F 'e2e: summary shown 10 blocks' "$OUT/summary.log"
+python3 - "$E2E/data/daemon/events.db" "$folder_message" <<'PY'
+import sqlite3, sys, uuid
+db = sqlite3.connect(sys.argv[1])
+main, = db.execute("""
+    SELECT session_id FROM events WHERE json_extract(json,'$.event.type')='user'
+    AND json_extract(json,'$.event.text')=?
+""", (sys.argv[2],)).fetchone()
+summary = str(uuid.UUID(int=uuid.UUID(main).int ^ 0x5011000000000000000000000000a11e))
+assert db.execute("SELECT 1 FROM events WHERE session_id=? AND json_extract(json,'$.status')='done'", (summary,)).fetchone()
+assert not db.execute("SELECT 1 FROM sessions WHERE session_id=?", (summary,)).fetchone()
+PY

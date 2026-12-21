@@ -203,6 +203,12 @@ export component Phone inherits Window {
     in-out property <string> draft;
     private property <bool> confirming;
 
+    in-out property <bool> summary-open;
+    in property <bool> summary-busy;
+    in property <string> summary-time;
+    in property <[MdBlock]> summary-blocks;
+    callback summarize();
+
     // Side agent state
     in-out property <string> note;
     in-out property <bool> show-note;
@@ -259,7 +265,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.summary-open { root.summary-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -296,6 +302,21 @@ export component Phone inherits Window {
                         text: root.quota + (root.quota != "" && root.context-use != "" ? "  ·  " : "") + root.context-use;
                         font-size: 13px;
                     }
+                }
+                if root.page == 3 && root.readonly == "": Rectangle {
+                    width: 134px; height: 48px;
+                    border-radius: 15px;
+                    background: Theme.accent-soft;
+                    opacity: summarize-touch.pressed ? 0.7 : 1;
+                    accessible-role: button;
+                    accessible-label: "Summarize";
+                    accessible-action-default => { root.summarize(); }
+                    HorizontalLayout {
+                        alignment: center; spacing: 7px;
+                        Image { width: 19px; height: 19px; source: @image-url("icons/message-circle.svg"); colorize: Theme.accent; }
+                        Label { text: "Summarize"; font-size: 15px; font-weight: 600; color: Theme.accent; }
+                    }
+                    summarize-touch := TouchArea { clicked => { root.summarize(); } }
                 }
                 if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(false); } }
                 if root.page == 1: Action { caption: "Refresh"; width: 84px; tapped => { root.refresh(); } }
@@ -1120,6 +1141,56 @@ export component Phone inherits Window {
                                 root.new-full,
                                 root.new-prompt
                             );
+                        }
+                    }
+                }
+            }
+        }
+        if root.summary-open && root.page == 3: Rectangle {
+            background: #0008;
+            TouchArea { clicked => { root.summary-open = false; } }
+            Rectangle {
+                x: 12px + root.safe-area-insets.left;
+                width: parent.width - self.x - 12px - root.safe-area-insets.right;
+                height: min(summary-body.preferred-height + 166px, parent.height - 60px - root.safe-area-insets.top - root.safe-area-insets.bottom);
+                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
+                background: Theme.card;
+                border-radius: 22px;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 18px; spacing: 14px;
+                    HorizontalLayout {
+                        height: 48px;
+                        Label { text: "Summary"; font-size: 22px; font-weight: 700; horizontal-stretch: 1; }
+                        IconButton {
+                            icon: @image-url("icons/x.svg"); label: "Close";
+                            tapped => { root.summary-open = false; }
+                        }
+                    }
+                    Flickable {
+                        content-width: self.width;
+                        content-height: summary-body.height;
+                        summary-body := VerticalLayout {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            spacing: 10px;
+                            if root.summary-blocks.length == 0: Hint {
+                                text: root.summary-busy ? "Summarizing…" : root.online ? "Tap Refresh to try again." : "Connect to the VM to summarize.";
+                            }
+                            for b in root.summary-blocks: MdBlockView { block: b; }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 50px; spacing: 8px;
+                        Hint {
+                            horizontal-stretch: 1;
+                            text: root.summary-busy ? "Summarizing…" : root.summary-time;
+                            color: root.summary-busy ? Theme.accent : Theme.muted;
+                        }
+                        Action {
+                            width: 102px; caption: "Refresh"; primary: true;
+                            enabled: root.online && !root.summary-busy;
+                            tapped => { root.summarize(); }
                         }
                     }
                 }

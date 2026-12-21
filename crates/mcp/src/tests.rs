@@ -222,6 +222,7 @@ fn real_leader_delegates_to_helper() {
         effort: None,
         instructions: None,
         edits_only: false,
+        hidden: false,
     };
     let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/simplecoding-mcp");
     let mcp = server_for(&run, &exe, &[], &db).unwrap();

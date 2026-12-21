@@ -2,104 +2,18 @@
 //! "Summarize": en kort AI-sammanfattning av vad chatten gör och har gjort.
 
 use super::*;
-use crate::{AgentEntry, side};
-use std::fmt::Write as _;
+use crate::AgentEntry;
+pub use sc_core::summary::summary_id;
+use sc_core::summary::{self, log_entries};
 
-/// Id för sammanfattningskörningen, härlett ur chattens (skilt från sidoagentens).
-pub fn summary_id(main: Uuid) -> Uuid {
-    Uuid::from_u128(main.as_u128() ^ 0x5011_0000_0000_0000_0000_0000_0000_a11e)
-}
-
-/// En post i en hjälpagents logg (se `sc_mcp::push_log`): (typ, text).
-pub fn log_entries(log: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for line in log.lines() {
-        if let Some(rest) = line.strip_prefix("  ")
-            && let Some(last) = out.last_mut()
-        {
-            last.1.push('\n');
-            last.1.push_str(rest);
-            continue;
-        }
-        let (kind, text) = match line.split_once(": ") {
-            Some((k, t)) if ["Text", "Tool", "Error", "Failed"].contains(&k) => (k, t),
-            _ => ("Tool", line),
-        };
-        out.push((kind.to_string(), text.to_string()));
-    }
-    out
-}
-
-fn short(text: &str, max: usize) -> String {
-    let t: String = text.chars().take(max).collect();
-    if text.chars().count() > max {
-        format!("{t}…")
-    } else {
-        t
+fn activity(i: &chat::Item) -> summary::Activity<'_> {
+    summary::Activity {
+        role: i.msg.role,
+        title: &i.msg.title,
+        body: &i.msg.body,
+        open: i.open,
     }
 }
-
-/// Det som sammanfattningen bygger på: chattens senaste inlägg och hjälpagenterna.
-pub fn digest(
-    session: &Session,
-    items: &[chat::Item],
-    tasks: &[sc_core::Task],
-    running: bool,
-) -> String {
-    let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "Chat: {}\nAgent: {}\nState: {}\n",
-        session.title,
-        session.leader.label(),
-        if running { "working right now" } else { "idle" }
-    );
-    let _ = writeln!(s, "Recent activity (oldest first):");
-    let start = items.len().saturating_sub(50);
-    for i in &items[start..] {
-        let m = &i.msg;
-        let line = match m.role {
-            Role::User => format!("User: {}", short(m.body.trim(), 600)),
-            Role::Assistant => format!("Agent: {}", short(m.body.trim(), 600)),
-            Role::Tool => format!(
-                "Tool {}{}: {}",
-                m.title,
-                if i.open { " (running)" } else { "" },
-                short(m.body.lines().next().unwrap_or_default(), 160)
-            ),
-            Role::Error => format!("Error: {}", short(m.body.trim(), 300)),
-            Role::Info => continue,
-        };
-        let _ = writeln!(s, "- {line}");
-    }
-    if !tasks.is_empty() {
-        let _ = writeln!(s, "\nHelper agents started by the agent:");
-        for t in tasks {
-            let last: Vec<String> = log_entries(&t.log)
-                .into_iter()
-                .rev()
-                .take(4)
-                .map(|(k, v)| format!("{k}: {}", short(v.lines().next().unwrap_or_default(), 120)))
-                .collect();
-            let _ = writeln!(
-                s,
-                "- {} ({}): task \"{}\"; latest: {}; result: {}",
-                t.provider.label(),
-                t.status.label(),
-                short(t.prompt.trim(), 300),
-                last.join(" | "),
-                short(t.result.trim(), 300)
-            );
-        }
-    }
-    s
-}
-
-const SUMMARY_PROMPT: &str = "Summarize for the user what the AI agent in this chat is doing \
-right now and what it has done so far, based only on the activity log below. Use short Markdown \
-bullet points under these headings: **Goal**, **Done**, **Now**, **Helper agents** (skip if \
-none) and **Next / blocked**. At most 200 words. Do not use any tools. Write in the language the \
-user writes in.";
 
 impl App {
     // ---- Hjälpagenter i sidopanelen ----
@@ -216,35 +130,21 @@ impl App {
         };
         let running = self.runs.contains_key(&id);
         let tasks = self.store.tasks(id).unwrap_or_default();
-        let digest = digest(&session, &self.transcript(id).items, &tasks, running);
-        if !self
-            .transcript(id)
-            .items
-            .iter()
-            .any(|i| matches!(i.msg.role, Role::User | Role::Assistant))
-        {
-            self.summaries.insert(
-                id,
-                ("Nothing has happened in this chat yet.".into(), now_label()),
-            );
-            self.show_summary();
-            return;
-        }
-        let spec = RunSpec {
-            session_id: summary_id(id),
-            provider: session.leader,
-            model: match session.leader {
-                Provider::Claude => Some("haiku".into()),
-                p => side::model(p),
-            },
-            workdir: session.workdir.clone(),
-            prompt: format!("{SUMMARY_PROMPT}\n\n{digest}"),
-            resume: None,
-            yolo: false,
-            delegation: false,
-            effort: Some("low".into()),
-            instructions: None,
-            edits_only: false,
+        let spec = match summary::run(
+            id,
+            &session.title,
+            session.leader,
+            &session.workdir,
+            self.transcript(id).items.iter().map(activity),
+            &tasks,
+            running,
+        ) {
+            Ok(spec) => spec,
+            Err(message) => {
+                self.summaries.insert(id, (message.into(), now_label()));
+                self.show_summary();
+                return;
+            }
         };
         match self.start_spec(&session.target, spec) {
             Ok(ctl) => {
@@ -279,26 +179,6 @@ impl App {
 
     pub(crate) fn on_summary_output(&mut self, main: Uuid, out: RunOutput) {
         match out {
-            RunOutput::Event(AgentEvent::TextDelta { text }) => {
-                if let Some(r) = self.summary_runs.get_mut(&main) {
-                    r.text.push_str(&text);
-                }
-            }
-            RunOutput::Event(AgentEvent::Text { text }) => {
-                if let Some(r) = self.summary_runs.get_mut(&main) {
-                    r.text = text;
-                }
-            }
-            RunOutput::Event(AgentEvent::ToolCall { .. }) => {
-                if let Some(r) = self.summary_runs.get_mut(&main) {
-                    r.text.clear();
-                }
-            }
-            RunOutput::Event(AgentEvent::Error { message, .. }) => {
-                if let Some(r) = self.summary_runs.get_mut(&main) {
-                    r.text = format!("Could not summarize: {message}");
-                }
-            }
             RunOutput::Event(AgentEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -315,7 +195,11 @@ impl App {
                     );
                 }
             }
-            RunOutput::Event(_) => {}
+            RunOutput::Event(event) => {
+                if let Some(r) = self.summary_runs.get_mut(&main) {
+                    summary::apply(&mut r.text, &event);
+                }
+            }
             RunOutput::Exit(status) => {
                 let text = self
                     .summary_runs
@@ -342,12 +226,7 @@ pub fn age(label: &str) -> String {
     let Some(at) = label.strip_prefix('@').and_then(|s| s.parse::<i64>().ok()) else {
         return String::new();
     };
-    let secs = (sc_core::now() - at).max(0);
-    match secs {
-        0..60 => "Updated just now".into(),
-        60..3600 => format!("Updated {} min ago", secs / 60),
-        _ => format!("Updated {} h ago", secs / 3600),
-    }
+    summary::age(at)
 }
 
 #[cfg(test)]
@@ -393,12 +272,22 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        let d = digest(&session, &t.items, &[task], true);
+        let d = summary::run(
+            session.id,
+            &session.title,
+            session.leader,
+            &session.workdir,
+            t.items.iter().map(activity),
+            &[task],
+            true,
+        )
+        .unwrap()
+        .prompt;
         assert!(d.contains("User: Fix the login bug"));
         assert!(
             d.contains("Codex (running): task \"Write tests\"; latest: Tool: Shell cargo test")
         );
-        assert_ne!(summary_id(session.id), side::side_id(session.id));
+        assert_ne!(summary_id(session.id), sc_core::side::side_id(session.id));
         assert_eq!(age("x"), "");
         assert_eq!(age(&now_label()), "Updated just now");
     }

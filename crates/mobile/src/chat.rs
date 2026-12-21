@@ -1,10 +1,13 @@
 use sc_core::{
-    AgentEvent as E, RunStatus,
+    AgentEvent as E, Role, RunStatus,
     protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo},
+    summary::Activity,
     workflow_text::{LEADER, QUESTION_PROTOCOL},
 };
 
 pub struct Item {
+    role: Role,
+    open: bool,
     pub label: String,
     pub text: String,
     pub error: bool,
@@ -69,10 +72,21 @@ impl Chat {
             && *after <= self.seq
         {
             let stream = self.stream;
-            self.push("Side agent", text.clone(), false);
+            self.push(Role::Info, "Side agent", text.clone(), false);
             self.stream = stream;
             self.replies += 1;
         }
+    }
+    pub fn activity(&self) -> impl ExactSizeIterator<Item = Activity<'_>> {
+        self.items.iter().map(|i| Activity {
+            role: i.role,
+            title: i
+                .label
+                .split_once(" · ")
+                .map_or(i.label.as_str(), |(name, _)| name),
+            body: &i.text,
+            open: i.open,
+        })
     }
     pub fn attach(&self) -> ClientMsg {
         ClientMsg::Attach {
@@ -100,12 +114,15 @@ impl Chat {
                 effort: None,
                 instructions: Some(instructions),
                 edits_only: false,
+                hidden: false,
             },
         }
     }
-    fn push(&mut self, label: &str, text: String, error: bool) {
+    fn push(&mut self, role: Role, label: &str, text: String, error: bool) {
         self.stream = None;
         self.items.push(Item {
+            role,
+            open: false,
             label: label.into(),
             text,
             error,
@@ -122,6 +139,7 @@ impl Chat {
                 self.seq = seq;
                 self.info.running = false;
                 self.push(
+                    Role::Info,
                     "Run",
                     match status {
                         RunStatus::Done => "Completed",
@@ -132,7 +150,7 @@ impl Chat {
                     status == RunStatus::Error,
                 );
             }
-            ServerMsg::Error { message } => self.push("Error", message, true),
+            ServerMsg::Error { message } => self.push(Role::Error, "Error", message, true),
             ServerMsg::Event {
                 session_id,
                 seq,
@@ -154,7 +172,7 @@ impl Chat {
                         if self.info.title.is_empty() {
                             self.info.title = text.chars().take(80).collect();
                         }
-                        self.push("You", text, false)
+                        self.push(Role::User, "You", text, false)
                     }
                     E::Started { conversation_id } => {
                         self.info.conversation_id = Some(conversation_id)
@@ -164,7 +182,7 @@ impl Chat {
                             self.dirty_from = self.dirty_from.min(i);
                             self.items[i].text.push_str(&text)
                         } else {
-                            self.push(self.info.provider.label(), text, false);
+                            self.push(Role::Assistant, self.info.provider.label(), text, false);
                             self.stream = Some(self.items.len() - 1)
                         }
                     }
@@ -173,12 +191,14 @@ impl Chat {
                             self.dirty_from = self.dirty_from.min(i);
                             self.items[i].text = text
                         } else {
-                            self.push(self.info.provider.label(), text, false)
+                            self.push(Role::Assistant, self.info.provider.label(), text, false)
                         }
                     }
                     E::ToolCall { id, name, input } => {
-                        self.push(&name, summary(&input), false);
-                        self.items.last_mut().unwrap().tool = Some(id);
+                        self.push(Role::Tool, &name, summary(&input), false);
+                        let item = self.items.last_mut().unwrap();
+                        item.open = true;
+                        item.tool = Some(id);
                     }
                     E::ToolResult {
                         id,
@@ -195,17 +215,18 @@ impl Chat {
                         {
                             self.dirty_from = self.dirty_from.min(index);
 
+                            item.open = false;
                             item.error = is_error;
                             item.label.push_str(&format!(" · {result}"));
                             if !output.trim().is_empty() {
                                 item.text.push_str(&format!("\n{}", summary(&output)));
                             }
                         } else {
-                            self.push(result, summary(&output), is_error);
+                            self.push(Role::Tool, result, summary(&output), is_error);
                             self.items.last_mut().unwrap().tool = Some(id);
                         }
                     }
-                    E::Error { message, .. } => self.push("Error", message, true),
+                    E::Error { message, .. } => self.push(Role::Error, "Error", message, true),
                     _ => {}
                 }
             }
