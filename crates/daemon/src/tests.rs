@@ -35,7 +35,7 @@ case "$prompt" in
     case "$extra" in *"check search"*) ;; *) exit 1;; esac;;
   *WAIT*) sleep 0.4;;
   *QUOTA*) sleep 0.4; echo '{"type":"result","is_error":true,"result":"quota exhausted"}'; exit 1;;
-  *FOLLOW*) case "$*" in *"--resume c1"*) ;; *) exit 1;; esac;;
+  *FOLLOW*) case "$*" in *"--resume=c1"*) ;; *) exit 1;; esac;;
 esac
 echo '{"type":"system","subtype":"init","session_id":"c1"}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hej"}},"parent_tool_use_id":null}'
