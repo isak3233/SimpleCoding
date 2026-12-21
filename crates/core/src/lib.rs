@@ -2,7 +2,7 @@
 
 mod approval;
 pub mod config;
-pub use approval::{ApprovalAnswer, ApprovalRequest, Approvals};
+pub use approval::{ApprovalAnswer, ApprovalRequest, ApprovalText, Approvals};
 pub mod event;
 pub mod markdown;
 pub mod message_time;

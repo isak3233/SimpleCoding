@@ -560,12 +560,16 @@ impl App {
             .transcript(id)
             .approvals
             .card()
-            .map(|(r, status)| crate::ApprovalView {
-                key: r.id.as_str().into(),
-                tool: r.tool.as_str().into(),
-                summary: r.summary.as_str().into(),
-                input: r.input_json.as_str().into(),
-                status: status.into(),
+            .map(|(r, status)| {
+                let shown = r.shown();
+                crate::ApprovalView {
+                    key: r.id.as_str().into(),
+                    tool: shown.tool.into(),
+                    summary: shown.summary.into(),
+                    input: shown.input.into(),
+                    status: status.into(),
+                    cut: shown.cut,
+                }
             })
             .unwrap_or_default();
         self.window.set_approval(approval);

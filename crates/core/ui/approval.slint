@@ -1,6 +1,6 @@
 import { CheckBox, ScrollView } from "std-widgets.slint";
 
-export struct ApprovalView { key: string, tool: string, summary: string, input: string, status: string }
+export struct ApprovalView { key: string, tool: string, summary: string, input: string, status: string, cut: bool }
 
 component Decision inherits Rectangle {
     in property <string> caption;
@@ -23,6 +23,9 @@ export component ApprovalCard inherits Rectangle {
     in property <color> ink;
     in property <color> accent;
     in property <color> danger;
+    // False where the computer that owns the chat would refuse or ignore it.
+    in property <bool> can-allow: true;
+    in property <bool> can-always: true;
     callback answer(string, bool, bool);
     private property <bool> expanded;
     private property <bool> always;
@@ -44,12 +47,40 @@ export component ApprovalCard inherits Rectangle {
             Decision { width: 84px; caption: root.expanded ? "Hide" : "Details"; ink: root.ink;
                 tapped => { root.expanded = !root.expanded; } }
         }
-        Text { text: root.data.summary; color: root.ink; font-size: 16px; overflow: elide; }
+        // Never elided: what is approved must be readable.
+        if !root.data.cut: Text { text: root.data.summary; color: root.ink; font-size: 16px; wrap: char-wrap; }
+        if root.data.cut: Rectangle {
+            border-radius: 8px;
+            background: root.ink.with-alpha(0.06);
+            height: min(168px, full.preferred-height + 16px);
+            ScrollView {
+                x: 8px; y: 8px;
+                width: parent.width - 16px; height: parent.height - 16px;
+                viewport-width: self.visible-width;
+                viewport-height: full.preferred-height;
+                // A new request starts at its first line.
+                property <string> shown-id: root.request-id;
+                changed shown-id => { self.viewport-y = 0; }
+                full := Text {
+                    x: 0; y: 0;
+                    width: parent.width;
+                    text: root.data.summary; color: root.ink; font-size: 15px; wrap: char-wrap;
+                }
+            }
+        }
+        if root.data.cut && root.data.status == "": Text {
+            text: "Long command · scroll to read all of it before you approve.";
+            color: root.ink; font-size: 13px; wrap: word-wrap;
+        }
         if root.expanded: ScrollView {
             height: 112px;
             Text { text: root.data.input; color: root.ink; wrap: char-wrap; font-size: 14px; }
         }
-        if root.data.status == "": HorizontalLayout {
+        if root.data.status == "" && !root.can-allow: Text {
+            text: "Approve on the computer, or turn on Approve tools from the phone in its settings.";
+            color: root.ink; font-size: 14px; wrap: word-wrap;
+        }
+        if root.data.status == "" && root.can-allow && root.can-always: HorizontalLayout {
             spacing: 6px;
             min-height: 40px;
             CheckBox {
@@ -70,7 +101,8 @@ export component ApprovalCard inherits Rectangle {
         }
         if root.data.status == "": HorizontalLayout {
             spacing: 8px;
-            Decision { caption: "Approve"; ink: root.accent; tapped => { root.answer(root.data.key,true,root.always); } }
+            if root.can-allow: Decision { caption: "Approve"; ink: root.accent;
+                tapped => { root.answer(root.data.key, true, root.can-always && root.always); } }
             Decision { caption: "Deny"; ink: root.danger; tapped => { root.answer(root.data.key,false,false); } }
         }
     }
