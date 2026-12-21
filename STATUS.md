@@ -1,3 +1,12 @@
+# SimpleCoding v0.11.0: hjälpagenter på telefonen
+
+Senast uppdaterad 2026-12-21. Kod: Codex (avbröts av kvoten och fortsatte efter återställning). Telefonen visar hjälpagenterna
+som desktop: kort i chatten (agent, modell, status, tid), Helpers (n) med lista, detaljvy med uppgift, aktivitet, fel och resultat,
+live. Datorns chattar vidarebefordrar uppgifterna via daemonen. Verifierat: tester, emulator-e2e (running → done, detaljvy),
+skärmdumpar. Ej verifierat: riktig delegering på riktig Pixel.
+
+---
+
 # SimpleCoding v0.10.0: chatta i datorns chattar från telefonen
 
 Senast uppdaterad 2026-12-21. Kod: Codex. Plan: docs/COMPUTER-RELAY-PLAN.md. Datorn anmäler sig hos daemonen på VM:en
