@@ -1,3 +1,14 @@
+# SimpleCoding v0.14.0: godkänn eller neka verktygsanrop från telefonen och datorn
+
+Senast uppdaterad 2026-12-21. Kod: Codex. När Full access är av kör Claude med `--permission-prompt-tool stdio`; varje
+verktygsbegäran visas som ett Approve/Deny-kort (med Details) på datorn och i Android-appen, även för VM-chattar och datorns
+chattar via reläet. Första svaret gäller, utan svar nekas anropet efter 15 minuter. *Always allow <verktyg> in this chat*
+sparas per chatt. Svaret kan bara godkänna eller neka Claudes egen begäran, aldrig ändra den. Verifierat: protokollet mot
+riktiga claude (Haiku, allow och deny), workspace-tester, emulator-e2e (allow sedan deny). Ej verifierat: riktig Pixel,
+skrivbordsnotisen. Gäller bara Claude. Kräver daemon v0.14.0.
+
+---
+
 # SimpleCoding v0.13.0: meddelandekö och sidoagentens anteckningar under arbetet
 
 Senast uppdaterad 2026-12-21. Kod: Codex. En kö per chatt (sc-core), ägd av maskinen som kör agenten: daemonen för VM-chattar
