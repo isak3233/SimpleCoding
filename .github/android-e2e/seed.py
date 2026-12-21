@@ -36,7 +36,7 @@ project = add("projects", name="Laptop", path="/home/dev/demo", target="local", 
 chat = add("sessions", title="Computer chat", project_id=project, workdir="/home/dev/demo",
            target="local", leader="claude", updated_at=stamp)
 for role, body in [("user", "From my laptop"), ("assistant", "Synced reply")]:
-    add("messages", session_id=chat, role=role, title=role, body=body, created_at=stamp)
+    add("messages", session_id=chat, role=role, title=role, body=body, created_at=stamp * 1000)
 headers["Content-Type"] = "application/json"
 with urlopen(Request("http://127.0.0.1:7878/v1/push", json.dumps(changes).encode(), headers)) as response:
     assert json.load(response)["accepted"] == len(changes)

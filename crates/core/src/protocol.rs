@@ -81,6 +81,9 @@ pub enum ServerMsg {
         sessions: Vec<SessionInfo>,
     },
     Event {
+        /// Unix seconds at emission. Zero means unknown (older daemons).
+        #[serde(default)]
+        at: i64,
         session_id: Uuid,
         seq: u64,
         event: AgentEvent,
@@ -204,6 +207,7 @@ mod tests {
                 }],
             },
             ServerMsg::Event {
+                at: 123,
                 session_id: id,
                 seq: 1,
                 event: AgentEvent::User { text: "hej".into() },

@@ -434,6 +434,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             session_id,
             seq,
             event,
+            ..
         } => output(app, name, session_id, seq, RunOutput::Event(event)),
         ServerMsg::Done {
             session_id,

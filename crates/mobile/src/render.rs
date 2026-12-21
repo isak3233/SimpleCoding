@@ -29,7 +29,7 @@ pub fn blocks(body: &str) -> Vec<MdBlock> {
         .collect()
 }
 
-pub fn bubble(label: &str, body: &str, error: bool, tool: bool) -> Bubble {
+pub fn bubble(label: &str, body: &str, error: bool, tool: bool, at: i64) -> Bubble {
     let blocks = if tool { vec![] } else { blocks(body) };
     #[cfg(debug_assertions)]
     if !blocks.is_empty() {
@@ -41,6 +41,7 @@ pub fn bubble(label: &str, body: &str, error: bool, tool: bool) -> Bubble {
     }
     Bubble {
         label: label.into(),
+        sent: sc_core::message_time::label(at).into(),
         body: if tool {
             body.lines().next().unwrap_or_default()
         } else {
@@ -87,7 +88,7 @@ mod tests {
 
     #[test]
     fn tool_calls_stay_collapsed_one_liners() {
-        let b = bubble("Read", "src/main.rs\nline 2\nline 3", false, true);
+        let b = bubble("Read", "src/main.rs\nline 2\nline 3", false, true, 0);
         assert!(b.tool);
         assert_eq!(b.body, "src/main.rs");
         assert_eq!(slint::Model::row_count(&b.blocks), 0);

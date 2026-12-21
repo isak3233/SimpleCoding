@@ -6,6 +6,7 @@ use sc_core::{
 };
 
 pub struct Item {
+    pub at: i64,
     role: Role,
     open: bool,
     pub label: String,
@@ -68,11 +69,11 @@ impl Chat {
     }
 
     pub fn side_replies(&mut self, side: &crate::side::Side) {
-        while let Some((after, text)) = side.replies.get(self.replies)
+        while let Some(crate::side::Reply(after, text, at)) = side.replies.get(self.replies)
             && *after <= self.seq
         {
             let stream = self.stream;
-            self.push(Role::Info, "Side agent", text.clone(), false);
+            self.push(Role::Info, "Side agent", text.clone(), false, *at);
             self.stream = stream;
             self.replies += 1;
         }
@@ -118,9 +119,10 @@ impl Chat {
             },
         }
     }
-    fn push(&mut self, role: Role, label: &str, text: String, error: bool) {
+    fn push(&mut self, role: Role, label: &str, text: String, error: bool, at: i64) {
         self.stream = None;
         self.items.push(Item {
+            at,
             role,
             open: false,
             label: label.into(),
@@ -148,10 +150,12 @@ impl Chat {
                     }
                     .into(),
                     status == RunStatus::Error,
+                    0,
                 );
             }
-            ServerMsg::Error { message } => self.push(Role::Error, "Error", message, true),
+            ServerMsg::Error { message } => self.push(Role::Error, "Error", message, true, 0),
             ServerMsg::Event {
+                at,
                 session_id,
                 seq,
                 event,
@@ -172,7 +176,7 @@ impl Chat {
                         if self.info.title.is_empty() {
                             self.info.title = text.chars().take(80).collect();
                         }
-                        self.push(Role::User, "You", text, false)
+                        self.push(Role::User, "You", text, false, at)
                     }
                     E::Started { conversation_id } => {
                         self.info.conversation_id = Some(conversation_id)
@@ -182,7 +186,7 @@ impl Chat {
                             self.dirty_from = self.dirty_from.min(i);
                             self.items[i].text.push_str(&text)
                         } else {
-                            self.push(Role::Assistant, self.info.provider.label(), text, false);
+                            self.push(Role::Assistant, self.info.provider.label(), text, false, at);
                             self.stream = Some(self.items.len() - 1)
                         }
                     }
@@ -191,11 +195,11 @@ impl Chat {
                             self.dirty_from = self.dirty_from.min(i);
                             self.items[i].text = text
                         } else {
-                            self.push(Role::Assistant, self.info.provider.label(), text, false)
+                            self.push(Role::Assistant, self.info.provider.label(), text, false, at)
                         }
                     }
                     E::ToolCall { id, name, input } => {
-                        self.push(Role::Tool, &name, summary(&input), false);
+                        self.push(Role::Tool, &name, summary(&input), false, at);
                         let item = self.items.last_mut().unwrap();
                         item.open = true;
                         item.tool = Some(id);
@@ -222,11 +226,11 @@ impl Chat {
                                 item.text.push_str(&format!("\n{}", summary(&output)));
                             }
                         } else {
-                            self.push(Role::Tool, result, summary(&output), is_error);
+                            self.push(Role::Tool, result, summary(&output), is_error, at);
                             self.items.last_mut().unwrap().tool = Some(id);
                         }
                     }
-                    E::Error { message, .. } => self.push(Role::Error, "Error", message, true),
+                    E::Error { message, .. } => self.push(Role::Error, "Error", message, true, at),
                     _ => {}
                 }
             }
@@ -272,6 +276,7 @@ mod tests {
             let msg = ServerMsg::Event {
                 session_id,
                 seq: i as u64 + 1,
+                at: 100 + i as i64,
                 event,
             };
             c.apply(msg.clone());
@@ -283,6 +288,7 @@ mod tests {
         assert!(c.info.running);
         assert_eq!(c.items.len(), 3);
         assert_eq!(c.items[1].text, "final");
+        assert_eq!(c.items[1].at, 102);
         assert!(c.items[2].error);
         assert_eq!(c.items[2].text, "file\nmissing");
         c.apply(ServerMsg::Done {
@@ -335,6 +341,7 @@ mod tests {
             c.apply(ServerMsg::Event {
                 session_id: c.info.session_id,
                 seq: i as u64 + 1,
+                at: 100 + i as i64,
                 event,
             });
             assert_eq!(c.quota, if i < 3 { "5h 31%" } else { "5h 43%" });
@@ -354,6 +361,7 @@ mod tests {
         chat.apply(ServerMsg::Event {
             session_id: uuid::Uuid::new_v4(),
             seq: 7,
+            at: 0,
             event: E::User {
                 text: "unrelated".into(),
             },

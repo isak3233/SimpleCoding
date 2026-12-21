@@ -138,7 +138,11 @@ fn show_chat(w: &Phone, c: &mut Chat) {
         .downcast_ref::<VecModel<Bubble>>()
         .expect("mutable chat model");
     for (index, i) in c.items.iter().enumerate().skip(c.dirty_from) {
-        let row = render::bubble(&i.label, &i.text, i.error, i.tool.is_some());
+        let row = render::bubble(&i.label, &i.text, i.error, i.tool.is_some(), i.at);
+        #[cfg(debug_assertions)]
+        if !row.tool && !row.sent.is_empty() {
+            println!("e2e: daemon bubble time {}", row.sent);
+        }
         #[cfg(debug_assertions)]
         if i.label == "Side agent" {
             println!("e2e: side reply");
@@ -631,6 +635,12 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 ui.set_quota("".into());
                 ui.set_context_use("".into());
                 ui.set_bubbles(ModelRc::from(bubbles.as_slice()));
+                #[cfg(debug_assertions)]
+                for row in bubbles {
+                    if !row.tool && !row.sent.is_empty() {
+                        println!("e2e: synced bubble time {}", row.sent);
+                    }
+                }
                 ui.set_page(3);
                 return Ok(());
             }

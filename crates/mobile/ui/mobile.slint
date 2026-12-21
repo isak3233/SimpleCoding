@@ -4,7 +4,7 @@ export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
 export struct Row { title: string, detail: string, folder: string, path: string, active: bool }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
-export struct Bubble { label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
+export struct Bubble { sent: string, label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
 export struct Folder { name: string, path: string, hidden: bool, git: bool }
 
 global Theme {
@@ -613,6 +613,8 @@ export component Phone inherits Window {
                                         colorize: Theme.accent;
                                     }
                                     Hint { text: "Side agent"; color: Theme.accent; font-weight: 700; }
+                                    if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
+                                    Rectangle { horizontal-stretch: 1; }
                                 }
                                 for b in msg.blocks: MdBlockView { block: b; }
                             }
@@ -626,7 +628,12 @@ export component Phone inherits Window {
                             border-color: Theme.danger.with-alpha(0.45);
                             VerticalLayout {
                                 padding: 14px; spacing: 8px;
-                                Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
+                                    if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
                                 for b in msg.blocks: MdBlockView { block: b; }
                             }
                         }

@@ -161,29 +161,39 @@ impl EventLog {
         };
         let _ = self.0.execute(
             "INSERT OR REPLACE INTO events (session_id, seq, json, created_at, usage_provider)
-             VALUES (?1, ?2, ?3, unixepoch(), ?4)",
+             VALUES (?1, ?2, ?3, ?5, ?4)",
             params![
                 session.to_string(),
                 seq as i64,
                 serde_json::to_string(msg).unwrap_or_default(),
-                usage_provider
+                usage_provider,
+                match msg {
+                    ServerMsg::Event { at, .. } => *at,
+                    _ => sc_core::now(),
+                }
             ],
         );
     }
 
     fn after(&self, session: Uuid, after: u64) -> Vec<ServerMsg> {
-        let Ok(mut q) = self
-            .0
-            .prepare("SELECT json FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq")
-        else {
+        let Ok(mut q) = self.0.prepare(
+            "SELECT json, created_at FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",
+        ) else {
             return Vec::new();
         };
         q.query_map(params![session.to_string(), after as i64], |r| {
-            r.get::<_, String>(0)
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })
         .map(|rows| {
-            rows.filter_map(|r| r.ok())
-                .filter_map(|j| serde_json::from_str(&j).ok())
+            rows.flatten()
+                .filter_map(|(json, created_at)| {
+                    let mut msg = serde_json::from_str(&json).ok()?;
+                    // Older rows stored the time only in the SQLite column.
+                    if let ServerMsg::Event { at, .. } = &mut msg {
+                        *at = created_at;
+                    }
+                    Some(msg)
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -290,6 +300,7 @@ impl Daemon {
             }
             match out {
                 RunOutput::Event(event) => me.emit(id, run.provider, |seq| ServerMsg::Event {
+                    at: sc_core::now(),
                     session_id: id,
                     seq,
                     event,
@@ -312,6 +323,7 @@ impl Daemon {
                 return Err(e.to_string());
             }
             self.emit(id, run.provider, |seq| ServerMsg::Event {
+                at: sc_core::now(),
                 session_id: id,
                 seq,
                 event: AgentEvent::User { text: run.prompt },
@@ -345,6 +357,7 @@ impl Daemon {
 /// Ett fel som börjar körningen men aldrig startar processen visas som händelse + done.
 fn start_failed(daemon: &Daemon, session: Uuid, provider: sc_core::Provider, message: String) {
     daemon.emit(session, provider, |seq| ServerMsg::Event {
+        at: sc_core::now(),
         session_id: session,
         seq,
         event: AgentEvent::Error {

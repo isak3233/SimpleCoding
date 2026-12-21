@@ -382,6 +382,7 @@ fn usage_migrates_and_merges_across_restarts() {
             seq,
             provider,
             &ServerMsg::Event {
+                at: sc_core::now(),
                 session_id,
                 seq,
                 event,
@@ -447,4 +448,41 @@ fn usage_migrates_and_merges_across_restarts() {
         .unwrap();
     assert_eq!(failed[0].windows, rows[0].windows);
     assert_eq!(failed[0].error.as_deref(), Some("timeout"));
+}
+
+#[test]
+fn replay_preserves_emission_time_even_for_older_event_json() {
+    let log = EventLog::open(Path::new(":memory:")).unwrap();
+    let id = Uuid::new_v4();
+    let msg = ServerMsg::Event {
+        session_id: id,
+        seq: 1,
+        at: 1_700_000_000,
+        event: AgentEvent::User {
+            text: "hello".into(),
+        },
+    };
+    log.append(id, 1, Provider::Claude, &msg);
+    assert!(matches!(
+        log.after(id, 0).as_slice(),
+        [ServerMsg::Event {
+            at: 1_700_000_000,
+            ..
+        }]
+    ));
+    log.0
+        .execute("UPDATE events SET json=json_remove(json, '$.at')", [])
+        .unwrap();
+    assert!(matches!(
+        log.after(id, 0).as_slice(),
+        [ServerMsg::Event {
+            at: 1_700_000_000,
+            ..
+        }]
+    ));
+    log.0.execute("UPDATE events SET created_at=0", []).unwrap();
+    assert!(matches!(
+        log.after(id, 0).as_slice(),
+        [ServerMsg::Event { at: 0, .. }]
+    ));
 }

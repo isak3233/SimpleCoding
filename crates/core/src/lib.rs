@@ -3,6 +3,7 @@
 pub mod config;
 pub mod event;
 pub mod markdown;
+pub mod message_time;
 pub mod pairing;
 pub mod protocol;
 pub mod side;

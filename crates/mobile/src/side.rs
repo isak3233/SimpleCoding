@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use uuid::Uuid;
 
+// The trailing timestamp defaults to zero for saved two-element replies.
+#[derive(Serialize, Deserialize)]
+pub struct Reply(pub u64, pub String, #[serde(default)] pub i64);
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Side {
     pub working: bool,
@@ -15,7 +19,9 @@ pub struct Side {
     seq: u64,
     text: String,
     denied: bool,
-    pub replies: Vec<(u64, String)>,
+    pub replies: Vec<Reply>,
+    #[serde(default)]
+    first_at: Option<i64>,
     pending: VecDeque<String>,
     main_seq: u64,
     #[serde(skip)]
@@ -45,6 +51,7 @@ impl Side {
         self.working = true;
         self.main_seq = self.main_seq.max(c.seq);
         self.text.clear();
+        self.first_at = None;
         self.denied = false;
         ClientMsg::Start {
             run: RunSpec {
@@ -117,9 +124,10 @@ impl Side {
             if self.sending {
                 self.sending = false;
                 self.pending.pop_front();
-                self.replies.push((
+                self.replies.push(Reply(
                     seq,
                     "Could not forward the message to the main agent.".into(),
+                    0,
                 ));
             }
             return true;
@@ -133,25 +141,39 @@ impl Side {
         }
         self.seq = seq;
         match msg {
-            ServerMsg::Event { event, .. } => match event {
+            ServerMsg::Event { event, at, .. } => match event {
                 E::Started { conversation_id } if !conversation_id.is_empty() => {
                     self.resume = Some(conversation_id.clone())
                 }
-                E::TextDelta { text } => self.text.push_str(text),
-                E::Text { text } => self.text.clone_from(text),
-                E::ToolCall { .. } => self.text.clear(),
+                E::TextDelta { text } => {
+                    self.first_at.get_or_insert(*at);
+                    self.text.push_str(text)
+                }
+                E::Text { text } => {
+                    self.first_at.get_or_insert(*at);
+                    self.text.clone_from(text)
+                }
+                E::ToolCall { .. } => {
+                    self.first_at = None;
+                    self.text.clear()
+                }
                 E::ToolResult {
                     is_error: true,
                     output,
                     ..
                 } if side::permission_denied(output) => self.denied = true,
-                E::Error { message, .. } => self.text = format!("Side agent error: {message}"),
+                E::Error { message, .. } => {
+                    self.first_at = Some(*at);
+                    self.text = format!("Side agent error: {message}")
+                }
                 _ => {}
             },
             ServerMsg::Done { status, .. } => {
                 self.working = false;
                 let reply = side::split_reply(&self.text);
+                let at = self.first_at.unwrap_or_default();
                 self.text.clear();
+                self.first_at = None;
                 if reply.has_message() && *status == RunStatus::Done {
                     self.pending.push_back(side::to_main(&reply));
                 }
@@ -169,7 +191,7 @@ impl Side {
                         side::FILES
                     ));
                 }
-                self.replies.push((self.main_seq, shown));
+                self.replies.push(Reply(self.main_seq, shown, at));
                 return true;
             }
             _ => {}
@@ -186,6 +208,7 @@ mod tests {
         let mut c = Chat::new(crate::session("/repo", 0, "", true), true);
         let id = c.info.session_id;
         c.apply(ServerMsg::Event {
+            at: 0,
             session_id: id,
             seq: 1,
             event: E::User {
@@ -219,6 +242,7 @@ mod tests {
             side.observe_side(
                 seq,
                 &ServerMsg::Event {
+                    at: 123,
                     session_id: run.session_id,
                     seq,
                     event,
@@ -233,6 +257,9 @@ mod tests {
         assert!(side.observe_side(3, &done));
         assert!(!side.observe_side(3, &done));
         assert_eq!(side.replies[0].1, "Saved.");
+        assert_eq!(side.replies[0].2, 123);
+        let old: Reply = serde_json::from_str(r#"[1,"old"]"#).unwrap();
+        assert_eq!(old.2, 0);
         assert!(side.next(&c.info, true).is_none());
         let mut side: Side = serde_json::from_slice(&serde_json::to_vec(&side).unwrap()).unwrap();
         assert_eq!(
@@ -251,6 +278,7 @@ mod tests {
         side.observe_main(
             2,
             &ServerMsg::Event {
+                at: 0,
                 session_id: id,
                 seq: 2,
                 event: E::User { text: run.prompt },
@@ -278,6 +306,7 @@ mod tests {
         side.observe_side(
             1,
             &ServerMsg::Event {
+                at: 0,
                 session_id: run.session_id,
                 seq: 1,
                 event: E::ToolResult {
@@ -290,6 +319,7 @@ mod tests {
         side.observe_side(
             2,
             &ServerMsg::Event {
+                at: 0,
                 session_id: run.session_id,
                 seq: 2,
                 event: E::Text {

@@ -129,6 +129,7 @@ impl Cache {
         let bubbles = rows
             .into_iter()
             .map(|m| {
+                let at = m.data["created_at"].as_i64().unwrap_or_default() / 1000;
                 let role = m.data["role"].as_str().unwrap_or("Message");
                 let label = if role == "user" {
                     "You"
@@ -143,9 +144,9 @@ impl Cache {
                 if role == "info"
                     && let Some(reply) = body.strip_prefix(sc_core::side::PREFIX)
                 {
-                    return crate::render::bubble("Side agent", reply, false, false);
+                    return crate::render::bubble("Side agent", reply, false, false, at);
                 }
-                crate::render::bubble(label, body, role == "error", role == "tool")
+                crate::render::bubble(label, body, role == "error", role == "tool", at)
             })
             .collect();
         (
@@ -168,7 +169,7 @@ fn pages_cache_history_and_daemon_priority() {
     assert_eq!(cache.rev, 2);
     let mut cache: Cache = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
     assert!(!cache.apply(page(json!({"rev":5,"more":false,"changes":[
-        {"table":"messages","id":"m","rev":3,"data":{"session_id":id,"role":"assistant","body":"Second","created_at":2}},
+        {"table":"messages","id":"m","rev":3,"data":{"session_id":id,"role":"assistant","body":"Second","created_at":1700000000123}},
         {"table":"messages","id":"n","rev":4,"data":{"session_id":id,"body":"First","created_at":1}},
         {"table":"tasks","id":"t","rev":5,"data":{}}
     ]}))).unwrap());
@@ -180,6 +181,10 @@ fn pages_cache_history_and_daemon_priority() {
     assert_eq!(history[0].body, "First");
     assert_eq!(history[1].body, "Second");
     assert_eq!(history[1].label, "Codex");
+    assert_eq!(
+        history[1].sent.as_str(),
+        sc_core::message_time::label(1_700_000_000)
+    );
     synced.title = "VM".into();
     let merged = cache.merged(&[synced]);
     assert_eq!(merged.len(), 1);

@@ -54,6 +54,7 @@ pub fn chat_item(item: &Item) -> ChatItem {
     {
         return ChatItem {
             role: m.role.id().into(),
+            sent: sc_core::message_time::label(m.created_at / 1000).into(),
             title: "side".into(),
             blocks: ModelRc::new(VecModel::from(blocks(reply))),
             detail: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
@@ -72,6 +73,7 @@ pub fn chat_item(item: &Item) -> ChatItem {
     };
     ChatItem {
         role: m.role.id().into(),
+        sent: sc_core::message_time::label(m.created_at / 1000).into(),
         title: m.title.as_str().into(),
         blocks: ModelRc::new(VecModel::from(blocks)),
         detail: ModelRc::new(VecModel::from(tool_output(&m.detail))),

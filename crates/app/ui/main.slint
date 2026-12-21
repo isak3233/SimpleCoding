@@ -5,6 +5,7 @@ export struct MdBlock { kind: string, text: string, styled: styled-text }
 
 // role: user, assistant, tool, error, info
 export struct ChatItem {
+    sent: string,
     role: string,
     title: string,
     blocks: [MdBlock],
@@ -329,6 +330,7 @@ component Bubble inherits Rectangle {
     in property <string> agent;
     in property <ChatItem> item;
     callback toggle();
+    property <string> stamp: item.sent == "" ? "" : "  ·  " + item.sent;
     property <bool> is-tool: item.role == "tool";
     background: item.role == "user" ? Ui.info.with-alpha(Ui.dark ? 0.2 : 0.08)
     : item.role == "error" ? Ui.danger.with-alpha(Ui.dark ? 0.15 : 0.07)
@@ -355,7 +357,7 @@ component Bubble inherits Rectangle {
             Pill { label: item.open ? "Running…" : "Finished"; status: item.open ? "running" : "done"; }
         }
         if item.role == "user" || item.role == "assistant": Text {
-            text: item.role == "user" ? "You" : root.agent;
+            text: (item.role == "user" ? "You" : root.agent) + root.stamp;
             font-size: Type.help; font-weight: 600; color: Ui.muted;
         }
         if item.role == "error": HorizontalLayout {
@@ -366,6 +368,7 @@ component Bubble inherits Rectangle {
                 font-weight: 600;
                 color: Ui.danger; horizontal-stretch: 1;
             }
+            Text { text: item.sent; font-size: Type.help; color: Ui.muted; vertical-alignment: center; }
         }
 
         if is-tool && item.expanded: VerticalLayout {
@@ -394,7 +397,7 @@ component Bubble inherits Rectangle {
                 HorizontalLayout {
                     spacing: Ui.sm;
                     Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/message-circle.svg"); colorize: Ui.info; }
-                    Text { text: "Side agent"; font-size: Type.help; font-weight: 600; color: Ui.muted; vertical-alignment: center; }
+                    Text { text: "Side agent" + root.stamp; font-size: Type.help; font-weight: 600; color: Ui.muted; vertical-alignment: center; }
                 }
                 for b in item.blocks: Block { block: b; }
             }

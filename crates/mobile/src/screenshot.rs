@@ -176,6 +176,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     ];
     for event in events {
         c.apply(ServerMsg::Event {
+            at: sc_core::now() - 300 + c.seq as i64 * 30,
             session_id: c.info.session_id,
             seq: c.seq + 1,
             event,
@@ -186,6 +187,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     side.observe_side(
         1,
         &ServerMsg::Event {
+            at: sc_core::now(),
             session_id: sc_core::side::side_id(c.info.session_id),
             seq: 1,
             event: E::Text {

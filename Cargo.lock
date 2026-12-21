@@ -5443,7 +5443,9 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "hex",
+ "libc",
  "qrcode",
  "serde",
  "serde_json",

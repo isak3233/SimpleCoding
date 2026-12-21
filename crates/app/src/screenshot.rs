@@ -31,12 +31,14 @@ fn seed(store: &Store) -> Result<(Uuid, Uuid)> {
     chat.title = "Title for empty chats".into();
     store.upsert_session(&chat)?;
     let id = chat.id;
-    store.add_message(&Message::new(
+    let mut question = Message::new(
         id,
         Role::User,
         "",
         "Show a default title for unnamed chats.",
-    ))?;
+    );
+    question.created_at -= 120_000;
+    store.add_message(&question)?;
     store.add_message(&Message::new(id,Role::Assistant,"","## New default title\n- Replace **empty** names with `New chat`.\n- Keep existing names.\n\n```rust\nlet title = name.unwrap_or(\"New chat\");\n```"))?;
     let mut edit = Message::new(id, Role::Tool, "Edit", "src/chat.rs");
     edit.detail =
