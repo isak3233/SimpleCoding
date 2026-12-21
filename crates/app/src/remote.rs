@@ -507,7 +507,12 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     Ok(Some(attach)) => {
                         let c = app.remote.connections.get_mut(name).unwrap();
                         c.replay_through.insert(info.session_id, info.last_seq);
-                        if info.needs_approval && !app.needs_approval(info.session_id) {
+                        if info.needs_approval
+                            && app
+                                .store
+                                .approval_card(info.session_id)
+                                .is_ok_and(|a| a.pending.is_empty())
+                        {
                             crate::desktop::notify_pending(&info.title);
                         }
                         app.remote.refresh = true;
@@ -615,35 +620,18 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         if matches!(out, RunOutput::Exit(_)) {
             app.remote.started.remove(&id);
         }
-        // An imported turn may still be waiting on another client's request.
-        // Keep the card accessible before Done checkpoints the replay.
         if let RunOutput::Event(
-            e @ (AgentEvent::ApprovalRequested { .. }
-            | AgentEvent::ApprovalResolved { .. }
-            | AgentEvent::User {
-                during_work: false, ..
-            }),
+            e @ (AgentEvent::ApprovalRequested { .. } | AgentEvent::ApprovalResolved { .. }),
         ) = &out
-            && seq > stored_seq(&app.store, id)?
-            && app.store.session(id)?.is_some_and(|s| {
-                !s.archived && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
-            })
         {
             if let AgentEvent::ApprovalRequested { request } = e
                 && seq > c.replay_through.get(&id).copied().unwrap_or_default()
+                && app.store.session(id)?.is_some_and(|s| {
+                    !s.archived && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
+                })
             {
                 crate::desktop::notify_approval(request);
             }
-            let mut state: sc_core::Approvals = app
-                .store
-                .meta(&format!("approval-card:{id}"))?
-                .and_then(|v| serde_json::from_str(&v).ok())
-                .unwrap_or_default();
-            state.apply(e);
-            app.store.set_meta(
-                &format!("approval-card:{id}"),
-                &serde_json::to_string(&state).unwrap(),
-            )?;
             app.remote.refresh = true;
         }
         app.remote.imported |= c.imports.accept(&app.store, name, id, seq, out)?;

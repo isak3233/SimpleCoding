@@ -115,19 +115,30 @@ pub fn run(dir: &Path) -> Result<()> {
         "",
         "Check the GitHub CLI version before we start.",
     );
+    app.store
+        .update_session(other_id, |s| s.status = RunStatus::Running)?;
+    app.reload();
+    app.transcript(other_id)
+        .apply(&sc_core::AgentEvent::ApprovalRequested {
+            request: sc_core::ApprovalRequest {
+                id: "request".into(),
+                session_id: other_id,
+                tool: "Bash".into(),
+                summary: "gh --version".into(),
+                input_json: r#"{"command":"gh --version"}"#.into(),
+                created_at: sc_core::now(),
+            },
+        });
     app.select_chat(other_id);
     w.set_running(true);
-    w.set_approval(crate::ApprovalView {
-        key: "request".into(),
-        tool: "Bash".into(),
-        summary: "gh --version".into(),
-        input: r#"{"command":"gh --version"}"#.into(),
-        status: Default::default(),
-    });
     save("desktop-approval-dark.png")?;
     w.invoke_set_dark(false);
     save("desktop-approval-light.png")?;
     w.invoke_set_dark(true);
+    app.transcript(other_id).approvals = Default::default();
+    app.store
+        .update_session(other_id, |s| s.status = RunStatus::Idle)?;
+    app.reload();
     app.select_chat(id);
     w.window()
         .dispatch_event(slint::platform::WindowEvent::PointerMoved {

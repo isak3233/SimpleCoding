@@ -665,6 +665,23 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
         recv(&mut phone),
         ServerMsg::ComputerHistory { .. }
     ));
+    let answer = sc_core::ApprovalAnswer::new("req".into(), true, false);
+    send(
+        &mut phone,
+        &ClientMsg::ComputerApprovalAnswer {
+            computer_id,
+            session_id,
+            answer: answer.clone(),
+        },
+    );
+    assert_eq!(
+        recv(&mut desktop),
+        ServerMsg::ComputerApprovalAnswer {
+            request_id,
+            session_id,
+            answer
+        }
+    );
     send(
         &mut phone,
         &ClientMsg::ComputerCancel {

@@ -467,14 +467,11 @@ impl App {
         if !self.transcripts.contains_key(&id) {
             let messages = self.store.messages(id).unwrap_or_default();
             let mut t = Transcript::from_messages(id, messages);
-            if let Some(state) = self
-                .store
-                .meta(&format!("approval-card:{id}"))
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_str(&v).ok())
+            t.approvals = self.store.approval_card(id).unwrap_or_default();
+            if !self.runs.contains_key(&id)
+                && self.session(id).is_some_and(|s| s.target == Target::Local)
             {
-                t.approvals = state;
+                t.approvals.pending.clear();
             }
             self.transcripts.insert(id, t);
         }
@@ -751,7 +748,7 @@ impl App {
             None
         };
         self.transcript(id).quota_hit = false;
-        let clear = self.transcript(id).approvals.last.is_some();
+        let clear = self.transcript(id).approvals.card().is_some();
         let m = self.transcript(id).prompt(seq, shown);
         if clear {
             self.save_card(id);
@@ -845,12 +842,14 @@ impl App {
         Ok(RunCtl::Local(handle))
     }
 
-    pub(crate) fn save_card(&mut self, id: Uuid) {
-        let state = serde_json::to_string(&self.transcript(id).approvals).unwrap();
-        if let Err(e) = self.store.set_meta(&format!("approval-card:{id}"), &state) {
+    fn save_card(&self, id: Uuid) {
+        if let Some(t) = self.transcripts.get(&id)
+            && let Err(e) = self.store.save_approval_card(id, &t.approvals)
+        {
             self.status(e.to_string());
         }
     }
+
     pub fn needs_approval(&self, id: Uuid) -> bool {
         self.transcripts
             .get(&id)

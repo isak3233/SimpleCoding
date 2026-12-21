@@ -62,7 +62,7 @@ impl Approvals {
             }
             AgentEvent::User {
                 during_work: false, ..
-            } => self.last = None,
+            } => *self = Self::default(),
             _ => {}
         }
     }

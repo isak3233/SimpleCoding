@@ -97,9 +97,11 @@ impl Replay {
     fn new(store: &Store, id: Uuid) -> Result<Self> {
         let seq = stored_seq(store, id)?;
         let last = store.last_message_time(id)?;
+        let mut transcript = Transcript::starting_after(id, last);
+        transcript.approvals = store.approval_card(id)?;
         Ok(Self {
             seq,
-            transcript: Transcript::starting_after(id, last),
+            transcript,
             changed: false,
             previous: if seq == 0 {
                 store.messages(id)?.into()
@@ -174,9 +176,26 @@ impl Imports {
             RunOutput::Exit(status) => Some(status),
             _ => None,
         };
+        // A phone can start a turn that needs a desktop decision before Done.
+        let update_card = matches!(
+            &out,
+            RunOutput::Event(
+                AgentEvent::ApprovalRequested { .. } | AgentEvent::ApprovalResolved { .. }
+            )
+        ) || (replay.transcript.approvals.card().is_some()
+            && matches!(
+                &out,
+                RunOutput::Event(AgentEvent::User {
+                    during_work: false,
+                    ..
+                })
+            ));
         for msg in replay.convert(seq, out) {
             store.add_message(&msg)?;
             replay.changed = true;
+        }
+        if update_card {
+            store.save_approval_card(id, &replay.transcript.approvals)?;
         }
         if let Some(status) = status {
             if replay.changed || s.status == sc_core::RunStatus::Idle {
@@ -202,6 +221,48 @@ impl Imports {
 mod tests {
     use super::*;
     use sc_core::{Provider, Role, RunStatus};
+
+    #[test]
+    fn phone_approval_is_visible_before_done_and_after_reconnect() {
+        let store = Store::in_memory().unwrap();
+        let project = Project::new("/demo", Target::Remote { name: "vm".into() });
+        store.upsert_project(&project).unwrap();
+        let session = Session::new(&project, Provider::Claude);
+        store.upsert_session(&session).unwrap();
+        let id = session.id;
+        let request = sc_core::ApprovalRequest {
+            id: "gh".into(),
+            session_id: id,
+            tool: "Bash".into(),
+            summary: "gh --version".into(),
+            input_json: "{}".into(),
+            created_at: 123,
+        };
+        let pending = RunOutput::Event(AgentEvent::ApprovalRequested {
+            request: request.clone(),
+        });
+        for _ in 0..2 {
+            Imports::default()
+                .accept(&store, "vm", id, 1, pending.clone())
+                .unwrap();
+            assert_eq!(
+                store.approval_card(id).unwrap().pending,
+                std::slice::from_ref(&request)
+            );
+        }
+        let answer = sc_core::ApprovalAnswer::new(request.id.clone(), true, true);
+        let done = RunOutput::Event(AgentEvent::ApprovalResolved {
+            request: Box::new(request),
+            answer,
+            by: "Android".into(),
+            at: 124,
+        });
+        Imports::default()
+            .accept(&store, "vm", id, 2, done)
+            .unwrap();
+        assert!(store.approval_card(id).unwrap().pending.is_empty());
+        assert!(store.allowed_tools(id).is_empty());
+    }
 
     #[test]
     fn only_missing_or_behind_chats_need_replay() {

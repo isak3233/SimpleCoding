@@ -53,6 +53,7 @@ export component ApprovalCard inherits Rectangle {
             spacing: 6px;
             min-height: 40px;
             CheckBox {
+                width: 24px;
                 accessible-label: rule.text;
                 checked <=> root.always;
             }
@@ -61,6 +62,7 @@ export component ApprovalCard inherits Rectangle {
                 min-height: rule.preferred-height;
                 rule := Text {
                     text: "Always allow " + root.data.tool + " in this chat";
+                    width: parent.width; height: parent.height; horizontal-alignment: left;
                     font-size: 14px; color: root.ink; wrap: word-wrap; vertical-alignment: center;
                 }
                 TouchArea { mouse-cursor: pointer; clicked => { root.always = !root.always; } }

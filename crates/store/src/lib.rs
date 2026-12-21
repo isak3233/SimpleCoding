@@ -554,6 +554,20 @@ impl Store {
         .collect()
     }
 
+    pub fn approval_card(&self, id: Uuid) -> Result<sc_core::Approvals> {
+        Ok(self
+            .meta(&format!("approval-card:{id}"))?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn save_approval_card(&self, id: Uuid, state: &sc_core::Approvals) -> Result<()> {
+        self.set_meta(
+            &format!("approval-card:{id}"),
+            &serde_json::to_string(state).unwrap(),
+        )
+    }
+
     pub fn allowed_tools(&self, id: Uuid) -> Vec<String> {
         self.meta(&format!("allowed-tools:{id}"))
             .ok()
