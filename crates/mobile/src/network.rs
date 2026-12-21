@@ -163,6 +163,8 @@ async fn websocket(
 ) -> Result<()> {
     let mut req = format!("ws://127.0.0.1:{port}/ws").into_client_request()?;
     req.headers_mut()
+        .insert("x-simplecoding-client", "android".parse()?);
+    req.headers_mut()
         .insert("Authorization", format!("Bearer {token}").parse()?);
     let (mut socket, _) = timeout(Duration::from_secs(10), client_async(req, stream)).await??;
     // Never replay stale Start/Cancel requests after a disconnect.

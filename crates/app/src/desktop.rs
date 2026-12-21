@@ -154,6 +154,14 @@ fn shortcut_syntax() {
 pub fn notify_approval(request: &sc_core::ApprovalRequest) {
     let title = format!("Claude needs approval · {}", request.tool);
     let summary: String = request.summary.chars().take(160).collect();
+    show_approval(title, summary);
+}
+
+pub fn notify_pending(chat: &str) {
+    show_approval("Claude needs approval".into(), chat.to_owned());
+}
+
+fn show_approval(title: String, summary: String) {
     std::thread::spawn(move || {
         let _ = notify_rust::Notification::new()
             .summary(&title)

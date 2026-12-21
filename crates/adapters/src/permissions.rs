@@ -61,10 +61,30 @@ impl Pending {
             permissions.allowed.push(request.tool.clone());
         }
         AgentEvent::ApprovalResolved {
-            request,
+            request: Box::new(request),
             answer,
             by: by.into(),
             at: sc_core::now(),
         }
+    }
+}
+
+#[test]
+fn haiku_stdio_round_trip() {
+    use sc_core::EventParser;
+    let mut parser = crate::parse::ClaudeParser::default();
+    let mut lines = include_str!("../tests/fixtures/claude-approvals.jsonl").lines();
+    for allow in [true, false] {
+        let events = parser.parse_line(lines.next().unwrap());
+        let [AgentEvent::ApprovalRequested { request }] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(request.tool, "Bash");
+        assert_eq!(request.summary, "gh --version");
+        let answer = ApprovalAnswer::new(request.id.clone(), allow, false);
+        assert_eq!(
+            response(request, &answer),
+            serde_json::from_str::<Value>(lines.next().unwrap()).unwrap()
+        );
     }
 }

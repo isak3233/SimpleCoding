@@ -209,6 +209,7 @@ impl Transcript {
     /// A failed connection may leave a local prompt without consuming a daemon
     /// sequence number. Keep both prompts if the user retries.
     pub fn prompt(&mut self, seq: Option<u64>, text: &str) -> Message {
+        self.approvals.last = None;
         self.remote_seq = seq;
         let mut m = self.new_message(Role::User, "", text);
         self.remote_seq = None;

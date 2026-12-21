@@ -189,7 +189,7 @@ pub enum ClientMsg {
     },
     ComputerHistory {
         #[serde(default)]
-        approvals: crate::Approvals,
+        approvals: Box<crate::Approvals>,
         request_id: Uuid,
         session_id: Uuid,
         #[serde(default)]
@@ -315,7 +315,7 @@ pub enum ServerMsg {
     },
     ComputerHistory {
         #[serde(default)]
-        approvals: crate::Approvals,
+        approvals: Box<crate::Approvals>,
         computer_id: Uuid,
         request_id: Uuid,
         session_id: Uuid,

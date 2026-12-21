@@ -2,7 +2,7 @@ import { ComboBox, Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint
 
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
-export struct Row { title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
+export struct Row { needs-approval: bool, title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
 export struct Bubble { sent: string, label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
 export struct Destination { id:string, title:string, online:bool }
@@ -491,13 +491,19 @@ export component Phone inherits Window {
                                     padding: 14px; spacing: 10px;
                                     VerticalLayout {
                                         Label { text: row.title; font-weight: 600; }
-                                        Hint { text: row.detail; color: row.detail == "Needs approval" ? Theme.accent : Theme.muted; font-weight: row.detail == "Needs approval" ? 700 : 400; }
+                                        Hint { text: row.detail; }
                                         if row.running-helpers > 0: Hint {
                                             text: row.running-helpers + (row.running-helpers == 1 ? " helper running" : " helpers running");
                                             font-size: 12px; color: Theme.accent;
                                         }
                                     }
-                                    if row.active: Hint { text: "● Running"; color: Theme.accent; }
+                                    if row.needs-approval: Rectangle {
+                                        width: 124px; height: 30px; border-radius: 10px;
+                                        background: Theme.accent-soft;
+                                        Text { text: "Needs approval"; color: Theme.accent; font-weight: 600; font-size: 13px;
+                                            horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    if row.active && !row.needs-approval: Hint { text: "● Running"; color: Theme.accent; }
                                 }
                                 TouchArea { clicked => { root.open-chat(i); } }
                             }
@@ -792,6 +798,11 @@ export component Phone inherits Window {
                 }
             }
             if root.page == 3 && root.readonly != "": Label { text: root.readonly; wrap: word-wrap; }
+            if root.page == 3 && root.readonly == "" && root.approval.key != "": ApprovalCard {
+                data: root.approval;
+                ink: Theme.ink; accent: Theme.accent; danger: Theme.danger;
+                answer(key, allow, always) => { root.answer-approval(key,allow,always); }
+            }
             if root.page == 3 && root.readonly == "" && root.side-working: Rectangle {
                 height: 36px;
                 border-radius: 10px;
@@ -848,11 +859,6 @@ export component Phone inherits Window {
                         }
                     }
                 }
-            }
-            if root.page == 3 && root.readonly == "" && root.approval.key != "": ApprovalCard {
-                data: root.approval;
-                ink: Theme.ink; accent: Theme.accent; danger: Theme.danger;
-                answer(key, allow, always) => { root.answer-approval(key,allow,always); }
             }
             if root.page == 3 && root.readonly == "" && root.queue-rows.length > 0: QueueStrip {
                 rows: root.queue-rows;

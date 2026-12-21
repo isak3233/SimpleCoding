@@ -26,6 +26,7 @@ pub struct Connection {
     id: Uuid,
     last_poll: Instant,
     imports: import::Imports,
+    replay_through: HashMap<Uuid, u64>,
     following: HashSet<Uuid>,
     relay: relay::Relay,
 }
@@ -163,6 +164,8 @@ pub(crate) fn connect_ws(port: u16, token: &str) -> Result<Socket, String> {
     let mut req = format!("ws://127.0.0.1:{port}/ws")
         .into_client_request()
         .map_err(|e| e.to_string())?;
+    req.headers_mut()
+        .insert("x-simplecoding-client", "desktop".parse().unwrap());
     req.headers_mut().insert(
         "Authorization",
         format!("Bearer {token}")
@@ -282,6 +285,7 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
             id,
             last_poll: Instant::now(),
             imports: Default::default(),
+            replay_through: Default::default(),
             following: Default::default(),
             relay: Default::default(),
         },
@@ -501,6 +505,11 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             for info in sessions {
                 match import::discover(&app.store, name, &info, app.has_run(info.session_id)) {
                     Ok(Some(attach)) => {
+                        let c = app.remote.connections.get_mut(name).unwrap();
+                        c.replay_through.insert(info.session_id, info.last_seq);
+                        if info.needs_approval && !app.needs_approval(info.session_id) {
+                            crate::desktop::notify_pending(&info.title);
+                        }
                         app.remote.refresh = true;
                         let _ = app.remote.connections[name].tx.send(attach);
                     }
@@ -605,6 +614,37 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         app.remote.refresh |= matches!(out, RunOutput::Event(AgentEvent::User { .. }));
         if matches!(out, RunOutput::Exit(_)) {
             app.remote.started.remove(&id);
+        }
+        // An imported turn may still be waiting on another client's request.
+        // Keep the card accessible before Done checkpoints the replay.
+        if let RunOutput::Event(
+            e @ (AgentEvent::ApprovalRequested { .. }
+            | AgentEvent::ApprovalResolved { .. }
+            | AgentEvent::User {
+                during_work: false, ..
+            }),
+        ) = &out
+            && seq > stored_seq(&app.store, id)?
+            && app.store.session(id)?.is_some_and(|s| {
+                !s.archived && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
+            })
+        {
+            if let AgentEvent::ApprovalRequested { request } = e
+                && seq > c.replay_through.get(&id).copied().unwrap_or_default()
+            {
+                crate::desktop::notify_approval(request);
+            }
+            let mut state: sc_core::Approvals = app
+                .store
+                .meta(&format!("approval-card:{id}"))?
+                .and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or_default();
+            state.apply(e);
+            app.store.set_meta(
+                &format!("approval-card:{id}"),
+                &serde_json::to_string(&state).unwrap(),
+            )?;
+            app.remote.refresh = true;
         }
         app.remote.imported |= c.imports.accept(&app.store, name, id, seq, out)?;
     }

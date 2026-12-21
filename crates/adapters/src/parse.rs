@@ -41,10 +41,19 @@ fn error(message: impl Into<String>) -> AgentEvent {
 /// `claude -p --output-format stream-json --verbose --include-partial-messages`
 #[derive(Default)]
 pub struct ClaudeParser {
-    pub session_id: uuid::Uuid,
+    session_id: uuid::Uuid,
     started: bool,
     model: String,
     context: u64,
+}
+
+impl ClaudeParser {
+    pub(crate) fn for_session(session_id: uuid::Uuid) -> Self {
+        Self {
+            session_id,
+            ..Default::default()
+        }
+    }
 }
 
 /// Namn på kvotfönster ur fönstrets längd.

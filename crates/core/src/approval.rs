@@ -56,7 +56,7 @@ impl Approvals {
                 self.pending.retain(|r| r.id != request.id);
                 let decision = if answer.allow { "Approved" } else { "Denied" };
                 self.last = Some((
-                    request.clone(),
+                    request.as_ref().clone(),
                     format!("{decision} · {by} · {}", message_time::label(*at)),
                 ));
             }

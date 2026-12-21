@@ -110,6 +110,13 @@ pub fn run(dir: &Path) -> Result<()> {
     save("main.png")?;
     w.invoke_set_dark(true);
     save("dark.png")?;
+    app.transcript(other_id).add(
+        Role::User,
+        "",
+        "Check the GitHub CLI version before we start.",
+    );
+    app.select_chat(other_id);
+    w.set_running(true);
     w.set_approval(crate::ApprovalView {
         key: "request".into(),
         tool: "Bash".into(),
@@ -121,7 +128,7 @@ pub fn run(dir: &Path) -> Result<()> {
     w.invoke_set_dark(false);
     save("desktop-approval-light.png")?;
     w.invoke_set_dark(true);
-    w.set_approval(Default::default());
+    app.select_chat(id);
     w.window()
         .dispatch_event(slint::platform::WindowEvent::PointerMoved {
             position: slint::LogicalPosition::new(1010., 75.),

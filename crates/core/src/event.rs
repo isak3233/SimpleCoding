@@ -9,7 +9,7 @@ pub enum AgentEvent {
         request: crate::ApprovalRequest,
     },
     ApprovalResolved {
-        request: crate::ApprovalRequest,
+        request: Box<crate::ApprovalRequest>,
         answer: crate::ApprovalAnswer,
         by: String,
         at: i64,

@@ -498,7 +498,7 @@ async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> bool {
     socket.send(WsMessage::Text(text.into())).await.is_ok()
 }
 
-async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
+async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static str) {
     let (peer, mut inbox) = relay::connect(&daemon);
     let mut usage_jobs = tokio::task::JoinSet::new();
     let mut rx = daemon.tx.subscribe();
@@ -555,7 +555,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                         }
                     }
                     ClientMsg::ApprovalAnswer{session_id,answer} => {
-                        if let Some(run)=daemon.runs.lock().unwrap().get(&session_id){run.handle.answer(answer,"User");}
+                        if let Some(run)=daemon.runs.lock().unwrap().get(&session_id){run.handle.answer(answer,client);}
                     }
                     ClientMsg::Cancel { session_id } => daemon.cancel(session_id),
                     ClientMsg::Attach { session_id, after_seq } => {
@@ -631,9 +631,22 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let daemon = state.daemon.clone();
-    ws.on_upgrade(move |socket| connection(socket, daemon))
+    // Display label only. Authentication is handled by require_token.
+    let client = match headers
+        .get("x-simplecoding-client")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("android") => "Android",
+        Some("desktop") => "Desktop",
+        _ => "User",
+    };
+    ws.on_upgrade(move |socket| connection(socket, daemon, client))
 }
 
 #[derive(Clone)]

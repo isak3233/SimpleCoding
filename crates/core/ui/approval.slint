@@ -47,12 +47,24 @@ export component ApprovalCard inherits Rectangle {
         Text { text: root.data.summary; color: root.ink; font-size: 16px; overflow: elide; }
         if root.expanded: ScrollView {
             height: 112px;
-            Text { text: root.data.input; color: root.ink; wrap: word-wrap; font-size: 14px; }
+            Text { text: root.data.input; color: root.ink; wrap: char-wrap; font-size: 14px; }
         }
-        if root.data.status == "": CheckBox {
-            height: 40px;
-            text: "Always allow " + root.data.tool + " in this chat";
-            checked <=> root.always;
+        if root.data.status == "": HorizontalLayout {
+            spacing: 6px;
+            min-height: 40px;
+            CheckBox {
+                accessible-label: rule.text;
+                checked <=> root.always;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                min-height: rule.preferred-height;
+                rule := Text {
+                    text: "Always allow " + root.data.tool + " in this chat";
+                    font-size: 14px; color: root.ink; wrap: word-wrap; vertical-alignment: center;
+                }
+                TouchArea { mouse-cursor: pointer; clicked => { root.always = !root.always; } }
+            }
         }
         if root.data.status == "": HorizontalLayout {
             spacing: 8px;

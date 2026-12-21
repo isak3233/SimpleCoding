@@ -124,14 +124,13 @@ fn show_sessions(
         let host = computers.owner(s.session_id);
         let owner = host.map(|h| h.computer_id);
         rows.push(Row {
+            needs_approval: s.needs_approval,
             title: if s.title.is_empty() {
                 "Untitled chat".into()
             } else {
                 s.title.as_str().into()
             },
-            detail: if s.needs_approval {
-                "Needs approval".into()
-            } else if host.is_some() {
+            detail: if host.is_some() {
                 format!("{} · {} · {time}", basename(&s.workdir), s.provider.label()).into()
             } else {
                 format!("{}   ·   {time}", s.provider.label()).into()
@@ -1078,6 +1077,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
     });
     let mut last_second = 0;
+    let mut last_list_refresh = std::time::Instant::now();
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
@@ -1091,6 +1091,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
                     a.connect(w, p)
                 }
                 a.poll(w);
+                if w.get_page() == 1
+                    && w.get_online()
+                    && last_list_refresh.elapsed() >= Duration::from_secs(5)
+                {
+                    last_list_refresh = std::time::Instant::now();
+                    a.send(ClientMsg::Sessions);
+                }
                 if w.get_running_helpers() > 0
                     && let Some(c) = &a.chat
                 {

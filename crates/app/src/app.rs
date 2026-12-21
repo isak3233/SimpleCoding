@@ -466,8 +466,17 @@ impl App {
     pub(crate) fn transcript(&mut self, id: Uuid) -> &mut Transcript {
         if !self.transcripts.contains_key(&id) {
             let messages = self.store.messages(id).unwrap_or_default();
-            self.transcripts
-                .insert(id, Transcript::from_messages(id, messages));
+            let mut t = Transcript::from_messages(id, messages);
+            if let Some(state) = self
+                .store
+                .meta(&format!("approval-card:{id}"))
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str(&v).ok())
+            {
+                t.approvals = state;
+            }
+            self.transcripts.insert(id, t);
         }
         self.transcripts.get_mut(&id).unwrap()
     }
@@ -742,7 +751,11 @@ impl App {
             None
         };
         self.transcript(id).quota_hit = false;
+        let clear = self.transcript(id).approvals.last.is_some();
         let m = self.transcript(id).prompt(seq, shown);
+        if clear {
+            self.save_card(id);
+        }
         self.persist(&[m]);
         let title = if session.title == "New chat" {
             title_from(shown)
@@ -832,6 +845,12 @@ impl App {
         Ok(RunCtl::Local(handle))
     }
 
+    pub(crate) fn save_card(&mut self, id: Uuid) {
+        let state = serde_json::to_string(&self.transcript(id).approvals).unwrap();
+        if let Err(e) = self.store.set_meta(&format!("approval-card:{id}"), &state) {
+            self.status(e.to_string());
+        }
+    }
     pub fn needs_approval(&self, id: Uuid) -> bool {
         self.transcripts
             .get(&id)
@@ -917,6 +936,17 @@ impl App {
                     );
                 }
                 let msgs = self.transcript(id).apply_at(seq, &e);
+                if matches!(
+                    e,
+                    AgentEvent::ApprovalResolved { .. }
+                        | AgentEvent::ApprovalRequested { .. }
+                        | AgentEvent::User {
+                            during_work: false,
+                            ..
+                        }
+                ) {
+                    self.save_card(id);
+                }
                 self.persist(&msgs);
             }
             RunOutput::Exit(status) => {
