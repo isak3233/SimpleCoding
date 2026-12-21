@@ -1025,16 +1025,19 @@ export component MainWindow inherits Window {
                         width: 150px; hint: root.running ? root.locked : "Agent for this chat. The next message includes chat history.";
                         if root.running: LockedChoice { value: root.providers[root.leader-index]; }
                         if !root.running: ComboBox {
+                            min-width: 0px;
                             model: root.providers;
                             current-index <=> root.leader-index;
                             selected => { root.leader-changed(self.current-index); }
                         }
                     }
                     Tooltip {
-                        width: 160px;
+                        // Fluent ComboBox scrolls after six rows and uses the control width for the popup.
+                        width: 220px;
                         hint: root.running ? root.locked : "Model for this chat. Default lets the CLI decide.";
                         if root.running: LockedChoice { value: root.model-names[root.model-index]; }
                         if !root.running: ComboBox {
+                            min-width: 0px;
                             model: root.model-names;
                             current-index <=> root.model-index;
                             selected => { root.pick-model(self.current-index); }
@@ -1045,15 +1048,17 @@ export component MainWindow inherits Window {
                         hint: root.running ? root.locked : "How hard the model thinks. Higher is slower and uses more quota.";
                         if root.running: LockedChoice { value: root.effort-names[root.effort-index]; }
                         if !root.running: ComboBox {
+                            min-width: 0px;
                             model: root.effort-names;
                             current-index <=> root.effort-index;
                             selected => { root.pick-effort(self.current-index); }
                         }
                     }
                     Tooltip {
-                        width: 190px;
+                        min-width: 120px; preferred-width: 190px; horizontal-stretch: 0;
                         hint: "A workflow is a short Markdown file that tells the agent how to work, e.g. which helpers and models to use.";
                         ComboBox {
+                            min-width: 0px;
                             model: root.workflow-names;
                             current-index <=> root.workflow-index;
                             selected => { root.pick-workflow(self.current-index); }

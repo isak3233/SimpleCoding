@@ -66,7 +66,7 @@ pub(crate) struct SideRun {
 }
 
 pub struct App {
-    pub agy_models: crate::agents::Models,
+    pub catalog: sc_core::models::Catalog,
     pub window: MainWindow,
     pub store: Store,
     pub config: Config,
@@ -156,7 +156,7 @@ impl App {
             window,
             store,
             config,
-            agy_models: vec![],
+            catalog: Default::default(),
             projects: Vec::new(),
             sessions: Vec::new(),
             current: None,

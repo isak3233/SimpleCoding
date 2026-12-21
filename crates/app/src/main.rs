@@ -173,14 +173,15 @@ fn wire(w: &MainWindow) {
     });
     w.on_pick_model(|i| {
         with_app(|a| {
-            let list = agents::models(
-                sc_core::Provider::ALL[a.window.get_leader_index() as usize],
-                &a.agy_models,
-            );
-            let id = list.get((i - 1) as usize).map_or("", |(id, _)| id);
+            let provider = sc_core::Provider::ALL[a.window.get_leader_index() as usize];
+            let list = a.catalog.get(provider);
+            let id = list
+                .get((i - 1) as usize)
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
             a.window.set_custom_model(i as usize > list.len());
-            a.window.set_model_text(id.into());
-            a.model_edited(id);
+            a.window.set_model_text(id.as_str().into());
+            a.model_edited(&id);
         });
     });
     w.on_model_edited(|t| {

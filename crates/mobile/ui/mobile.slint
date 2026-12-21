@@ -336,7 +336,7 @@ export component Phone inherits Window {
     callback toggle-hidden();
     callback make-folder(string);
     callback side-note();
-    callback create(string, int, string, bool, bool, string);
+    callback create(string, int, bool, bool, string);
     callback send();
     callback stop();
     callback forget();
@@ -1290,15 +1290,15 @@ export component Phone inherits Window {
                     }
 
                     if root.host-id != "" && root.agents.length == 0: Hint { text: "No agents installed on this computer"; color: Theme.danger; }
-                    if root.host-id != "": ComboBox {
+                    ComboBox {
                         height: 48px;
                         model: root.models;
                         current-index <=> root.model-index;
                     }
-                    if root.host-id == "" || root.model-index == root.models.length - 1: LineEdit {
+                    if root.model-index == root.models.length - 1: LineEdit {
                         height: 50px;
                         text <=> root.new-model;
-                        placeholder-text: "Model (optional)";
+                        placeholder-text: "Custom model ID";
                     }
 
                     Rectangle {
@@ -1343,7 +1343,6 @@ export component Phone inherits Window {
                             root.create(
                                 root.selected-folder,
                                 root.new-agent,
-                                root.new-model,
                                 root.new-leader,
                                 root.new-full,
                                 root.new-prompt

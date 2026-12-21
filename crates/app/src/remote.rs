@@ -684,7 +684,7 @@ pub fn refresh_relay(app: &mut App) {
         let Ok(projects) = app.store.projects() else {
             return;
         };
-        let caps = relay::capabilities(&projects, &app.agy_models, app.config.allow_phone_yolo);
+        let caps = relay::capabilities(&projects, &app.catalog, app.config.allow_phone_yolo);
         if c.relay.capabilities.as_ref() != Some(&caps) {
             match relay::registration(&app.store, caps.clone()) {
                 Ok(msg) => {
@@ -731,7 +731,7 @@ fn create_phone_chat(
     let session = match relay::prepare_session(
         &app.store,
         advertised,
-        &app.agy_models,
+        &app.catalog,
         app.config.allow_phone_yolo,
         &chat,
     ) {

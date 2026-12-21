@@ -241,6 +241,7 @@ struct App {
     updater: update::Updater,
     creation_sent: Option<std::time::Instant>,
     usage_pending: Option<std::time::Instant>,
+    vm_models: sc_core::models::Catalog,
     quotas: HashMap<Provider, String>,
     browsing: Option<std::time::Instant>,
     dir_path: String,
@@ -457,6 +458,9 @@ impl App {
                     }
                     self.send(ClientMsg::List);
                     self.refresh();
+                    if w.get_host_id().is_empty() && matches!(w.get_page(), 2 | 5 | 6) {
+                        self.send(ClientMsg::ModelCatalog);
+                    }
                     if w.get_page() == 7 {
                         self.request_usage(w, false);
                     }
@@ -548,8 +552,14 @@ impl App {
                     | ServerMsg::ComputerEvent { .. }
                     | ServerMsg::ComputerDone { .. }),
                 ) => self.computer_message(w, msg),
+                Update::Data(ServerMsg::ModelCatalog { catalog }) => {
+                    if w.get_host_id().is_empty() && matches!(w.get_page(), 2 | 5 | 6) {
+                        new_chat::refresh_vm(w, &self.vm_models, &catalog);
+                        self.vm_models = catalog;
+                    }
+                }
                 Update::Data(ServerMsg::Error { message })
-                    if message.contains("list_computers") => {}
+                    if message.contains("list_computers") || message.contains("model_catalog") => {}
                 Update::Data(ServerMsg::Error { message })
                     if self.computers.current.is_some() && message == "Computer offline" =>
                 {
@@ -735,6 +745,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         updater: update::Updater::new(),
         creation_sent: None,
         usage_pending: None,
+        vm_models: Default::default(),
         quotas: Default::default(),
         browsing: None,
         dir_path: String::new(),
@@ -891,9 +902,10 @@ pub fn run(dir: PathBuf) -> Result<()> {
         ui.set_problem("".into());
         ui.set_host_id(id.clone());
         ui.set_new_full(false);
-        ui.set_new_agent(0);
-        ui.set_new_model("".into());
         if id.is_empty() {
+            a.vm_models = Default::default();
+            new_chat::vm_agent(ui, &a.vm_models, 0);
+            a.send(ClientMsg::ModelCatalog);
             ui.set_page(2)
         } else {
             new_chat::projects(ui, &a.computers.hosts, "")?;
@@ -907,7 +919,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
         new_chat::select(ui, &a.computers.hosts, id.clone())?;
     });
     callback!(on_choose_agent, |a, ui, index| {
-        new_chat::agent(ui, &a.computers.hosts, index)?;
+        if index != ui.get_new_agent() {
+            if ui.get_host_id().is_empty() {
+                new_chat::vm_agent(ui, &a.vm_models, index);
+            } else {
+                new_chat::agent(ui, &a.computers.hosts, index)?;
+            }
+        }
     });
     callback!(on_select_folder, |a, ui, path| {
         let trimmed = path.trim();
@@ -954,14 +972,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }
         }
     });
-    callback!(on_create, |a,
-                          ui,
-                          folder,
-                          agent,
-                          model,
-                          leader,
-                          full,
-                          first| {
+    callback!(on_create, |a, ui, folder, agent, leader, full, first| {
         anyhow::ensure!(
             ui.get_online() && !first.trim().is_empty(),
             "Enter a message while connected"
@@ -975,7 +986,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
             return Ok(());
         }
         anyhow::ensure!(!folder.trim().is_empty(), "Enter a project folder");
-        let s = session(&folder, agent, &model, full);
+        let model = new_chat::vm_model(ui, &a.vm_models)?;
+        let s = session(&folder, agent, model.as_deref().unwrap_or_default(), full);
         a.settings.leaders.insert(s.session_id, leader);
         a.settings.save(&a.path)?;
         ui.set_new_prompt("".into());

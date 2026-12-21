@@ -12,9 +12,10 @@ pub struct Program {
     pub prefix_args: Vec<String>,
 }
 
+static PATH: OnceLock<Option<String>> = OnceLock::new();
+
 /// PATH från användarens inloggningsskal (macOS/Linux), hämtas en gång.
 fn login_shell_path() -> Option<&'static str> {
-    static PATH: OnceLock<Option<String>> = OnceLock::new();
     PATH.get_or_init(|| {
         if cfg!(windows) || std::env::var_os("SIMPLECODING_NO_SHELL_PATH").is_some() {
             return None;
@@ -95,10 +96,21 @@ pub fn extra_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 
 /// Alla kataloger som söks, i ordning.
 pub fn search_dirs() -> Vec<PathBuf> {
+    dirs_with_path(login_shell_path())
+}
+
+// Capability refresh runs on the UI thread. Use the background probe's PATH
+// if available, without starting or waiting for the login shell.
+pub fn is_installed(name: &str) -> bool {
+    std::env::var_os(format!("SIMPLECODING_{}_PATH", name.to_uppercase())).is_some()
+        || find_in(name, &dirs_with_path(PATH.get().and_then(|p| p.as_deref()))).is_some()
+}
+
+fn dirs_with_path(login: Option<&str>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    if let Some(p) = login_shell_path() {
+    if let Some(p) = login {
         dirs.extend(std::env::split_paths(p));
     }
     dirs.extend(extra_dirs(sc_core::config::home_dir().as_deref()));
@@ -222,6 +234,15 @@ pub fn output(program: &Program, args: &[&str], timeout_secs: u64) -> Option<Str
     crate::process::hide_console(&mut cmd);
     cmd.stderr(std::process::Stdio::null());
     run_with_timeout(&mut cmd, std::time::Duration::from_secs(timeout_secs))
+}
+
+/// Run off the UI or async thread. Keep the static list if the CLI is unavailable.
+pub fn agy_models(timeout_secs: u64) -> sc_core::models::Models {
+    find("agy")
+        .and_then(|p| output(&p, &["models"], timeout_secs))
+        .map(|out| sc_core::models::parse_models(&out))
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| sc_core::models::defaults(sc_core::Provider::Antigravity))
 }
 
 /// Kör `program args…` och returnerar om det lyckades (slutkod 0). `None` vid timeout.

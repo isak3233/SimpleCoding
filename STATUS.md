@@ -1,3 +1,14 @@
+# SimpleCoding v0.15.0: välj version av AI-modellerna
+
+Senast uppdaterad 2026-12-21. Kod: Codex. En gemensam modellista (`sc_core::models`) för desktop, daemon och Android. Claude:
+*Opus/Sonnet/Haiku (latest)* plus varje version (Fable 5–5.2, Opus 4.6–5.6, Sonnet 4.6–5.6, Haiku 4.5–5.5). Codex-listan läses
+ur CLI:ns `models_cache.json` och Antigravitys ur `agy models`, med inbyggd reservlista. Telefonens New chat har samma väljare
+för VM-chattar (ny begäran `model_catalog`, äldre daemon ger reservlistan) och visar namn i stället för id för datorns chattar.
+Verifierat: alla Claude-id:n mot riktiga claude (Fable kräver usage credits på kontot), workspace-tester, skärmdumpar.
+Ej verifierat: riktig Pixel. VM:ens egen lista på telefonen kräver daemon v0.15.0.
+
+---
+
 # SimpleCoding v0.14.0: godkänn eller neka verktygsanrop från telefonen och datorn
 
 Senast uppdaterad 2026-12-21. Kod: Codex. När Full access är av kör Claude med `--permission-prompt-tool stdio`; varje

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 pub fn capabilities(
     projects: &[Project],
-    agy: &crate::agents::Models,
+    catalog: &sc_core::models::Catalog,
     allow_yolo: bool,
 ) -> ComputerCapabilities {
     let workflows = |list: Vec<crate::workflow::Workflow>| {
@@ -38,13 +38,14 @@ pub fn capabilities(
             .collect(),
         providers: Provider::ALL
             .into_iter()
-            .map(|provider| ComputerProvider {
-                provider,
-                installed: sc_adapters::discover::find(provider.program()).is_some(),
-                models: crate::agents::models(provider, agy)
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect(),
+            .map(|provider| {
+                let (models, model_names) = catalog.get(provider).iter().cloned().unzip();
+                ComputerProvider {
+                    provider,
+                    installed: sc_adapters::discover::is_installed(provider.program()),
+                    models,
+                    model_names,
+                }
             })
             .collect(),
         workflows: workflows(crate::workflow::list(
@@ -60,7 +61,7 @@ pub fn capabilities(
 pub fn prepare_session(
     store: &Store,
     advertised: &ComputerCapabilities,
-    agy: &crate::agents::Models,
+    catalog: &sc_core::models::Catalog,
     allow_yolo: bool,
     chat: &NewComputerChat,
 ) -> Result<Session, &'static str> {
@@ -70,7 +71,7 @@ pub fn prepare_session(
         .into_iter()
         .find(|p| p.id == chat.project_id && p.target == Target::Local)
         .ok_or("Unknown local project")?;
-    let current = capabilities(std::slice::from_ref(&project), agy, allow_yolo);
+    let current = capabilities(std::slice::from_ref(&project), catalog, allow_yolo);
     let session = new_session(Some(&project), &current, chat)?;
     if !advertised
         .projects
@@ -398,6 +399,7 @@ mod tests {
                 provider: Provider::Claude,
                 installed: true,
                 models: vec![],
+                model_names: vec![],
             }],
             workflows: vec![ComputerWorkflow {
                 id: "leader".into(),
@@ -428,7 +430,7 @@ mod tests {
         db.upsert_project(&p).unwrap();
         db.delete_project(p.id).unwrap();
         assert_eq!(
-            prepare_session(&db, &caps, &vec![], true, &chat),
+            prepare_session(&db, &caps, &Default::default(), true, &chat),
             Err("Unknown local project")
         );
         assert!(new_session(None, &caps, &chat).is_err());

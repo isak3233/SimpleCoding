@@ -134,7 +134,7 @@ fn tools() -> Value {
                     "type": "object",
                     "properties": {
                         "task": {"type": "string", "description": "Task with all required context"},
-                        "model": {"type": "string", "description": "Optional model ID (e.g. opus, sonnet, gpt-6.3-astra)"},
+                        "model": {"type": "string", "description": "Optional model ID, including specific versions (e.g. opus, sonnet, claude-opus-5-5, gpt-6.3-astra)"},
                         "effort": {"type": "string", "description": "Optional reasoning effort: low, medium, high, xhigh or max"},
                         "workdir": {"type": "string", "description": "Working folder (defaults to the project folder)"},
                         "readonly": {"type": "boolean", "description": "True for read-only tasks (no separate worktree)"},

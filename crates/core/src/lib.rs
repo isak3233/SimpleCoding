@@ -6,6 +6,7 @@ pub use approval::{ApprovalAnswer, ApprovalRequest, Approvals};
 pub mod event;
 pub mod markdown;
 pub mod message_time;
+pub mod models;
 pub mod pairing;
 pub mod protocol;
 pub mod queue;

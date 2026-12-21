@@ -5,6 +5,10 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::{WebSocket as Client, stream::MaybeTlsStream};
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
+if [ "$1" = models ]; then
+    printf 'test-model\tTest Model\n'
+    exit 0
+fi
 case "$*" in *--input-format*) IFS= read -r prompt;; esac
 case "$*" in
   *exec*)
@@ -56,10 +60,17 @@ fn fake_agents() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"vm-only","display_name":"VM only","visibility":"list"}]}"#,
+        )
+        .unwrap();
         // Säkert: sätts en gång innan någon annan tråd läser den.
         unsafe {
             std::env::set_var("SIMPLECODING_CLAUDE_PATH", &fake);
             std::env::set_var("SIMPLECODING_CODEX_PATH", &fake);
+            std::env::set_var("SIMPLECODING_AGY_PATH", &fake);
+            std::env::set_var("CODEX_HOME", &dir);
         }
     });
 }
@@ -289,6 +300,21 @@ fn internal_runs_have_no_chat_or_user_event() {
         send(&mut ws, &ClientMsg::Sessions);
         assert!(matches!(recv(&mut ws), ServerMsg::Sessions { sessions } if sessions.is_empty()));
     }
+}
+
+#[test]
+fn vm_model_catalog() {
+    let mut ws = connect(&start_daemon(), "hemlig").unwrap();
+    send(&mut ws, &ClientMsg::ModelCatalog);
+    let ServerMsg::ModelCatalog { catalog } = recv(&mut ws) else {
+        panic!()
+    };
+    assert_eq!(catalog.claude[7].0, "claude-opus-5-5");
+    assert_eq!(catalog.codex, [("vm-only".into(), "VM only".into())]);
+    assert_eq!(
+        catalog.antigravity,
+        [("test-model".into(), "Test Model".into())]
+    );
 }
 
 #[test]

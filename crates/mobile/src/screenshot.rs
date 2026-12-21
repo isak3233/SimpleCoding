@@ -6,7 +6,7 @@ use slint::platform::{
 };
 use std::rc::Rc;
 
-struct Headless;
+pub(super) struct Headless;
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
@@ -155,12 +155,27 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     // New chat step 2
     w.set_selected_folder("/home/alex/code/SimpleCoding".into());
     w.set_selected_folder_name("SimpleCoding".into());
-    w.set_new_agent(0);
-    w.set_new_model("".into());
+    new_chat::vm_agent(&w, &Default::default(), 0);
     w.set_new_leader(true);
     w.set_new_full(false);
     w.set_new_prompt("Add markdown rendering and folder browser tests.".into());
     save(6, "new-chat-step2.png")?;
+    w.set_model_index(8);
+    save(6, "new-chat-version.png")?;
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    let position = slint::LogicalPosition::new(200., 283.);
+    let button = PointerEventButton::Left;
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    w.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    save(6, "new-chat-picker.png")?;
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    w.set_model_index(w.get_models().row_count() as i32 - 1);
+    w.set_new_model("my-model".into());
+    save(6, "new-chat-custom.png")?;
 
     // Markdown-heavy chat + collapsed tool call + Side agent reply card
     let mut c = Chat::new(sessions[0].clone(), true);
@@ -371,10 +386,14 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             .collect(),
         providers: vec![Provider::Claude, Provider::Codex]
             .into_iter()
-            .map(|provider| ComputerProvider {
-                provider,
-                installed: true,
-                models: vec!["sonnet".into()],
+            .map(|provider| {
+                let (models, model_names) = sc_core::models::defaults(provider).into_iter().unzip();
+                ComputerProvider {
+                    provider,
+                    installed: true,
+                    models,
+                    model_names,
+                }
             })
             .collect(),
         workflows: vec![ComputerWorkflow {
@@ -413,6 +432,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
                 .to_string()
                 .into(),
         )?;
+        w.set_model_index(1);
         save(6, &format!("computer-new-{suffix}.png"))?;
     }
     save(5, "folder-browser-light.png")

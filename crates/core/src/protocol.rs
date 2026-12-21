@@ -33,6 +33,9 @@ pub struct ComputerProvider {
     pub installed: bool,
     #[serde(default)]
     pub models: Vec<String>,
+    /// Labels in the same order as `models`. Older desktops send only IDs.
+    #[serde(default)]
+    pub model_names: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewComputerChat {
@@ -211,6 +214,7 @@ pub enum ClientMsg {
         status: RunStatus,
     },
 
+    ModelCatalog,
     Usage {
         #[serde(default)]
         check_claude: bool,
@@ -341,6 +345,9 @@ pub enum ServerMsg {
         status: RunStatus,
     },
 
+    ModelCatalog {
+        catalog: crate::models::Catalog,
+    },
     Usage {
         #[serde(default)]
         providers: Vec<ProviderUsage>,
@@ -463,6 +470,30 @@ mod tests {
         assert_eq!(encoded["yolo"], false);
         assert!(encoded.get("workdir").is_none());
         assert!(encoded.get("path").is_none());
+    }
+
+    #[test]
+    fn computer_model_ids_are_compatible_in_both_directions() {
+        #[derive(Deserialize)]
+        struct OldProvider {
+            provider: Provider,
+            installed: bool,
+            models: Vec<String>,
+        }
+        let old = serde_json::json!({"provider":"claude","installed":true,"models":["opus"]});
+        let mut current: ComputerProvider = serde_json::from_value(old).unwrap();
+        assert!(current.model_names.is_empty());
+        assert_eq!(current.models, ["opus"]);
+        current.model_names.push("Opus (latest)".into());
+        let wire = serde_json::to_value(&current).unwrap();
+        let legacy: OldProvider = serde_json::from_value(wire.clone()).unwrap();
+        assert!(legacy.installed);
+        assert_eq!(legacy.provider, Provider::Claude);
+        assert_eq!(legacy.models, ["opus"]);
+        assert_eq!(
+            serde_json::from_value::<ComputerProvider>(wire).unwrap(),
+            current
+        );
     }
 
     #[test]

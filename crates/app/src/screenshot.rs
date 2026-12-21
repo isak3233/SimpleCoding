@@ -24,6 +24,7 @@ fn seed(store: &Store) -> Result<(Uuid, Uuid)> {
     store.upsert_project(&project)?;
     let mut other = Session::new(&project, Provider::Claude);
     other.title = "Plan search".into();
+    other.model = Some("claude-opus-5-5".into());
     store.upsert_session(&other)?;
     let other_id = other.id;
     let mut chat = Session::new(&project, Provider::Codex);
@@ -110,6 +111,29 @@ pub fn run(dir: &Path) -> Result<()> {
     save("main.png")?;
     w.invoke_set_dark(true);
     save("dark.png")?;
+    // Exercise the long list at the minimum desktop window size.
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    app.select_chat(other_id);
+    w.window().set_size(PhysicalSize::new(960, 640));
+    save("model-toolbar.png")?;
+    let position = slint::LogicalPosition::new(530., 77.);
+    let button = PointerEventButton::Left;
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    w.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    save("model-picker.png")?;
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(530., 150.),
+        delta_x: 0.,
+        delta_y: -800.,
+    });
+    save("model-picker-end.png")?;
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    app.select_chat(id);
     app.transcript(other_id).add(
         Role::User,
         "",

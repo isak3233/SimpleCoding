@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod folders;
+mod models;
 mod queue;
 mod relay;
 mod usage;
@@ -226,6 +227,7 @@ struct Run {
 
 pub struct Daemon {
     relay: Mutex<relay::Hub>,
+    agy_models: Mutex<Option<(std::time::Instant, sc_core::models::Models)>>,
     log: Mutex<EventLog>,
     /// Appens databasformat, så att MCP-servern kan spara uppgifter här.
     db_path: PathBuf,
@@ -242,6 +244,7 @@ impl Daemon {
         let (tx, _) = broadcast::channel(4096);
         Ok(Arc::new(Daemon {
             relay: Default::default(),
+            agy_models: Default::default(),
             log: Mutex::new(EventLog::open(&data_dir.join("events.db"))?),
             db_path: data_dir.join("simplecoding.db"),
             runs: Mutex::new(HashMap::new()),
@@ -501,6 +504,7 @@ async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> bool {
 async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static str) {
     let (peer, mut inbox) = relay::connect(&daemon);
     let mut usage_jobs = tokio::task::JoinSet::new();
+    let mut model_jobs = tokio::task::JoinSet::new();
     let mut rx = daemon.tx.subscribe();
     // Sessioner som klienten följer, med senast skickade seq.
     let mut following: HashMap<Uuid, u64> = HashMap::new();
@@ -515,6 +519,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
             Some(reply) = usage_jobs.join_next(), if !usage_jobs.is_empty() => {
                 let Ok(reply) = reply else { break };
                 if !send(&mut socket, &reply).await { break; }
+            }
+            Some(reply) = model_jobs.join_next(), if !model_jobs.is_empty() => {
+                if let Ok(reply) = reply && !send(&mut socket, &reply).await { break; }
             }
             incoming = socket.recv() => {
                 let Some(Ok(frame)) = incoming else { break };
@@ -531,6 +538,11 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     }
                 };
                 match msg {
+                    ClientMsg::ModelCatalog => {
+                        if model_jobs.is_empty() {
+                            model_jobs.spawn(models::request(daemon.clone()));
+                        }
+                    }
                     ClientMsg::Usage { check_claude } => {
                         if usage_jobs.is_empty() {
                             usage_jobs.spawn(usage::request(daemon.clone(), check_claude));
