@@ -924,3 +924,77 @@ fn desktop_chat_scrolling_and_tool_rows() -> Result<()> {
     w.hide()?;
     Ok(())
 }
+
+/// Alla rader i chatten skapas på en gång. Mäter att även en lång chat går att använda.
+#[cfg(all(test, unix))]
+#[test]
+fn long_chats_stay_responsive() -> Result<()> {
+    if std::env::var_os("SC_LONG_CHAT_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::long_chats_stay_responsive",
+                "--nocapture",
+            ])
+            .env("SC_LONG_CHAT_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/long", Target::Local);
+    store.upsert_project(&project)?;
+    let mut chats = vec![];
+    for turns in [20, 200, 1000] {
+        let chat = Session::new(&project, Provider::Claude);
+        store.upsert_session(&chat)?;
+        for i in 0..turns {
+            for (role, title, text) in [
+                (Role::User, "", format!("Question {i}")),
+                (
+                    Role::Assistant,
+                    "",
+                    format!(
+                        "### Reply {i}\n\nSome *text* here.\n- one\n- two\n\n```rust\nfn f{i}() {{}}\n```"
+                    ),
+                ),
+                (Role::Tool, "Bash", "```sh\nls\n```".into()),
+                (Role::Tool, "Read", "src/lib.rs".into()),
+            ] {
+                store.add_message(&Message::new(chat.id, role, title, &text))?;
+            }
+        }
+        chats.push((turns, chat.id));
+    }
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    let mut times = vec![];
+    for (turns, id) in chats {
+        let start = std::time::Instant::now();
+        app.select_chat(id);
+        slint::platform::update_timers_and_animations();
+        let _ = w.window().take_snapshot()?;
+        let open = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            app.transcript(id).apply(&sc_core::AgentEvent::TextDelta {
+                text: "More text.\n\n".into(),
+            });
+            app.show_chat();
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        let frame = start.elapsed() / 5;
+        println!("{turns} turns: open {open:?}, frame while streaming {frame:?}");
+        times.push(frame);
+    }
+    w.hide()?;
+    Ok(())
+}

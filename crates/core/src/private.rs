@@ -50,6 +50,9 @@ pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
 /// Anropas före SQLite, som ger `-wal` och `-shm` samma rättigheter som databasen.
 /// Fel ignoreras här; SQLite ger ett bättre felmeddelande när den öppnar filen.
 pub fn database(path: &Path) {
+    if path == Path::new(":memory:") {
+        return;
+    }
     let _ = options().truncate(false).open(path);
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
