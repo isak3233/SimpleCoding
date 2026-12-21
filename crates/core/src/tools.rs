@@ -169,7 +169,7 @@ fn summarize_run(range: Range<usize>, slice: &[Entry<'_>], active_tail: bool) ->
         }
     } else {
         // Stable sort by count descending (ties keep first-seen order).
-        counts.sort_by(|a, b| b.1.cmp(&a.1));
+        counts.sort_by_key(|a| std::cmp::Reverse(a.1));
         let breakdown: Vec<String> = counts.iter().map(|(n, c)| format!("{n} {c}")).collect();
         format!("{steps} · {}", breakdown.join(", "))
     };

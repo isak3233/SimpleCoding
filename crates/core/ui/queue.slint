@@ -24,6 +24,8 @@ export component QueueStrip inherits VerticalLayout {
     in property <color> accent;
     in property <color> muted;
     callback act(string, bool);
+    // Chatten ovanför ska ta den lediga höjden.
+    vertical-stretch: 0;
     spacing: 4px;
     ListView {
         height: min(root.rows.length, 2) * 54px;
