@@ -7,6 +7,7 @@
 - [x] Visa sändtid (klockslag) för varje meddelande i mobilappen, och på desktop om det inte redan finns. (v0.9.0, desktop saknade det och har fått det)
 - [x] Chatta från mobilen i en chatt som körs på datorn (datorn måste vara igång): mobilen ska kunna öppna en befintlig chatt, se historiken, skicka meddelanden och se svaren live. (v0.10.0, via daemonen på VM:en; datorn kör turen med chattens egna inställningar)
 - [x] Visa sub agents som huvudagenten har startat i mobilappen, på samma sätt som på desktop. (v0.11.0: kort i chatten, Helpers-lista och detaljvy, live; även för datorns chattar)
-- [ ] Starta nya chattar från mobilen: välj en dator som just nu kör SimpleCode (datorn måste vara igång) och starta en ny chatt där.
+- [x] Starta nya chattar från mobilen: välj en dator som just nu kör SimpleCode (datorn måste vara igång) och starta en ny chatt där. (v0.12.0: bara datorns egna projekt; Full access kräver en inställning på datorn)
 - [ ] Sidoagentens anteckningar ska skickas automatiskt till huvudagenten medan den jobbar, utan att huvudagenten först måste bli helt klar och användaren gå in i appen.
 - [ ] Meddelandekö på mobil och desktop: användaren kan skicka meddelanden medan AI:n jobbar, de läggs i en kö, och man kan välja att force-skicka ett meddelande direkt.
+- [ ] Godkänn/neka verktygsbegäran från modellen (t.ex. köra gh) direkt i mobilappen: visa begäran med knappar för Godkänn/Neka och skicka svaret till agenten.
