@@ -1,3 +1,14 @@
+# SimpleCoding v0.13.0: meddelandekö och sidoagentens anteckningar under arbetet
+
+Senast uppdaterad 2026-12-21. Kod: Codex. En kö per chatt (sc-core), ägd av maskinen som kör agenten: daemonen för VM-chattar
+(sparad i events.db, levererar utan öppen app), desktop för lokala chattar och datorns chattar på telefonen. Send now: Claude får
+meddelandet mitt i arbetet (`--input-format stream-json`, verifierat mot riktiga claude med Haiku); Codex/Antigravity stoppas och
+fortsätter med meddelandet. Sidoagentens meddelanden till huvudagenten går in i kön och levereras automatiskt.
+Verifierat: 173 tester, emulator-e2e (automatisk leverans, Remove, inskick mitt i körning med falsk claude). Ej verifierat:
+riktiga Codex/Antigravity-körningar, riktig Pixel. Kräver daemon v0.13.0.
+
+---
+
 # SimpleCoding v0.12.0: starta chattar på datorn från telefonen
 
 Senast uppdaterad 2026-12-21. Kod: Codex. Telefonen: New chat → välj VM eller en dator som är online. Datorn annonserar sina
