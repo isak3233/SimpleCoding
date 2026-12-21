@@ -204,7 +204,8 @@ pub fn sessions(all: &[Session]) -> Vec<SessionInfo> {
 pub enum Action {
     Open { helpers: bool },
     Enqueue(String, sc_core::queue::Source),
-    QueueAction(Uuid, bool),
+    Remove(Uuid),
+    SendNow(Uuid),
     Send(String),
     Cancel,
 }
@@ -225,12 +226,12 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             request_id,
             session_id,
             id,
-        } => (request_id, session_id, Action::QueueAction(id, false)),
+        } => (request_id, session_id, Action::Remove(id)),
         ServerMsg::ComputerQueueSendNow {
             request_id,
             session_id,
             id,
-        } => (request_id, session_id, Action::QueueAction(id, true)),
+        } => (request_id, session_id, Action::SendNow(id)),
         ServerMsg::ComputerSend {
             request_id,
             session_id,

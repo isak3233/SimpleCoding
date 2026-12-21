@@ -764,7 +764,8 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         }
         Action::Send(text) => app.send_text(id, text),
         Action::Enqueue(text, source) => app.enqueue(id, text, source),
-        Action::QueueAction(key, now) => app.queue_action(id, key, now),
+        Action::Remove(key) => app.queue_action(id, key, false),
+        Action::SendNow(key) => app.queue_action(id, key, true),
         Action::Cancel => app.stop_chat(id),
     }
 }
