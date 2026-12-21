@@ -169,7 +169,7 @@ fn pages_cache_history_and_daemon_priority() {
     assert_eq!(cache.rev, 2);
     let mut cache: Cache = serde_json::from_slice(&serde_json::to_vec(&cache).unwrap()).unwrap();
     assert!(!cache.apply(page(json!({"rev":5,"more":false,"changes":[
-        {"table":"messages","id":"m","rev":3,"data":{"session_id":id,"role":"assistant","body":"Second","created_at":1700000000123}},
+        {"table":"messages","id":"m","rev":3,"data":{"session_id":id,"role":"assistant","body":"Second","created_at":1_700_000_000_123_i64}},
         {"table":"messages","id":"n","rev":4,"data":{"session_id":id,"body":"First","created_at":1}},
         {"table":"tasks","id":"t","rev":5,"data":{}}
     ]}))).unwrap());
