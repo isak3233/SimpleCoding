@@ -45,6 +45,7 @@ fn phone_chat_reaches_another_desktop() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("claude");
         std::fs::write(&fake,r#"#!/bin/sh
+IFS= read -r prompt || exit 1
 echo '{"type":"system","subtype":"init","session_id":"conversation"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"from VM"}]},"parent_tool_use_id":null}'
 echo '{"type":"result","is_error":false,"usage":{}}'
