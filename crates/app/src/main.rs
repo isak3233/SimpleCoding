@@ -9,6 +9,8 @@ mod delegation;
 mod desktop;
 use sc_core::markdown;
 mod pair_phone;
+mod permissions;
+mod phones;
 mod presence;
 mod questions;
 mod relay;

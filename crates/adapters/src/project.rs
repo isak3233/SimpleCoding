@@ -22,7 +22,8 @@ fn main_repo(root: &Path) -> Option<PathBuf> {
     common.parent().map(Path::to_path_buf)
 }
 
-pub(crate) fn has_claude_settings(workdir: &Path) -> bool {
+/// Har mappen (eller dess repo) egna Claude-inställningar?
+pub fn has_claude_settings(workdir: &Path) -> bool {
     let home = sc_core::config::home_dir().and_then(|h| h.canonicalize().ok());
     settings_below(workdir, home.as_deref())
 }

@@ -47,7 +47,7 @@ impl Pending {
 
     pub fn resolve(
         self,
-        permissions: &mut Permissions,
+        allowed: &std::sync::Mutex<Vec<String>>,
         write: impl FnOnce(Value) -> bool,
     ) -> AgentEvent {
         let request = self.request;
@@ -60,8 +60,11 @@ impl Pending {
             answer = ApprovalAnswer::new(request.id.clone(), false, false);
             by = "Run ended";
         }
-        if answer.allow && answer.always_for_chat && !permissions.allowed.contains(&request.tool) {
-            permissions.allowed.push(request.tool.clone());
+        if answer.allow && answer.always_for_chat {
+            let mut allowed = allowed.lock().unwrap();
+            if !allowed.contains(&request.tool) {
+                allowed.push(request.tool.clone());
+            }
         }
         AgentEvent::ApprovalResolved {
             request: Box::new(request),

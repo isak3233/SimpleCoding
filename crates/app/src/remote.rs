@@ -53,6 +53,16 @@ pub struct Remotes {
     connecting: HashSet<String>,
     imported: bool,
     refresh: bool,
+    /// Senaste svaren från VM:arna: (VM, mapp) och chat.
+    pub folder_trust: HashMap<(String, String), FolderTrust>,
+    pub allowed_tools: HashMap<Uuid, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FolderTrust {
+    /// Mappen har egna Claude-inställningar (hooks, MCP-servrar).
+    pub has_settings: bool,
+    pub trusted: bool,
 }
 
 impl Remotes {
@@ -411,6 +421,13 @@ pub fn queue_request(app: &mut App, name: &str, msg: ClientMsg) {
         app.status(e);
     }
 }
+/// Som `queue_request`, men bara om VM:en redan är ansluten. Får aldrig blockera UI-tråden.
+pub fn ask(app: &App, name: &str, msg: ClientMsg) -> bool {
+    app.remote
+        .connections
+        .get(name)
+        .is_some_and(|c| c.tx.send(msg).is_ok())
+}
 pub fn publish_queue(app: &App, session_id: Uuid) {
     for c in app
         .remote
@@ -541,12 +558,42 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 app.show_tasks();
             }
         }),
+        ServerMsg::FolderTrust {
+            path,
+            has_settings,
+            trusted,
+            error,
+        } => {
+            let key = (name.to_string(), path);
+            if let Some(e) = error {
+                app.remote.folder_trust.remove(&key);
+                app.status(format!("Cannot check the folder on {name}: {e}"));
+            } else {
+                app.remote.folder_trust.insert(
+                    key,
+                    FolderTrust {
+                        has_settings,
+                        trusted,
+                    },
+                );
+            }
+            Ok(())
+        }
+        ServerMsg::AllowedTools { session_id, tools } => {
+            if app.vm_of(session_id).as_deref() == Some(name) {
+                app.remote.allowed_tools.insert(session_id, tools);
+            }
+            Ok(())
+        }
         ServerMsg::Running { .. } | ServerMsg::Dir { .. } | ServerMsg::Usage { .. } => Ok(()),
         ServerMsg::Error { ref message }
             if [
                 "register_computer",
                 "computer_sessions",
                 "unregister_computer",
+                // Äldre daemoner: knapparna för VM-chattar visas då inte.
+                "`folder_trust`",
+                "`allowed_tools`",
             ]
             .iter()
             .any(|tag| message.contains(tag)) =>

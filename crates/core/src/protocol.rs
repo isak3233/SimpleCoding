@@ -239,6 +239,19 @@ pub enum ClientMsg {
     MakeDir {
         path: String,
     },
+    /// Får Claude använda mappens egna inställningar på VM:en? `set` ändrar svaret.
+    /// Finns med flit inte för datorn (`Computer…`): där bestämmer bara dess användare.
+    FolderTrust {
+        path: String,
+        #[serde(default)]
+        set: Option<bool>,
+    },
+    /// Verktyg med *Always allow* i en chat på VM:en. `clear` glömmer dem.
+    AllowedTools {
+        session_id: Uuid,
+        #[serde(default)]
+        clear: bool,
+    },
     Start {
         run: RunSpec,
     },
@@ -374,6 +387,21 @@ pub enum ServerMsg {
         entries: Vec<DirEntry>,
         #[serde(default)]
         error: Option<String>,
+    },
+    /// `path` är densamma som i frågan.
+    FolderTrust {
+        path: String,
+        #[serde(default)]
+        has_settings: bool,
+        #[serde(default)]
+        trusted: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    AllowedTools {
+        session_id: Uuid,
+        #[serde(default)]
+        tools: Vec<String>,
     },
     Sessions {
         #[serde(default)]
@@ -595,6 +623,25 @@ mod tests {
                 status: RunStatus::Cancelled,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn permission_messages_have_safe_defaults() {
+        let ask: ClientMsg =
+            serde_json::from_str(r#"{"type":"folder_trust","path":"/a"}"#).unwrap();
+        let path = "/a".to_string();
+        assert_eq!(ask, ClientMsg::FolderTrust { path, set: None });
+        let session_id = Uuid::nil();
+        let ask: ClientMsg = serde_json::from_str(&format!(
+            r#"{{"type":"allowed_tools","session_id":"{session_id}"}}"#
+        ))
+        .unwrap();
+        let clear = false;
+        assert_eq!(ask, ClientMsg::AllowedTools { session_id, clear });
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"folder_trust","path":"/a"}"#).unwrap(),
+            ServerMsg::FolderTrust { trusted: false, .. }
         ));
     }
 

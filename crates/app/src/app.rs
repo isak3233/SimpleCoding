@@ -847,6 +847,23 @@ impl App {
         Ok(RunCtl::Local(handle))
     }
 
+    /// VM:en som chatten kör på. `None` för lokala chattar.
+    pub fn vm_of(&self, id: Uuid) -> Option<String> {
+        match &self.session(id)?.target {
+            Target::Remote { name } => Some(name.clone()),
+            Target::Local => None,
+        }
+    }
+
+    /// Glömmer *Always allow* i en pågående lokal tur.
+    pub(crate) fn reset_running_approvals(&self, id: Uuid) {
+        if let Some(run) = self.runs.get(&id)
+            && let RunCtl::Local(handle) = &run.ctl
+        {
+            handle.reset_allowed();
+        }
+    }
+
     fn save_card(&self, id: Uuid) {
         if let Some(t) = self.transcripts.get(&id)
             && let Err(e) = self.store.save_approval_card(id, &t.approvals)

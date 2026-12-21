@@ -602,10 +602,17 @@ impl Store {
         Ok(())
     }
 
+    /// Glömmer *Always allow* i chatten. En pågående körning har en egen kopia: se
+    /// `RunHandle::reset_allowed`.
+    pub fn clear_allowed_tools(&self, id: Uuid) -> Result<()> {
+        self.set_meta(&format!("allowed-tools:{id}"), "[]")
+    }
+
     // ---- Betrodda mappar ----
 
     /// Får mappens egna Claude-inställningar (hooks, MCP-servrar) användas här?
-    /// Ligger i `meta`, som aldrig synkas och som inget protokollmeddelande kan ändra.
+    /// Ligger i `meta`, som aldrig synkas. På datorn kan inget protokollmeddelande ändra det;
+    /// på VM:en kan den som har daemonens token (`ClientMsg::FolderTrust`).
     pub fn folder_trusted(&self, path: &str) -> bool {
         self.meta(&trust_key(path))
             .is_ok_and(|v| v.as_deref() == Some("1"))
@@ -749,6 +756,20 @@ pub(crate) mod tests {
         assert!(!sent.contains("trusted"), "{sent}");
         store.set_folder_trusted(&project.path, false).unwrap();
         assert!(!store.folder_trusted(&project.path));
+    }
+
+    #[test]
+    fn allowed_tools_are_cleared_for_one_chat() {
+        let store = Store::in_memory().unwrap();
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        for id in ids {
+            store
+                .set_meta(&format!("allowed-tools:{id}"), r#"["Bash"]"#)
+                .unwrap();
+        }
+        store.clear_allowed_tools(ids[0]).unwrap();
+        assert!(store.allowed_tools(ids[0]).is_empty());
+        assert_eq!(store.allowed_tools(ids[1]), ["Bash"]);
     }
 
     #[test]

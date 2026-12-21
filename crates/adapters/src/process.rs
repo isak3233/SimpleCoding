@@ -28,6 +28,8 @@ pub struct RunHandle {
     cancelled: Arc<AtomicBool>,
     input: Arc<Mutex<Option<std::process::ChildStdin>>>,
     pending: Arc<Mutex<Vec<Pending>>>,
+    /// Verktyg med *Always allow* i chatten.
+    allowed: Arc<Mutex<Vec<String>>>,
     pid: u32,
 }
 
@@ -47,6 +49,17 @@ impl RunHandle {
             .iter_mut()
             .find(|p| p.request.id == answer.id)
             .is_some_and(|p| p.decide(answer, by))
+    }
+
+    /// Glömmer *Always allow* även i den pågående turen.
+    pub fn reset_allowed(&self) {
+        // Ett svar som ännu inte skickats gäller bara den här gången.
+        for p in self.pending.lock().unwrap().iter_mut() {
+            if let Some((answer, _)) = &mut p.decision {
+                answer.always_for_chat = false;
+            }
+        }
+        self.allowed.lock().unwrap().clear();
     }
 
     fn write(&self, value: serde_json::Value) -> bool {
@@ -183,7 +196,7 @@ pub fn spawn(
 pub(crate) fn spawn_input(
     mut cmd: Command,
     mut parser: Box<dyn EventParser>,
-    mut permissions: Permissions,
+    permissions: Permissions,
     prompt: Option<&str>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
@@ -198,6 +211,7 @@ pub(crate) fn spawn_input(
     let child = Arc::new(Mutex::new(Some(child)));
     let handle = RunHandle {
         pending: Default::default(),
+        allowed: Arc::new(Mutex::new(permissions.allowed)),
         input,
         child: child.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -259,9 +273,7 @@ pub(crate) fn spawn_input(
                 .extract_if(.., |p| p.decision.is_some() || Instant::now() >= p.deadline)
                 .collect();
             for p in ready {
-                sink(RunOutput::Event(
-                    p.resolve(&mut permissions, |v| h.write(v)),
-                ));
+                sink(RunOutput::Event(p.resolve(&h.allowed, |v| h.write(v))));
             }
             let line = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
                 Ok(line) => line,
@@ -301,14 +313,12 @@ pub(crate) fn spawn_input(
                             deadline: Instant::now() + permissions.timeout,
                             decision: None,
                         };
-                        if permissions.allowed.contains(&request.tool) {
+                        if h.allowed.lock().unwrap().contains(&request.tool) {
                             p.decide(
                                 sc_core::ApprovalAnswer::new(request.id.clone(), true, false),
                                 "Chat rule",
                             );
-                            sink(RunOutput::Event(
-                                p.resolve(&mut permissions, |v| h.write(v)),
-                            ));
+                            sink(RunOutput::Event(p.resolve(&h.allowed, |v| h.write(v))));
                             continue;
                         }
                         h.pending.lock().unwrap().push(p);
@@ -325,7 +335,7 @@ pub(crate) fn spawn_input(
         }
         let abandoned = std::mem::take(&mut *h.pending.lock().unwrap());
         for p in abandoned {
-            sink(RunOutput::Event(p.resolve(&mut permissions, |_| false)));
+            sink(RunOutput::Event(p.resolve(&h.allowed, |_| false)));
         }
         drop(readers);
         let exit = child.lock().unwrap().take().map(|mut c| c.wait());
@@ -434,6 +444,52 @@ mod tests {
                 |text| serde_json::json!({"type":"user","message":{"role":"user","content":text}})
             )
         );
+    }
+
+    #[test]
+    fn reset_makes_a_running_turn_ask_again() {
+        let ask = |id: &str| {
+            serde_json::json!({"type":"control_request","request_id":id,
+                "request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}})
+        };
+        let script = format!(
+            "read -r a; echo '{}'; read -r b; read -r c; echo '{}'; read -r d; echo '{}'",
+            ask("one"),
+            ask("two"),
+            r#"{"type":"result","is_error":false,"usage":{}}"#
+        );
+        let (tx, rx) = mpsc::channel();
+        let permissions = Permissions {
+            allowed: vec!["Bash".into()],
+            ..Default::default()
+        };
+        let handle = spawn_input(
+            sh(&script),
+            Box::new(ClaudeParser::default()),
+            permissions,
+            Some("go"),
+            move |out| {
+                let _ = tx.send(out);
+            },
+        )
+        .unwrap();
+        let next = || loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                RunOutput::Event(AgentEvent::ApprovalResolved { by, .. }) => break by,
+                RunOutput::Event(AgentEvent::ApprovalRequested { .. }) => break "asked".into(),
+                RunOutput::Exit(s) => panic!("{s:?}"),
+                _ => {}
+            }
+        };
+        assert_eq!(next(), "Chat rule");
+        handle.reset_allowed();
+        assert!(handle.inject("continue"));
+        assert_eq!(next(), "asked");
+        assert!(handle.answer(
+            sc_core::ApprovalAnswer::new("two".into(), true, false),
+            "User"
+        ));
+        assert_eq!(next(), "User");
     }
 
     #[test]
