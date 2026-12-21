@@ -1,5 +1,5 @@
 //! Översätter en `RunRequest` till respektive CLI:s kommandorad, tolkar utdata
-//! och kör processerna. Prompten skickas alltid som ett eget argument, aldrig via ett skal.
+//! och kör processerna. Prompten skickas via stdin eller eget argument, aldrig via ett skal.
 
 pub mod discover;
 pub mod parse;
@@ -59,12 +59,8 @@ pub fn efforts(provider: Provider) -> &'static [&'static str] {
 /// Namnet på MCP-servern som ger ledaren delegeringsverktygen.
 pub const MCP_NAME: &str = "simplecoding";
 
-impl AgentAdapter for Claude {
-    fn provider(&self) -> Provider {
-        Provider::Claude
-    }
-
-    fn run_command(&self, r: &RunRequest) -> CommandSpec {
+impl Claude {
+    fn command(r: &RunRequest, stream: bool) -> CommandSpec {
         let mut a = args(&[
             "-p",
             "--output-format",
@@ -88,10 +84,24 @@ impl AgentAdapter for Claude {
             a.push("--allowedTools".into());
             a.push(format!("mcp__{MCP_NAME}"));
         }
-        // `--` krävs: --mcp-config tar flera värden och prompten kan börja med '-'.
-        a.push("--".into());
-        a.push(r.prompt.clone());
+        if stream {
+            a.extend(args(&["--input-format", "stream-json"]));
+        } else {
+            // A positional prompt may start with a dash.
+            a.push("--".into());
+            a.push(r.prompt.clone());
+        }
         CommandSpec::new("claude", a)
+    }
+}
+
+impl AgentAdapter for Claude {
+    fn provider(&self) -> Provider {
+        Provider::Claude
+    }
+
+    fn run_command(&self, r: &RunRequest) -> CommandSpec {
+        Self::command(r, false)
     }
 
     /// Obs: `--remote-control` ignoreras tyst tillsammans med `-p` (testat i 2.1.329),
@@ -314,11 +324,11 @@ fn prepare_inner(
         instructions: run.instructions.clone(),
         edits_only: run.edits_only,
     };
-    let mut spec = adapter.run_command(&request);
-    if stream {
-        spec.args.truncate(spec.args.len() - 2);
-        spec.args.extend(args(&["--input-format", "stream-json"]));
-    }
+    let spec = if stream {
+        Claude::command(&request, true)
+    } else {
+        adapter.run_command(&request)
+    };
     let cmd = if own_group {
         process::command(&program, &spec, workdir)
     } else {

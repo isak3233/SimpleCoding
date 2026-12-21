@@ -767,7 +767,7 @@ export component Phone inherits Window {
                             }
                         }
                         if !msg.tool && msg.label != "Side agent": Rectangle {
-                            background: msg.label == "You" ? Theme.accent-soft
+                            background: msg.label.starts-with("You") ? Theme.accent-soft
                                 : msg.error ? Theme.danger.with-alpha(0.12)
                                 : Theme.card;
                             border-radius: 14px;

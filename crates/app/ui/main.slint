@@ -357,7 +357,7 @@ component Bubble inherits Rectangle {
             Pill { label: item.open ? "Running…" : "Finished"; status: item.open ? "running" : "done"; }
         }
         if item.role == "user" || item.role == "assistant": Text {
-            text: (item.role == "user" ? "You" : root.agent) + root.stamp;
+            text: (item.role == "user" ? (item.title == "" ? "You" : item.title) : root.agent) + root.stamp;
             font-size: Type.help; font-weight: 600; color: Ui.muted;
         }
         if item.role == "error": HorizontalLayout {

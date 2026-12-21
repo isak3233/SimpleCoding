@@ -27,13 +27,20 @@ impl QueuedMessage {
         }
     }
     pub fn time(&self) -> String {
-        chrono::DateTime::from_timestamp(self.created_at, 0)
-            .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
-            .unwrap_or_default()
+        crate::message_time::label(self.created_at)
     }
     pub fn preview(&self) -> String {
-        self.text
-            .split_whitespace()
+        let body = if self.source == Source::Side {
+            self.text
+                .lines()
+                .skip(1)
+                .find(|line| line.starts_with("- "))
+                .or_else(|| self.text.lines().nth(1))
+                .unwrap_or(&self.text)
+        } else {
+            &self.text
+        };
+        body.split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .chars()
@@ -41,9 +48,7 @@ impl QueuedMessage {
             .collect()
     }
 }
-pub fn injected(text: &str) -> String {
-    format!("sent during work\n{text}")
-}
+pub const DURING_WORK: &str = "You · sent during work";
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]

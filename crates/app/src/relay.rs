@@ -259,7 +259,7 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
         .map(|i| {
             let m = &i.msg;
             let label = match m.role {
-                Role::User => "You",
+                Role::User if m.title.is_empty() => "You",
                 Role::Assistant if m.title.is_empty() => s.leader.label(),
                 _ if m.title.is_empty() => m.role.id(),
                 _ => &m.title,

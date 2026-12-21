@@ -96,9 +96,19 @@ impl App {
                     && let Some(m) = q.0.iter().find(|m| m.id == id)
                     && handle.inject(&m.text)
                 {
-                    let text = sc_core::queue::injected(&m.text);
+                    let text = m.text.clone();
                     q.remove(id);
-                    self.on_output(session_id, RunOutput::Event(AgentEvent::User { text }));
+                    self.on_output(
+                        session_id,
+                        RunOutput::Event(AgentEvent::User {
+                            text,
+                            during_work: true,
+                        }),
+                    );
+                } else if let Some(item) = q.0.iter().find(|m| m.id == id)
+                    && item.source == sc_core::queue::Source::User
+                {
+                    q.force(id);
                 }
             } else if q.force(id) {
                 self.restart.insert(session_id, id);
@@ -624,7 +634,9 @@ impl App {
                 time: m.time().into(),
             })
             .collect();
-        w.set_queue_rows(ModelRc::from(rows.as_slice()));
+        if !w.get_queue_rows().iter().eq(rows.iter().cloned()) {
+            w.set_queue_rows(ModelRc::from(rows.as_slice()));
+        }
         w.set_queued_count(
             id.and_then(|id| self.queued.get(&id))
                 .map_or(0, |q| q.0.len() as i32),

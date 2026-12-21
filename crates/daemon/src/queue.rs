@@ -1,6 +1,6 @@
 use super::*;
 use rusqlite::OptionalExtension;
-use sc_core::queue::{Queue, Source, injected};
+use sc_core::queue::{Queue, Source};
 
 impl EventLog {
     pub(super) fn queue(&self, id: Uuid) -> anyhow::Result<Queue> {
@@ -18,11 +18,47 @@ impl EventLog {
         })
     }
     fn template(&self, id: Uuid) -> anyhow::Result<Option<RunSpec>> {
-        let row:Option<(String,Option<String>)>=self.0.query_row("SELECT template, conversation_id FROM sessions WHERE session_id=? AND template IS NOT NULL",[id.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        let Some((json, resume)) = row else {
+        let row = self
+            .0
+            .query_row(
+                "SELECT template, conversation_id, workdir, provider, model, yolo
+             FROM sessions WHERE session_id=?",
+                [id.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((template, resume, workdir, provider, model, yolo)) = row else {
             return Ok(None);
         };
-        let mut spec: RunSpec = serde_json::from_str(&json)?;
+        let mut spec: RunSpec = if let Some(json) = template {
+            serde_json::from_str(&json)?
+        } else {
+            // Chats created before queue support have no stored workflow.
+            RunSpec {
+                session_id: id,
+                workdir,
+                provider: sc_core::Provider::from_id(&provider)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown provider for {id}"))?,
+                model,
+                yolo,
+                prompt: String::new(),
+                resume: None,
+                delegation: true,
+                effort: None,
+                instructions: None,
+                edits_only: false,
+                hidden: false,
+            }
+        };
         spec.resume = resume.or(spec.resume);
         Ok(Some(spec))
     }
@@ -52,31 +88,31 @@ impl Daemon {
     }
     pub(super) fn change(self: &Arc<Self>, msg: ClientMsg) -> anyhow::Result<()> {
         let mut runs = self.runs.lock().unwrap();
-        let (id, add, remove, force) = match msg {
-            ClientMsg::QueueAdd {
-                session_id,
-                text,
-                source,
-            } if !text.trim().is_empty() => (session_id, Some((text, source)), None, None),
-            ClientMsg::QueueRemove { session_id, id } => (session_id, None, Some(id), None),
-            ClientMsg::QueueSendNow { session_id, id } => (session_id, None, None, Some(id)),
+        let id = match &msg {
+            ClientMsg::QueueAdd { session_id, .. }
+            | ClientMsg::QueueRemove { session_id, .. }
+            | ClientMsg::QueueSendNow { session_id, .. } => *session_id,
             _ => return Ok(()),
         };
         let mut q = self.log.lock().unwrap().queue(id)?;
-        if let Some(key) = remove {
-            q.remove(key);
-            if let Some(r) = runs.get_mut(&id)
-                && r.restart == Some(key)
-            {
-                r.restart = None;
+        let force = matches!(msg, ClientMsg::QueueSendNow { .. });
+        let key = match msg {
+            ClientMsg::QueueRemove { id: key, .. } => {
+                q.remove(key);
+                if let Some(r) = runs.get_mut(&id)
+                    && r.restart == Some(key)
+                {
+                    r.restart = None;
+                }
+                return self.save(id, q);
             }
-            return self.save(id, q);
-        }
-        let side = add.is_some_and(|(text, source)| {
-            q.add(text, source);
-            source == Source::Side
-        });
-        let key = force.or_else(|| side.then(|| q.0.last().unwrap().id));
+            ClientMsg::QueueAdd { text, source, .. } if !text.trim().is_empty() => {
+                let key = q.add(text, source);
+                (source == Source::Side).then_some(key)
+            }
+            ClientMsg::QueueSendNow { id: key, .. } => Some(key),
+            _ => return Ok(()),
+        };
         if let Some(r) = runs.get_mut(&id) {
             if let Some(key) = key
                 && let Some(m) = q.0.iter().find(|m| m.id == key)
@@ -88,14 +124,15 @@ impl Daemon {
                             seq,
                             at: sc_core::now(),
                             event: AgentEvent::User {
-                                text: injected(&m.text),
+                                during_work: true,
+                                text: m.text.clone(),
                             },
                         });
                         q.remove(key);
-                    } else if force.is_some() {
+                    } else if force {
                         q.force(key);
                     }
-                } else if force.is_some() {
+                } else if force {
                     q.force(key);
                     r.restart = Some(key);
                     r.handle.cancel();
@@ -103,13 +140,14 @@ impl Daemon {
             }
             return self.save(id, q);
         }
-        if let Some(key) = force
+        if force
+            && let Some(key) = key
             && !q.force(key)
         {
             return Ok(());
         }
         self.save(id, q)?;
-        self.advance(&mut runs, id, force.is_some())
+        self.advance(&mut runs, id, force)
     }
     pub(super) fn advance(
         self: &Arc<Self>,

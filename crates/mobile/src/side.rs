@@ -36,10 +36,12 @@ impl Side {
             .items
             .iter()
             .rev()
-            .filter(|i| i.tool.is_none() && (i.label == "You" || i.label == s.provider.label()))
+            .filter(|i| {
+                i.tool.is_none() && (i.label.starts_with("You") || i.label == s.provider.label())
+            })
             .take(6)
             .map(|i| {
-                let who = if i.label == "You" {
+                let who = if i.label.starts_with("You") {
                     "User"
                 } else {
                     "Main agent"
@@ -112,7 +114,7 @@ impl Side {
         }
         self.main_seq = seq;
         if let ServerMsg::Event {
-            event: E::User { text },
+            event: E::User { text, .. },
             ..
         } = msg
             && self.pending.front() == Some(text)
@@ -212,6 +214,7 @@ mod tests {
             session_id: id,
             seq: 1,
             event: E::User {
+                during_work: false,
                 text: "recent".into(),
             },
         });

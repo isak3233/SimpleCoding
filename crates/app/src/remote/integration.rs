@@ -297,7 +297,10 @@ fn computer_host() {
                     relay
                         .output(
                             id,
-                            &RunOutput::Event(AgentEvent::User { text: text.clone() }),
+                            &RunOutput::Event(AgentEvent::User {
+                                during_work: false,
+                                text: text.clone(),
+                            }),
                         )
                         .unwrap(),
                 );

@@ -183,7 +183,11 @@ impl Transcript {
     }
 
     fn open_assistant(&mut self) -> Option<usize> {
-        let i = self.items.len().checked_sub(1)?;
+        // An injected user bubble may follow the still-streaming answer.
+        let i = self
+            .items
+            .iter()
+            .rposition(|i| i.msg.title != sc_core::queue::DURING_WORK)?;
         let item = &self.items[i];
         (item.open && item.msg.role == Role::Assistant).then_some(i)
     }
@@ -231,7 +235,14 @@ impl Transcript {
     pub fn apply(&mut self, event: &AgentEvent) -> Vec<Message> {
         let mut done = Vec::new();
         match event {
-            AgentEvent::User { text } => done.push(self.add(Role::User, "", text)),
+            AgentEvent::User { text, during_work } => {
+                let title = if *during_work {
+                    sc_core::queue::DURING_WORK
+                } else {
+                    ""
+                };
+                done.push(self.add(Role::User, title, text));
+            }
             AgentEvent::TextDelta { text } => match self.open_assistant() {
                 Some(i) => {
                     self.items[i].msg.body.push_str(text);
@@ -296,7 +307,7 @@ impl Transcript {
                 self.quota_hit |= quota;
                 let body = if *quota {
                     format!(
-                        "{message}\n\nQuota exhausted. Choose another leader in the top bar and send again."
+                        "{message}\n\nQuota exhausted. Queued messages are kept. Choose another leader in the top bar and send again."
                     )
                 } else {
                     message.clone()
@@ -439,6 +450,23 @@ mod tests {
         assert!(!t.is_running());
     }
 
+    #[test]
+    fn injected_prompt_preserves_the_open_assistant_message() {
+        let mut t = Transcript::new(Uuid::new_v4());
+        t.apply(&delta("He"));
+        t.apply(&AgentEvent::User {
+            text: "extra".into(),
+            during_work: true,
+        });
+        t.apply(&delta("llo"));
+        let done = t.apply(&AgentEvent::Text {
+            text: "Hello!".into(),
+        });
+        assert_eq!(t.items.len(), 2);
+        assert_eq!(done[0].body, "Hello!");
+        assert_eq!(t.items[1].msg.title, sc_core::queue::DURING_WORK);
+        assert_eq!(t.items[1].msg.body, "extra");
+    }
     #[test]
     fn tool_call_closes_text_and_waits_for_result() {
         let mut t = Transcript::new(Uuid::new_v4());

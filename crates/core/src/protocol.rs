@@ -492,7 +492,10 @@ mod tests {
                 at: 123,
                 session_id: id,
                 seq: 1,
-                event: AgentEvent::User { text: "hej".into() },
+                event: AgentEvent::User {
+                    during_work: false,
+                    text: "hej".into(),
+                },
             },
         ] {
             assert_eq!(

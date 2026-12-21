@@ -162,7 +162,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     let events = [
         E::Limits { windows: providers[0].windows.clone() },
         E::Context { used: 45000, window: 1000000 },
-        E::User {
+        E::User { during_work:false,
             text: "Review the search panel and summarize what needs fixing.".into(),
         },
         E::ToolCall {

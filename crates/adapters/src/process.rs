@@ -32,13 +32,13 @@ impl RunHandle {
         let Some(pipe) = input.as_mut() else {
             return false;
         };
-        !self.is_cancelled()
-            && writeln!(
-                pipe,
-                "{}",
-                serde_json::json!({"type":"user","message":{"role":"user","content":text}})
-            )
-            .is_ok()
+        if self.is_cancelled() {
+            return false;
+        }
+        let mut line =
+            serde_json::json!({"type":"user","message":{"role":"user","content":text}}).to_string();
+        line.push('\n');
+        pipe.write_all(line.as_bytes()).is_ok()
     }
     pub fn pid(&self) -> u32 {
         self.pid

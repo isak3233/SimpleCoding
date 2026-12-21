@@ -102,7 +102,9 @@ impl EventLog {
                 run.provider.id(),
                 run.model,
                 title,
-                run.yolo,serde_json::to_string(&template).unwrap(),run.resume
+                run.yolo,
+                serde_json::to_string(&template).unwrap(),
+                run.resume
             ],
         )?;
         Ok(())
@@ -246,15 +248,6 @@ impl Daemon {
         }))
     }
 
-    fn next_seq(&self, session: Uuid) -> u64 {
-        let mut seqs = self.seqs.lock().unwrap();
-        let seq = seqs
-            .entry(session)
-            .or_insert_with(|| self.log.lock().unwrap().last_seq(session));
-        *seq += 1;
-        *seq
-    }
-
     /// Sparar och sänder ett meddelande med nästa löpnummer.
     fn emit(
         &self,
@@ -262,7 +255,14 @@ impl Daemon {
         provider: sc_core::Provider,
         make: impl FnOnce(u64) -> ServerMsg,
     ) {
-        let seq = self.next_seq(session);
+        // Injection and stdout can race. Keep allocation, storage and broadcast
+        // in one critical section so followers never skip an earlier event.
+        let mut seqs = self.seqs.lock().unwrap();
+        let cursor = seqs
+            .entry(session)
+            .or_insert_with(|| self.log.lock().unwrap().last_seq(session));
+        *cursor += 1;
+        let seq = *cursor;
         let msg = make(seq);
         self.log
             .lock()
@@ -334,6 +334,21 @@ impl Daemon {
                         AgentEvent::Error { quota: true, .. } => quota = true,
                         _ => {}
                     }
+                    let event = match event {
+                        AgentEvent::Error {
+                            quota: true,
+                            mut message,
+                        } if main => {
+                            message.push_str(
+                                " Automatic queue delivery paused. Queued messages are kept.",
+                            );
+                            AgentEvent::Error {
+                                quota: true,
+                                message,
+                            }
+                        }
+                        other => other,
+                    };
                     me.emit(id, provider, |seq| ServerMsg::Event {
                         at: sc_core::now(),
                         session_id: id,
@@ -388,7 +403,10 @@ impl Daemon {
                 at: sc_core::now(),
                 session_id: id,
                 seq,
-                event: AgentEvent::User { text: run.prompt },
+                event: AgentEvent::User {
+                    during_work: false,
+                    text: run.prompt,
+                },
             });
         }
         runs.insert(
@@ -512,8 +530,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                             start_failed(&daemon, id, provider, e);
                         }
                     }
-                    m @ (ClientMsg::QueueAdd{..}|ClientMsg::QueueRemove{..}|ClientMsg::QueueSendNow{..})=>{
-                        if let Err(e)=daemon.change(m){send(&mut socket,&ServerMsg::Error{message:e.to_string()}).await;}
+                    m @ (ClientMsg::QueueAdd { .. } | ClientMsg::QueueRemove { .. } | ClientMsg::QueueSendNow { .. }) => {
+                        if let Err(e) = daemon.change(m) {
+                            send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
+                        }
                     }
                     ClientMsg::Cancel { session_id } => daemon.cancel(session_id),
                     ClientMsg::Attach { session_id, after_seq } => {
@@ -523,7 +543,8 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                             if let Some((_, seq)) = session_of(m) { last = seq; }
                             if !send(&mut socket, m).await { return; }
                         }
-                        following.insert(session_id, last);if !send(&mut socket,&daemon.snapshot(session_id)).await{break;}
+                        following.insert(session_id, last);
+                        if !send(&mut socket, &daemon.snapshot(session_id)).await { break; }
                     }
                     ClientMsg::Sessions => {
                         let reply = {
@@ -554,12 +575,16 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                                 if let Some((_, seq)) = session_of(m) { following.insert(id, seq); }
                                 if !send(&mut socket, m).await { return; }
                             }
+                            if !send(&mut socket,&daemon.snapshot(id)).await { return; }
                         }
                         continue;
                     }
                     Err(_) => break,
                 };
-                if let ServerMsg::Queue{session_id,..}=&msg && following.contains_key(session_id) && !send(&mut socket,&daemon.snapshot(*session_id)).await{break;}
+                if let ServerMsg::Queue { session_id, .. } = &msg {
+                    if following.contains_key(session_id) && !send(&mut socket, &daemon.snapshot(*session_id)).await { break; }
+                    continue;
+                }
                 let Some((id, seq)) = session_of(&msg) else { continue };
                 match following.get(&id) {
                     Some(last) if seq > *last => {

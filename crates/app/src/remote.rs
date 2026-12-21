@@ -26,6 +26,7 @@ pub struct Connection {
     id: Uuid,
     last_poll: Instant,
     imports: import::Imports,
+    following: HashSet<Uuid>,
     relay: relay::Relay,
 }
 
@@ -281,10 +282,12 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
             id,
             last_poll: Instant::now(),
             imports: Default::default(),
+            following: Default::default(),
             relay: Default::default(),
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
+    follow_current(app);
     refresh_relay(app);
     tx
 }
@@ -375,6 +378,28 @@ fn connection(app: &mut App, name: &str) -> Result<mpsc::Sender<ClientMsg>, Stri
     Ok(tx)
 }
 
+// Attach even when the transcript is up to date. Queue changes have no event sequence.
+pub fn follow_current(app: &mut App) {
+    let Some(s) = app.current_session() else {
+        return;
+    };
+    let sc_core::Target::Remote { name } = &s.target else {
+        return;
+    };
+    let session_id = s.id;
+    let name = name.clone();
+    if !app.has_run(session_id)
+        && let Some(c) = app.remote.connections.get_mut(&name)
+        && c.following.insert(session_id)
+    {
+        let after_seq = stored_seq(&app.store, session_id).unwrap_or_default();
+        let _ = c.tx.send(ClientMsg::Attach {
+            session_id,
+            after_seq,
+        });
+    }
+}
+
 pub fn queue_request(app: &mut App, name: &str, msg: ClientMsg) {
     if let Err(e) = connection(app, name)
         .and_then(|tx| tx.send(msg).map_err(|_| "Daemon connection closed.".into()))
@@ -396,6 +421,12 @@ pub fn publish_queue(app: &App, session_id: Uuid) {
 pub fn start(app: &mut App, name: &str, run: RunSpec) -> Result<RemoteRun, String> {
     let tx = connection(app, name)?;
     let session_id = run.session_id;
+    app.remote
+        .connections
+        .get_mut(name)
+        .unwrap()
+        .following
+        .insert(session_id);
     tx.send(ClientMsg::Start { run })
         .map_err(|_| "Daemon connection closed.".to_string())?;
     app.remote.started.insert(session_id);
@@ -445,6 +476,12 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             if app.sessions().iter().any(|s| {
                 s.id == session_id && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
             }) {
+                app.remote
+                    .connections
+                    .get_mut(name)
+                    .unwrap()
+                    .following
+                    .insert(session_id);
                 app.queued.insert(session_id, sc_core::queue::Queue(items));
                 app.show_extras();
             }
@@ -519,6 +556,32 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
 }
 
 fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_store::Result<()> {
+    // A user event following Done can start an unattended daemon turn. Give
+    // it a live Stop handle, while keeping historical imports side-effect free.
+    if !app.has_run(id)
+        && matches!(
+            &out,
+            RunOutput::Event(AgentEvent::User {
+                during_work: false,
+                ..
+            })
+        )
+        && seq == stored_seq(&app.store, id)?.saturating_add(1)
+        && app.remote.connections[name].following.contains(&id)
+        && app.sessions().iter().any(|s| {
+            s.id == id
+                && !s.archived
+                && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
+        })
+    {
+        app.attach_remote(
+            id,
+            RemoteRun {
+                session_id: id,
+                tx: app.remote.connections[name].tx.clone(),
+            },
+        );
+    }
     if app.has_run(id) {
         if seq <= stored_seq(&app.store, id)? {
             return Ok(());
@@ -527,9 +590,15 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
             && app.remote.started.remove(&id);
         if matches!(out, RunOutput::Exit(_)) {
             app.remote.started.remove(&id);
+            app.remote
+                .connections
+                .get_mut(name)
+                .unwrap()
+                .following
+                .insert(id);
         }
         app.store.set_meta(&seq_key(id), &seq.to_string())?;
-        if !own || !matches!(out, RunOutput::Event(AgentEvent::User { .. })) {
+        if !own {
             app.output_at(id, Some(seq), out);
         }
     } else if let Some(c) = app.remote.connections.get_mut(name) {

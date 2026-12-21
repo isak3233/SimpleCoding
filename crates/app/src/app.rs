@@ -477,6 +477,7 @@ impl App {
             return;
         }
         self.current = Some(id);
+        crate::remote::follow_current(self);
         self.selected_project = self.session(id).map(|s| s.project_id);
         self.transcript(id).dirty_from = 0;
         self.chat_model.set_vec(Vec::new());
@@ -755,7 +756,10 @@ impl App {
             crate::remote::publish(
                 self,
                 id,
-                &RunOutput::Event(AgentEvent::User { text: shown.into() }),
+                &RunOutput::Event(AgentEvent::User {
+                    during_work: false,
+                    text: shown.into(),
+                }),
             );
         }
         self.status("");
@@ -1032,6 +1036,7 @@ impl App {
     }
 
     pub fn attach_remote(&mut self, id: Uuid, run: crate::remote::RemoteRun) {
+        self.update_session(id, |s| s.status = RunStatus::Running);
         self.runs.insert(
             id,
             Running {

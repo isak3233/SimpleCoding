@@ -219,11 +219,20 @@ impl Chat {
                             self.context.1 = window;
                         }
                     }
-                    E::User { text } => {
+                    E::User { text, during_work } => {
                         if self.info.title.is_empty() {
                             self.info.title = text.chars().take(80).collect();
                         }
-                        self.push(Role::User, "You", text, false, at)
+                        let stream = self.stream;
+                        let label = if during_work {
+                            sc_core::queue::DURING_WORK
+                        } else {
+                            "You"
+                        };
+                        self.push(Role::User, label, text, false, at);
+                        if during_work {
+                            self.stream = stream;
+                        }
                     }
                     E::Started { conversation_id } => {
                         self.info.conversation_id = Some(conversation_id)
@@ -319,6 +328,7 @@ mod tests {
         c.info.session_id = session_id;
         for (i, event) in [
             E::User {
+                during_work: false,
                 text: "hello".into(),
             },
             E::Started {
@@ -435,6 +445,7 @@ mod tests {
             seq: 7,
             at: 0,
             event: E::User {
+                during_work: false,
                 text: "unrelated".into(),
             },
         });

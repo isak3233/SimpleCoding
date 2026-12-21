@@ -6,6 +6,7 @@ pub mod markdown;
 pub mod message_time;
 pub mod pairing;
 pub mod protocol;
+pub mod queue;
 pub mod side;
 pub mod summary;
 pub mod workflow_text;
@@ -494,4 +495,3 @@ mod tests {
         assert_eq!(v["mcpServers"]["simplecoding"]["env"]["A"], "b");
     }
 }
-pub mod queue;

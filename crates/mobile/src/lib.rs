@@ -183,7 +183,6 @@ fn show_queue(w: &Phone, items: &[sc_core::queue::QueuedMessage]) {
     w.set_queue_rows(ModelRc::from(rows.as_slice()));
 }
 fn show_chat(w: &Phone, c: &mut Chat) {
-    show_queue(w, &c.queue);
     w.set_project(basename(&c.info.workdir).into());
     w.set_agent(c.info.provider.label().into());
     w.set_quota(c.quota.as_str().into());
@@ -325,6 +324,7 @@ impl App {
         }
         c.set_quota(self.quotas.get(&c.info.provider));
         self.show_helpers(w, c.info.session_id);
+        show_queue(w, &c.queue);
         show_chat(w, &mut c);
         self.chat = Some(c);
         w.set_page(3);

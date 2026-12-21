@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     /// Användarens prompt för turen.
-    User { text: String },
+    User {
+        text: String,
+        #[serde(default)]
+        during_work: bool,
+    },
     /// Ledarens konversations-id, för att kunna fortsätta chatten.
     Started { conversation_id: String },
     /// En bit text medan den strömmar.
