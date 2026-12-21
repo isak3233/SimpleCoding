@@ -700,6 +700,7 @@ export component MainWindow inherits Window {
     changed agent-open => { Tip.message = ""; }
     changed summary-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
+    changed trusting-folder-id => { Tip.message = ""; }
     preferred-width: 1160px;
     preferred-height: 860px;
     min-width: 960px;
@@ -776,6 +777,15 @@ export component MainWindow inherits Window {
     callback question-dismiss();
     in property <string> presence-warning;
     callback recheck-presence();
+    in-out property <bool> folder-untrusted-notice;
+    in-out property <bool> folder-trusted-settings;
+    in-out property <string> trusting-folder-id;
+    in-out property <string> trusting-folder-path;
+    in-out property <string> allowed-tools;
+    callback request-trust-folder();
+    callback confirm-trust-folder(string);
+    callback untrust-folder();
+    callback reset-allowed-tools();
 
     // Usage (Ctrl+U)
     in-out property <bool> usage-open;
@@ -986,11 +996,13 @@ export component MainWindow inherits Window {
                 }
                 return reject;
             }
-            if root.confirming || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.agent-open || root.summary-open {
+            if root.confirming || root.trusting-folder-id != "" || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.agent-open || root.summary-open {
                 if event.text == Key.Escape {
                     root.agent-open = false;
                     root.summary-open = false;
                     root.confirming = false;
+                    root.trusting-folder-id = "";
+                    root.trusting-folder-path = "";
                     root.adding-project = false;
                     root.settings-open = false;
                     root.usage-open = false;
@@ -1213,6 +1225,29 @@ export component MainWindow inherits Window {
                         enabled: !root.running; placeholder-text: "Custom model ID";
                         text <=> root.model-text;
                         edited(t) => { root.model-edited(t); }
+                    }
+                }
+                if root.has-chat && (root.allowed-tools != "" || root.folder-trusted-settings): HorizontalLayout {
+                    spacing: Ui.sm;
+                    height: Ui.control;
+                    if root.allowed-tools != "": HorizontalLayout {
+                        spacing: Ui.sm;
+                        Text {
+                            text: "Always allowed: " + root.allowed-tools;
+                            font-size: Type.help;
+                            color: Ui.muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Tooltip {
+                            hint: "Clear saved Always allow approvals for this chat";
+                            Button { text: "Reset"; clicked => { root.reset-allowed-tools(); } }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.folder-trusted-settings: Tooltip {
+                        hint: "Skip this folder's Claude hooks and MCP servers from the next message";
+                        Button { text: "Stop trusting this folder"; clicked => { root.untrust-folder(); } }
                     }
                 }
 
@@ -1480,6 +1515,28 @@ export component MainWindow inherits Window {
                     ink: Palette.foreground; accent: Ui.info; muted: Ui.muted;
                     act(key, now) => { root.queue-action(key, now); }
                 }
+                if root.has-chat && root.folder-untrusted-notice: Rectangle {
+                    background: Ui.card;
+                    border-radius: Ui.radius;
+                    border-width: 1px;
+                    border-color: Ui.line;
+                    HorizontalLayout {
+                        padding-left: Ui.md; padding-right: Ui.xs; padding-top: Ui.xs; padding-bottom: Ui.xs;
+                        spacing: Ui.sm;
+                        Text {
+                            text: "This folder has its own Claude settings. They are skipped because they can run programs.";
+                            font-size: Type.help;
+                            color: Ui.muted;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Tooltip {
+                            hint: "Allow Claude to run hooks and MCP servers from this folder";
+                            Button { text: "Trust this folder"; clicked => { root.request-trust-folder(); } }
+                        }
+                    }
+                }
                 Rectangle {
                     visible: root.has-chat;
                     height: root.has-chat ? compose.preferred-height : 0px;
@@ -1518,7 +1575,7 @@ export component MainWindow inherits Window {
                                             }
                                             return accept;
                                         }
-                                        if input.text != "" && root.has-chat && !root.settings-open && !root.adding-project && !root.confirming {
+                                        if input.text != "" && root.has-chat && !root.settings-open && !root.adding-project && !root.confirming && root.trusting-folder-id == "" {
                                             root.send(input.text);
                                             input.text = "";
                                             root.input-edited("");
@@ -1913,6 +1970,28 @@ export component MainWindow inherits Window {
                         Tooltip { hint: "Keep approvals enabled"; Button { text: "Cancel"; clicked => { root.confirming = false; } } }
                         Tooltip { hint: "Allow all actions without approval"; Button { primary: true; danger: true; text: "Enable full access";
                                 clicked => { root.trusted = remember.checked; root.confirming = false; root.access(true); }
+                            } }
+                    }
+                }
+            }
+        }
+        if root.trusting-folder-id != "": Rectangle {
+            background: Ui.veil; TouchArea {}
+            Panel {
+                height: trust-form.preferred-height;
+                trust-form := VerticalLayout {
+                    padding: Ui.xl; spacing: Ui.md;
+                    Text { text: "Trust " + root.trusting-folder-path + "?"; font-size: Type.title; font-weight: 600; wrap: word-wrap; }
+                    Text { text: "Claude will run hooks and MCP servers from this folder without asking. Only do this for code you trust."; wrap: word-wrap; }
+                    Rule {}
+                    HorizontalLayout { alignment: end; spacing: Ui.sm;
+                        Tooltip { hint: "Keep skipping this folder's Claude settings"; Button { text: "Cancel"; clicked => { root.trusting-folder-id = ""; root.trusting-folder-path = ""; } } }
+                        Tooltip { hint: "Allow Claude to run hooks and MCP servers from this folder"; Button { primary: true; danger: true; text: "Trust";
+                                clicked => {
+                                    root.confirm-trust-folder(root.trusting-folder-id);
+                                    root.trusting-folder-id = "";
+                                    root.trusting-folder-path = "";
+                                }
                             } }
                     }
                 }

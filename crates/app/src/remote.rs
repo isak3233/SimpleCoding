@@ -302,6 +302,11 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
     );
     let _ = tx.send(ClientMsg::Sessions);
     follow_current(app);
+    if let Some(s) = app.current_session()
+        && matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
+    {
+        app.ask_chat_permissions(s.id);
+    }
     refresh_relay(app);
     tx
 }
@@ -564,7 +569,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             trusted,
             error,
         } => {
-            let key = (name.to_string(), path);
+            let key = (name.to_string(), path.clone());
             if let Some(e) = error {
                 app.remote.folder_trust.remove(&key);
                 app.status(format!("Cannot check the folder on {name}: {e}"));
@@ -577,11 +582,20 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     },
                 );
             }
+            if app.current_session().is_some_and(|s| {
+                matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
+                    && s.workdir == path
+            }) {
+                app.refresh_permissions();
+            }
             Ok(())
         }
         ServerMsg::AllowedTools { session_id, tools } => {
             if app.vm_of(session_id).as_deref() == Some(name) {
                 app.remote.allowed_tools.insert(session_id, tools);
+                if app.current_session().is_some_and(|s| s.id == session_id) {
+                    app.refresh_permissions();
+                }
             }
             Ok(())
         }
@@ -684,7 +698,15 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
             }
             app.remote.refresh = true;
         }
+        let ask_perms = matches!(out, RunOutput::Exit(_))
+            || matches!(
+                &out,
+                RunOutput::Event(AgentEvent::ApprovalResolved { answer, .. }) if answer.always_for_chat
+            );
         app.remote.imported |= c.imports.accept(&app.store, name, id, seq, out)?;
+        if ask_perms && app.current_session().is_some_and(|s| s.id == id) {
+            app.ask_chat_permissions(id);
+        }
     }
     Ok(())
 }

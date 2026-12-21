@@ -238,6 +238,7 @@ impl App {
             .is_some_and(|id| !self.sessions.iter().any(|s| s.id == id))
         {
             self.current = None;
+            self.refresh_permissions();
             self.show_chat();
         }
         self.refresh_sidebar();
@@ -451,6 +452,7 @@ impl App {
                 self.select_chat(next);
                 return;
             }
+            self.refresh_permissions();
             self.show_chat();
         }
         self.refresh_sidebar();
@@ -490,6 +492,8 @@ impl App {
         }
         self.current = Some(id);
         crate::remote::follow_current(self);
+        self.ask_chat_permissions(id);
+        self.refresh_permissions();
         self.selected_project = self.session(id).map(|s| s.project_id);
         self.transcript(id).dirty_from = 0;
         self.chat_model.set_vec(Vec::new());
@@ -728,6 +732,8 @@ impl App {
             );
         }
         self.show_toolbar();
+        self.ask_chat_permissions(id);
+        self.refresh_permissions();
         self.refresh_sidebar();
     }
 
@@ -944,6 +950,7 @@ impl App {
     }
     pub fn answer_approval(&mut self, id: Uuid, answer: sc_core::ApprovalAnswer, by: &'static str) {
         if let Some(Target::Remote { name }) = self.session(id).map(|s| s.target.clone()) {
+            let always = answer.always_for_chat;
             crate::remote::queue_request(
                 self,
                 &name,
@@ -952,6 +959,9 @@ impl App {
                     answer,
                 },
             );
+            if always {
+                self.ask_chat_permissions(id);
+            }
         } else if let Some(run) = self.runs.get(&id)
             && let RunCtl::Local(handle) = &run.ctl
         {
@@ -1005,6 +1015,15 @@ impl App {
                 {
                     self.status(e.to_string());
                 }
+                if let AgentEvent::ApprovalResolved { answer, .. } = &e {
+                    if seq.is_none() {
+                        if self.current == Some(id) {
+                            self.refresh_permissions();
+                        }
+                    } else if answer.always_for_chat {
+                        self.ask_chat_permissions(id);
+                    }
+                }
                 if let AgentEvent::Usage {
                     input_tokens,
                     output_tokens,
@@ -1052,6 +1071,10 @@ impl App {
                 }
                 self.refresh_sidebar();
                 self.after_run(id, status);
+                self.ask_chat_permissions(id);
+                if self.current == Some(id) {
+                    self.refresh_permissions();
+                }
                 crate::sync::start_with(self, true);
             }
         }

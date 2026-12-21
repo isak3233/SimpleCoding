@@ -1,7 +1,5 @@
 //! Vad en chat får göra utan att fråga: betrodd mapp och *Always allow*. Lokala chattar
 //! ändras direkt i databasen, VM-chattar genom daemonen. Telefonen når inget av detta.
-// Knapparna i chatten kommer i ett senare steg.
-#![allow(dead_code)]
 
 use crate::app::App;
 use crate::remote::{self, FolderTrust};
@@ -59,6 +57,8 @@ impl App {
             remote::queue_request(self, &vm, ClientMsg::FolderTrust { path, set });
         } else if let Err(e) = self.store.set_folder_trusted(&path, trusted) {
             self.status(e.to_string());
+        } else {
+            self.refresh_permissions();
         }
     }
 
@@ -80,7 +80,45 @@ impl App {
         self.reset_running_approvals(id);
         if let Err(e) = self.store.clear_allowed_tools(id) {
             self.status(e.to_string());
+        } else {
+            self.refresh_permissions();
         }
+    }
+
+    /// Uppdaterar betrodd mapp och *Always allow* i UI:t för den valda chatten.
+    /// Anropas vid byte av chat, avslutad tur, godkännande eller knapptryck — aldrig per token.
+    pub fn refresh_permissions(&self) {
+        let w = &self.window;
+        let Some(s) = self.current_session() else {
+            w.set_folder_untrusted_notice(false);
+            w.set_folder_trusted_settings(false);
+            w.set_allowed_tools("".into());
+            return;
+        };
+        let is_claude = s.leader == sc_core::Provider::Claude;
+        let untrusted = is_claude && self.has_untrusted_settings(s.id);
+        let trusted = is_claude
+            && !untrusted
+            && self
+                .chat_folder_trust(s.id)
+                .is_some_and(|f| f.has_settings && f.trusted);
+        w.set_folder_untrusted_notice(untrusted);
+        w.set_folder_trusted_settings(trusted);
+        let tools = self
+            .chat_allowed_tools(s.id)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.join(", "))
+            .unwrap_or_default();
+        w.set_allowed_tools(tools.into());
+    }
+
+    pub fn open_trust_confirmation(&self) {
+        let Some(s) = self.current_session() else {
+            return;
+        };
+        self.window.set_trusting_folder_id(s.id.to_string().into());
+        self.window
+            .set_trusting_folder_path(s.workdir.as_str().into());
     }
 }
 
