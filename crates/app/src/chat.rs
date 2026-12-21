@@ -3,6 +3,7 @@
 
 use sc_core::{AgentEvent, Message, Role, RunStatus};
 use serde_json::Value;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 const MAX_DETAIL: usize = 20_000;
@@ -32,6 +33,8 @@ pub struct Transcript {
     pub approvals: sc_core::Approvals,
     pub session_id: Uuid,
     pub items: Vec<Item>,
+    /// Start indices of expanded tool runs (keyed by first item index in `items`).
+    pub expanded_runs: HashSet<usize>,
     /// Första inlägget som ändrats sedan UI:t senast synkades.
     pub dirty_from: usize,
     pub usage: Option<Usage>,
@@ -105,6 +108,7 @@ impl Transcript {
             session_id,
             approvals: Default::default(),
             items: Vec::new(),
+            expanded_runs: HashSet::new(),
             dirty_from: 0,
             usage: None,
             quota_hit: false,
@@ -368,6 +372,29 @@ impl Transcript {
             item.expanded = !item.expanded;
             self.mark_dirty(index);
         }
+    }
+
+    pub fn toggle_run(&mut self, start: usize) {
+        if !self.expanded_runs.remove(&start) {
+            self.expanded_runs.insert(start);
+        }
+        self.mark_dirty(start);
+    }
+
+    pub fn tool_entries(&self) -> Vec<sc_core::tools::Entry<'_>> {
+        self.items
+            .iter()
+            .map(|i| {
+                let (_, suffix_failed) = sc_core::tools::parse_name(&i.msg.title);
+                sc_core::tools::Entry {
+                    is_tool: i.msg.role == Role::Tool,
+                    name: &i.msg.title,
+                    body: &i.msg.body,
+                    open: i.open,
+                    failed: suffix_failed,
+                }
+            })
+            .collect()
     }
 }
 

@@ -4,7 +4,21 @@ export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
 export struct Row { needs-approval: bool, title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
-export struct Bubble { sent: string, label: string, body: string, error: bool, tool: bool, blocks: [MdBlock] }
+export struct ToolStep { name: string, summary: string, detail: string, running: bool, failed: bool }
+export struct Bubble {
+    sent: string,
+    label: string,
+    body: string,
+    error: bool,
+    tool: bool,
+    running: bool,
+    expanded: bool,
+    run-start: int,
+    step-label: string,
+    failed-label: string,
+    steps: [ToolStep],
+    blocks: [MdBlock],
+}
 export struct Destination { id:string, title:string, online:bool }
 export struct LocalProject { id:string, name:string, path:string }
 export struct Folder { name: string, path: string, hidden: bool, git: bool }
@@ -337,10 +351,33 @@ export component Phone inherits Window {
     callback make-folder(string);
     callback side-note();
     callback create(string, int, bool, bool, string);
+    callback toggle-tool-run(int);
     callback send();
     callback stop();
     callback forget();
     callback back();
+
+    in-out property <bool> chat-follow: true;
+    in-out property <bool> chat-suppress-scroll: false;
+    in-out property <int> chat-jump-seq: 0;
+    out property <length> chat-content-y;
+    out property <length> chat-content-height;
+    out property <length> chat-visible-height;
+    out property <bool> chat-scroll-down-visible;
+
+    public function stick-to-bottom() {
+        root.chat-suppress-scroll = false;
+        root.chat-follow = true;
+        root.chat-jump-seq += 1;
+    }
+
+    public function clear-scroll-suppress() {
+        root.chat-suppress-scroll = false;
+    }
+
+    public function suppress-next-scroll() {
+        root.chat-suppress-scroll = true;
+    }
 
     keys := FocusScope {
         capture-key-pressed(e) => {
@@ -720,81 +757,250 @@ export component Phone inherits Window {
             }
 
             // Page 3: Chat screen
-            if root.page == 3: Flickable {
-                content-width: self.width;
-                content-height: history.height;
-                changed content-height => { self.content-y = min(0px, self.height - self.content-height); }
-                changed height => { self.content-y = min(0px, self.height - self.content-height); }
-                history := VerticalLayout {
+            if root.page == 3: Rectangle {
+                vertical-stretch: 1;
+                chat-scroll := Flickable {
+                    property <int> jump-seq: root.chat-jump-seq;
+                    property <length> prev-y: 0px;
+                    property <bool> at-bottom: self.content-y <= min(0px, self.height - self.content-height) + 48px;
+                    property <bool> show-down: !root.chat-follow
+                        && self.content-height > self.height + 4px
+                        && self.content-y > self.height - self.content-height + 48px;
                     width: parent.width;
-                    height: self.preferred-height;
-                    spacing: 12px;
-                    if root.bubbles.length == 0 && root.helpers.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
-                    for msg in root.bubbles: VerticalLayout {
-                        if msg.tool: Rectangle {
-                            background: Theme.surface;
-                            border-radius: 10px;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            HorizontalLayout {
-                                padding-left: 12px; padding-right: 12px;
-                                padding-top: 10px; padding-bottom: 10px;
-                                spacing: 8px;
-                                Hint {
-                                    text: msg.label;
-                                    color: msg.error ? Theme.danger : Theme.accent;
-                                    font-weight: 600;
-                                    horizontal-stretch: 0;
-                                }
-                                Hint {
-                                    text: msg.body;
-                                    color: Theme.muted;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                        if !msg.tool && msg.label == "Side agent": Rectangle {
-                            background: Theme.card;
-                            border-radius: 14px;
-                            border-width: 1.5px;
-                            border-color: Theme.accent.with-alpha(0.55);
-                            VerticalLayout {
-                                padding: 14px; spacing: 8px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Image {
-                                        width: 16px; height: 16px;
-                                        y: (parent.height - self.height) / 2;
-                                        source: @image-url("icons/message-circle.svg");
-                                        colorize: Theme.accent;
-                                    }
-                                    Hint { text: "Side agent"; color: Theme.accent; font-weight: 700; }
-                                    if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
-                                for b in msg.blocks: MdBlockView { block: b; }
-                            }
-                        }
-                        if !msg.tool && msg.label != "Side agent": Rectangle {
-                            background: msg.label.starts-with("You") ? Theme.accent-soft
-                                : msg.error ? Theme.danger.with-alpha(0.12)
-                                : Theme.card;
-                            border-radius: 14px;
-                            border-width: msg.error ? 1px : 0px;
-                            border-color: Theme.danger.with-alpha(0.45);
-                            VerticalLayout {
-                                padding: 14px; spacing: 8px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
-                                    if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
-                                for b in msg.blocks: MdBlockView { block: b; }
-                            }
+                    height: parent.height;
+                    content-width: self.width;
+                    content-height: history.height;
+                    function sync-metrics() {
+                        root.chat-content-y = self.content-y;
+                        root.chat-content-height = self.content-height;
+                        root.chat-visible-height = self.height;
+                        root.chat-scroll-down-visible = self.show-down;
+                    }
+                    function snap() {
+                        self.content-y = min(0px, self.height - self.content-height);
+                        self.prev-y = self.content-y;
+                        self.sync-metrics();
+                    }
+                    init => {
+                        if root.chat-follow {
+                            self.snap();
+                        } else {
+                            self.sync-metrics();
                         }
                     }
-                    for entry in root.helpers: HelperCard { item: entry; tapped => { root.open-helper(entry.id); } }
+                    changed jump-seq => {
+                        self.snap();
+                    }
+                    changed content-height => {
+                        if root.chat-suppress-scroll {
+                            root.chat-follow = self.at-bottom;
+                        } else if root.chat-follow {
+                            self.snap();
+                        }
+                        self.sync-metrics();
+                    }
+                    changed height => {
+                        if root.chat-follow {
+                            self.snap();
+                        }
+                        self.sync-metrics();
+                    }
+                    flicked => {
+                        root.chat-suppress-scroll = false;
+                        root.chat-follow = self.at-bottom;
+                        self.prev-y = self.content-y;
+                        self.sync-metrics();
+                    }
+                    changed content-y => {
+                        if !self.at-bottom && self.content-y > self.prev-y {
+                            root.chat-follow = false;
+                        } else if !root.chat-follow && !root.chat-suppress-scroll && self.at-bottom {
+                            root.chat-follow = true;
+                        }
+                        self.prev-y = self.content-y;
+                        self.sync-metrics();
+                    }
+                    changed show-down => {
+                        root.chat-scroll-down-visible = self.show-down;
+                    }
+                    history := VerticalLayout {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        spacing: 12px;
+                        if root.bubbles.length == 0 && root.helpers.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
+                        for msg in root.bubbles: VerticalLayout {
+                            if msg.tool: Rectangle {
+                                background: Theme.surface;
+                                border-radius: 12px;
+                                border-width: 1px;
+                                border-color: msg.failed-label != "" ? Theme.danger.with-alpha(0.45) : Theme.border;
+                                VerticalLayout {
+                                    Rectangle {
+                                        min-height: 42px;
+                                        HorizontalLayout {
+                                            padding-left: 12px; padding-right: 12px;
+                                            padding-top: 9px; padding-bottom: 9px;
+                                            spacing: 8px;
+                                            Image {
+                                                width: 16px; height: 16px;
+                                                y: (parent.height - self.height) / 2;
+                                                source: msg.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                                                colorize: Theme.muted;
+                                            }
+                                            if msg.running: Rectangle {
+                                                width: 8px; height: 8px; border-radius: 4px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: Theme.accent;
+                                            }
+                                            Hint {
+                                                text: msg.label;
+                                                color: msg.running ? Theme.ink : Theme.muted;
+                                                font-weight: 600;
+                                                horizontal-stretch: 1;
+                                            }
+                                            if msg.failed-label != "": Rectangle {
+                                                border-radius: 8px;
+                                                background: Theme.danger.with-alpha(0.15);
+                                                horizontal-stretch: 0;
+                                                HorizontalLayout {
+                                                    padding-left: 7px; padding-right: 7px;
+                                                    padding-top: 2px; padding-bottom: 2px;
+                                                    Hint {
+                                                        text: msg.failed-label;
+                                                        color: Theme.danger;
+                                                        font-size: 12px;
+                                                        font-weight: 700;
+                                                    }
+                                                }
+                                            }
+                                            if msg.running: Hint {
+                                                text: msg.step-label;
+                                                color: Theme.accent;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                horizontal-stretch: 0;
+                                            }
+                                        }
+                                        TouchArea {
+                                            clicked => { root.toggle-tool-run(msg.run-start); }
+                                        }
+                                    }
+                                    if msg.expanded: Rectangle { height: 1px; background: Theme.border; }
+                                    if msg.expanded: VerticalLayout {
+                                        padding-left: 12px; padding-right: 12px;
+                                        padding-top: 8px; padding-bottom: 10px;
+                                        spacing: 8px;
+                                        for step in msg.steps: VerticalLayout {
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Hint {
+                                                    text: step.name;
+                                                    color: step.failed ? Theme.danger : Theme.accent;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    horizontal-stretch: 0;
+                                                }
+                                                Hint {
+                                                    text: step.summary;
+                                                    color: Theme.muted;
+                                                    font-size: 13px;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                if step.running: Hint {
+                                                    text: "Running…";
+                                                    color: Theme.accent;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    horizontal-stretch: 0;
+                                                }
+                                                if !step.running && step.failed: Hint {
+                                                    text: "Failed";
+                                                    color: Theme.danger;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    horizontal-stretch: 0;
+                                                }
+                                            }
+                                            if step.detail != "": Hint {
+                                                text: step.detail;
+                                                color: step.failed ? Theme.danger : Theme.muted;
+                                                font-size: 12px;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !msg.tool && msg.label == "Side agent": Rectangle {
+                                background: Theme.card;
+                                border-radius: 14px;
+                                border-width: 1.5px;
+                                border-color: Theme.accent.with-alpha(0.55);
+                                VerticalLayout {
+                                    padding: 14px; spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Image {
+                                            width: 16px; height: 16px;
+                                            y: (parent.height - self.height) / 2;
+                                            source: @image-url("icons/message-circle.svg");
+                                            colorize: Theme.accent;
+                                        }
+                                        Hint { text: "Side agent"; color: Theme.accent; font-weight: 700; }
+                                        if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    for b in msg.blocks: MdBlockView { block: b; }
+                                }
+                            }
+                            if !msg.tool && msg.label != "Side agent": Rectangle {
+                                background: msg.label.starts-with("You") ? Theme.accent-soft
+                                    : msg.error ? Theme.danger.with-alpha(0.12)
+                                    : Theme.card;
+                                border-radius: 14px;
+                                border-width: msg.error ? 1px : 0px;
+                                border-color: Theme.danger.with-alpha(0.45);
+                                VerticalLayout {
+                                    padding: 14px; spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
+                                        if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    for b in msg.blocks: MdBlockView { block: b; }
+                                }
+                            }
+                        }
+                        for entry in root.helpers: HelperCard { item: entry; tapped => { root.open-helper(entry.id); } }
+                    }
+                }
+                if chat-scroll.show-down: Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    x: parent.width - self.width - 8px;
+                    y: parent.height - self.height - 8px;
+                    border-radius: 22px;
+                    background: Theme.card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    drop-shadow-blur: 10px;
+                    drop-shadow-color: #00000044;
+                    opacity: down-touch.pressed ? 0.75 : 1;
+                    accessible-role: button;
+                    accessible-label: "Scroll to bottom";
+                    accessible-action-default => { root.stick-to-bottom(); }
+                    Image {
+                        width: 20px;
+                        height: 20px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/down.svg");
+                        colorize: Theme.accent;
+                    }
+                    down-touch := TouchArea {
+                        clicked => { root.stick-to-bottom(); }
+                    }
                 }
             }
             if root.page == 3 && root.readonly != "": Label { text: root.readonly; wrap: word-wrap; }

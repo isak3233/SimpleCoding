@@ -88,6 +88,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let w = MainWindow::new()?;
     let mut app = App::new(w.clone_strong(), store, Default::default());
     app.select_chat(id);
+    app.toggle_run(2);
     app.toggle_item(2);
     w.show()?;
     w.window().set_size(PhysicalSize::new(1160, 900));
@@ -177,6 +178,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let messages = w.get_messages();
     let mut tool = messages.row_data(2).unwrap();
     tool.open = true;
+    tool.step_label = "1 step".into();
     messages.set_row_data(2, tool.clone());
     w.set_running(true);
     save("running.png")?;

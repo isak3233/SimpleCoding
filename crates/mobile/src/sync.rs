@@ -110,10 +110,12 @@ impl Cache {
         all.extend(extra);
         all
     }
-    pub fn history(&self, id: Uuid) -> (String, Vec<Bubble>) {
+    pub fn history_items(&self, id: Uuid) -> (String, Vec<crate::chat::Item>) {
         let key = id.to_string();
-        let target = self.sessions[&key]["target"]
-            .as_str()
+        let target = self
+            .sessions
+            .get(&key)
+            .and_then(|s| s["target"].as_str())
             .and_then(|v| v.strip_prefix("remote:"))
             .unwrap_or("your computer");
         let mut rows: Vec<_> = self
@@ -122,16 +124,33 @@ impl Cache {
             .filter(|m| m.data["session_id"] == key)
             .collect();
         rows.sort_by_key(|m| (m.data["created_at"].as_i64(), m.rev));
-        let agent = self.sessions[&key]["leader"]
-            .as_str()
+        let agent = self
+            .sessions
+            .get(&key)
+            .and_then(|s| s["leader"].as_str())
             .and_then(sc_core::Provider::from_id)
             .map(|p| p.label());
-        let bubbles = rows
+        let items = rows
             .into_iter()
             .map(|m| {
                 let at = m.data["created_at"].as_i64().unwrap_or_default() / 1000;
-                let role = m.data["role"].as_str().unwrap_or("Message");
-                let label = if role == "user" {
+                let role_str = m.data["role"].as_str().unwrap_or("Message");
+                let role = sc_core::Role::from_id(role_str);
+                let body = m.data["body"].as_str().unwrap_or_default();
+                if role_str == "info"
+                    && let Some(reply) = body.strip_prefix(sc_core::side::PREFIX)
+                {
+                    return crate::chat::Item {
+                        at,
+                        role: sc_core::Role::Info,
+                        open: false,
+                        label: "Side agent".into(),
+                        text: reply.into(),
+                        error: false,
+                        tool: None,
+                    };
+                }
+                let label = if role_str == "user" {
                     if m.data["title"] == sc_core::queue::DURING_WORK {
                         sc_core::queue::DURING_WORK
                     } else {
@@ -141,22 +160,52 @@ impl Cache {
                     m.data["title"]
                         .as_str()
                         .filter(|s| !s.is_empty())
-                        .or(if role == "assistant" { agent } else { None })
-                        .unwrap_or(role)
+                        .or(if role_str == "assistant" { agent } else { None })
+                        .unwrap_or(role_str)
                 };
-                let body = m.data["body"].as_str().unwrap_or_default();
-                if role == "info"
-                    && let Some(reply) = body.strip_prefix(sc_core::side::PREFIX)
+                let is_tool = role_str == "tool";
+                let failed =
+                    role_str == "error" || (is_tool && sc_core::tools::parse_name(label).1);
+                let mut text = if is_tool {
+                    sc_core::tools::one_line_summary(body)
+                } else {
+                    body.to_string()
+                };
+                if is_tool
+                    && let Some(detail) = m.data["detail"].as_str()
+                    && !detail.trim().is_empty()
                 {
-                    return crate::render::bubble("Side agent", reply, false, false, at);
+                    let line = sc_core::tools::one_line_summary(detail);
+                    if !line.is_empty() {
+                        text.push('\n');
+                        text.push_str(&line);
+                    }
                 }
-                crate::render::bubble(label, body, role == "error", role == "tool", at)
+                crate::chat::Item {
+                    at,
+                    role,
+                    open: false,
+                    label: label.into(),
+                    text,
+                    error: failed,
+                    tool: is_tool.then(String::new),
+                }
             })
             .collect();
         (
             format!("This chat runs on {target}. Continue it there."),
-            bubbles,
+            items,
         )
+    }
+
+    #[cfg(test)]
+    pub fn history(&self, id: Uuid) -> (String, Vec<Bubble>) {
+        let (note, items) = self.history_items(id);
+        let bubbles = items
+            .iter()
+            .map(|i| crate::render::bubble(&i.label, &i.text, i.error, i.tool.is_some(), i.at))
+            .collect();
+        (note, bubbles)
     }
 }
 

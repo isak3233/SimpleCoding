@@ -7,7 +7,7 @@ use sc_core::config::Config;
 use sc_core::protocol::RunSpec;
 use sc_core::{AgentEvent, Message, Project, Provider, Role, RunStatus, Session, Target};
 use sc_store::Store;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -77,6 +77,8 @@ pub struct App {
     transcripts: HashMap<Uuid, Transcript>,
     runs: HashMap<Uuid, Running>,
     chat_model: Rc<VecModel<crate::ChatItem>>,
+    chat_rows: Vec<sc_core::tools::Row>,
+    chat_item_count: usize,
     task_model: Rc<VecModel<crate::TaskCard>>,
     expanded_tasks: Vec<Uuid>,
     search_hits: Option<Vec<Uuid>>,
@@ -164,6 +166,8 @@ impl App {
             transcripts: HashMap::new(),
             runs: HashMap::new(),
             chat_model,
+            chat_rows: Vec::new(),
+            chat_item_count: 0,
             task_model,
             expanded_tasks: Vec::new(),
             search_hits: None,
@@ -487,10 +491,13 @@ impl App {
         self.selected_project = self.session(id).map(|s| s.project_id);
         self.transcript(id).dirty_from = 0;
         self.chat_model.set_vec(Vec::new());
+        self.chat_rows.clear();
+        self.chat_item_count = 0;
         self.refresh_workflows();
         self.detect_questions(id);
         self.show_summary();
         self.show_chat();
+        self.window.invoke_scroll_to_bottom();
         self.refresh_sidebar();
         if let Some(s) = self.session(id).cloned() {
             crate::presence::check(self, &s);
@@ -534,6 +541,8 @@ impl App {
             self.window.set_running(false);
             self.window.set_chat_title("".into());
             self.chat_model.set_vec(Vec::new());
+            self.chat_rows.clear();
+            self.chat_item_count = 0;
             self.task_model.set_vec(Vec::new());
             return;
         };
@@ -559,60 +568,115 @@ impl App {
             .unwrap_or_default();
         self.window.set_approval(approval);
         let model = self.chat_model.clone();
-        // Följ bara med om man redan är längst ner, eller om man själv just skrev.
-        let follow = self.window.invoke_near_bottom();
+        if model.row_count() == 0 {
+            self.chat_rows.clear();
+            self.chat_item_count = 0;
+        }
+        let prev_row_count = model.row_count();
+        let prev_item_count = self.chat_item_count;
+        let prev_rows = std::mem::take(&mut self.chat_rows);
         let t = self.transcript(id);
-        let from = t.dirty_from.min(model.row_count());
-        let sent = t
+        let dirty_item = t.dirty_from;
+        let user_sent = t
             .items
             .iter()
-            .skip(model.row_count())
+            .skip(prev_item_count)
             .any(|i| i.msg.role == Role::User);
-        let grew = (follow || sent)
-            && (t.items.len() > model.row_count() || t.items.last().is_some_and(|i| i.open));
-        for (i, item) in t.items.iter().enumerate().skip(from) {
-            let row = ui::chat_item(item);
-            if i < model.row_count() {
-                model.set_row_data(i, row);
+        let grouped = sc_core::tools::group(&t.tool_entries(), running);
+        let mut any_updated = false;
+        for (row_idx, row) in grouped.iter().enumerate() {
+            let row_end = match row {
+                sc_core::tools::Row::Single(i) => i + 1,
+                sc_core::tools::Row::ToolRun(r) => r.range.end,
+            };
+            let changed = row_idx >= model.row_count()
+                || prev_rows.get(row_idx) != Some(row)
+                || row_end > dirty_item;
+            if !changed {
+                continue;
+            }
+            any_updated = true;
+            let chat_row = match row {
+                sc_core::tools::Row::Single(i) => ui::chat_item(&t.items[*i]),
+                sc_core::tools::Row::ToolRun(run) => {
+                    ui::tool_run_item(run, &t.items, t.expanded_runs.contains(&run.range.start))
+                }
+            };
+            if row_idx < model.row_count() {
+                model.set_row_data(row_idx, chat_row);
             } else {
-                model.push(row);
+                model.push(chat_row);
             }
         }
-        while model.row_count() > t.items.len() {
+        while model.row_count() > grouped.len() {
             model.remove(model.row_count() - 1);
+            any_updated = true;
         }
+        let item_count = t.items.len();
         t.clean();
-        self.show_tasks();
+        self.chat_item_count = item_count;
+        self.chat_rows = grouped;
+        let tasks_added = self.show_tasks();
         self.show_extras();
-        if grew {
-            let weak = self.window.as_weak();
-            slint::Timer::single_shot(std::time::Duration::from_millis(40), move || {
-                if let Some(w) = weak.upgrade() {
-                    w.invoke_scroll_to_bottom();
-                }
-            });
+        let row_added = model.row_count() > prev_row_count || tasks_added;
+        if user_sent {
+            self.window.invoke_scroll_to_bottom();
+        } else if any_updated || tasks_added {
+            self.window.invoke_follow_if_pinned(row_added);
         }
     }
 
-    pub fn show_tasks(&mut self) {
-        let Some(id) = self.current else { return };
+    pub fn show_tasks(&mut self) -> bool {
+        let Some(id) = self.current else {
+            return false;
+        };
+        let prev = self.task_model.row_count();
         let tasks = self.store.tasks(id).unwrap_or_default();
         let cards: Vec<_> = tasks
             .iter()
             .map(|t| ui::task_card(t, self.expanded_tasks.contains(&t.id)))
             .collect();
+        let added = cards.len() > prev;
         self.task_model.set_vec(cards);
+        added
+    }
+
+    pub fn toggle_run(&mut self, start: usize) {
+        let Some(id) = self.current else { return };
+        self.window.invoke_suppress_next_scroll();
+        self.transcript(id).toggle_run(start);
+        self.refresh_tool_row(id, start);
     }
 
     pub fn toggle_item(&mut self, index: usize) {
-        if let Some(id) = self.current {
-            self.transcript(id).toggle(index);
-            self.show_chat();
+        let Some(id) = self.current else { return };
+        self.window.invoke_suppress_next_scroll();
+        self.transcript(id).toggle(index);
+        self.refresh_tool_row(id, index);
+    }
+
+    fn refresh_tool_row(&mut self, id: Uuid, item_index: usize) {
+        if let Some(row_idx) = self.chat_rows.iter().position(|row| match row {
+            sc_core::tools::Row::ToolRun(run) => run.range.contains(&item_index),
+            sc_core::tools::Row::Single(_) => false,
+        }) {
+            let sc_core::tools::Row::ToolRun(run) = self.chat_rows[row_idx].clone() else {
+                return;
+            };
+            let model = self.chat_model.clone();
+            let t = self.transcript(id);
+            let expanded = t.expanded_runs.contains(&run.range.start);
+            let row = ui::tool_run_item(&run, &t.items, expanded);
+            if row_idx < model.row_count() {
+                model.set_row_data(row_idx, row);
+            }
+            t.clean();
         }
     }
 
     pub fn toggle_task(&mut self, index: usize) {
         let Some(id) = self.current else { return };
+        self.window.invoke_suppress_next_scroll();
         if let Some(t) = self.store.tasks(id).unwrap_or_default().get(index) {
             if let Some(pos) = self.expanded_tasks.iter().position(|x| *x == t.id) {
                 self.expanded_tasks.remove(pos);
@@ -723,6 +787,9 @@ impl App {
     pub(crate) fn send_text(&mut self, id: Uuid, text: String) {
         if self.runs.contains_key(&id) {
             self.queue(id, text);
+            if self.current == Some(id) {
+                self.window.invoke_scroll_to_bottom();
+            }
             return;
         }
         self.start_turn(id, &text, &text);

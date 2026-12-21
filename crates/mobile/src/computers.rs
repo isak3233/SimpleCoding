@@ -119,6 +119,9 @@ impl App {
                 w.set_bubbles(ModelRc::new(VecModel::default()));
                 w.set_readonly("".into());
                 w.set_problem("".into());
+                show_chat(w, c);
+                w.invoke_stick_to_bottom();
+                return;
             }
             ServerMsg::ComputerEvent {
                 computer_id,
@@ -159,6 +162,7 @@ impl App {
         }
     }
     pub(super) fn open_computer(&mut self, w: &Phone, s: SessionInfo, host: ComputerInfo) {
+        self.readonly_chat = None;
         let computer_id = host.computer_id;
         self.computers.current = Some(computer_id);
         w.set_computer(host.name.into());
@@ -167,19 +171,23 @@ impl App {
         w.set_bubbles(ModelRc::new(VecModel::default()));
         self.show_helpers(w, c.info.session_id);
         show_queue(w, &c.queue);
-        show_chat(w, &mut c);
         if host.online && w.get_online() {
+            show_chat(w, &mut c);
             w.set_readonly("Loading history…".into());
             self.send(ClientMsg::ComputerOpen {
                 computer_id,
                 session_id,
             });
         } else {
-            let (note, rows) = self.cache.history(session_id);
+            let (note, items) = self.cache.history_items(session_id);
             w.set_readonly(format!("Computer offline – reconnects automatically. {note}").into());
-            w.set_bubbles(ModelRc::from(rows.as_slice()));
+            c.items = items;
+            c.info.running = false;
+            c.dirty_from = 0;
+            show_chat(w, &mut c);
         }
         self.chat = Some(c);
+        w.invoke_stick_to_bottom();
         w.set_page(3);
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::chat::Item;
 use crate::markdown::{self, Kind};
-use crate::{ChatItem, MdBlock, SideRow, TaskCard};
+use crate::{ChatItem, MdBlock, SideRow, TaskCard, ToolStep};
 use sc_core::{Project, Role, Session, Task};
 use slint::{ModelRc, SharedString, StyledText, VecModel};
 
@@ -56,8 +56,12 @@ pub fn chat_item(item: &Item) -> ChatItem {
             role: m.role.id().into(),
             sent: sc_core::message_time::label(m.created_at / 1000).into(),
             title: "side".into(),
+            step_label: SharedString::new(),
+            failed_label: SharedString::new(),
+            run_start: -1,
             blocks: ModelRc::new(VecModel::from(blocks(reply))),
             detail: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
+            steps: ModelRc::new(VecModel::from(Vec::<ToolStep>::new())),
             open: false,
             expanded: false,
         };
@@ -75,10 +79,57 @@ pub fn chat_item(item: &Item) -> ChatItem {
         role: m.role.id().into(),
         sent: sc_core::message_time::label(m.created_at / 1000).into(),
         title: m.title.as_str().into(),
+        step_label: SharedString::new(),
+        failed_label: SharedString::new(),
+        run_start: -1,
         blocks: ModelRc::new(VecModel::from(blocks)),
         detail: ModelRc::new(VecModel::from(tool_output(&m.detail))),
+        steps: ModelRc::new(VecModel::from(Vec::<ToolStep>::new())),
         open: item.open,
         expanded: item.expanded,
+    }
+}
+
+pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bool) -> ChatItem {
+    let steps = if expanded {
+        run.range
+            .clone()
+            .filter_map(|idx| {
+                let item = items.get(idx)?;
+                let (name, failed) = sc_core::tools::parse_name(&item.msg.title);
+                let summary = sc_core::tools::one_line_summary(&item.msg.body);
+                let (step_blocks, step_detail) = if item.expanded {
+                    (blocks(&item.msg.body), tool_output(&item.msg.detail))
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                Some(ToolStep {
+                    item_index: idx as i32,
+                    name: name.into(),
+                    summary: summary.into(),
+                    open: item.open,
+                    failed,
+                    expanded: item.expanded,
+                    blocks: ModelRc::new(VecModel::from(step_blocks)),
+                    detail: ModelRc::new(VecModel::from(step_detail)),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ChatItem {
+        role: Role::Tool.id().into(),
+        sent: SharedString::new(),
+        title: run.summary.as_str().into(),
+        step_label: run.step_label.as_str().into(),
+        failed_label: run.failed_label.as_str().into(),
+        run_start: run.range.start as i32,
+        blocks: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
+        detail: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
+        steps: ModelRc::new(VecModel::from(steps)),
+        open: run.running,
+        expanded,
     }
 }
 

@@ -130,6 +130,9 @@ fn wire(w: &MainWindow) {
     w.on_add_project(|path, target| {
         with_app(|a| a.add_project(&path, target.max(0) as usize));
     });
+    w.on_toggle_run(|start| {
+        with_app(|a| a.toggle_run(start.max(0) as usize));
+    });
     w.on_toggle_item(|i| {
         with_app(|a| a.toggle_item(i.max(0) as usize));
     });

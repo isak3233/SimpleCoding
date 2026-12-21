@@ -201,29 +201,98 @@ fn show_chat(w: &Phone, c: &mut Chat) {
     w.set_agent(c.info.provider.label().into());
     w.set_quota(c.quota.as_str().into());
     w.set_context_use(usage::context(c.context.0, c.context.1).into());
-    w.set_running(c.info.running || c.seq < c.info.last_seq);
+    let running = c.info.running || c.seq < c.info.last_seq;
+    w.set_running(running);
     let model = w.get_bubbles();
     let rows = model
         .as_any()
         .downcast_ref::<VecModel<Bubble>>()
         .expect("mutable chat model");
-    for (index, i) in c.items.iter().enumerate().skip(c.dirty_from) {
-        let row = render::bubble(&i.label, &i.text, i.error, i.tool.is_some(), i.at);
-        #[cfg(debug_assertions)]
-        if !row.tool && !row.sent.is_empty() {
-            println!("e2e: daemon bubble time {}", row.sent);
+    if rows.row_count() == 0 {
+        c.rows.clear();
+        c.rendered_items = 0;
+    }
+    let prev_items = c.rendered_items;
+    let user_sent = c
+        .items
+        .iter()
+        .skip(prev_items)
+        .any(|i| i.role == sc_core::Role::User);
+    let grouped = sc_core::tools::group(&c.tool_entries(), running);
+    let mut any_updated = false;
+    for (row_idx, row) in grouped.iter().enumerate() {
+        let row_end = match row {
+            sc_core::tools::Row::Single(i) => i + 1,
+            sc_core::tools::Row::ToolRun(r) => r.range.end,
+        };
+        let changed = row_idx >= rows.row_count()
+            || c.rows.get(row_idx) != Some(row)
+            || row_end > c.dirty_from;
+        if !changed {
+            continue;
         }
-        #[cfg(debug_assertions)]
-        if i.label == "Side agent" {
-            println!("e2e: side reply");
-        }
-        if index < rows.row_count() {
-            rows.set_row_data(index, row)
+        any_updated = true;
+        let bubble = match row {
+            sc_core::tools::Row::Single(i) => {
+                let item = &c.items[*i];
+                let b = render::bubble(
+                    &item.label,
+                    &item.text,
+                    item.error,
+                    item.tool.is_some(),
+                    item.at,
+                );
+                #[cfg(debug_assertions)]
+                if !b.tool && !b.sent.is_empty() {
+                    println!("e2e: daemon bubble time {}", b.sent);
+                }
+                #[cfg(debug_assertions)]
+                if item.label == "Side agent" {
+                    println!("e2e: side reply");
+                }
+                b
+            }
+            sc_core::tools::Row::ToolRun(run) => {
+                render::tool_run(run, &c.items, c.expanded_runs.contains(&run.range.start))
+            }
+        };
+        if row_idx < rows.row_count() {
+            rows.set_row_data(row_idx, bubble);
         } else {
-            rows.push(row)
+            rows.push(bubble);
         }
     }
+    while rows.row_count() > grouped.len() {
+        rows.remove(rows.row_count() - 1);
+        any_updated = true;
+    }
+    c.rows = grouped;
+    c.rendered_items = c.items.len();
     c.dirty_from = c.items.len();
+    if user_sent {
+        w.invoke_stick_to_bottom();
+    } else if any_updated {
+        w.invoke_clear_scroll_suppress();
+    }
+}
+
+fn toggle_tool_run(w: &Phone, c: &mut Chat, start: usize) {
+    w.invoke_suppress_next_scroll();
+    c.toggle_run(start);
+    if let Some(row_idx) = c.rows.iter().position(|row| match row {
+        sc_core::tools::Row::ToolRun(run) => run.range.start == start,
+        sc_core::tools::Row::Single(_) => false,
+    }) && let sc_core::tools::Row::ToolRun(run) = &c.rows[row_idx]
+    {
+        let model = w.get_bubbles();
+        if let Some(rows) = model.as_any().downcast_ref::<VecModel<Bubble>>()
+            && row_idx < rows.row_count()
+        {
+            let expanded = c.expanded_runs.contains(&start);
+            rows.set_row_data(row_idx, render::tool_run(run, &c.items, expanded));
+        }
+        c.dirty_from = c.items.len();
+    }
 }
 
 struct App {
@@ -233,6 +302,7 @@ struct App {
     link: Option<Link>,
     sessions: Vec<SessionInfo>,
     chat: Option<Chat>,
+    readonly_chat: Option<Chat>,
     summary_runs: HashMap<Uuid, String>,
     tasks: HashMap<Uuid, Vec<sc_core::Task>>,
     computers: Computers,
@@ -314,6 +384,7 @@ impl App {
             });
         }
         self.chat = None;
+        self.readonly_chat = None;
         w.set_detail_open(false);
         w.set_helpers_open(false);
         helpers::cards(w, &[]);
@@ -323,12 +394,15 @@ impl App {
         w.set_show_note(false);
         w.set_side_working(false);
         w.set_readonly("".into());
+        w.set_chat_follow(true);
+        w.set_chat_suppress_scroll(false);
         w.set_page(1);
         w.set_draft("".into());
         w.set_bubbles(Default::default());
         self.send(ClientMsg::Sessions);
     }
     fn open(&mut self, w: &Phone, mut c: Chat) {
+        self.readonly_chat = None;
         if w.get_online() {
             self.send(c.attach())
         }
@@ -342,6 +416,7 @@ impl App {
         show_queue(w, &c.queue);
         show_chat(w, &mut c);
         self.chat = Some(c);
+        w.invoke_stick_to_bottom();
         w.set_page(3);
     }
     fn browse(&mut self, w: &Phone, msg: ClientMsg) {
@@ -737,6 +812,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         link: None,
         sessions: vec![],
         chat: None,
+        readonly_chat: None,
         summary_runs: Default::default(),
         tasks: Default::default(),
         computers: Default::default(),
@@ -846,26 +922,31 @@ pub fn run(dir: PathBuf) -> Result<()> {
                     a.open_computer(ui, s.clone(), host);
                     return Ok(());
                 }
-                let (note, bubbles) = a.cache.history(s.session_id);
+                let (note, items) = a.cache.history_items(s.session_id);
                 #[cfg(debug_assertions)]
                 println!(
                     "e2e: opened synced chat {} with {} messages",
                     s.session_id,
-                    bubbles.len()
+                    items.len()
                 );
-                ui.set_readonly(note.into());
-                ui.set_project(basename(&s.workdir).into());
-                ui.set_running(false);
-                ui.set_agent(s.provider.label().into());
-                ui.set_quota("".into());
-                ui.set_context_use("".into());
-                ui.set_bubbles(ModelRc::from(bubbles.as_slice()));
                 #[cfg(debug_assertions)]
-                for row in bubbles {
-                    if !row.tool && !row.sent.is_empty() {
-                        println!("e2e: synced bubble time {}", row.sent);
+                for item in &items {
+                    if item.tool.is_none() {
+                        let sent = sc_core::message_time::label(item.at);
+                        if !sent.is_empty() {
+                            println!("e2e: synced bubble time {sent}");
+                        }
                     }
                 }
+                let mut ro = Chat::new(s.clone(), false);
+                ro.info.running = false;
+                ro.items = items;
+                ro.dirty_from = 0;
+                ui.set_readonly(note.into());
+                ui.set_bubbles(ModelRc::new(VecModel::default()));
+                show_chat(ui, &mut ro);
+                a.readonly_chat = Some(ro);
+                ui.invoke_stick_to_bottom();
                 ui.set_page(3);
                 return Ok(());
             }
@@ -1040,6 +1121,11 @@ pub fn run(dir: PathBuf) -> Result<()> {
             });
         }
     });
+    callback!(on_toggle_tool_run, |a, ui, start| {
+        if let Some(c) = a.chat.as_mut().or(a.readonly_chat.as_mut()) {
+            toggle_tool_run(ui, c, start.max(0) as usize);
+        }
+    });
     callback!(on_send, |a, ui| {
         let prompt = ui.get_draft();
         if let Some(c) = &a.chat
@@ -1052,6 +1138,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             a.send(c.submit(a.computers.current, ui.get_running(), prompt.to_string()));
             ui.set_running(true);
             ui.set_draft("".into());
+            ui.invoke_stick_to_bottom();
         }
     });
     callback!(on_stop, |a, ui| {
