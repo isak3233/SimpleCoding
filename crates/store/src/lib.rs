@@ -554,6 +554,32 @@ impl Store {
         .collect()
     }
 
+    pub fn allowed_tools(&self, id: Uuid) -> Vec<String> {
+        self.meta(&format!("allowed-tools:{id}"))
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn remember_approval(&self, event: &sc_core::AgentEvent) -> Result<()> {
+        if let sc_core::AgentEvent::ApprovalResolved {
+            request, answer, ..
+        } = event
+            && answer.allow
+            && answer.always_for_chat
+        {
+            let mut tools = self.allowed_tools(request.session_id);
+            if !tools.contains(&request.tool) {
+                tools.push(request.tool.clone());
+                self.set_meta(
+                    &format!("allowed-tools:{}", request.session_id),
+                    &serde_json::to_string(&tools).unwrap(),
+                )?;
+            }
+        }
+        Ok(())
+    }
     // ---- Meta ----
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {

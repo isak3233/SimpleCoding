@@ -272,6 +272,7 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let id = Uuid::new_v4();
         let info = SessionInfo {
+            needs_approval: false,
             session_id: id,
             workdir: "/repo".into(),
             provider: Provider::Codex,

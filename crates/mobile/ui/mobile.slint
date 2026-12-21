@@ -215,9 +215,12 @@ component HelperCard inherits Rectangle {
     touch := TouchArea { clicked => { root.tapped(); } }
 }
 
+import { ApprovalView, ApprovalCard } from "../../core/ui/approval.slint";
 import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
 export { QueueRow }
 export component Phone inherits Window {
+    in property <ApprovalView> approval;
+    callback answer-approval(string, bool, bool);
     in property <[QueueRow]> queue-rows;
     callback queue-action(string,bool);
     title: "SimpleCoding";
@@ -488,7 +491,7 @@ export component Phone inherits Window {
                                     padding: 14px; spacing: 10px;
                                     VerticalLayout {
                                         Label { text: row.title; font-weight: 600; }
-                                        Hint { text: row.detail; }
+                                        Hint { text: row.detail; color: row.detail == "Needs approval" ? Theme.accent : Theme.muted; font-weight: row.detail == "Needs approval" ? 700 : 400; }
                                         if row.running-helpers > 0: Hint {
                                             text: row.running-helpers + (row.running-helpers == 1 ? " helper running" : " helpers running");
                                             font-size: 12px; color: Theme.accent;
@@ -845,6 +848,11 @@ export component Phone inherits Window {
                         }
                     }
                 }
+            }
+            if root.page == 3 && root.readonly == "" && root.approval.key != "": ApprovalCard {
+                data: root.approval;
+                ink: Theme.ink; accent: Theme.accent; danger: Theme.danger;
+                answer(key, allow, always) => { root.answer-approval(key,allow,always); }
             }
             if root.page == 3 && root.readonly == "" && root.queue-rows.length > 0: QueueStrip {
                 rows: root.queue-rows;
@@ -1305,7 +1313,7 @@ export component Phone inherits Window {
                             Rectangle { height: 1px; background: Theme.border; }
                             if root.host-id != "" && !root.allow-full: Hint { text: "Turn on 'Allow Full access from the phone' on the computer"; wrap: word-wrap; }
                             if root.host-id == "" || root.allow-full: Switch { height: 48px; text: "Full access"; checked <=> root.new-full; }
-                            if root.host-id == "" || root.allow-full: Hint { text: root.host-id != "" ? "Allows commands and file changes on this computer without approval." : "Allows the agent to run commands and modify files on the VM without asking for approval."; wrap: word-wrap; }
+                            if root.host-id == "" || root.allow-full: Hint { text: root.host-id != "" ? "Skip prompts on this computer. In-app approvals work only with Claude." : "Skip prompts on the VM. In-app approvals work only with Claude."; wrap: word-wrap; }
                         }
                     }
 

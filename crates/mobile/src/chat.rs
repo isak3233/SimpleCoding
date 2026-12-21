@@ -15,6 +15,7 @@ pub struct Item {
     pub tool: Option<String>,
 }
 pub struct Chat {
+    pub approvals: sc_core::Approvals,
     pub queue: Vec<sc_core::queue::QueuedMessage>,
     pub info: SessionInfo,
     pub leader: bool,
@@ -49,6 +50,7 @@ fn summary(text: &str) -> String {
 impl Chat {
     pub fn new(info: SessionInfo, leader: bool) -> Self {
         Self {
+            approvals: Default::default(),
             queue: vec![],
             info,
             leader,
@@ -209,6 +211,16 @@ impl Chat {
             } if session_id == self.info.session_id && seq > self.seq => {
                 self.seq = seq;
                 self.info.running = true;
+                self.approvals.apply(&event);
+                #[cfg(debug_assertions)]
+                match &event {
+                    E::ApprovalRequested { .. } => println!("e2e: approval requested"),
+                    E::ApprovalResolved { answer, .. } => println!(
+                        "e2e: approval {}",
+                        if answer.allow { "approved" } else { "denied" }
+                    ),
+                    _ => {}
+                }
                 match event {
                     E::Limits { windows } if seq > self.quota_after && !windows.is_empty() => {
                         self.quota = crate::usage::short(&windows);

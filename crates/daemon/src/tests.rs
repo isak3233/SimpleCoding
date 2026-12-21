@@ -647,6 +647,7 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
     send(
         &mut desktop,
         &ClientMsg::ComputerHistory {
+            approvals: Default::default(),
             request_id,
             session_id,
             items: vec![],

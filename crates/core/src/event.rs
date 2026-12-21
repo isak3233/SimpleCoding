@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
+    ApprovalRequested {
+        request: crate::ApprovalRequest,
+    },
+    ApprovalResolved {
+        request: crate::ApprovalRequest,
+        answer: crate::ApprovalAnswer,
+        by: String,
+        at: i64,
+    },
     /// Användarens prompt för turen.
     User {
         text: String,
@@ -12,11 +21,17 @@ pub enum AgentEvent {
         during_work: bool,
     },
     /// Ledarens konversations-id, för att kunna fortsätta chatten.
-    Started { conversation_id: String },
+    Started {
+        conversation_id: String,
+    },
     /// En bit text medan den strömmar.
-    TextDelta { text: String },
+    TextDelta {
+        text: String,
+    },
     /// Ett färdigt textblock. Ersätter delarna som strömmat sedan förra blocket.
-    Text { text: String },
+    Text {
+        text: String,
+    },
     ToolCall {
         id: String,
         name: String,
@@ -39,13 +54,22 @@ pub enum AgentEvent {
         quota: bool,
     },
     /// Körningen är klar. Kommer från CLI:t; processens slutkod läggs till av köraren.
-    Finished { ok: bool },
+    Finished {
+        ok: bool,
+    },
     /// Rad från stderr eller okänd rad.
-    Log { line: String },
+    Log {
+        line: String,
+    },
     /// Hur mycket av kontextfönstret som används just nu. `window` 0 = okänt.
-    Context { used: u64, window: u64 },
+    Context {
+        used: u64,
+        window: u64,
+    },
     /// Leverantörens kvotfönster (t.ex. 5 timmar och en vecka).
-    Limits { windows: Vec<LimitWindow> },
+    Limits {
+        windows: Vec<LimitWindow>,
+    },
     /// Händelse från en nyare version (daemon och app i olika versioner).
     #[serde(other)]
     Unknown,

@@ -539,6 +539,19 @@ impl App {
         self.window.set_has_chat(true);
         self.window.set_running(running);
         self.window.set_chat_title(title.into());
+        let approval = self
+            .transcript(id)
+            .approvals
+            .card()
+            .map(|(r, status)| crate::ApprovalView {
+                key: r.id.as_str().into(),
+                tool: r.tool.as_str().into(),
+                summary: r.summary.as_str().into(),
+                input: r.input_json.as_str().into(),
+                status: status.into(),
+            })
+            .unwrap_or_default();
+        self.window.set_approval(approval);
         let model = self.chat_model.clone();
         // Följ bara med om man redan är längst ner, eller om man själv just skrev.
         let follow = self.window.invoke_near_bottom();
@@ -809,12 +822,37 @@ impl App {
             None
         };
         let id = spec.session_id;
-        let handle = sc_adapters::spawn_turn(&spec, mcp, move |out| {
+        let permissions = sc_adapters::process::Permissions {
+            allowed: self.store.allowed_tools(id),
+            ..Default::default()
+        };
+        let handle = sc_adapters::spawn_turn(permissions, &spec, mcp, move |out| {
             post(move |app| app.on_output(id, out))
         })?;
         Ok(RunCtl::Local(handle))
     }
 
+    pub fn needs_approval(&self, id: Uuid) -> bool {
+        self.transcripts
+            .get(&id)
+            .is_some_and(|t| !t.approvals.pending.is_empty())
+    }
+    pub fn answer_approval(&mut self, id: Uuid, answer: sc_core::ApprovalAnswer, by: &'static str) {
+        if let Some(Target::Remote { name }) = self.session(id).map(|s| s.target.clone()) {
+            crate::remote::queue_request(
+                self,
+                &name,
+                sc_core::protocol::ClientMsg::ApprovalAnswer {
+                    session_id: id,
+                    answer,
+                },
+            );
+        } else if let Some(run) = self.runs.get(&id)
+            && let RunCtl::Local(handle) = &run.ctl
+        {
+            handle.answer(answer, by);
+        }
+    }
     pub fn on_output(&mut self, id: Uuid, out: RunOutput) {
         self.output_at(id, None, out);
     }
@@ -854,6 +892,14 @@ impl App {
                 }
             }
             RunOutput::Event(e) => {
+                if let AgentEvent::ApprovalRequested { request } = &e {
+                    crate::desktop::notify_approval(request);
+                }
+                if seq.is_none()
+                    && let Err(e) = self.store.remember_approval(&e)
+                {
+                    self.status(e.to_string());
+                }
                 if let AgentEvent::Usage {
                     input_tokens,
                     output_tokens,

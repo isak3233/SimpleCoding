@@ -639,7 +639,10 @@ pub fn refresh_relay(app: &mut App) {
         }
         return;
     }
-    let sessions = relay::sessions(app.sessions());
+    let mut sessions = relay::sessions(app.sessions());
+    for s in &mut sessions {
+        s.needs_approval = app.needs_approval(s.session_id);
+    }
     let c = app.remote.connections.get_mut(&t.name).unwrap();
     if c.relay
         .checked
@@ -762,6 +765,7 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
             let _ = tx.send(relay::history(request_id, &s, app.transcript(id)));
             publish_queue(app, id);
         }
+        Action::Answer(answer) => app.answer_approval(id, answer, "Phone"),
         Action::Send(text) => app.send_text(id, text),
         Action::Enqueue(text, source) => app.enqueue(id, text, source),
         Action::Remove(key) => app.queue_action(id, key, false),

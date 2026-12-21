@@ -29,6 +29,7 @@ pub struct Usage {
 
 #[derive(Debug, Clone)]
 pub struct Transcript {
+    pub approvals: sc_core::Approvals,
     pub session_id: Uuid,
     pub items: Vec<Item>,
     /// Första inlägget som ändrats sedan UI:t senast synkades.
@@ -102,6 +103,7 @@ impl Transcript {
     pub fn new(session_id: Uuid) -> Transcript {
         Transcript {
             session_id,
+            approvals: Default::default(),
             items: Vec::new(),
             dirty_from: 0,
             usage: None,
@@ -234,6 +236,7 @@ impl Transcript {
     /// Tillämpar en händelse. Returnerar inlägg som blivit färdiga och ska sparas.
     pub fn apply(&mut self, event: &AgentEvent) -> Vec<Message> {
         let mut done = Vec::new();
+        self.approvals.apply(event);
         match event {
             AgentEvent::User { text, during_work } => {
                 let title = if *during_work {
@@ -317,7 +320,9 @@ impl Transcript {
                 self.push_item(m.clone(), false, None);
                 done.push(m);
             }
-            AgentEvent::Started { .. }
+            AgentEvent::ApprovalRequested { .. }
+            | AgentEvent::ApprovalResolved { .. }
+            | AgentEvent::Started { .. }
             | AgentEvent::Finished { .. }
             | AgentEvent::Log { .. }
             | AgentEvent::Context { .. }

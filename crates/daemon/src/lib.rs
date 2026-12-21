@@ -123,6 +123,9 @@ impl EventLog {
             let provider = sc_core::Provider::from_id(&row.get::<_, String>(2)?)
                 .ok_or_else(|| anyhow::anyhow!("Unknown provider for {session_id}"))?;
             sessions.push(SessionInfo {
+                needs_approval: runs
+                    .get(&session_id)
+                    .is_some_and(|r| r.handle.needs_approval()),
                 session_id,
                 workdir: row.get(1)?,
                 provider,
@@ -318,7 +321,16 @@ impl Daemon {
         // Processen kan svara direkt. Vänta på registrering och User före första utdata.
         let (ready, wait) = std::sync::mpsc::channel();
         let mut registered = false;
-        let handle = sc_adapters::spawn_turn(&run, mcp, move |out| {
+        let permissions = sc_adapters::process::Permissions {
+            allowed: sc_store::Store::open(&self.db_path)
+                .map_err(|e| e.to_string())?
+                .allowed_tools(id),
+            #[cfg(test)]
+            timeout: std::time::Duration::from_secs(2),
+            #[cfg(not(test))]
+            timeout: sc_adapters::process::Permissions::default().timeout,
+        };
+        let handle = sc_adapters::spawn_turn(permissions, &run, mcp, move |out| {
             if !registered {
                 if wait.recv().is_err() {
                     return;
@@ -327,6 +339,13 @@ impl Daemon {
             }
             match out {
                 RunOutput::Event(event) => {
+                    if let AgentEvent::ApprovalResolved { answer, .. } = &event
+                        && answer.always_for_chat
+                        && let Err(e) = sc_store::Store::open(&me.db_path)
+                            .and_then(|s| s.remember_approval(&event))
+                    {
+                        eprintln!("Cannot remember approval: {e}");
+                    }
                     match &event {
                         AgentEvent::TextDelta { text } if side => reply.push_str(text),
                         AgentEvent::Text { text } if side => reply.clone_from(text),
@@ -534,6 +553,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>) {
                         if let Err(e) = daemon.change(m) {
                             send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
                         }
+                    }
+                    ClientMsg::ApprovalAnswer{session_id,answer} => {
+                        if let Some(run)=daemon.runs.lock().unwrap().get(&session_id){run.handle.answer(answer,"User");}
                     }
                     ClientMsg::Cancel { session_id } => daemon.cancel(session_id),
                     ClientMsg::Attach { session_id, after_seq } => {

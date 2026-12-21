@@ -186,6 +186,7 @@ pub fn sessions(all: &[Session]) -> Vec<SessionInfo> {
         .filter(|s| visible(s))
         .take(200)
         .map(|s| SessionInfo {
+            needs_approval: false,
             session_id: s.id,
             workdir: s.workdir.clone(),
             provider: s.leader,
@@ -206,6 +207,7 @@ pub enum Action {
     Enqueue(String, sc_core::queue::Source),
     Remove(Uuid),
     SendNow(Uuid),
+    Answer(sc_core::ApprovalAnswer),
     Send(String),
     Cancel,
 }
@@ -232,6 +234,11 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             session_id,
             id,
         } => (request_id, session_id, Action::SendNow(id)),
+        ServerMsg::ComputerApprovalAnswer {
+            request_id,
+            session_id,
+            answer,
+        } => (request_id, session_id, Action::Answer(answer)),
         ServerMsg::ComputerSend {
             request_id,
             session_id,
@@ -285,6 +292,7 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
         })
         .collect();
     ClientMsg::ComputerHistory {
+        approvals: t.approvals.clone(),
         request_id,
         session_id: s.id,
         items,

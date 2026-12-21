@@ -174,6 +174,7 @@ impl Hub {
             | C::ComputerQueueAdd { computer_id, .. }
             | C::ComputerQueueRemove { computer_id, .. }
             | C::ComputerQueueSendNow { computer_id, .. }
+            | C::ComputerApprovalAnswer { computer_id, .. }
             | C::ComputerSend { computer_id, .. }
             | C::ComputerCancel { computer_id, .. } => {
                 let Some(c) = self.computers.get(&computer_id).filter(|c| c.info.online) else {
@@ -217,6 +218,13 @@ impl Hub {
                         request_id,
                         session_id,
                         id,
+                    },
+                    C::ComputerApprovalAnswer {
+                        session_id, answer, ..
+                    } => S::ComputerApprovalAnswer {
+                        request_id,
+                        session_id,
+                        answer,
                     },
                     C::ComputerSend {
                         session_id, text, ..
@@ -276,6 +284,7 @@ impl Hub {
                         )
                     }
                     C::ComputerHistory {
+                        approvals,
                         request_id,
                         session_id,
                         items,
@@ -288,6 +297,7 @@ impl Hub {
                             self.send(
                                 request_id,
                                 S::ComputerHistory {
+                                    approvals,
                                     computer_id,
                                     request_id,
                                     session_id,

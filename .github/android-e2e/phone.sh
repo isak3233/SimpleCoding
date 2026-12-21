@@ -325,7 +325,24 @@ folder_message=From_folder_browser
 adb shell input text "$folder_message"
 sleep 2
 adb shell input tap 720 2585
-sleep 6
+wait_approval() {
+    for attempt in {1..25}; do
+        adb logcat -d > "$OUT/approvals.log"
+        if [[ $(grep -c "e2e: approval $1" "$OUT/approvals.log") -ge $2 ]]; then sleep 1; return 0; fi
+        sleep 1
+    done
+    return 1
+}
+wait_approval requested 1
+adb exec-out screencap -p > "$OUT/approve.png"
+adb shell input tap 400 2550
+wait_approval approved 1
+wait_approval requested 2
+adb exec-out screencap -p > "$OUT/deny.png"
+adb shell input tap 1040 2550
+wait_approval denied 1
+diff -u <(printf 'allow\ndeny\n') "$OUT/claude.log.approvals"
+sleep 3
 adb exec-out screencap -p > "$OUT/e2e-10-new-chat.png"
 
 sqlite3 "$E2E/data/daemon/events.db" <<SQL | grep -x 1

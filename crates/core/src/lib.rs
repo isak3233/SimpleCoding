@@ -1,6 +1,8 @@
 //! Delade typer för app, daemon, server och MCP.
 
+mod approval;
 pub mod config;
+pub use approval::{ApprovalAnswer, ApprovalRequest, Approvals};
 pub mod event;
 pub mod markdown;
 pub mod message_time;

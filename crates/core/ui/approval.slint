@@ -1,0 +1,63 @@
+import { CheckBox, ScrollView } from "std-widgets.slint";
+
+export struct ApprovalView { key: string, tool: string, summary: string, input: string, status: string }
+
+component Decision inherits Rectangle {
+    in property <string> caption;
+    in property <color> ink;
+    callback tapped();
+    height: 44px;
+    horizontal-stretch: 1;
+    accessible-role: button;
+    accessible-label: caption;
+    accessible-action-default => { root.tapped(); }
+    border-radius: 9px;
+    background: ink.with-alpha(touch.pressed ? 0.3 : touch.has-hover ? 0.21 : 0.13);
+    Text { text: root.caption; color: root.ink; font-size: 15px; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.tapped(); } }
+}
+
+export component ApprovalCard inherits Rectangle {
+    in property <ApprovalView> data;
+    in property <color> ink;
+    in property <color> accent;
+    in property <color> danger;
+    callback answer(string, bool, bool);
+    private property <bool> expanded;
+    private property <bool> always;
+    private property <string> request-id: data.key;
+    changed request-id => { expanded = false; always = false; }
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: accent.with-alpha(0.55);
+    background: accent.with-alpha(0.07);
+    height: body.preferred-height;
+    body := VerticalLayout {
+        padding: 12px;
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text { text: root.data.status == "" ? "Claude wants to run · " + root.data.tool : root.data.status;
+                color: root.accent; font-weight: 600; font-size: 14px; vertical-alignment: center;
+                overflow: elide; horizontal-stretch: 1; }
+            Decision { width: 84px; caption: root.expanded ? "Hide" : "Details"; ink: root.ink;
+                tapped => { root.expanded = !root.expanded; } }
+        }
+        Text { text: root.data.summary; color: root.ink; font-size: 16px; overflow: elide; }
+        if root.expanded: ScrollView {
+            height: 112px;
+            Text { text: root.data.input; color: root.ink; wrap: word-wrap; font-size: 14px; }
+        }
+        if root.data.status == "": CheckBox {
+            height: 40px;
+            text: "Always allow " + root.data.tool + " in this chat";
+            checked <=> root.always;
+        }
+        if root.data.status == "": HorizontalLayout {
+            spacing: 8px;
+            Decision { caption: "Approve"; ink: root.accent; tapped => { root.answer(root.data.key,true,root.always); } }
+            Decision { caption: "Deny"; ink: root.danger; tapped => { root.answer(root.data.key,false,false); } }
+        }
+    }
+}

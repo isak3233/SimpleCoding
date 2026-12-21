@@ -150,3 +150,14 @@ fn shortcut_syntax() {
     assert!("Ctrl+Alt+K".parse::<HotKey>().is_ok());
     assert!("Ctrl+UnknownKey".parse::<HotKey>().is_err());
 }
+
+pub fn notify_approval(request: &sc_core::ApprovalRequest) {
+    let title = format!("Claude needs approval · {}", request.tool);
+    let summary: String = request.summary.chars().take(160).collect();
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .summary(&title)
+            .body(&summary)
+            .show();
+    });
+}

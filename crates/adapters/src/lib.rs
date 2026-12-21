@@ -85,6 +85,9 @@ impl Claude {
             a.push(format!("mcp__{MCP_NAME}"));
         }
         if stream {
+            if !r.yolo {
+                a.extend(args(&["--permission-prompt-tool", "stdio"]));
+            }
             a.extend(args(&["--input-format", "stream-json"]));
         } else {
             // A positional prompt may start with a dash.
@@ -285,14 +288,26 @@ pub fn prepare_with(
 }
 
 pub fn spawn_turn(
+    permissions: process::Permissions,
     run: &RunSpec,
     mcp: Option<McpServer>,
     sink: impl FnMut(process::RunOutput) + Send + 'static,
 ) -> Result<process::RunHandle, String> {
     let stream = run.provider == Provider::Claude && !run.hidden && !run.edits_only;
-    let (cmd, parser) = prepare_inner(run, mcp, true, stream)?;
-    process::spawn_input(cmd, parser, stream.then_some(run.prompt.as_str()), sink)
-        .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))
+    let (cmd, mut parser) = prepare_inner(run, mcp, true, stream)?;
+    if stream {
+        let mut claude = parse::ClaudeParser::default();
+        claude.session_id = run.session_id;
+        parser = Box::new(claude);
+    }
+    process::spawn_input(
+        cmd,
+        parser,
+        permissions,
+        stream.then_some(run.prompt.as_str()),
+        sink,
+    )
+    .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))
 }
 fn prepare_inner(
     run: &RunSpec,

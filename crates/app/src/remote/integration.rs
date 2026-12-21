@@ -326,7 +326,11 @@ fn computer_host() {
                     }
                 }
             }
-            Action::Cancel | Action::Enqueue(..) | Action::Remove(_) | Action::SendNow(_) => {}
+            Action::Answer(_)
+            | Action::Cancel
+            | Action::Enqueue(..)
+            | Action::Remove(_)
+            | Action::SendNow(_) => {}
         }
     }
 }

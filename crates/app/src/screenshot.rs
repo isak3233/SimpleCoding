@@ -110,6 +110,18 @@ pub fn run(dir: &Path) -> Result<()> {
     save("main.png")?;
     w.invoke_set_dark(true);
     save("dark.png")?;
+    w.set_approval(crate::ApprovalView {
+        key: "request".into(),
+        tool: "Bash".into(),
+        summary: "gh --version".into(),
+        input: r#"{"command":"gh --version"}"#.into(),
+        status: Default::default(),
+    });
+    save("desktop-approval-dark.png")?;
+    w.invoke_set_dark(false);
+    save("desktop-approval-light.png")?;
+    w.invoke_set_dark(true);
+    w.set_approval(Default::default());
     w.window()
         .dispatch_event(slint::platform::WindowEvent::PointerMoved {
             position: slint::LogicalPosition::new(1010., 75.),

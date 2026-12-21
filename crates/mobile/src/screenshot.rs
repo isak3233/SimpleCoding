@@ -201,6 +201,18 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     w.set_computer("Studio".into());
     show_chat(&w, &mut c);
     save(3, "computer-chat.png")?;
+    w.set_approval(crate::ApprovalView {
+        key: "request".into(),
+        tool: "Bash".into(),
+        summary: "gh --version".into(),
+        input: r#"{"command":"gh --version"}"#.into(),
+        status: Default::default(),
+    });
+    save(3, "mobile-approval-dark.png")?;
+    w.invoke_preview_light();
+    save(3, "mobile-approval-light.png")?;
+    w.invoke_preview_dark();
+    w.set_approval(Default::default());
     let mut queue = sc_core::queue::Queue::default();
     queue.add("Test empty searches".into(), sc_core::queue::Source::User);
     queue.add(

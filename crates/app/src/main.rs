@@ -136,6 +136,17 @@ fn wire(w: &MainWindow) {
     w.on_toggle_task(|i| {
         with_app(|a| a.toggle_task(i.max(0) as usize));
     });
+    w.on_answer_approval(|key, allow, always| {
+        with_app(|app| {
+            if let Some(s) = app.current_session() {
+                app.answer_approval(
+                    s.id,
+                    sc_core::ApprovalAnswer::new(key.to_string(), allow, always),
+                    "Desktop",
+                );
+            }
+        });
+    });
     w.on_queue_action(|key, now| {
         with_app(|app| {
             if let Some(s) = app.current_session()
