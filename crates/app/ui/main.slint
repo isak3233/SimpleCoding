@@ -76,6 +76,7 @@ export struct TaskCard {
 }
 
 export struct CliRow { name: string, detail: string, ok: bool, missing: bool, login: bool }
+export struct PhoneRow { created: string, short: string, fingerprint: string, comment: string }
 
 global Type {
     out property <length> caption: 11px;
@@ -859,6 +860,19 @@ export component MainWindow inherits Window {
     in property <string> pair-code;
     in property <image> pair-qr;
     in property <string> copy-status;
+    in-out property <bool> phones-open;
+    in-out property <bool> phones-busy;
+    in property <string> phones-busy-text;
+    in-out property <bool> phones-success;
+    in-out property <string> phones-feedback;
+    in property <[PhoneRow]> phone-rows;
+    in-out property <string> removing-phone-fp;
+    in-out property <string> removing-phone-short;
+    in-out property <string> removing-phone-created;
+    callback open-phones();
+    callback close-phones();
+    callback refresh-phones();
+    callback remove-phone(string, bool);
     callback copy-pairing();
     callback close-pairing();
     callback edit-vm(int);
@@ -868,6 +882,8 @@ export component MainWindow inherits Window {
     callback key-file();
     changed editing => { Tip.message = ""; }
     changed picking => { Tip.message = ""; }
+    changed phones-open => { Tip.message = ""; }
+    changed removing-phone-fp => { Tip.message = ""; }
 
     in-out property <string> hotkey;
     in property <[string]> shortcut-keys;
@@ -969,6 +985,22 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         capture-key-pressed(event) => {
+            if root.removing-phone-fp != "" {
+                if event.text == Key.Escape {
+                    root.removing-phone-fp = "";
+                    root.removing-phone-short = "";
+                    root.removing-phone-created = "";
+                    return accept;
+                }
+                return reject;
+            }
+            if root.phones-open {
+                if event.text == Key.Escape {
+                    root.close-phones();
+                    return accept;
+                }
+                return reject;
+            }
             if root.editing || root.picking {
                 if event.text == Key.Escape && !root.busy {
                     if root.pair-code != "" { root.close-pairing(); return accept; }
@@ -2192,7 +2224,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    if (root.editing || root.picking) && root.pair-code == "": Rectangle {
+    if (root.editing || root.picking) && root.pair-code == "" && !root.phones-open: Rectangle {
         background: Ui.veil; TouchArea {}
         Panel {
             width: root.editing ? 640px : 560px;
@@ -2283,6 +2315,10 @@ export component MainWindow inherits Window {
                                     hint: root.can-pair ? "Create a separate SSH key for the SimpleCoding Android app." : "Save the VM with an SSH host before pairing.";
                                     Button { text: "Pair phone…"; enabled: root.can-pair && !root.busy; clicked => { root.vm-action("pair"); } }
                                 }
+                                if root.can-pair: Tooltip {
+                                    hint: "List or remove phones paired with this VM.";
+                                    Button { text: "Paired phones…"; enabled: !root.busy; clicked => { root.open-phones(); } }
+                                }
                             }
                             Help { text: "Install enables sync unless another VM already handles it. Save alone does not install anything."; }
                             Help { text: "Pair phone lets the SimpleCoding Android app reach this VM’s agent service. The phone gets its own SSH key with TCP connections limited to that service. To see chats on the phone, use Install or update on VM to get daemon v0.5.0 or newer."; }
@@ -2347,6 +2383,129 @@ export component MainWindow inherits Window {
                         max-width: 380px;
                         Button { text: "Choose " + root.cwd; primary: true; enabled: !root.busy && root.cwd != ""; clicked => { root.folder-path = root.cwd; root.picking = false; } }
                     }
+                }
+            }
+        }
+    }
+    if root.phones-open: Rectangle {
+        background: Ui.veil; TouchArea {}
+        Panel {
+            width: 560px;
+            height: min(root.height - 48px, phones-body.preferred-height + 124px);
+            VerticalLayout {
+                padding: Ui.lg; spacing: Ui.sm;
+                HorizontalLayout {
+                    spacing: Ui.sm;
+                    Text { text: "Paired phones"; font-size: Type.title; font-weight: 600; vertical-alignment: center; }
+                    Text { text: root.vm-name; color: Ui.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                    Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.close-phones(); } } }
+                }
+                ScrollView {
+                    phones-body := VerticalLayout {
+                        padding-right: Ui.sm; spacing: Ui.sm; alignment: start;
+                        if root.phones-busy: HorizontalLayout {
+                            spacing: Ui.sm;
+                            height: 24px;
+                            StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
+                            Text { text: root.phones-busy-text; color: Ui.info; vertical-alignment: center; horizontal-stretch: 1; }
+                        }
+                        if !root.phones-busy && root.phone-rows.length == 0 && root.phones-feedback == "": Help {
+                            text: "No paired phones found on this VM.";
+                        }
+                        for phone in root.phone-rows: Rectangle {
+                            height: 40px;
+                            background: Ui.card;
+                            border-radius: Ui.radius;
+                            border-width: 1px;
+                            border-color: Ui.line;
+                            HorizontalLayout {
+                                padding-left: Ui.md; padding-right: Ui.xs; padding-top: Ui.xs; padding-bottom: Ui.xs; spacing: Ui.sm;
+                                Tooltip {
+                                    horizontal-stretch: 1;
+                                    hint: phone.comment != "" ? phone.comment : phone.short;
+                                    HorizontalLayout {
+                                        spacing: Ui.md;
+                                        Text { text: phone.created; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                        Text { text: phone.short; font-family: "monospace"; color: Ui.muted; vertical-alignment: center; }
+                                    }
+                                }
+                                Tooltip {
+                                    hint: "Remove this phone's key from the VM";
+                                    Button {
+                                        text: "Remove";
+                                        danger: true;
+                                        enabled: !root.phones-busy;
+                                        clicked => {
+                                            root.removing-phone-fp = phone.fingerprint;
+                                            root.removing-phone-short = phone.short;
+                                            root.removing-phone-created = phone.created;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.phones-feedback != "": HorizontalLayout {
+                            spacing: Ui.sm;
+                            Glyph {
+                                y: (parent.height - self.height) / 2;
+                                source: root.phones-success ? @image-url("icons/check.svg") : @image-url("icons/triangle-alert.svg");
+                                colorize: root.phones-success ? Ui.success : Ui.danger;
+                            }
+                            Text {
+                                text: root.phones-feedback;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                color: root.phones-success ? Ui.success : Ui.danger;
+                            }
+                        }
+                    }
+                }
+                Rule {}
+                HorizontalLayout {
+                    height: Ui.control; alignment: end; spacing: Ui.sm;
+                    Tooltip { hint: "Reload paired phones from the VM"; Button { text: "Refresh"; enabled: !root.phones-busy; clicked => { root.refresh-phones(); } } }
+                    Tooltip { hint: "Return to Edit VM"; Button { text: "Close"; primary: true; clicked => { root.close-phones(); } } }
+                }
+            }
+        }
+    }
+    if root.removing-phone-fp != "": Rectangle {
+        background: Ui.veil; TouchArea {}
+        Panel {
+            width: 560px;
+            height: remove-phone-form.preferred-height;
+            remove-phone-form := VerticalLayout {
+                padding: Ui.xl; spacing: Ui.md;
+                Text { text: "Remove phone " + root.removing-phone-short + "?"; font-size: Type.title; font-weight: 600; }
+                Text {
+                    text: "Remove phone deletes its key and closes its connection. If the phone was lost or stolen, change the token too: this stops all running agents on the VM, and other phones and computers must be paired again.";
+                    wrap: word-wrap;
+                }
+                Rule {}
+                HorizontalLayout {
+                    alignment: end; spacing: Ui.sm;
+                    Tooltip { hint: "Keep this phone paired"; Button { text: "Cancel"; clicked => { root.removing-phone-fp = ""; root.removing-phone-short = ""; root.removing-phone-created = ""; } } }
+                    Tooltip { hint: "Delete this phone's SSH key and close its connection"; Button {
+                        text: "Remove phone";
+                        danger: true;
+                        clicked => {
+                            root.remove-phone(root.removing-phone-fp, false);
+                            root.removing-phone-fp = "";
+                            root.removing-phone-short = "";
+                            root.removing-phone-created = "";
+                        }
+                    } }
+                    Tooltip { hint: "Delete this phone's key and rotate the VM daemon and sync token"; Button {
+                        primary: true;
+                        danger: true;
+                        text: "Remove and change token";
+                        clicked => {
+                            root.remove-phone(root.removing-phone-fp, true);
+                            root.removing-phone-fp = "";
+                            root.removing-phone-short = "";
+                            root.removing-phone-created = "";
+                        }
+                    } }
                 }
             }
         }

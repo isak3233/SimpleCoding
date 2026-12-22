@@ -117,6 +117,8 @@ pub struct App {
     /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
     summaries: HashMap<Uuid, (String, String)>,
     summary_runs: HashMap<Uuid, SideRun>,
+    /// Räknare för pågående förfrågningar i "Paired phones…".
+    pub(crate) phones_gen: u64,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -194,6 +196,7 @@ impl App {
             agent_view: None,
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
+            phones_gen: 0,
         };
         app.task_counts = app.store.task_counts().unwrap_or_default();
         if let Some(dir) = crate::workflow::global_dir() {
