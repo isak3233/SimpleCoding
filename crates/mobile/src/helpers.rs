@@ -44,6 +44,8 @@ impl Group {
 pub(super) struct ListHelpers {
     expanded_chats: HashSet<Uuid>,
     group_open: HashMap<(Uuid, Group), bool>,
+    /// Chats whose helpers the VM or computer is sending us.
+    pub followed: HashSet<Uuid>,
 }
 
 impl ListHelpers {
@@ -80,6 +82,7 @@ impl ListHelpers {
     pub(super) fn clear(&mut self) {
         self.expanded_chats.clear();
         self.group_open.clear();
+        self.followed.clear();
     }
 }
 
@@ -88,7 +91,7 @@ pub(super) struct GroupedTasks<'a> {
     pub done: Vec<&'a Task>,
 }
 
-pub(super) fn group_tasks(tasks: &[Task]) -> GroupedTasks<'_> {
+pub(super) fn group_tasks<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> GroupedTasks<'a> {
     let mut in_progress = Vec::new();
     let mut done = Vec::new();
     for task in tasks {
@@ -103,6 +106,58 @@ pub(super) fn group_tasks(tasks: &[Task]) -> GroupedTasks<'_> {
 
 pub(super) fn running(tasks: &[Task]) -> usize {
     group_tasks(tasks).in_progress.len()
+}
+
+/// A chat's helpers, each from whichever of the live and synced copies is newest.
+pub(super) fn merge<'a>(live: &'a [Task], synced: &'a [Task]) -> Vec<&'a Task> {
+    let mut all: HashMap<Uuid, &Task> = synced.iter().map(|t| (t.id, t)).collect();
+    for task in live {
+        if all
+            .get(&task.id)
+            .is_none_or(|old| old.updated_at <= task.updated_at)
+        {
+            all.insert(task.id, task);
+        }
+    }
+    let mut all: Vec<_> = all.into_values().collect();
+    all.sort_by_key(|t| (t.created_at, t.id));
+    all
+}
+
+/// (all, running), counted the way `merge` picks copies.
+pub(super) fn counts(live: &[Task], synced: Option<&sync::Marks>) -> (usize, usize) {
+    let mut all = synced.cloned().unwrap_or_default();
+    for task in live {
+        if all.get(&task.id).is_none_or(|old| old.0 <= task.updated_at) {
+            let mark = (task.updated_at, task.status == RunStatus::Running);
+            all.insert(task.id, mark);
+        }
+    }
+    (all.len(), all.values().filter(|t| t.1).count())
+}
+
+/// The counts to show on a chat: what its VM or computer says while we don't follow
+/// the chat, else what we have loaded. Older ones send no counts.
+pub(super) fn shown_counts(s: &SessionInfo, stale: bool, loaded: (usize, usize)) -> (usize, usize) {
+    if loaded.0 == 0 || (stale && s.helper_total > 0) {
+        (s.helper_total as usize, s.helper_running as usize)
+    } else {
+        loaded
+    }
+}
+
+fn newest(live: Option<&Task>, synced: Option<Task>) -> Option<Task> {
+    match (live, synced) {
+        (Some(live), Some(mut synced)) if synced.updated_at > live.updated_at => {
+            // The synced copy of a finished helper has no log.
+            if synced.log.is_empty() {
+                synced.log.clone_from(&live.log);
+            }
+            Some(synced)
+        }
+        (Some(live), _) => Some(live.clone()),
+        (None, synced) => synced,
+    }
 }
 
 pub(super) fn summary(total: usize, running_count: usize) -> String {
@@ -252,12 +307,12 @@ pub(super) fn tick_detail(w: &Phone, task: &Task) {
 
 impl App {
     pub(super) fn task_by_id(&self, id: &str) -> Option<Task> {
-        self.tasks
+        let live = self
+            .tasks
             .values()
             .flatten()
-            .find(|t| id == t.id.to_string())
-            .cloned()
-            .or_else(|| self.cache.task_by_id(id))
+            .find(|t| id == t.id.to_string());
+        newest(live, self.cache.task_by_id(id))
     }
 
     pub(super) fn is_session_live(&self, session_id: Uuid) -> bool {
@@ -282,7 +337,9 @@ impl App {
         }
     }
 
-    pub(super) fn update_task(&mut self, w: &Phone, task: Task) {
+    /// Returns true if the list must be drawn again, once for a whole batch of helpers.
+    #[must_use]
+    pub(super) fn update_task(&mut self, w: &Phone, task: Task) -> bool {
         let session = task.session_id;
         let id = task.id;
         let tasks = self.tasks.entry(session).or_default();
@@ -305,12 +362,9 @@ impl App {
             println!("e2e: helper card {}", updated.status.id());
         }
         if w.get_detail_open() && w.get_helper().id == id.to_string() {
-            w.set_helper_live(self.is_session_live(session));
-            detail(w, &updated);
+            self.open_helper(w, &id.to_string());
         }
-        if changed && (before_counts != after_counts || self.list_helpers.is_chat_open(session)) {
-            self.render(w);
-        }
+        changed && (before_counts != after_counts || self.list_helpers.is_chat_open(session))
     }
 }
 
@@ -410,4 +464,46 @@ fn group_tasks_handles_empty_and_single_group() {
     let g = group_tasks(&only_done);
     assert!(g.in_progress.is_empty());
     assert_eq!(g.done.len(), 2);
+}
+
+#[test]
+fn newest_copy_of_a_helper_wins() {
+    let mut synced = sample_task(RunStatus::Running, 1000, 2000);
+    synced.log = "old".into();
+    let mut live = synced.clone();
+    live.status = RunStatus::Done;
+    live.updated_at = 3000;
+    let marks = sync::Marks::from([(synced.id, (synced.updated_at, true))]);
+    let (l, s) = (std::slice::from_ref(&live), std::slice::from_ref(&synced));
+    assert_eq!(merge(l, s), [&live]);
+    assert_eq!(counts(l, Some(&marks)), (1, 0));
+    assert_eq!(counts(&[], Some(&marks)), (1, 1));
+    assert_eq!(
+        newest(Some(&live), Some(synced.clone())),
+        Some(live.clone())
+    );
+    // A newer synced copy beats a stale live one.
+    live.updated_at = 1500;
+    live.status = RunStatus::Done;
+    synced.status = RunStatus::Cancelled;
+    synced.log.clear();
+    live.log = "kept".into();
+    let l = std::slice::from_ref(&live);
+    assert_eq!(merge(l, std::slice::from_ref(&synced)), [&synced]);
+    let got = newest(Some(&live), Some(synced.clone())).unwrap();
+    assert_eq!(
+        (got.status, got.log.as_str()),
+        (RunStatus::Cancelled, "kept")
+    );
+}
+
+#[test]
+fn unfollowed_chats_show_the_counts_they_were_sent() {
+    let mut s = session("Project", 0, "", false);
+    // An older VM sends nothing.
+    assert_eq!(shown_counts(&s, true, (1, 1)), (1, 1));
+    s.helper_total = 3;
+    assert_eq!(shown_counts(&s, true, (1, 1)), (3, 0));
+    assert_eq!(shown_counts(&s, false, (1, 1)), (1, 1));
+    assert_eq!(shown_counts(&s, false, (0, 0)), (3, 0));
 }

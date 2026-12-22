@@ -10,6 +10,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+/// Per helper: when it last changed and whether it runs.
+pub type Marks = HashMap<Uuid, (i64, bool)>;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Cache {
     pub rev: i64,
@@ -74,7 +77,14 @@ impl Cache {
                     self.messages.insert(row.id.clone(), row);
                 }
                 "tasks" => {
-                    self.tasks.insert(row.id, row.data);
+                    let mut data = row.data;
+                    // Logs are large. A finished helper's log is only shown from the live copy.
+                    if data["status"] != "running"
+                        && let Some(task) = data.as_object_mut()
+                    {
+                        task.remove("log");
+                    }
+                    self.tasks.insert(row.id, data);
                 }
                 _ => {}
             }
@@ -110,12 +120,6 @@ impl Cache {
             s.title = row["title"].as_str().unwrap_or_default().into();
             s.provider = serde_json::from_value(row["leader"].clone()).unwrap_or(s.provider);
             s.updated_at = row["updated_at"].as_i64().unwrap_or_default();
-            let cached_tasks = self.tasks_for(id);
-            s.helper_total = cached_tasks.len() as u32;
-            s.helper_running = cached_tasks
-                .iter()
-                .filter(|t| t.status == sc_core::RunStatus::Running)
-                .count() as u32;
             extra.push(s);
         }
         extra.sort_by_key(|s| (std::cmp::Reverse(s.updated_at), s.session_id));
@@ -132,6 +136,22 @@ impl Cache {
             .filter_map(parse_task)
             .collect();
         out.sort_by_key(|t| t.created_at);
+        out
+    }
+
+    /// What the list needs to count helpers, without copying their logs.
+    pub fn task_marks(&self) -> HashMap<Uuid, Marks> {
+        let mut out: HashMap<Uuid, Marks> = HashMap::new();
+        for v in self.tasks.values() {
+            let uuid = |key: &str| v[key].as_str().and_then(|s| Uuid::parse_str(s).ok());
+            if let (Some(id), Some(session)) = (uuid("id"), uuid("session_id")) {
+                let updated = v["updated_at"].as_i64().unwrap_or_default();
+                let running = v["status"] == "running";
+                out.entry(session)
+                    .or_default()
+                    .insert(id, (updated, running));
+            }
+        }
         out
     }
 
@@ -301,4 +321,27 @@ fn pages_cache_history_and_daemon_priority() {
     let merged = cache.merged(&[synced]);
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].title, "VM");
+}
+
+#[test]
+fn cached_helpers_keep_logs_only_while_running() {
+    use serde_json::json;
+    let (chat, done, running) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let task = |id: Uuid, status: &str, rev: i64| {
+        json!({"table":"tasks","id":id,"rev":rev,"data":{
+            "id":id,"session_id":chat,"status":status,"log":"Text: hi\n","updated_at":rev
+        }})
+    };
+    let mut cache = Cache::default();
+    let page = json!({"more":false,"changes":[task(done, "done", 1), task(running, "running", 2)]});
+    cache.apply(serde_json::from_value(page).unwrap()).unwrap();
+    assert_eq!(cache.task_by_id(&done.to_string()).unwrap().log, "");
+    assert_eq!(
+        cache.task_by_id(&running.to_string()).unwrap().log,
+        "Text: hi\n"
+    );
+    assert_eq!(
+        cache.task_marks()[&chat],
+        Marks::from([(done, (1, false)), (running, (2, true))])
+    );
 }
