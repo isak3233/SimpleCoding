@@ -226,6 +226,20 @@ pub fn open(app: &mut App) {
 
 const PATH: &str = r#"export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "#;
 
+fn remote_script(with_claude: bool) -> String {
+    let claude = if with_claude {
+        // Som `probe_claude` lokalt: en `.mcp.json` i /tmp får inte starta program.
+        format!(
+            "echo '#claude'; command -v claude >/dev/null && (cd \"$(mktemp -d)\" && claude -p --setting-sources=user --output-format stream-json --verbose --model haiku --effort low -- '{CLAUDE_PROBE}' 2>/dev/null | grep rate_limit_event | tail -1)\n"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{PATH}echo '#codex'; f=$(ls -t \"$HOME\"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -1); [ -n \"$f\" ] && grep '\"token_count\"' \"$f\" | tail -1\necho '#agy'; command -v agy >/dev/null && agy usage --json 2>/dev/null\n{claude}true"
+    )
+}
+
 /// Läser kvoten: Codex ur sessionsfilen, agy med `agy usage`, och Claude (bara med
 /// `with_claude`) genom en mycket liten Claude-körning.
 fn probe(
@@ -234,19 +248,7 @@ fn probe(
 ) -> Result<Vec<(P, Vec<LimitWindow>)>, String> {
     let mut out = Vec::new();
     if let Some(t) = t {
-        let claude = if with_claude {
-            format!(
-                "echo '#claude'; command -v claude >/dev/null && (cd \"$(mktemp -d)\" && claude -p --output-format stream-json --verbose --model haiku --effort low -- '{CLAUDE_PROBE}' 2>/dev/null | grep rate_limit_event | tail -1)\n"
-            )
-        } else {
-            String::new()
-        };
-        let text = vm_setup::ssh(
-            t,
-            &format!(
-                "{PATH}echo '#codex'; f=$(ls -t \"$HOME\"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -1); [ -n \"$f\" ] && grep '\"token_count\"' \"$f\" | tail -1\necho '#agy'; command -v agy >/dev/null && agy usage --json 2>/dev/null\n{claude}true"
-            ),
-        )?;
+        let text = vm_setup::ssh(t, &remote_script(with_claude))?;
         let mut section = "";
         let mut parts: std::collections::HashMap<&str, String> = Default::default();
         for line in text.lines() {
@@ -322,6 +324,12 @@ pub fn refresh(app: &mut App, with_claude: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vm_probe_ignores_project_settings() {
+        assert!(remote_script(true).contains("claude -p --setting-sources=user "));
+        assert!(!remote_script(false).contains("claude"));
+    }
 
     #[test]
     fn labels_are_short() {

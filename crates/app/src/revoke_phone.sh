@@ -47,15 +47,24 @@ while [ "${pid:-0}" -gt 1 ]; do
 done
 found=$(sessions) || found=
 seen=0
+mine=
 others=
 for pid in $found; do
     # Our own connection shows that this sshd names its processes the way we expect.
-    case "$own" in *" $pid "*) seen=1;; *) others="$others $pid";; esac
+    case "$own" in *" $pid "*) seen=1; mine=$pid;; *) others="$others $pid";; esac
 done
 for signal in TERM KILL; do
+    # A pid can be reused while we wait, so only signal those that still are connections.
+    now=" $(sessions | tr '\n' ' ')"
+    if [ "$seen" = 1 ]; then
+        # Without our own connection the list cannot be trusted.
+        case "$now" in *" $mine "*) ;; *) seen=0; break;; esac
+    fi
     left=
     for pid in $others; do
-        if kill -s "$signal" "$pid" 2>/dev/null; then left="$left $pid"; fi
+        case "$now" in
+            *" $pid "*) if kill -s "$signal" "$pid" 2>/dev/null; then left="$left $pid"; fi;;
+        esac
     done
     others=$left
     [ -n "$others" ] || break

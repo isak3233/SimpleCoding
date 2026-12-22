@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 mod features;
 mod helpers;
+#[cfg(all(test, unix))]
+mod phone_tests;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -394,6 +396,9 @@ impl App {
             self.status("Add a project first using the button at the bottom left.");
             return;
         };
+        if let Err(e) = self.store.adopt_project(project.id) {
+            self.status(e.to_string());
+        }
         // Återanvänd en tom chat i samma projekt i stället för att skapa många.
         let empty = self.sessions.iter().find(|s| {
             s.project_id == project.id
@@ -797,9 +802,18 @@ impl App {
 
     /// Startar en tur. `shown` visas i chatten, `text` skickas (oftast samma).
     pub(crate) fn start_turn(&mut self, id: Uuid, text: &str, shown: &str) {
+        self.start_turn_from(id, text, shown, false);
+    }
+
+    /// `phone`: turen kommer från telefonen och får inte ärva *Always allow* utan lov.
+    fn start_turn_from(&mut self, id: Uuid, text: &str, shown: &str, phone: bool) {
         let Some(session) = self.session(id).cloned() else {
             return;
         };
+        if !phone && let Err(e) = self.store.adopt_session(id) {
+            self.status(e.to_string());
+            return;
+        }
         self.flows.remove(&id);
         // Ny ledare, /clear eller /compact: skicka historiken (och sammanfattningen) som text.
         let prompt = if session.conversation_id.is_none() {
@@ -854,7 +868,7 @@ impl App {
         }
         self.status("");
         self.presence.remove(&id);
-        let started = self.start_spec(&session.target, spec);
+        let started = self.start_spec(&session.target, spec, phone);
         match started {
             Ok(ctl) => {
                 self.runs.insert(
@@ -883,9 +897,14 @@ impl App {
     }
 
     /// Startar en körning lokalt eller på VM:en.
-    pub(crate) fn start_spec(&mut self, target: &Target, spec: RunSpec) -> Result<RunCtl, String> {
+    pub(crate) fn start_spec(
+        &mut self,
+        target: &Target,
+        spec: RunSpec,
+        phone: bool,
+    ) -> Result<RunCtl, String> {
         match target {
-            Target::Local => self.start_local(spec),
+            Target::Local => self.start_local(spec, phone),
             Target::Remote { name } => {
                 let name = name.clone();
                 crate::remote::start(self, &name, spec).map(RunCtl::Remote)
@@ -893,7 +912,7 @@ impl App {
         }
     }
 
-    fn start_local(&mut self, spec: RunSpec) -> Result<RunCtl, String> {
+    fn start_local(&mut self, spec: RunSpec, phone: bool) -> Result<RunCtl, String> {
         let trusted = self.store.folder_trusted(&spec.workdir);
         let mcp = if spec.delegation {
             crate::delegation::mcp_server(&spec, trusted).ok()
@@ -902,7 +921,11 @@ impl App {
         };
         let id = spec.session_id;
         let permissions = sc_adapters::process::Permissions {
-            allowed: self.store.allowed_tools(id),
+            allowed: if phone && !self.config.allow_phone_approvals {
+                Vec::new()
+            } else {
+                self.store.allowed_tools(id)
+            },
             trusted,
             ..Default::default()
         };
@@ -1000,7 +1023,12 @@ impl App {
                 if let AgentEvent::ApprovalRequested { request } = &e {
                     crate::desktop::notify_approval(request);
                 }
+                // En nollställning kan ha kommit medan händelsen var på väg hit.
+                let reset = matches!(&e, AgentEvent::ApprovalResolved { request, .. }
+                    if self.runs.get(&id).is_some_and(|r| matches!(&r.ctl,
+                        RunCtl::Local(h) if !h.allows(&request.tool))));
                 if seq.is_none()
+                    && !reset
                     && let Err(e) = self.store.remember_approval(&e)
                 {
                     self.status(e.to_string());

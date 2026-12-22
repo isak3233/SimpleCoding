@@ -717,7 +717,8 @@ pub fn refresh_relay(app: &mut App) {
         }
         return;
     }
-    let mut sessions = relay::sessions(app.sessions());
+    let owned = app.store.owned_sessions().unwrap_or_default();
+    let mut sessions = relay::sessions(app.sessions(), &owned);
     for s in &mut sessions {
         s.needs_approval = app.needs_approval(s.session_id);
     }
@@ -731,7 +732,7 @@ pub fn refresh_relay(app: &mut App) {
         })
     {
         c.relay.checked = Some(Instant::now());
-        let Ok(projects) = app.store.projects() else {
+        let Ok(projects) = relay::own_projects(&app.store) else {
             return;
         };
         let caps = relay::capabilities(
@@ -797,8 +798,8 @@ fn create_phone_chat(
     if let Err(e) = app.insert_chat(session) {
         return reject(&format!("Could not create chat: {e}"));
     }
-    app.send_text(id, chat.text.trim().into());
-    if let Some(session) = relay::sessions(app.sessions())
+    app.send_from_phone(id, chat.text.trim().into());
+    if let Some(session) = relay::sessions(app.sessions(), &[id].into())
         .into_iter()
         .find(|s| s.session_id == id)
     {
@@ -822,7 +823,10 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
     };
     let tx = c.tx.clone();
     let stored = app.store.session(id).ok().flatten();
-    if let Err(message) = relay::validate(stored.as_ref(), running_yolo, &action, &app.config) {
+    let owned = app.store.owned_sessions().is_ok_and(|o| o.contains(&id));
+    if let Err(message) =
+        relay::validate(stored.as_ref(), owned, running_yolo, &action, &app.config)
+    {
         let _ = tx.send(ClientMsg::ComputerError {
             request_id,
             message: message.into(),
@@ -850,10 +854,10 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
             publish_queue(app, id);
         }
         Action::Answer(answer) => app.answer_approval(id, answer, "Phone"),
-        Action::Send(text) => app.send_text(id, text),
-        Action::Enqueue(text, source) => app.enqueue(id, text, source),
+        Action::Send(text) => app.send_from_phone(id, text),
+        Action::Enqueue(text, source) => app.enqueue_from(id, text, source, true),
         Action::Remove(key) => app.queue_action(id, key, false),
-        Action::SendNow(key) => app.queue_action(id, key, true),
+        Action::SendNow(key) => app.send_now_from_phone(id, key),
         Action::Cancel => app.stop_chat(id),
     }
 }
