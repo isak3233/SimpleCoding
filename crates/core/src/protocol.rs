@@ -568,6 +568,8 @@ pub struct SessionInfo {
     pub yolo: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
 }
 
 #[cfg(test)]
@@ -663,6 +665,7 @@ mod tests {
                     conversation_id: Some("c1".into()),
                     yolo: true,
                     archived: false,
+                    archived_at: None,
                 }],
             },
             ServerMsg::Event {
@@ -777,12 +780,17 @@ mod tests {
         });
         let current: SessionInfo = serde_json::from_value(old_json).unwrap();
         assert!(!current.archived);
+        assert_eq!(current.archived_at, None);
         assert_eq!(current.session_id, id);
+        let wire_none = serde_json::to_value(&current).unwrap();
+        assert!(wire_none.get("archived_at").is_none());
 
         let mut archived = current;
         archived.archived = true;
+        archived.archived_at = Some(1_700_000_000);
         let wire = serde_json::to_value(&archived).unwrap();
         assert_eq!(wire["archived"], true);
+        assert_eq!(wire["archived_at"], 1_700_000_000);
         let legacy: LegacySessionInfo = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(legacy.session_id, id);
         assert_eq!(legacy.workdir, "/repo");

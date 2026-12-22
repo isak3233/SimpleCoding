@@ -1141,14 +1141,95 @@ fn archived_column_migration_preserves_existing_sessions() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, id);
     assert!(!sessions[0].archived);
+    assert_eq!(sessions[0].archived_at, None);
 
     log.set_archived(id, true).unwrap();
     let sessions = log.sessions(&HashMap::new()).unwrap();
     assert!(sessions[0].archived);
+    let t_archived = sessions[0].archived_at.expect("archived_at set on archive");
+    assert!(t_archived > 0);
 
     log.set_archived(id, false).unwrap();
     let sessions = log.sessions(&HashMap::new()).unwrap();
     assert!(!sessions[0].archived);
+    let t_unarchived = sessions[0]
+        .archived_at
+        .expect("archived_at set on unarchive");
+    assert!(t_unarchived >= t_archived);
+
+    // Migrating a DB that already has `archived` but not `archived_at` also works.
+    let db2 = dir.join("events-with-archived.db");
+    let id2 = Uuid::new_v4();
+    {
+        let c = Connection::open(&db2).unwrap();
+        c.execute_batch(
+            "CREATE TABLE events (session_id TEXT NOT NULL, seq INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (session_id, seq));
+             CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, workdir TEXT NOT NULL, provider TEXT NOT NULL,
+                model TEXT, title TEXT NOT NULL, yolo INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, conversation_id TEXT,
+                archived INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO sessions (session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived)
+             VALUES (?1, '/repo', 'claude', NULL, 'already archived', 0, 100, NULL, 1)",
+            [id2.to_string()],
+        )
+        .unwrap();
+    }
+    let log2 = EventLog::open(&db2).unwrap();
+    let sessions2 = log2.sessions(&HashMap::new()).unwrap();
+    assert_eq!(sessions2.len(), 1);
+    assert!(sessions2[0].archived);
+    assert_eq!(sessions2[0].archived_at, None);
+}
+
+#[test]
+fn record_start_sets_archived_at_only_when_unarchiving() {
+    let dir = tmp("record-start-archived-at");
+    let log = EventLog::open(&dir.join("events.db")).unwrap();
+    let run = spec("hello");
+    let id = run.session_id;
+
+    // Initial insert leaves archived=false and archived_at=None.
+    log.record_start(&run).unwrap();
+    let s = &log.sessions(&HashMap::new()).unwrap()[0];
+    assert!(!s.archived);
+    assert_eq!(s.archived_at, None);
+
+    // Starting another turn on an active chat does not touch archived_at.
+    log.record_start(&run).unwrap();
+    let s = &log.sessions(&HashMap::new()).unwrap()[0];
+    assert!(!s.archived);
+    assert_eq!(s.archived_at, None);
+
+    // Archive it with a known older timestamp, then start a new turn:
+    // record_start flips archived 1 -> 0 and updates archived_at to unixepoch().
+    log.set_archived(id, true).unwrap();
+    log.0
+        .execute(
+            "UPDATE sessions SET archived_at = 100 WHERE session_id = ?1",
+            [id.to_string()],
+        )
+        .unwrap();
+    log.record_start(&run).unwrap();
+    let s = &log.sessions(&HashMap::new()).unwrap()[0];
+    assert!(!s.archived);
+    assert!(s.archived_at.is_some_and(|t| t > 100));
+
+    // Starting yet another turn when already unarchived preserves existing archived_at.
+    log.0
+        .execute(
+            "UPDATE sessions SET archived_at = 200 WHERE session_id = ?1",
+            [id.to_string()],
+        )
+        .unwrap();
+    log.record_start(&run).unwrap();
+    let s = &log.sessions(&HashMap::new()).unwrap()[0];
+    assert!(!s.archived);
+    assert_eq!(s.archived_at, Some(200));
 }
 
 #[test]
@@ -1180,6 +1261,7 @@ fn archive_message_updates_and_broadcasts_sessions() {
     };
     assert_eq!(sessions.len(), 1);
     assert!(!sessions[0].archived);
+    assert_eq!(sessions[0].archived_at, None);
 
     send(
         &mut phone1,
@@ -1195,6 +1277,7 @@ fn archive_message_updates_and_broadcasts_sessions() {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, id);
         assert!(sessions[0].archived);
+        assert!(sessions[0].archived_at.is_some());
     }
 
     send(
@@ -1209,6 +1292,7 @@ fn archive_message_updates_and_broadcasts_sessions() {
             panic!()
         };
         assert!(!sessions[0].archived);
+        assert!(sessions[0].archived_at.is_some());
     }
 }
 

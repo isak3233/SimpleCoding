@@ -125,6 +125,7 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
         conversation_id: None,
         yolo,
         archived: false,
+        archived_at: None,
     }
 }
 fn basename(folder: &str) -> &str {

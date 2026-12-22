@@ -539,7 +539,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     .session(info.session_id)
                     .ok()
                     .flatten()
-                    .is_some_and(|s| s.archived);
+                    .map(|s| s.archived);
                 match import::discover(&app.store, name, &info, app.has_run(info.session_id)) {
                     Ok(Some(attach)) => {
                         let c = app.remote.connections.get_mut(name).unwrap();
@@ -555,20 +555,22 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                         app.remote.refresh = true;
                         let _ = app.remote.connections[name].tx.send(attach);
                     }
-                    Ok(None) => {
-                        if info.archived
-                            && !was_archived
-                            && app
-                                .store
-                                .session(info.session_id)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|s| s.archived)
-                        {
-                            app.remote.imported = true;
-                        }
+                    Ok(None) => {}
+                    Err(e) => {
+                        app.status(format!("Cannot import VM chat: {e}"));
+                        continue;
                     }
-                    Err(e) => app.status(format!("Cannot import VM chat: {e}")),
+                }
+                if was_archived.is_some()
+                    && app
+                        .store
+                        .session(info.session_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.archived)
+                        != was_archived
+                {
+                    app.remote.imported = true;
                 }
             }
             Ok(())
