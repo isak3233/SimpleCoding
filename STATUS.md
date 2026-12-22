@@ -1,3 +1,10 @@
+# SimpleCoding v0.17.0: grupperade hjälpagenter och växande sidoagentfält
+
+- Hjälpagenterna under en chatt delas i *In progress* (utfälld) och *Done* (hopfälld, även misslyckade och avbrutna),
+  i datorns sidopanel och chatt samt i mobilens chatt och *Helpers*-lista.
+- Sidoagentens fält radbryter och växer till ungefär fem rader på dator och mobil. Enter skickar, Shift+Enter ger ny rad.
+- Kontrollerat med tester och skärmbilder. Ej verifierat: riktig skärm och riktig telefon.
+
 # SimpleCoding v0.16.0: säkerhet, kompakta verktygsrader och automatisk scroll
 
 Senast uppdaterad 2026-12-22. Kod: Opus 5.6 (säkerhet), Antigravity (chattvy, knappar), Sonnet 5.6 (godkännandekort, ny mapp).

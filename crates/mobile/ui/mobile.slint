@@ -229,6 +229,86 @@ component HelperCard inherits Rectangle {
     touch := TouchArea { clicked => { root.tapped(); } }
 }
 
+component HelperGroupHeader inherits Rectangle {
+    in property <string> label;
+    in property <int> count;
+    in property <bool> expanded;
+    in property <bool> accent;
+    callback tapped();
+    min-height: 44px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: touch.pressed ? Theme.accent-soft : Theme.surface;
+    accessible-role: button;
+    accessible-label: label + " (" + count + "), " + (expanded ? "expanded" : "collapsed");
+    accessible-action-default => { tapped(); }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 8px;
+        Image {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+            colorize: root.accent ? Theme.accent : Theme.muted;
+        }
+        Hint {
+            text: root.label + " (" + root.count + ")";
+            color: root.accent ? Theme.accent : Theme.muted;
+            font-weight: 700;
+            horizontal-stretch: 1;
+        }
+    }
+    touch := TouchArea { clicked => { root.tapped(); } }
+}
+
+component HelperGroups inherits VerticalLayout {
+    in property <[Helper]> in-progress;
+    in property <[Helper]> done;
+    in-out property <bool> in-progress-open: true;
+    in-out property <bool> done-open: false;
+    callback open-helper(string);
+    spacing: 10px;
+    if in-progress.length > 0: VerticalLayout {
+        spacing: 8px;
+        HelperGroupHeader {
+            label: "In progress";
+            count: root.in-progress.length;
+            expanded: root.in-progress-open;
+            accent: true;
+            tapped => { root.in-progress-open = !root.in-progress-open; }
+        }
+        if root.in-progress-open: VerticalLayout {
+            spacing: 10px;
+            for entry in root.in-progress: HelperCard {
+                item: entry;
+                tapped => { root.open-helper(entry.id); }
+            }
+        }
+    }
+    if done.length > 0: VerticalLayout {
+        spacing: 8px;
+        HelperGroupHeader {
+            label: "Done";
+            count: root.done.length;
+            expanded: root.done-open;
+            accent: false;
+            tapped => { root.done-open = !root.done-open; }
+        }
+        if root.done-open: VerticalLayout {
+            spacing: 10px;
+            for entry in root.done: HelperCard {
+                item: entry;
+                tapped => { root.open-helper(entry.id); }
+            }
+        }
+    }
+}
+
 import { ApprovalView, ApprovalCard } from "../../core/ui/approval.slint";
 import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
 export { QueueRow }
@@ -257,9 +337,17 @@ export component Phone inherits Window {
     in property <[string]> empty-computers;
     in property <[Folder]> folders;
     in property <[Bubble]> bubbles;
-    in property <[Helper]> helpers;
+    in property <[Helper]> helpers-in-progress;
+    in property <[Helper]> helpers-done;
+    in-out property <bool> helpers-in-progress-open: true;
+    in-out property <bool> helpers-done-open: false;
     in property <int> running-helpers;
-    property <bool> has-helpers: page == 3 && helpers.length > 0;
+    property <int> helper-count: helpers-in-progress.length + helpers-done.length;
+    property <bool> has-helpers: page == 3 && helper-count > 0;
+    out property <length> helpers-sheet-height;
+    out property <length> note-field-height;
+    out property <length> note-field-width;
+    out property <length> note-card-height;
     property <string> usage-line: quota + (quota != "" && context-use != "" ? "  ·  " : "") + context-use;
     in-out property <bool> helpers-open;
     callback open-helper(string);
@@ -457,7 +545,7 @@ export component Phone inherits Window {
                     tapped => { root.helpers-open = true; }
                 }
                 if root.page == 3 && root.computer == "" && root.readonly == "": Rectangle {
-                    width: root.helpers.length > 0 ? 48px : 134px; height: 48px;
+                    width: root.helper-count > 0 ? 48px : 134px; height: 48px;
                     border-radius: 15px;
                     background: Theme.accent-soft;
                     opacity: summarize-touch.pressed ? 0.7 : 1;
@@ -474,7 +562,7 @@ export component Phone inherits Window {
                                 source: @image-url("icons/message-circle.svg"); colorize: Theme.accent;
                             }
                         }
-                        if root.helpers.length == 0: Label { text: "Summarize"; font-size: 15px; font-weight: 600; color: Theme.accent; }
+                        if root.helper-count == 0: Label { text: "Summarize"; font-size: 15px; font-weight: 600; color: Theme.accent; }
                     }
                     summarize-touch := TouchArea { clicked => { root.summarize(); } }
                 }
@@ -910,7 +998,7 @@ export component Phone inherits Window {
                                 }
                             }
                         }
-                        if root.bubbles.length == 0 && root.helpers.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
+                        if root.bubbles.length == 0 && root.helper-count == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
                         for msg in root.bubbles: VerticalLayout {
                             if msg.tool: Rectangle {
                                 background: Theme.surface;
@@ -1055,7 +1143,13 @@ export component Phone inherits Window {
                                 }
                             }
                         }
-                        for entry in root.helpers: HelperCard { item: entry; tapped => { root.open-helper(entry.id); } }
+                        if root.helper-count > 0: HelperGroups {
+                            in-progress: root.helpers-in-progress;
+                            done: root.helpers-done;
+                            in-progress-open <=> root.helpers-in-progress-open;
+                            done-open <=> root.helpers-done-open;
+                            open-helper(id) => { root.open-helper(id); }
+                        }
                     }
                 }
                 if chat-scroll.show-down: Rectangle {
@@ -1108,11 +1202,14 @@ export component Phone inherits Window {
                     Hint { text: "Side agent working…"; color: Theme.accent; font-weight: 600; }
                 }
             }
-            if root.page == 3 && root.readonly == "" && root.show-note: Rectangle {
+            if root.page == 3 && root.readonly == "" && root.show-note: note-card := Rectangle {
+                vertical-stretch: 0;
                 background: Theme.card;
                 border-radius: 14px;
                 border-width: 1.5px;
                 border-color: Theme.accent.with-alpha(0.5);
+                init => { root.note-card-height = self.height; }
+                changed height => { root.note-card-height = self.height; }
                 VerticalLayout {
                     padding: 10px; spacing: 8px;
                     HorizontalLayout {
@@ -1133,19 +1230,54 @@ export component Phone inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        LineEdit {
-                            height: 48px;
+                        note-box := Rectangle {
                             horizontal-stretch: 1;
-                            text <=> root.note;
-                            placeholder-text: "Bug, idea, or task…";
-                            accepted => { root.side-note(); }
+                            // A long word must wrap, not push the Send button off the screen.
+                            min-width: 0px;
+                            preferred-width: 0px;
+                            vertical-stretch: 0;
+                            height: clamp(note-measure.preferred-height + 26px, 48px, 140px);
+                            init => { root.note-field-height = self.height; root.note-field-width = self.width; }
+                            changed height => { root.note-field-height = self.height; }
+                            changed width => { root.note-field-width = self.width; }
+                            note-measure := Text {
+                                visible: false;
+                                width: max(1px, parent.width - 24px);
+                                text: root.note == "" ? " " : root.note + "\u{200b}";
+                                wrap: word-wrap;
+                            }
+                            FocusScope {
+                                width: parent.width;
+                                height: parent.height;
+                                capture-key-pressed(e) => {
+                                    if e.text == Key.Return && !e.modifiers.shift { root.side-note(); return accept; }
+                                    return reject;
+                                }
+                                note-edit := TextEdit {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text <=> root.note;
+                                    placeholder-text: "Bug, idea, or task…";
+                                    wrap: word-wrap;
+                                    changed text => {
+                                        if self.text == "" {
+                                            self.content-y = 0px;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        Action {
-                            width: 78px; height: 48px;
-                            caption: "Send";
-                            primary: true;
-                            enabled: root.online && !root.side-working && root.note != "";
-                            tapped => { root.side-note(); }
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            vertical-stretch: 0;
+                            alignment: end;
+                            Action {
+                                width: 78px; height: 48px;
+                                caption: "Send";
+                                primary: true;
+                                enabled: root.online && !root.side-working && root.note != "";
+                                tapped => { root.side-note(); }
+                            }
                         }
                     }
                 }
@@ -1651,6 +1783,8 @@ export component Phone inherits Window {
                 height: min(helper-list.preferred-height + 100px, parent.height - 60px - root.safe-area-insets.top - root.safe-area-insets.bottom);
                 y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
                 background: Theme.surface; border-radius: 22px;
+                init => { root.helpers-sheet-height = self.height; }
+                changed height => { root.helpers-sheet-height = self.height; }
                 TouchArea {}
                 VerticalLayout {
                     padding: 16px; spacing: 12px;
@@ -1663,9 +1797,18 @@ export component Phone inherits Window {
                     Flickable {
                         content-width: self.width;
                         content-height: helper-list.height;
+                        changed content-height => {
+                            self.content-y = max(min(0px, self.height - self.content-height), min(0px, self.content-y));
+                        }
                         helper-list := VerticalLayout {
                             width: parent.width; height: self.preferred-height; spacing: 10px;
-                            for entry in root.helpers: HelperCard { item: entry; tapped => { root.open-helper(entry.id); } }
+                            HelperGroups {
+                                in-progress: root.helpers-in-progress;
+                                done: root.helpers-done;
+                                in-progress-open <=> root.helpers-in-progress-open;
+                                done-open <=> root.helpers-done-open;
+                                open-helper(id) => { root.open-helper(id); }
+                            }
                         }
                     }
                 }

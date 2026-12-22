@@ -13,5 +13,5 @@
 - [x] Godkänn/neka verktygsbegäran från modellen (t.ex. köra gh) direkt i mobilappen: visa begäran med knappar för Godkänn/Neka och skicka svaret till agenten. (v0.14.0: Approve/Deny-kort på datorn och Android för Claude, *Always allow* per chatt, nekas efter 15 min utan svar)
 - [x] Kompakta verktygsrader i chatten: visa bara det agenten gör just nu plus agentens egna texter. Verktygsanropen (Bash, TaskStop osv.) mellan meddelandena fälls ihop till en lista som kan fällas ut för att se allt. (v0.16.0, desktop och mobil)
 - [x] Lägg till projekt på VM: i mappväljaren ska man kunna skapa en ny mapp i den mapp man står i (desktop och mobil). (v0.16.0: ny på desktop, fanns redan på mobilen)
-- [ ] Agentlistan under en chatt (desktop och mobil): två utfällbara grupper, "In progress" (agenter som jobbar nu, utfälld automatiskt) och "Done" (klara, hopfälld).
-- [ ] Sidoagentens textfält ska radbryta vid kanten och växa på höjden, som det vanliga textfältet (desktop och mobil).
+- [x] Agentlistan under en chatt (desktop och mobil): två utfällbara grupper, "In progress" (agenter som jobbar nu, utfälld automatiskt) och "Done" (klara, hopfälld). (v0.17.0)
+- [x] Sidoagentens textfält ska radbryta vid kanten och växa på höjden, som det vanliga textfältet (desktop och mobil). (v0.17.0)

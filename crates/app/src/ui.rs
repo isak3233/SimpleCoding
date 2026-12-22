@@ -1,8 +1,9 @@
 //! Omvandling från appens data till Slint-modellerna.
 
+use crate::app::helpers::{GroupOpenState, HelperGroup, split_tasks};
 use crate::chat::Item;
 use crate::markdown::{self, Kind};
-use crate::{ChatItem, MdBlock, SideRow, TaskCard, ToolStep};
+use crate::{ChatItem, MdBlock, SideRow, TaskCard, TaskGroup, ToolStep};
 use sc_core::{Project, Role, Session, Task};
 use slint::{ModelRc, SharedString, StyledText, VecModel};
 
@@ -135,6 +136,7 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
 
 pub fn task_card(t: &Task, expanded: bool) -> TaskCard {
     TaskCard {
+        id: t.id.to_string().into(),
         provider: t.provider.label().into(),
         prompt: t.prompt.as_str().into(),
         status_id: t.status.id().into(),
@@ -144,6 +146,36 @@ pub fn task_card(t: &Task, expanded: bool) -> TaskCard {
         worktree: t.worktree.clone().unwrap_or_default().into(),
         expanded,
     }
+}
+
+pub fn task_groups(
+    chat_id: uuid::Uuid,
+    tasks: &[Task],
+    groups: &GroupOpenState,
+    expanded_tasks: &[uuid::Uuid],
+) -> Vec<TaskGroup> {
+    let (in_progress, done) = split_tasks(tasks);
+    let mut out = Vec::new();
+    for (group, items) in [
+        (HelperGroup::InProgress, in_progress),
+        (HelperGroup::Done, done),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        let open = groups.is_open(chat_id, group);
+        let cards: Vec<TaskCard> = items
+            .into_iter()
+            .map(|t| task_card(t, expanded_tasks.contains(&t.id)))
+            .collect();
+        out.push(TaskGroup {
+            id: group.id().into(),
+            title: group.title(cards.len()).into(),
+            expanded: open,
+            tasks: ModelRc::new(VecModel::from(cards)),
+        });
+    }
+    out
 }
 
 fn leader_short(s: &Session) -> &'static str {
@@ -183,7 +215,29 @@ pub struct Helpers<'a> {
     pub counts: &'a std::collections::HashMap<uuid::Uuid, (usize, usize)>,
     /// Utfällda chattar och deras uppgifter.
     pub expanded: &'a std::collections::HashMap<uuid::Uuid, Vec<Task>>,
+    pub groups: &'a GroupOpenState,
     pub selected: Option<uuid::Uuid>,
+}
+
+pub fn group_row(chat_id: uuid::Uuid, group: HelperGroup, count: usize, expanded: bool) -> SideRow {
+    SideRow {
+        kind: "group".into(),
+        id: chat_id.to_string().into(),
+        title: group.title(count).into(),
+        subtitle: SharedString::new(),
+        leader: SharedString::new(),
+        target: SharedString::new(),
+        status: group.id().into(),
+        selected: false,
+        archived: false,
+        tasks: count as i32,
+        running_tasks: if group == HelperGroup::InProgress {
+            count as i32
+        } else {
+            0
+        },
+        expanded,
+    }
 }
 
 pub fn task_row(t: &Task, selected: bool) -> SideRow {
@@ -259,8 +313,23 @@ pub fn sidebar(
             let tasks = helpers.expanded.get(&s.id);
             row.expanded = tasks.is_some();
             rows.push(row);
-            for t in tasks.into_iter().flatten() {
-                rows.push(task_row(t, helpers.selected == Some(t.id)));
+            if let Some(tasks) = tasks {
+                let (in_progress, done) = split_tasks(tasks);
+                for (group, items) in [
+                    (HelperGroup::InProgress, in_progress),
+                    (HelperGroup::Done, done),
+                ] {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let open = helpers.groups.is_open(s.id, group);
+                    rows.push(group_row(s.id, group, items.len(), open));
+                    if open {
+                        for t in items {
+                            rows.push(task_row(t, helpers.selected == Some(t.id)));
+                        }
+                    }
+                }
             }
         }
     }
@@ -275,6 +344,7 @@ mod tests {
     type Empty = (
         std::collections::HashMap<uuid::Uuid, (usize, usize)>,
         std::collections::HashMap<uuid::Uuid, Vec<Task>>,
+        GroupOpenState,
     );
 
     fn none() -> Helpers<'static> {
@@ -282,6 +352,7 @@ mod tests {
         Helpers {
             counts: &EMPTY.0,
             expanded: &EMPTY.1,
+            groups: &EMPTY.2,
             selected: None,
         }
     }
@@ -306,19 +377,111 @@ mod tests {
         };
         let counts = [(s.id, (1, 1))].into_iter().collect();
         let expanded = [(s.id, vec![task.clone()])].into_iter().collect();
+        let groups = GroupOpenState::default();
         let h = Helpers {
             counts: &counts,
             expanded: &expanded,
+            groups: &groups,
             selected: Some(task.id),
         };
         let rows = sidebar(&[p], &[s], None, None, false, &h);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert!(rows[1].expanded && rows[1].tasks == 1 && rows[1].running_tasks == 1);
-        assert_eq!(rows[2].kind, "task");
-        assert_eq!(rows[2].title, "Write the tests");
-        assert_eq!(rows[2].leader, "Codex");
-        assert_eq!(rows[2].subtitle, "running · gpt-6.3-astra");
-        assert!(rows[2].selected);
+        assert_eq!(rows[2].kind, "group");
+        assert_eq!(rows[2].title, "In progress (1)");
+        assert_eq!(rows[2].status, "running");
+        assert!(rows[2].expanded);
+        assert_eq!(rows[3].kind, "task");
+        assert_eq!(rows[3].title, "Write the tests");
+        assert_eq!(rows[3].leader, "Codex");
+        assert_eq!(rows[3].subtitle, "running · gpt-6.3-astra");
+        assert!(rows[3].selected);
+    }
+
+    #[test]
+    fn sidebar_groups_in_progress_and_done_helpers() {
+        let p = Project::new("/a", Target::Local);
+        let s = Session::new(&p, Provider::Claude);
+        let mk = |prompt: &str, status: sc_core::RunStatus| Task {
+            id: uuid::Uuid::new_v4(),
+            session_id: s.id,
+            provider: Provider::Codex,
+            model: None,
+            prompt: prompt.into(),
+            workdir: "/a".into(),
+            worktree: None,
+            status,
+            result: String::new(),
+            log: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let t_done = mk("Finished task", sc_core::RunStatus::Done);
+        let t_run = mk("Active task", sc_core::RunStatus::Running);
+        let t_err = mk("Failed task", sc_core::RunStatus::Error);
+        let counts = [(s.id, (3, 1))].into_iter().collect();
+        let expanded = [(s.id, vec![t_done, t_run, t_err])].into_iter().collect();
+        let mut groups = GroupOpenState::default();
+
+        let h = Helpers {
+            counts: &counts,
+            expanded: &expanded,
+            groups: &groups,
+            selected: None,
+        };
+        let rows = sidebar(
+            std::slice::from_ref(&p),
+            std::slice::from_ref(&s),
+            None,
+            None,
+            false,
+            &h,
+        );
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|r| (r.kind.to_string(), r.title.to_string(), r.expanded))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("project".into(), "a".into(), false),
+                ("chat".into(), "New chat".into(), true),
+                ("group".into(), "In progress (1)".into(), true),
+                ("task".into(), "Active task".into(), false),
+                ("group".into(), "Done (2)".into(), false),
+            ]
+        );
+
+        // Expand Done: both finished tasks appear, keeping their own statuses.
+        groups.toggle(s.id, HelperGroup::Done);
+        let h2 = Helpers {
+            counts: &counts,
+            expanded: &expanded,
+            groups: &groups,
+            selected: None,
+        };
+        let rows2 = sidebar(&[p], &[s], None, None, false, &h2);
+        let kinds_and_status: Vec<_> = rows2
+            .iter()
+            .skip(2)
+            .map(|r| {
+                (
+                    r.kind.to_string(),
+                    r.title.to_string(),
+                    r.status.to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds_and_status,
+            [
+                ("group".into(), "In progress (1)".into(), "running".into()),
+                ("task".into(), "Active task".into(), "running".into()),
+                ("group".into(), "Done (2)".into(), "done".into()),
+                ("task".into(), "Finished task".into(), "done".into()),
+                ("task".into(), "Failed task".into(), "error".into()),
+            ]
+        );
     }
 
     #[test]

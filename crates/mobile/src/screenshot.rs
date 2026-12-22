@@ -362,6 +362,19 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         log: "Text: I’ll check how `reset_selection()` handles an empty query.\nTool: Read src/search.rs\nTool: Shell cargo test search\nError: Expected index 0, found 3.\nText: I moved the reset before filtering and reran **both tests**.\nTool: Shell cargo test search".into(),
         created_at: now-155000, updated_at: now-35000,
     };
+    let failed = sc_core::Task {
+        id: Uuid::new_v4(),
+        provider: Provider::Antigravity,
+        model: Some("Gemini".into()),
+        prompt: "Check dark theme contrast in the settings sheet".into(),
+        status: sc_core::RunStatus::Error,
+        created_at: now - 120000,
+        updated_at: now - 90000,
+        result: "Timed out waiting for build.".into(),
+        worktree: None,
+        log: "Text: Checking settings contrast.\nError: Command timed out.".into(),
+        ..done.clone()
+    };
     let active = sc_core::Task {
         id: Uuid::new_v4(),
         provider: Provider::Claude,
@@ -375,7 +388,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         log: "Text: Checking the mobile view.\nTool: Read mobile.slint".into(),
         ..done.clone()
     };
-    let tasks = [done, active];
+    let tasks = [done, failed, active];
     show_sessions(
         &w,
         sessions.clone(),
@@ -393,7 +406,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             ),
             render::bubble(
                 "Claude Code",
-                "I started two helpers. I’ll review the **empty query** behavior while they work.",
+                "I started three helpers. I’ll review the **empty query** behavior while they work.",
                 false,
                 false,
                 now / 1000 - 160,
@@ -401,6 +414,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         ]
         .as_slice(),
     ));
+    helpers::reset_groups(&w);
     helpers::cards(&w, &tasks);
     for suffix in ["", "-light"] {
         if suffix.is_empty() {
@@ -408,15 +422,72 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         } else {
             w.invoke_preview_light();
         }
+        helpers::reset_groups(&w);
         save(1, &format!("helper-list{suffix}.png"))?;
+        w.invoke_stick_to_bottom();
         save(3, &format!("helper-chat{suffix}.png"))?;
+        save(3, &format!("helpers-grouped{suffix}.png"))?;
         w.set_helpers_open(true);
         save(3, &format!("helpers{suffix}.png"))?;
+        let collapsed_sheet_h = w.get_helpers_sheet_height();
+        w.set_helpers_done_open(true);
+        save(3, &format!("helpers-done-open{suffix}.png"))?;
+        let expanded_sheet_h = w.get_helpers_sheet_height();
+        assert!(
+            expanded_sheet_h > collapsed_sheet_h + 40.0,
+            "helpers sheet should grow when Done is opened: collapsed={collapsed_sheet_h}, expanded={expanded_sheet_h}"
+        );
+        assert!(
+            expanded_sheet_h <= 915.0 - 60.0,
+            "helpers sheet must stay inside safe area: expanded={expanded_sheet_h}"
+        );
         w.set_helpers_open(false);
+        helpers::reset_groups(&w);
         helpers::detail(&w, &tasks[0]);
         save(3, &format!("helper-detail{suffix}.png"))?;
         w.set_detail_open(false);
     }
+
+    // Side agent note card with a long wrapping note (dark + light) and height assertions.
+    helpers::cards(&w, &[]);
+    w.set_show_note(true);
+    w.set_note("Short note".into());
+    save(3, "side-note-long.png")?;
+    let short_note_h = w.get_note_field_height();
+    let long_note = concat!(
+        "Please check why the side agent input did not wrap long notes on Android.\n",
+        "Also verify supercalifragilisticexpialidociousunbreakabletokenwithoutspaces wraps cleanly ",
+        "and that the field grows up to five lines before scrolling internally while keeping ",
+        "the Send button aligned to the bottom and the chat above readable."
+    );
+    w.set_note(long_note.into());
+    for suffix in ["", "-light"] {
+        if suffix.is_empty() {
+            w.invoke_preview_dark();
+        } else {
+            w.invoke_preview_light();
+        }
+        save(3, &format!("side-note-long{suffix}.png"))?;
+    }
+    let long_note_h = w.get_note_field_height();
+    assert!(
+        long_note_h > short_note_h + 20.0,
+        "long note field should be taller than short note: short={short_note_h}, long={long_note_h}"
+    );
+    assert!(
+        long_note_h <= 140.5,
+        "long note field should not exceed max height: long={long_note_h}"
+    );
+    w.set_note("".into());
+    slint::platform::update_timers_and_animations();
+    let _ = w.window().take_snapshot()?;
+    let empty_note_h = w.get_note_field_height();
+    assert!(
+        (empty_note_h - 48.0).abs() <= 1.0,
+        "empty note field should shrink back to one line: empty={empty_note_h}"
+    );
+    w.set_show_note(false);
+    w.invoke_preview_light();
     save(7, "usage-light.png")?;
     use sc_core::protocol::{
         ComputerCapabilities, ComputerProject, ComputerProvider, ComputerWorkflow,
@@ -1137,6 +1208,261 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
     assert!(w.get_bubbles().row_count() <= sc_core::tools::WINDOW_TRIM_AT);
 
     let _ = PointerEventButton::Left;
+    w.hide()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn grouped_helpers_and_side_note_field() -> Result<()> {
+    if std::env::var_os("SC_MOBILE_HELPERS_NOTE_TEST").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "screenshot::grouped_helpers_and_side_note_field"])
+            .env("SC_MOBILE_HELPERS_NOTE_TEST", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let pump = |w: &Phone| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let w = Phone::new()?;
+    w.invoke_preview_dark();
+    w.show()?;
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    w.set_online(true);
+    w.set_page(3);
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+
+    // 1. Grouped helpers: defaults, sheet sizing, tick by grouped index, live finish, reset.
+    let now = sc_core::now_millis();
+    let session_id = Uuid::new_v4();
+    let make_task = |status, provider, prompt: &str, age_ms: i64| sc_core::Task {
+        id: Uuid::new_v4(),
+        session_id,
+        provider,
+        model: Some("Sonnet".into()),
+        prompt: prompt.into(),
+        workdir: "/home/alex/code/SimpleCoding".into(),
+        worktree: None,
+        status,
+        result: String::new(),
+        log: String::new(),
+        created_at: now - age_ms,
+        updated_at: now - (age_ms / 2),
+    };
+    let done = make_task(
+        sc_core::RunStatus::Done,
+        Provider::Codex,
+        "Done check",
+        180_000,
+    );
+    let failed = make_task(
+        sc_core::RunStatus::Error,
+        Provider::Antigravity,
+        "Failed check",
+        150_000,
+    );
+    let cancelled = make_task(
+        sc_core::RunStatus::Cancelled,
+        Provider::Codex,
+        "Cancelled check",
+        120_000,
+    );
+    let mut active = make_task(
+        sc_core::RunStatus::Running,
+        Provider::Claude,
+        "Running check",
+        30_000,
+    );
+    let mut tasks = vec![done, failed, cancelled, active.clone()];
+
+    helpers::reset_groups(&w);
+    helpers::cards(&w, &tasks);
+    pump(&w)?;
+
+    assert!(w.get_helpers_in_progress_open());
+    assert!(!w.get_helpers_done_open());
+    assert_eq!(w.get_running_helpers(), 1);
+    assert_eq!(w.get_helpers_in_progress().row_count(), 1);
+    assert_eq!(w.get_helpers_done().row_count(), 3);
+    assert_eq!(
+        w.get_helpers_done().row_data(0).unwrap().status.as_str(),
+        "Done"
+    );
+    assert_eq!(
+        w.get_helpers_done().row_data(1).unwrap().status.as_str(),
+        "Failed"
+    );
+    assert_eq!(
+        w.get_helpers_done().row_data(2).unwrap().status.as_str(),
+        "Cancelled"
+    );
+
+    // Chat height grows when Done group is opened in chat.
+    let chat_h_collapsed = w.get_chat_content_height();
+    w.set_helpers_done_open(true);
+    pump(&w)?;
+    let chat_h_expanded = w.get_chat_content_height();
+    assert!(
+        chat_h_expanded > chat_h_collapsed + 100.0,
+        "opening Done in chat should expand content: collapsed={chat_h_collapsed}, expanded={chat_h_expanded}"
+    );
+    w.set_helpers_done_open(false);
+    pump(&w)?;
+
+    // Sheet height follows Done open/close and stays inside the safe area.
+    w.set_helpers_open(true);
+    pump(&w)?;
+    let sheet_collapsed = w.get_helpers_sheet_height();
+    assert!(sheet_collapsed > 100.0 && sheet_collapsed <= 915.0 - 60.0);
+    w.set_helpers_done_open(true);
+    pump(&w)?;
+    let sheet_expanded = w.get_helpers_sheet_height();
+    assert!(
+        sheet_expanded > sheet_collapsed + 100.0,
+        "sheet should grow when Done opens: collapsed={sheet_collapsed}, expanded={sheet_expanded}"
+    );
+    assert!(sheet_expanded <= 915.0 - 60.0);
+    w.set_helpers_done_open(false);
+    pump(&w)?;
+    assert!(
+        (w.get_helpers_sheet_height() - sheet_collapsed).abs() <= 2.0,
+        "sheet should shrink back when Done closes"
+    );
+
+    // tick updates the running helper by grouped index (0), even though it is index 3 in raw tasks.
+    tasks[3].created_at = sc_core::now_millis() - 125_000;
+    helpers::tick(&w, &tasks);
+    let updated_dur = w.get_helpers_in_progress().row_data(0).unwrap().duration;
+    assert!(
+        updated_dur.starts_with("2m "),
+        "tick should update grouped running helper duration, got {updated_dur}"
+    );
+
+    // Live finish moves helper from In progress to Done and updates running count.
+    active.status = sc_core::RunStatus::Done;
+    active.updated_at = sc_core::now_millis();
+    tasks[3] = active;
+    helpers::cards(&w, &tasks);
+    pump(&w)?;
+    assert_eq!(w.get_running_helpers(), 0);
+    assert_eq!(w.get_helpers_in_progress().row_count(), 0);
+    assert_eq!(w.get_helpers_done().row_count(), 4);
+
+    // Many helpers in sheet must still stay inside safe area.
+    for i in 0..8 {
+        tasks.push(make_task(
+            sc_core::RunStatus::Done,
+            Provider::Codex,
+            &format!("Extra helper {i}"),
+            200_000 + i * 1000,
+        ));
+    }
+    helpers::cards(&w, &tasks);
+    w.set_helpers_done_open(true);
+    pump(&w)?;
+    assert!(
+        w.get_helpers_sheet_height() <= 915.0 - 60.0,
+        "sheet must stay within safe area with many helpers: {}",
+        w.get_helpers_sheet_height()
+    );
+    w.set_helpers_open(false);
+
+    // Opening another chat resets group defaults.
+    w.set_helpers_in_progress_open(false);
+    w.set_helpers_done_open(true);
+    helpers::reset_groups(&w);
+    assert!(w.get_helpers_in_progress_open());
+    assert!(!w.get_helpers_done_open());
+
+    // 2. Side agent note card: wrapping, growth, max height, shrink on empty, keyboard height.
+    helpers::cards(&w, &[]);
+    w.set_show_note(true);
+    w.set_note("".into());
+    pump(&w)?;
+    let h_empty = w.get_note_field_height();
+    let card_empty = w.get_note_card_height();
+    let chat_visible_empty = w.get_chat_visible_height();
+    assert!(
+        (h_empty - 48.0).abs() <= 1.0,
+        "empty note should start at 48px, got {h_empty}"
+    );
+    assert!(
+        card_empty < 140.0 && chat_visible_empty > 500.0,
+        "note card must not steal screen space: card={card_empty}, chat={chat_visible_empty}"
+    );
+
+    w.set_note("Short note".into());
+    pump(&w)?;
+    let h_short = w.get_note_field_height();
+    assert!(
+        (h_short - 48.0).abs() <= 1.0,
+        "short one-line note should stay 48px, got {h_short}"
+    );
+
+    w.set_note("Line one\nLine two\nLine three".into());
+    pump(&w)?;
+    let h_three = w.get_note_field_height();
+    assert!(
+        h_three > h_short + 15.0 && h_three <= 140.5,
+        "three-line note should grow: short={h_short}, three={h_three}"
+    );
+
+    // Very long word without spaces must wrap and grow the field.
+    w.set_note("x".repeat(120).into());
+    pump(&w)?;
+    let h_long_word = w.get_note_field_height();
+    // The card is the screen less 18 px on each side; padding, gap and Send take 106 px of it.
+    let long_word_w = w.get_note_field_width();
+    assert!(
+        (long_word_w - 270.0).abs() <= 2.0,
+        "a long word must not push Send off the screen: field width={long_word_w}"
+    );
+    assert!(
+        h_long_word > h_short + 15.0 && h_long_word <= 140.5,
+        "long unspaced word must wrap and grow: short={h_short}, long_word={h_long_word}"
+    );
+
+    // Very long note hits maximum height (~140px) and never exceeds it.
+    w.set_note(
+        "This is a very long side-agent note that spans many lines to verify the maximum height cap.\n"
+            .repeat(6)
+            .into(),
+    );
+    pump(&w)?;
+    let h_max = w.get_note_field_height();
+    assert!(
+        h_max > h_three && h_max <= 140.5,
+        "very long note should cap at max height: three={h_three}, max={h_max}"
+    );
+
+    // With keyboard open (small height), note card stays compact and chat keeps remaining space.
+    w.window().set_size(slint::PhysicalSize::new(412, 560));
+    pump(&w)?;
+    let card_kb = w.get_note_card_height();
+    let chat_kb = w.get_chat_visible_height();
+    assert!(
+        card_kb < 230.0 && chat_kb > 100.0,
+        "keyboard-open note card should stay compact: card={card_kb}, chat={chat_kb}"
+    );
+
+    // Emptying note shrinks field back to one line (48px).
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    w.set_note("".into());
+    pump(&w)?;
+    let h_after_clear = w.get_note_field_height();
+    assert!(
+        (h_after_clear - 48.0).abs() <= 1.0,
+        "note field should shrink back to 48px after clearing, got {h_after_clear}"
+    );
+
     w.hide()?;
     Ok(())
 }

@@ -1,11 +1,35 @@
 use super::*;
 use sc_core::{RunStatus, Task};
 
+pub(super) struct GroupedTasks<'a> {
+    pub in_progress: Vec<&'a Task>,
+    pub done: Vec<&'a Task>,
+}
+
+pub(super) fn group_tasks(tasks: &[Task]) -> GroupedTasks<'_> {
+    let mut in_progress = Vec::new();
+    let mut done = Vec::new();
+    for task in tasks {
+        if task.status == RunStatus::Running {
+            in_progress.push(task);
+        } else {
+            done.push(task);
+        }
+    }
+    GroupedTasks { in_progress, done }
+}
+
 pub(super) fn running(tasks: &[Task]) -> i32 {
-    tasks
-        .iter()
-        .filter(|t| t.status == RunStatus::Running)
-        .count() as i32
+    group_tasks(tasks).in_progress.len() as i32
+}
+
+pub(super) fn tick_updates(tasks: &[Task], now: i64) -> Vec<(usize, String, SharedString)> {
+    group_tasks(tasks)
+        .in_progress
+        .into_iter()
+        .enumerate()
+        .map(|(index, task)| (index, task.id.to_string(), duration(task, now)))
+        .collect()
 }
 
 fn duration(task: &Task, now: i64) -> SharedString {
@@ -46,21 +70,29 @@ fn card(task: &Task, now: i64) -> Helper {
     }
 }
 
+pub(super) fn reset_groups(w: &Phone) {
+    w.set_helpers_in_progress_open(true);
+    w.set_helpers_done_open(false);
+}
+
 pub(super) fn cards(w: &Phone, tasks: &[Task]) {
     let now = sc_core::now_millis();
-    let rows: Vec<_> = tasks.iter().map(|t| card(t, now)).collect();
-    w.set_running_helpers(running(tasks));
-    w.set_helpers(ModelRc::new(VecModel::from(rows)));
+    let grouped = group_tasks(tasks);
+    let in_progress: Vec<_> = grouped.in_progress.iter().map(|t| card(t, now)).collect();
+    let done: Vec<_> = grouped.done.iter().map(|t| card(t, now)).collect();
+    w.set_running_helpers(in_progress.len() as i32);
+    w.set_helpers_in_progress(ModelRc::new(VecModel::from(in_progress)));
+    w.set_helpers_done(ModelRc::new(VecModel::from(done)));
 }
 
 pub(super) fn tick(w: &Phone, tasks: &[Task]) {
-    let rows = w.get_helpers();
+    let rows = w.get_helpers_in_progress();
     let now = sc_core::now_millis();
-    for (index, task) in tasks.iter().enumerate() {
-        if task.status == RunStatus::Running
-            && let Some(mut row) = rows.row_data(index)
+    for (index, id, next_duration) in tick_updates(tasks, now) {
+        if let Some(mut row) = rows.row_data(index)
+            && row.id == id.as_str()
         {
-            row.duration = duration(task, now);
+            row.duration = next_duration;
             if w.get_detail_open() && row.id == w.get_helper().id {
                 w.set_helper(row.clone());
             }
@@ -94,6 +126,7 @@ pub(super) fn detail(w: &Phone, task: &Task) {
 
 impl App {
     pub(super) fn show_helpers(&self, w: &Phone, id: Uuid) {
+        reset_groups(w);
         cards(w, self.tasks.get(&id).map_or(&[], Vec::as_slice));
     }
 
@@ -127,9 +160,9 @@ impl App {
     }
 }
 
-#[test]
-fn helper_cards_follow_live_time_then_freeze_at_completion() {
-    let mut task = Task {
+#[cfg(test)]
+fn sample_task(status: RunStatus, created_at: i64, updated_at: i64) -> Task {
+    Task {
         id: Uuid::new_v4(),
         session_id: Uuid::new_v4(),
         provider: Provider::Codex,
@@ -137,12 +170,17 @@ fn helper_cards_follow_live_time_then_freeze_at_completion() {
         prompt: "\n  Test search  \nMore instructions".into(),
         workdir: ".".into(),
         worktree: None,
-        status: RunStatus::Running,
+        status,
         result: String::new(),
         log: String::new(),
-        created_at: 1000,
-        updated_at: 3000,
-    };
+        created_at,
+        updated_at,
+    }
+}
+
+#[test]
+fn helper_cards_follow_live_time_then_freeze_at_completion() {
+    let mut task = sample_task(RunStatus::Running, 1000, 3000);
     let row = card(&task, 62000);
     assert_eq!(row.summary, "Test search");
     assert_eq!(row.duration, "1m 1s");
@@ -152,4 +190,56 @@ fn helper_cards_follow_live_time_then_freeze_at_completion() {
     assert_eq!(row.duration, "2s");
     assert_eq!(row.status, "Failed");
     assert_eq!(running(&[task]), 0);
+}
+
+#[test]
+fn group_tasks_splits_running_from_finished_preserving_order() {
+    let done = sample_task(RunStatus::Done, 1000, 2000);
+    let run1 = sample_task(RunStatus::Running, 2000, 2000);
+    let failed = sample_task(RunStatus::Error, 3000, 4000);
+    let cancelled = sample_task(RunStatus::Cancelled, 4000, 5000);
+    let run2 = sample_task(RunStatus::Running, 5000, 5000);
+    let tasks = [done, run1, failed, cancelled, run2];
+
+    let grouped = group_tasks(&tasks);
+    let in_progress_ids: Vec<_> = grouped.in_progress.iter().map(|t| t.id).collect();
+    let done_ids: Vec<_> = grouped.done.iter().map(|t| t.id).collect();
+
+    assert_eq!(in_progress_ids, vec![tasks[1].id, tasks[4].id]);
+    assert_eq!(done_ids, vec![tasks[0].id, tasks[2].id, tasks[3].id]);
+    assert_eq!(running(&tasks), 2);
+}
+
+#[test]
+fn group_tasks_handles_empty_and_single_group() {
+    let empty = group_tasks(&[]);
+    assert!(empty.in_progress.is_empty());
+    assert!(empty.done.is_empty());
+
+    let only_running = [sample_task(RunStatus::Running, 1000, 1000)];
+    let g = group_tasks(&only_running);
+    assert_eq!(g.in_progress.len(), 1);
+    assert!(g.done.is_empty());
+
+    let only_done = [
+        sample_task(RunStatus::Done, 1000, 2000),
+        sample_task(RunStatus::Cancelled, 2000, 3000),
+    ];
+    let g = group_tasks(&only_done);
+    assert!(g.in_progress.is_empty());
+    assert_eq!(g.done.len(), 2);
+}
+
+#[test]
+fn tick_updates_indexes_into_in_progress_group_not_raw_tasks() {
+    let done = sample_task(RunStatus::Done, 1000, 5000);
+    let run1 = sample_task(RunStatus::Running, 10_000, 10_000);
+    let failed = sample_task(RunStatus::Error, 15_000, 20_000);
+    let run2 = sample_task(RunStatus::Running, 25_000, 25_000);
+    let tasks = [done, run1, failed, run2];
+
+    let updates = tick_updates(&tasks, 75_000);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0], (0, tasks[1].id.to_string(), "1m 5s".into()));
+    assert_eq!(updates[1], (1, tasks[3].id.to_string(), "50s".into()));
 }

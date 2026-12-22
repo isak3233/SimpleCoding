@@ -564,8 +564,13 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             ..
         } => output(app, name, session_id, seq, RunOutput::Exit(status)),
         ServerMsg::Task { task } => import::save_task(&app.store, name, &task).map(|saved| {
-            if saved && app.show_tasks() {
-                app.window.invoke_follow_if_pinned();
+            if saved {
+                if app.sync_task_counts() {
+                    app.refresh_sidebar();
+                }
+                if app.show_tasks() {
+                    app.window.invoke_follow_if_pinned();
+                }
             }
         }),
         ServerMsg::FolderTrust {
