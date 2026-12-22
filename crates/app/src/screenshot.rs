@@ -1681,8 +1681,16 @@ fn security_controls_and_token_persistence() -> Result<()> {
         }))
     };
     for (removing, token, message) in [
-        (false, "3", "Token changed."),
-        (true, "4", "Phone removed and token changed."),
+        (
+            false,
+            "3",
+            "Token changed. Agents on the VM were stopped; send a message to continue a chat.",
+        ),
+        (
+            true,
+            "4",
+            "Phone removed and token changed. Agents on the VM were stopped; send a message to continue a chat.",
+        ),
     ] {
         w.set_phones_open(true);
         let seq = app.phones_gen;

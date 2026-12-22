@@ -338,8 +338,9 @@ datorn för lokala chattar.
   the phone* är på.
 - **Borttappad telefon:** dess nyckel kan tas bort från VM:en utan att röra andra nycklar. Dess
   öppna anslutning stängs, liksom andra SSH-anslutningar utan terminal; datorn ansluter igen av
-  sig själv. Telefonen har också sett token. Byts även den stoppas alla agenter på VM:en, och
-  andra telefoner och datorer måste kopplas på nytt.
+  sig själv. Telefonen har också sett token. Byts även den stoppas alla agenter på VM:en
+  (även de som startats från datorn), eftersom den som haft token kan ha startat dem. Chattarna finns
+  kvar och fortsätter när du skickar ett nytt meddelande. Andra telefoner och datorer måste kopplas på nytt.
 - **I desktopappen:** betrodda mappar visas ovanför skrivfältet (**Trust this folder**) och kan
   tas bort i chattens verktygsrad (**Stop trusting this folder**); *Always allow* nollställs med
   **Reset** i samma rad; parkopplade telefoner hanteras under **Settings → Edit VM → Paired
