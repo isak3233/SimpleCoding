@@ -343,6 +343,7 @@ datorn för lokala chattar.
   tas bort i chattens verktygsrad (**Stop trusting this folder**); *Always allow* nollställs med
   **Reset** i samma rad; parkopplade telefoner hanteras under **Settings → Edit VM → Paired
   phones…** (**Remove** / **Remove and change token**).
+  Token kan också bytas utan att någon telefon tas bort, med **Change token…** i samma dialog.
 - **Hjälpagenter** håller sig till chattens projekt när *Full access* är av. De stoppas efter två
   timmar (`SIMPLECODING_TASK_TIMEOUT` i sekunder); arbetet finns kvar i deras worktree.
 - **Filer:** datamappar och databaser kan bara läsas av din användare (Linux och macOS).

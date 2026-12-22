@@ -869,10 +869,12 @@ export component MainWindow inherits Window {
     in-out property <string> removing-phone-fp;
     in-out property <string> removing-phone-short;
     in-out property <string> removing-phone-created;
+    in-out property <bool> confirming-token;
     callback open-phones();
     callback close-phones();
     callback refresh-phones();
     callback remove-phone(string, bool);
+    callback change-token();
     callback copy-pairing();
     callback close-pairing();
     callback edit-vm(int);
@@ -893,6 +895,7 @@ export component MainWindow inherits Window {
     changed picking => { Tip.message = ""; root.close-new-folder(); }
     changed phones-open => { Tip.message = ""; }
     changed removing-phone-fp => { Tip.message = ""; }
+    changed confirming-token => { Tip.message = ""; }
 
     in-out property <string> hotkey;
     in property <[string]> shortcut-keys;
@@ -1046,6 +1049,13 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         capture-key-pressed(event) => {
+            if root.confirming-token {
+                if event.text == Key.Escape {
+                    root.confirming-token = false;
+                    return accept;
+                }
+                return reject;
+            }
             if root.removing-phone-fp != "" {
                 if event.text == Key.Escape {
                     root.removing-phone-fp = "";
@@ -2591,7 +2601,9 @@ export component MainWindow inherits Window {
                 }
                 Rule {}
                 HorizontalLayout {
-                    height: Ui.control; alignment: end; spacing: Ui.sm;
+                    height: Ui.control; spacing: Ui.sm;
+                    Tooltip { hint: "Give the VM a new token; everything must be set up again"; Button { text: "Change token…"; enabled: !root.phones-busy; clicked => { root.confirming-token = true; } } }
+                    Rectangle { horizontal-stretch: 1; }
                     Tooltip { hint: "Reload paired phones from the VM"; Button { text: "Refresh"; enabled: !root.phones-busy; clicked => { root.refresh-phones(); } } }
                     Tooltip { hint: "Return to Edit VM"; Button { text: "Close"; primary: true; clicked => { root.close-phones(); } } }
                 }
@@ -2633,6 +2645,34 @@ export component MainWindow inherits Window {
                             root.removing-phone-fp = "";
                             root.removing-phone-short = "";
                             root.removing-phone-created = "";
+                        }
+                    } }
+                }
+            }
+        }
+    }
+    if root.confirming-token: Rectangle {
+        background: Ui.veil; TouchArea {}
+        Panel {
+            width: 560px;
+            height: change-token-form.preferred-height;
+            change-token-form := VerticalLayout {
+                padding: Ui.xl; spacing: Ui.md;
+                Text { text: "Change the token?"; font-size: Type.title; font-weight: 600; }
+                Text {
+                    text: "This stops all running agents on the VM. All phones and other computers must be paired or set up again.";
+                    wrap: word-wrap;
+                }
+                Rule {}
+                HorizontalLayout {
+                    alignment: end; spacing: Ui.sm;
+                    Tooltip { hint: "Keep the current token"; Button { text: "Cancel"; clicked => { root.confirming-token = false; } } }
+                    Tooltip { hint: "Rotate the VM daemon and sync token"; Button {
+                        text: "Change token";
+                        danger: true;
+                        clicked => {
+                            root.change-token();
+                            root.confirming-token = false;
                         }
                     } }
                 }

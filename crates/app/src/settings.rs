@@ -345,6 +345,7 @@ fn close_phones(app: &mut App) {
     w.set_removing_phone_fp("".into());
     w.set_removing_phone_short("".into());
     w.set_removing_phone_created("".into());
+    w.set_confirming_token(false);
 }
 
 fn current_saved_target(app: &App) -> Result<(i32, RemoteTarget), String> {
@@ -389,19 +390,27 @@ fn fetch_phones(app: &mut App, index: i32, target: RemoteTarget, keep_feedback: 
             if !phones_still_open(a, seq, index, &target) {
                 return;
             }
-            let w = &a.window;
-            w.set_phones_busy(false);
-            match result {
-                Ok(list) => w.set_phone_rows(phone_rows(list)),
-                Err(e) => {
-                    if !keep_feedback || w.get_phones_feedback().is_empty() {
-                        w.set_phones_success(false);
-                        w.set_phones_feedback(e.into());
-                    }
-                }
-            }
+            show_phone_list(&a.window, result, keep_feedback);
         });
     });
+}
+
+/// `keep_feedback`: ett meddelande om en borttagning får inte bytas mot ett listfel.
+pub(crate) fn show_phone_list(
+    w: &crate::MainWindow,
+    result: Result<Vec<phones::Phone>, String>,
+    keep_feedback: bool,
+) {
+    w.set_phones_busy(false);
+    match result {
+        Ok(list) => w.set_phone_rows(phone_rows(list)),
+        Err(e) => {
+            if !keep_feedback || w.get_phones_feedback().is_empty() {
+                w.set_phones_success(false);
+                w.set_phones_feedback(e.into());
+            }
+        }
+    }
 }
 
 fn open_phones(app: &mut App) {
@@ -417,7 +426,7 @@ fn open_phones(app: &mut App) {
 }
 
 #[derive(Debug, PartialEq)]
-enum RemoveResult {
+pub(crate) enum RemoveResult {
     Revoked(bool),
     TokenChanged(phones::NewToken),
 }
@@ -470,6 +479,7 @@ pub(crate) fn apply_change_token(
     index: i32,
     target: &RemoteTarget,
     new_token: &phones::NewToken,
+    removed: bool,
 ) -> bool {
     let saved = store_new_token(app, target, new_token);
     let still_open = phones_still_open(app, seq, index, target);
@@ -479,20 +489,65 @@ pub(crate) fn apply_change_token(
             false,
             "Token changed, but the services did not restart. Restart them on the VM.".into(),
         ),
-        Ok(()) => (true, "Phone removed and token changed.".into()),
+        Ok(()) if removed => (true, "Phone removed and token changed.".into()),
+        Ok(()) => (true, "Token changed.".into()),
     };
     if still_open {
-        let w = &app.window;
-        w.set_phones_busy(false);
-        w.set_phones_success(ok);
-        w.set_phones_feedback(message.into());
+        show_phone_message(&app.window, ok, message);
     } else if !ok {
         app.status(message);
     }
     still_open
 }
 
-fn remove_phone(app: &mut App, fingerprint: String, change_token: bool) {
+fn show_phone_message(w: &crate::MainWindow, ok: bool, message: String) {
+    w.set_phones_busy(false);
+    w.set_phones_success(ok);
+    w.set_phones_feedback(message.into());
+}
+
+/// Visar utfallet av en borttagning (`removing`) eller ett tokenbyte. Fel visas i statusraden
+/// om panelen har stängts. `true`: ladda om listan.
+pub(crate) fn finish_phone_action(
+    app: &mut App,
+    seq: u64,
+    index: i32,
+    target: &RemoteTarget,
+    removing: bool,
+    result: Result<RemoveResult, String>,
+) -> bool {
+    let still_open = phones_still_open(app, seq, index, target);
+    let (ok, message, refresh) = match result {
+        Ok(RemoveResult::TokenChanged(new_token)) => {
+            return apply_change_token(app, seq, index, target, &new_token, removing);
+        }
+        Ok(RemoveResult::Revoked(true)) => (true, "Phone removed.".into(), true),
+        Ok(RemoveResult::Revoked(false)) => (
+            false,
+            "The key is removed, but an open connection may still be active. Change the token to shut it out."
+                .into(),
+            true,
+        ),
+        Err(e) if !removing => (false, format!("Could not change token: {e}"), false),
+        Err(e) if e.starts_with("Phone removed, ") => (false, e, true),
+        Err(e) if !still_open => (false, format!("Could not remove phone: {e}"), false),
+        Err(e) => (false, e, false),
+    };
+    if still_open {
+        show_phone_message(&app.window, ok, message);
+    } else if !ok {
+        app.status(message);
+    }
+    still_open && refresh
+}
+
+/// Kör `work` på en egen tråd medan panelen visar `busy`.
+fn run_phone_action(
+    app: &mut App,
+    busy: &str,
+    removing: bool,
+    work: impl FnOnce(&RemoteTarget) -> Result<RemoveResult, String> + Send + 'static,
+) {
     let (i, t) = match current_saved_target(app) {
         Ok(v) => v,
         Err(e) => {
@@ -505,60 +560,37 @@ fn remove_phone(app: &mut App, fingerprint: String, change_token: bool) {
     let seq = app.phones_gen;
     let w = &app.window;
     w.set_phones_busy(true);
-    w.set_phones_busy_text(
-        if change_token {
-            "Removing phone and changing token…"
-        } else {
-            "Removing phone…"
-        }
-        .into(),
-    );
+    w.set_phones_busy_text(busy.into());
     w.set_phones_feedback("".into());
     w.set_phones_success(false);
     std::thread::spawn(move || {
-        let result = remove_phone_with(
-            change_token,
-            || phones::revoke(&t, &fingerprint),
-            || phones::change_token(&t),
-        );
-        post(move |a| match result {
-            Ok(RemoveResult::TokenChanged(new_token)) => {
-                if apply_change_token(a, seq, i, &t, &new_token) {
-                    fetch_phones(a, i, t, true);
-                }
-            }
-            Ok(RemoveResult::Revoked(closed)) => {
-                if !phones_still_open(a, seq, i, &t) {
-                    return;
-                }
-                let w = &a.window;
-                w.set_phones_busy(false);
-                if closed {
-                    w.set_phones_success(true);
-                    w.set_phones_feedback("Phone removed.".into());
-                } else {
-                    w.set_phones_success(false);
-                    w.set_phones_feedback(
-                        "The key is removed, but an open connection may still be active. Change the token to shut it out."
-                            .into(),
-                    );
-                }
+        let result = work(&t);
+        post(move |a| {
+            if finish_phone_action(a, seq, i, &t, removing, result) {
                 fetch_phones(a, i, t, true);
             }
-            Err(e) => {
-                if !phones_still_open(a, seq, i, &t) {
-                    return;
-                }
-                let w = &a.window;
-                w.set_phones_busy(false);
-                w.set_phones_success(false);
-                let revoked = e.starts_with("Phone removed, ");
-                w.set_phones_feedback(e.into());
-                if revoked {
-                    fetch_phones(a, i, t, true);
-                }
-            }
         });
+    });
+}
+
+fn remove_phone(app: &mut App, fingerprint: String, change_token: bool) {
+    let busy = if change_token {
+        "Removing phone and changing token…"
+    } else {
+        "Removing phone…"
+    };
+    run_phone_action(app, busy, true, move |t| {
+        remove_phone_with(
+            change_token,
+            || phones::revoke(t, &fingerprint),
+            || phones::change_token(t),
+        )
+    });
+}
+
+fn change_token(app: &mut App) {
+    run_phone_action(app, "Changing token…", false, |t| {
+        phones::change_token(t).map(RemoveResult::TokenChanged)
     });
 }
 
@@ -578,6 +610,9 @@ pub fn wire(w: &MainWindow) {
     });
     w.on_remove_phone(|fp, change_token| {
         with_app(|a| remove_phone(a, fp.to_string(), change_token));
+    });
+    w.on_change_token(|| {
+        with_app(change_token);
     });
     w.on_copy_pairing(|| {
         with_app(|a| {
