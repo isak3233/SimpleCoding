@@ -1,6 +1,8 @@
 import { ComboBox, Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint";
 import { TableCell, TableRow, TableView, HScrollBar } from "../../core/ui/table.slint";
 export { TableCell, TableRow }
+import { Mono } from "../../core/ui/mono.slint";
+export { Mono }
 
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
@@ -178,7 +180,7 @@ component MdBlockView inherits VerticalLayout {
             Text {
                 text: block.text;
                 color: Theme.ink;
-                font-family: "monospace";
+                font-family: Mono.family;
                 font-size: 13px;
                 wrap: word-wrap;
             }
@@ -202,7 +204,7 @@ component MdBlockView inherits VerticalLayout {
                     y: 0px;
                     text: block.text;
                     color: Theme.ink;
-                    font-family: "monospace";
+                    font-family: Mono.family;
                     font-size: 13px;
                     wrap: no-wrap;
                 }
@@ -229,7 +231,7 @@ component MdBlockView inherits VerticalLayout {
             Text {
                 text: block.text;
                 color: block.kind == "add" ? Theme.success : block.kind == "del" ? Theme.danger : Theme.ink;
-                font-family: "monospace";
+                font-family: Mono.family;
                 font-size: 13px;
                 wrap: word-wrap;
             }
@@ -2062,7 +2064,7 @@ export component Phone inherits Window {
                                 background: Theme.surface; border-radius: 10px; height: 40px;
                                 HorizontalLayout {
                                     padding-left: 12px; padding-right: 12px;
-                                    Hint { text: "›  " + entry.body; font-family: "monospace"; font-size: 13px; }
+                                    Hint { text: "›  " + entry.body; font-family: Mono.family; font-size: 13px; }
                                 }
                             }
                             if entry.error: Label { text: entry.label + " · " + entry.body; color: Theme.danger; wrap: word-wrap; }

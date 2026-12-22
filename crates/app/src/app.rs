@@ -156,6 +156,7 @@ pub fn default_leader(config: &Config) -> Provider {
 
 impl App {
     pub fn new(window: MainWindow, store: Store, config: Config) -> App {
+        ui::set_mono_font(&window);
         let chat_model = Rc::new(VecModel::default());
         let task_model = Rc::new(VecModel::default());
         let agent_entries_model = Rc::new(VecModel::default());

@@ -17,6 +17,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     slint::platform::set_platform(Box::new(Headless))?;
     fs::create_dir_all(dir)?;
     let w = Phone::new()?;
+    set_mono_font(&w);
     w.invoke_preview_dark();
     w.show()?;
     w.window().set_size(slint::PhysicalSize::new(412, 915));
@@ -1077,6 +1078,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
 
     slint::platform::set_platform(Box::new(Headless))?;
     let w = Phone::new()?;
+    set_mono_font(&w);
     w.invoke_preview_dark();
     w.show()?;
     w.window().set_size(slint::PhysicalSize::new(412, 915));
@@ -1458,6 +1460,7 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
 
     slint::platform::set_platform(Box::new(Headless))?;
     let w = Phone::new()?;
+    set_mono_font(&w);
     w.invoke_preview_dark();
     w.show()?;
     w.window().set_size(slint::PhysicalSize::new(412, 915));
@@ -1761,6 +1764,7 @@ fn mobile_helper_scrolling() -> Result<()> {
 
     slint::platform::set_platform(Box::new(Headless))?;
     let w = Phone::new()?;
+    set_mono_font(&w);
     w.invoke_preview_dark();
     w.show()?;
     w.window().set_size(slint::PhysicalSize::new(412, 915));
@@ -2039,6 +2043,7 @@ fn mobile_tables_render_scroll_and_stream() -> Result<()> {
 
     slint::platform::set_platform(Box::new(Headless))?;
     let w = Phone::new()?;
+    set_mono_font(&w);
     w.invoke_preview_dark();
     w.show()?;
     w.window().set_size(slint::PhysicalSize::new(412, 915));

@@ -30,10 +30,10 @@ scopeguard = "1"
 ndk-sys = { version = "0.6", features = ["media"] }
 rqrr = { version = "0.10", default-features = false }
 ndk-context = "0.1"
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-software"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-software", "unstable-fontique-012"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-slint = { workspace = true, features = ["renderer-software"] }
+slint = { workspace = true, features = ["renderer-software", "unstable-fontique-012"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
