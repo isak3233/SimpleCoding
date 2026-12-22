@@ -476,10 +476,28 @@ fn usage_migrates_and_merges_across_restarts() {
     append(Uuid::new_v4(), 1, Provider::Codex, tokens(None));
     drop(log);
     let log = EventLog::open(&path).unwrap();
-    let rows = log.usage(&[], false, None).unwrap();
+    let reading = |provider, at, result| sc_adapters::usage::Reading {
+        provider,
+        at,
+        result,
+    };
+    let rows = log
+        .usage(
+            &[
+                reading(Provider::Claude, sc_core::now(), Err("Update Claude Code.".into())),
+                reading(Provider::Codex, sc_core::now(), Err("Codex is not installed.".into())),
+                reading(
+                    Provider::Antigravity,
+                    sc_core::now(),
+                    Err("Antigravity is not installed.".into()),
+                ),
+            ],
+            None,
+        )
+        .unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].windows, window(45.));
-    assert!(rows[0].error.is_none());
+    assert_eq!(rows[0].error.as_deref(), Some("Update Claude Code."));
     assert!(rows[0].checked_at > 0 && rows[0].checked_at < sc_core::now() - 7 * 86400);
     assert_eq!(
         rows[0].tokens_7d,
@@ -497,17 +515,42 @@ fn usage_migrates_and_merges_across_restarts() {
             cost_usd: None
         }
     );
+    assert_eq!(rows[1].error.as_deref(), Some("Codex is not installed."));
     assert_eq!(rows[2].checked_at, 0);
+
+    // An older fallback reading must not replace a newer remembered value.
+    let older = log
+        .usage(
+            &[reading(
+                Provider::Claude,
+                rows[0].checked_at - 60,
+                Ok(window(11.)),
+            )],
+            None,
+        )
+        .unwrap();
+    assert_eq!(older[0].windows, window(45.));
+    assert_eq!(older[0].checked_at, rows[0].checked_at);
+    assert!(older[0].error.is_none());
+
+    // A newer reading updates windows and uses reading.at.
+    let reading_at = rows[0].checked_at + 123;
     let fresh = log
-        .usage(&[(Provider::Claude, window(72.))], true, None)
+        .usage(
+            &[reading(Provider::Claude, reading_at, Ok(window(72.)))],
+            None,
+        )
         .unwrap();
     assert_eq!(fresh[0].windows, window(72.));
-    assert!(fresh[0].checked_at > rows[0].checked_at);
-    let failed = log
-        .usage(&[(Provider::Claude, vec![])], true, Some("timeout"))
-        .unwrap();
+    assert_eq!(fresh[0].checked_at, reading_at);
+    assert!(fresh[0].error.is_none());
+
+    // Overall timeout sets an error for all providers while keeping remembered values.
+    let failed = log.usage(&[], Some("Quota check timed out.")).unwrap();
     assert_eq!(failed[0].windows, rows[0].windows);
-    assert_eq!(failed[0].error.as_deref(), Some("timeout"));
+    for row in &failed {
+        assert_eq!(row.error.as_deref(), Some("Quota check timed out."));
+    }
 }
 
 #[test]

@@ -1,61 +1,236 @@
 use crate::{discover, parse};
 use sc_core::{LimitWindow, Provider as P};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-pub const CLAUDE_PROBE: &str = "Reply with just: ok";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const CODEX_APP_SERVER_TIMEOUT: Duration = Duration::from_secs(18);
 
-/// Claude consumes quota, so only run it for an explicit check.
-pub fn probe_local(with_claude: bool) -> Result<Vec<(P, Vec<LimitWindow>)>, String> {
-    // Keep both CLI timeouts inside the daemon's overall deadline.
+/// En leverantörs kvotavläsning med tidpunkt (Unix-sekunder) och resultat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub provider: P,
+    /// Unix-sekunder då värdena gällde.
+    pub at: i64,
+    pub result: Result<Vec<LimitWindow>, String>,
+}
+
+pub fn not_installed(provider: P, now: i64) -> Reading {
+    Reading {
+        provider,
+        at: now,
+        result: Err(format!("{} is not installed.", provider.label())),
+    }
+}
+
+pub fn claude_reading(text: &str, now: i64) -> Reading {
+    let result = match parse::claude_usage_report(text) {
+        Some(windows) if !windows.is_empty() => Ok(windows),
+        Some(_) => Err("Could not read quota from Claude Code.".into()),
+        None => Err("Update Claude Code to see its quota here.".into()),
+    };
+    Reading {
+        provider: P::Claude,
+        at: now,
+        result,
+    }
+}
+
+pub fn agy_reading(text: &str, now: i64) -> Reading {
+    let windows = parse::agy_usage(text);
+    let result = if windows.is_empty() {
+        Err("Could not read quota from Antigravity.".into())
+    } else {
+        Ok(windows)
+    };
+    Reading {
+        provider: P::Antigravity,
+        at: now,
+        result,
+    }
+}
+
+/// Tolkar Codex: först svaret från `app-server`, annars reservvägen från sessionsrader.
+pub fn codex_reading(app_server_out: &str, fallback_out: &str, now: i64) -> Reading {
+    match parse::codex_app_server_limits(app_server_out) {
+        Ok(windows) if !windows.is_empty() => Reading {
+            provider: P::Codex,
+            at: now,
+            result: Ok(windows),
+        },
+        _ => match parse::codex_session_limits(fallback_out, now) {
+            Some((windows, ts)) if !windows.is_empty() => Reading {
+                provider: P::Codex,
+                at: ts.unwrap_or(now),
+                result: Ok(windows),
+            },
+            _ => Reading {
+                provider: P::Codex,
+                at: now,
+                result: Err("Could not read quota from Codex.".into()),
+            },
+        },
+    }
+}
+
+/// Läser kvot direkt från alla tre CLI:erna parallellt utan att förbruka kvot.
+pub fn probe_local() -> Vec<Reading> {
     std::thread::scope(|scope| {
-        let claude = with_claude.then(|| scope.spawn(probe_claude));
-        let mut out = Vec::new();
-        if let Some(w) = parse::codex_latest_limits() {
-            out.push((P::Codex, w));
-        }
-        if let Some(agy) = discover::find("agy")
-            && let Some(text) = discover::output(&agy, &["usage", "--json"], 20)
-        {
-            out.push((P::Antigravity, parse::agy_usage(&text)));
-        }
-        if let Some(job) = claude
-            && let Some(windows) = job.join().map_err(|_| "Claude probe failed")??
-        {
-            out.push((P::Claude, windows));
-        }
-        Ok(out)
+        let claude = scope.spawn(probe_claude);
+        let codex = scope.spawn(probe_codex);
+        let agy = probe_agy();
+        let join = |p: P, h: std::thread::ScopedJoinHandle<'_, Reading>| {
+            h.join().unwrap_or_else(|_| Reading {
+                provider: p,
+                at: sc_core::now(),
+                result: Err(format!("Could not read quota from {}.", p.label())),
+            })
+        };
+        vec![join(P::Claude, claude), join(P::Codex, codex), agy]
     })
 }
 
-fn probe_claude() -> Result<Option<Vec<LimitWindow>>, String> {
+fn probe_claude() -> Reading {
     let Some(claude) = discover::find("claude") else {
-        return Ok(None);
+        return not_installed(P::Claude, sc_core::now());
     };
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(&claude.path);
+    let Ok(dir) = tempfile::tempdir() else {
+        return Reading {
+            provider: P::Claude,
+            at: sc_core::now(),
+            result: Err("Could not read quota from Claude Code.".into()),
+        };
+    };
+    let mut cmd = Command::new(&claude.path);
     crate::process::clean_env(&mut cmd)
         .args(&claude.prefix_args)
         .args([
             "-p",
             // Mappen är tom, men Claude läser även `.mcp.json` i föräldrar som /tmp.
             "--setting-sources=user",
+            "--strict-mcp-config",
+            "--no-session-persistence",
             "--output-format",
             "stream-json",
             "--verbose",
-            "--model",
-            "haiku",
-            "--effort",
-            "low",
-            "--",
-            CLAUDE_PROBE,
+            "/usage",
         ])
         .current_dir(dir.path());
     crate::process::hide_console(&mut cmd);
-    Ok(
-        discover::run_with_timeout(&mut cmd, std::time::Duration::from_secs(20)).and_then(|text| {
-            text.lines()
-                .rev()
-                .find(|line| line.contains("rate_limit_event"))
-                .map(parse::claude_limits_line)
-        }),
-    )
+    let Some(text) = discover::run_with_timeout(&mut cmd, PROBE_TIMEOUT) else {
+        return Reading {
+            provider: P::Claude,
+            at: sc_core::now(),
+            result: Err("Could not read quota from Claude Code.".into()),
+        };
+    };
+    claude_reading(&text, sc_core::now())
+}
+
+fn probe_codex() -> Reading {
+    let Some(codex) = discover::find("codex") else {
+        return not_installed(P::Codex, sc_core::now());
+    };
+    if let Ok(windows) = codex_app_server(&codex, CODEX_APP_SERVER_TIMEOUT)
+        && !windows.is_empty()
+    {
+        return Reading {
+            provider: P::Codex,
+            at: sc_core::now(),
+            result: Ok(windows),
+        };
+    }
+    let now = sc_core::now();
+    match parse::codex_latest_limits(now) {
+        Some((windows, at)) if !windows.is_empty() => Reading {
+            provider: P::Codex,
+            at,
+            result: Ok(windows),
+        },
+        _ => Reading {
+            provider: P::Codex,
+            at: now,
+            result: Err("Could not read quota from Codex.".into()),
+        },
+    }
+}
+
+fn codex_app_server(codex: &discover::Program, timeout: Duration) -> Result<Vec<LimitWindow>, String> {
+    let deadline = Instant::now() + timeout;
+    let mut cmd = Command::new(&codex.path);
+    crate::process::clean_env(&mut cmd)
+        .args(&codex.prefix_args)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::process::hide_console(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "Could not read quota from Codex.".to_string())?;
+    let mut stdin = child.stdin.take();
+    let (tx, rx) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let init = serde_json::json!({
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "simplecoding",
+                "title": "SimpleCoding",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    });
+    let payload = format!(
+        "{init}\n{{\"method\":\"initialized\"}}\n{{\"id\":2,\"method\":\"account/rateLimits/read\"}}\n"
+    );
+    if let Some(pipe) = stdin.as_mut() {
+        let _ = pipe.write_all(payload.as_bytes());
+        let _ = pipe.flush();
+    }
+    let mut result = Err("Could not read quota from Codex.".to_string());
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Some(res) = parse::codex_app_server_line(&line) {
+                    result = res;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn probe_agy() -> Reading {
+    let Some(agy) = discover::find("agy") else {
+        return not_installed(P::Antigravity, sc_core::now());
+    };
+    let Some(text) = discover::output(&agy, &["usage", "--json"], PROBE_TIMEOUT.as_secs()) else {
+        return Reading {
+            provider: P::Antigravity,
+            at: sc_core::now(),
+            result: Err("Could not read quota from Antigravity.".into()),
+        };
+    };
+    agy_reading(&text, sc_core::now())
 }

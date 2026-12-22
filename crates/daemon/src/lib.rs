@@ -632,9 +632,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             model_jobs.spawn(models::request(daemon.clone()));
                         }
                     }
-                    ClientMsg::Usage { check_claude } => {
+                    ClientMsg::Usage { .. } => {
                         if usage_jobs.is_empty() {
-                            usage_jobs.spawn(usage::request(daemon.clone(), check_claude));
+                            usage_jobs.spawn(usage::request(daemon.clone()));
                         }
                     }
                     ClientMsg::ListDir { .. } | ClientMsg::MakeDir { .. } => {

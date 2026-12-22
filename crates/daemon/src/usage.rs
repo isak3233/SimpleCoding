@@ -1,6 +1,7 @@
 use super::{Daemon, EventLog};
+use sc_adapters::usage::Reading;
 use sc_core::{
-    AgentEvent, LimitWindow, Provider,
+    AgentEvent, Provider,
     protocol::{ProviderUsage, ServerMsg},
 };
 use std::{sync::Arc, time::Duration};
@@ -56,21 +57,29 @@ impl EventLog {
 
     pub(super) fn usage(
         &self,
-        fresh: &[(Provider, Vec<LimitWindow>)],
-        check_claude: bool,
+        readings: &[Reading],
         failure: Option<&str>,
     ) -> anyhow::Result<Vec<ProviderUsage>> {
         Provider::ALL
             .into_iter()
             .map(|provider| {
                 let mut item = self.remembered(provider)?;
-                if let Some((_, windows)) =
-                    fresh.iter().find(|(p, w)| *p == provider && !w.is_empty())
-                {
-                    item.windows.clone_from(windows);
-                    item.checked_at = sc_core::now();
-                } else if provider != Provider::Claude || check_claude {
-                    item.error = Some(failure.unwrap_or("Could not refresh quota.").into());
+                if let Some(msg) = failure {
+                    item.error = Some(msg.into());
+                    return Ok(item);
+                }
+                match readings.iter().find(|r| r.provider == provider) {
+                    Some(reading) => match &reading.result {
+                        Ok(windows) if !windows.is_empty() => {
+                            if item.checked_at == 0 || reading.at >= item.checked_at {
+                                item.windows.clone_from(windows);
+                                item.checked_at = reading.at;
+                            }
+                        }
+                        Ok(_) => item.error = Some("Could not refresh quota.".into()),
+                        Err(msg) => item.error = Some(msg.clone()),
+                    },
+                    None => item.error = Some("Could not refresh quota.".into()),
                 }
                 Ok(item)
             })
@@ -78,19 +87,15 @@ impl EventLog {
     }
 }
 
-pub(super) async fn request(daemon: Arc<Daemon>, check_claude: bool) -> ServerMsg {
-    let probe = tokio::task::spawn_blocking(move || sc_adapters::usage::probe_local(check_claude));
-    let (fresh, failure) = match tokio::time::timeout(Duration::from_secs(25), probe).await {
-        Ok(Ok(Ok(data))) => (data, None),
-        Ok(_) => (vec![], Some("Quota check failed.")),
+pub(super) async fn request(daemon: Arc<Daemon>) -> ServerMsg {
+    let probe = tokio::task::spawn_blocking(sc_adapters::usage::probe_local);
+    let (readings, failure) = match tokio::time::timeout(Duration::from_secs(25), probe).await {
+        Ok(Ok(data)) => (data, None),
+        Ok(Err(_)) => (vec![], Some("Quota check failed.")),
         Err(_) => (vec![], Some("Quota check timed out.")),
     };
     let result = tokio::task::spawn_blocking(move || {
-        daemon
-            .log
-            .lock()
-            .unwrap()
-            .usage(&fresh, check_claude, failure)
+        daemon.log.lock().unwrap().usage(&readings, failure)
     })
     .await;
     match result {
