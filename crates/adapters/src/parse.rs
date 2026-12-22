@@ -108,7 +108,9 @@ fn claude_report_window_name(item: &Value) -> String {
         },
         other => {
             if let Some(rest) = other.strip_prefix("weekly_") {
-                let suffix = scope.map(str::to_string).unwrap_or_else(|| title_case(rest));
+                let suffix = scope
+                    .map(str::to_string)
+                    .unwrap_or_else(|| title_case(rest));
                 format!("Week ({suffix})")
             } else if group == "weekly" {
                 match scope {
@@ -473,6 +475,9 @@ pub fn codex_session_limits(text: &str, now: i64) -> Option<(Vec<LimitWindow>, O
         } else {
             &v
         };
+        if p["type"].as_str() != Some("token_count") {
+            continue;
+        }
         let mut windows = codex_session_windows(&p["rate_limits"]);
         if windows.is_empty() {
             continue;
@@ -1104,22 +1109,10 @@ mod usage_tests {
     #[test]
     fn rfc3339_handles_offsets_and_fractional_seconds() {
         let base = unix_from_rfc3339("2026-12-22T04:40:00Z").unwrap();
-        assert_eq!(
-            unix_from_rfc3339("2026-12-22T04:40:00+00:00"),
-            Some(base)
-        );
-        assert_eq!(
-            unix_from_rfc3339("2026-12-22T05:40:00+01:00"),
-            Some(base)
-        );
-        assert_eq!(
-            unix_from_rfc3339("2026-12-21T23:10:00-05:30"),
-            Some(base)
-        );
-        assert_eq!(
-            unix_from_rfc3339("2026-12-22T04:40:00.824Z"),
-            Some(base)
-        );
+        assert_eq!(unix_from_rfc3339("2026-12-22T04:40:00+00:00"), Some(base));
+        assert_eq!(unix_from_rfc3339("2026-12-22T05:40:00+01:00"), Some(base));
+        assert_eq!(unix_from_rfc3339("2026-12-21T23:10:00-05:30"), Some(base));
+        assert_eq!(unix_from_rfc3339("2026-12-22T04:40:00.824Z"), Some(base));
         assert_eq!(
             unix_from_rfc3339("2026-12-22T05:40:00.123456+01:00"),
             Some(base)
@@ -1178,10 +1171,7 @@ mod usage_tests {
         assert!(codex_app_server_limits(both_null).is_err());
 
         let err = r#"{"id":2,"error":{"code":-32000,"message":"Not signed in"}}"#;
-        assert_eq!(
-            codex_app_server_limits(err).unwrap_err(),
-            "Not signed in"
-        );
+        assert_eq!(codex_app_server_limits(err).unwrap_err(), "Not signed in");
     }
 
     #[test]

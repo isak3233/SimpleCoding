@@ -269,7 +269,7 @@ trap 'rm -rf "$sc_tmp"' EXIT INT TERM
       printf '%s\n' '{{"id":2,"method":"account/rateLimits/read"}}' >&3
       n=0
       while [ "$n" -lt 100 ]; do
-        grep -q '"id":[[:space:]]*2' "$sc_out" 2>/dev/null && break
+        grep -q '"id":[[:space:]]*2[,}]' "$sc_out" 2>/dev/null && break
         kill -0 "$sc_pid" 2>/dev/null || break
         if sleep 0.1 2>/dev/null; then
           n=$((n + 1))
@@ -279,15 +279,17 @@ trap 'rm -rf "$sc_tmp"' EXIT INT TERM
         fi
       done
     )
-    sc_codex_dir="${{CODEX_HOME:-$HOME/.codex}}/sessions"
-    if [ -d "$sc_codex_dir" ]; then
-      find "$sc_codex_dir" -type f -name 'rollout-*.jsonl' -exec ls -1t -- {{}} + </dev/null 2>/dev/null | head -n 10 | while IFS= read -r f; do
-        line=$(grep '"token_count"' "$f" 2>/dev/null | grep '"used_percent"' | grep '"window_minutes"' | tail -n 1)
-        if [ -n "$line" ]; then
-          printf '%s\n' "$line"
-          break
-        fi
-      done
+    if ! grep -q '"usedPercent"' "$sc_out" 2>/dev/null; then
+      sc_codex_dir="${{CODEX_HOME:-$HOME/.codex}}/sessions"
+      if [ -d "$sc_codex_dir" ]; then
+        find "$sc_codex_dir" -type f -name 'rollout-*.jsonl' -exec ls -1t -- {{}} + </dev/null 2>/dev/null | head -n 10 | while IFS= read -r f; do
+          line=$(grep '"token_count"' "$f" 2>/dev/null | grep '"used_percent"' | grep '"window_minutes"' | tail -n 1)
+          if [ -n "$line" ]; then
+            printf '%s\n' "$line"
+            break
+          fi
+        done
+      fi
     fi > "$sc_tmp/codex_fb.sec"
   else
     printf '%s\n' '{MISSING_MARKER}' > "$sc_tmp/codex.sec"
@@ -448,7 +450,7 @@ printf '%s\n' '{{"type":"assistant","usage_report":{{"rate_limits":{{"limits":[{
                 claude_args.display()
             ),
         );
-        // Fake codex that waits for id:2 and exits 1 if stdin closes early.
+        // Fake codex that waits for id:2 and exits 1 if stdin closes before reply is sent.
         write_exe(
             "codex",
             r#"test "$1" = "app-server" || exit 1
@@ -461,11 +463,12 @@ while IFS= read -r line; do
       ;;
     *'"id":2'*)
       test "$seen1" = 1 || exit 1
-      sleep 0.1
-      printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":15,"windowDurationMins":300,"resetsAt":1797925874},"secondary":{"usedPercent":82,"windowDurationMins":10080,"resetsAt":1798331801}}}}'
-      # Stay open until stdin closes or killed.
-      while IFS= read -r _; do :; done
-      exit 0
+      ( sleep 0.1; printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":15,"windowDurationMins":300,"resetsAt":1797925874},"secondary":{"usedPercent":82,"windowDurationMins":10080,"resetsAt":1798331801}}}}' ) &
+      reply_pid=$!
+      if ! IFS= read -r _; then
+        kill "$reply_pid" 2>/dev/null
+        exit 1
+      fi
       ;;
   esac
 done

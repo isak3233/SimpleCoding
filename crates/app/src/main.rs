@@ -323,7 +323,7 @@ fn wire(w: &MainWindow) {
     w.on_show_usage(|| {
         with_app(|a| usage::show(a));
     });
-    w.on_refresh_usage(|claude| {
-        with_app(|a| usage::refresh(a, claude));
+    w.on_refresh_usage(|| {
+        with_app(usage::refresh);
     });
 }

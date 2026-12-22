@@ -94,10 +94,9 @@ pub(super) async fn request(daemon: Arc<Daemon>) -> ServerMsg {
         Ok(Err(_)) => (vec![], Some("Quota check failed.")),
         Err(_) => (vec![], Some("Quota check timed out.")),
     };
-    let result = tokio::task::spawn_blocking(move || {
-        daemon.log.lock().unwrap().usage(&readings, failure)
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || daemon.log.lock().unwrap().usage(&readings, failure))
+            .await;
     match result {
         Ok(Ok(providers)) => ServerMsg::Usage { providers },
         _ => ServerMsg::Error {

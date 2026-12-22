@@ -484,8 +484,16 @@ fn usage_migrates_and_merges_across_restarts() {
     let rows = log
         .usage(
             &[
-                reading(Provider::Claude, sc_core::now(), Err("Update Claude Code.".into())),
-                reading(Provider::Codex, sc_core::now(), Err("Codex is not installed.".into())),
+                reading(
+                    Provider::Claude,
+                    sc_core::now(),
+                    Err("Update Claude Code.".into()),
+                ),
+                reading(
+                    Provider::Codex,
+                    sc_core::now(),
+                    Err("Codex is not installed.".into()),
+                ),
                 reading(
                     Provider::Antigravity,
                     sc_core::now(),

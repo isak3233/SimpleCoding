@@ -26,10 +26,14 @@ pub fn not_installed(provider: P, now: i64) -> Reading {
 }
 
 pub fn claude_reading(text: &str, now: i64) -> Reading {
-    let result = match parse::claude_usage_report(text) {
-        Some(windows) if !windows.is_empty() => Ok(windows),
-        Some(_) => Err("Could not read quota from Claude Code.".into()),
-        None => Err("Update Claude Code to see its quota here.".into()),
+    let result = if text.trim().is_empty() {
+        Err("Could not read quota from Claude Code.".into())
+    } else {
+        match parse::claude_usage_report(text) {
+            Some(windows) if !windows.is_empty() => Ok(windows),
+            Some(_) => Err("Could not read quota from Claude Code.".into()),
+            None => Err("Update Claude Code to see its quota here.".into()),
+        }
     };
     Reading {
         provider: P::Claude,
@@ -157,7 +161,10 @@ fn probe_codex() -> Reading {
     }
 }
 
-fn codex_app_server(codex: &discover::Program, timeout: Duration) -> Result<Vec<LimitWindow>, String> {
+fn codex_app_server(
+    codex: &discover::Program,
+    timeout: Duration,
+) -> Result<Vec<LimitWindow>, String> {
     let deadline = Instant::now() + timeout;
     let mut cmd = Command::new(&codex.path);
     crate::process::clean_env(&mut cmd)
