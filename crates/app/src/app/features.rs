@@ -569,7 +569,7 @@ impl App {
     fn list_workflows(&self, session: &Session) -> Vec<workflow::Workflow> {
         let project =
             (session.target == Target::Local).then(|| std::path::PathBuf::from(&session.workdir));
-        workflow::list(workflow::global_dir().as_deref(), project.as_deref())
+        workflow::list(self.wf_global_dir().as_deref(), project.as_deref())
     }
 
     pub(crate) fn show_workflow(&self, selected: Option<&str>) {
@@ -617,7 +617,7 @@ impl App {
         };
         if index > self.workflows.len() {
             self.show_workflow(s.workflow.as_deref());
-            self.open_workflow_folder();
+            self.open_workflows();
             return;
         }
         let workflow = index
@@ -627,28 +627,6 @@ impl App {
         if workflow != s.workflow {
             self.set_workflow(s.id, workflow);
         }
-    }
-
-    fn open_workflow_folder(&self) {
-        let Some(dir) = workflow::global_dir() else {
-            return;
-        };
-        workflow::ensure_defaults(&dir);
-        let opener = if cfg!(windows) {
-            "explorer"
-        } else if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        let result = std::process::Command::new(opener).arg(&dir).spawn();
-        self.status(match result {
-            Ok(_) => format!(
-                "Workflows are Markdown files in {}. Add one, then pick it in the list. Projects can add their own in .simplecoding/workflows/.",
-                dir.display()
-            ),
-            Err(_) => format!("Workflows are Markdown files in {}", dir.display()),
-        });
     }
 
     // ---- Kommandoförslag, frågor, kö, sidoagent och varningar i UI:t ----
