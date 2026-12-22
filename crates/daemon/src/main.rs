@@ -11,11 +11,12 @@ async fn main() -> anyhow::Result<()> {
         .token
         .ok_or_else(|| anyhow::anyhow!("set SIMPLECODING_TOKEN or token in config.toml"))?;
     sc_core::private::own_dir(&sc_core::data_dir())?;
+    // Take the port first: `Daemon::new` cancels helpers, which a running daemon still owns.
+    let address = std::env::var("SIMPLECODING_LISTEN").unwrap_or_else(|_| "127.0.0.1:7879".into());
+    let listener = tokio::net::TcpListener::bind(&address).await?;
     let data = sc_core::data_dir().join("daemon");
     let daemon = simplecoding_daemon::Daemon::new(&data, std::env::current_exe().ok())?;
     let app = simplecoding_daemon::router(daemon.clone(), &token);
-    let address = std::env::var("SIMPLECODING_LISTEN").unwrap_or_else(|_| "127.0.0.1:7879".into());
-    let listener = tokio::net::TcpListener::bind(&address).await?;
     println!(
         "simplecoding-daemon listening on {address} (data in {})",
         data.display()
