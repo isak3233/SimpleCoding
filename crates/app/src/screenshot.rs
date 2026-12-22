@@ -617,6 +617,36 @@ pub fn run(dir: &Path) -> Result<()> {
             save(&format!("desktop-compact-running-{theme}.png"))?;
         }
         w.set_running(false);
+
+        // Long chat scrolled to top to show "Show earlier messages (N)" button.
+        let mut long_demo = Session::new(&project, Provider::Claude);
+        long_demo.title = "Long conversation".into();
+        app.store.upsert_session(&long_demo)?;
+        for i in 1..=55 {
+            app.store.add_message(&Message::new(
+                long_demo.id,
+                Role::User,
+                "",
+                &format!("Check item {i} in the migration checklist."),
+            ))?;
+            app.store.add_message(&Message::new(
+                long_demo.id,
+                Role::Assistant,
+                "",
+                &format!("Item {i} verified and passing."),
+            ))?;
+        }
+        app.reload();
+        app.select_chat(long_demo.id);
+        w.invoke_scroll_to_top();
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-show-earlier-{theme}.png"))?;
+        }
         app.select_chat(id);
     }
 
@@ -955,7 +985,7 @@ fn desktop_chat_scrolling_and_tool_rows() -> Result<()> {
     // 7. Opening a chat whose history arrives later lands at bottom.
     app.select_chat(delayed_chat.id);
     pump(&w)?;
-    for i in 0..16 {
+    for i in 0..50 {
         app.transcript(delayed_chat.id)
             .add(Role::User, "", &format!("Delayed prompt {i}"));
         app.transcript(delayed_chat.id).add(
@@ -967,6 +997,86 @@ fn desktop_chat_scrolling_and_tool_rows() -> Result<()> {
     app.show_chat();
     pump(&w)?;
     assert_at_bottom(&w, "delayed history arrival");
+    assert_eq!(w.get_messages().row_count(), sc_core::tools::WINDOW_SIZE);
+    assert_eq!(w.get_hidden_messages(), 20);
+
+    // 8. "Show earlier messages" keeps scroll position, reveals 80 more, and resumes following at bottom.
+    let mut very_long = Session::new(&project, Provider::Claude);
+    very_long.title = "Very long chat".into();
+    app.store.upsert_session(&very_long)?;
+    for i in 0..100 {
+        app.store.add_message(&Message::new(
+            very_long.id,
+            Role::User,
+            "",
+            &format!("Earlier prompt {i}"),
+        ))?;
+        app.store.add_message(&Message::new(
+            very_long.id,
+            Role::Assistant,
+            "",
+            &format!("Earlier reply {i}\n- detail a\n- detail b"),
+        ))?;
+    }
+    app.reload();
+    app.select_chat(very_long.id);
+    pump(&w)?;
+    assert_at_bottom(&w, "open very long chat");
+    assert_eq!(w.get_messages().row_count(), sc_core::tools::WINDOW_SIZE);
+    assert_eq!(w.get_hidden_messages(), 120);
+
+    w.invoke_scroll_to_top();
+    pump(&w)?;
+    assert!(!w.get_chat_following());
+    let old_h = w.invoke_chat_scroll_height();
+    let old_y = w.invoke_chat_scroll_pos();
+    app.show_earlier();
+    pump(&w)?;
+    assert_eq!(
+        w.get_messages().row_count(),
+        sc_core::tools::WINDOW_SIZE * 2
+    );
+    assert_eq!(w.get_hidden_messages(), 40);
+    assert!(!w.get_chat_following());
+    let new_h = w.invoke_chat_scroll_height();
+    let new_y = w.invoke_chat_scroll_pos();
+    assert!(
+        new_h > old_h + 100.0,
+        "expected content height to grow: old={old_h}, new={new_h}"
+    );
+    let expected_y = old_y - (new_h - old_h);
+    assert!(
+        (new_y - expected_y).abs() <= 4.0,
+        "show earlier did not keep scroll position: old_y={old_y}, old_h={old_h}, new_h={new_h}, expected_y={expected_y}, new_y={new_y}"
+    );
+
+    // While expanded and not at bottom, streaming never removes rows from the top or jumps.
+    app.transcript(very_long.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "Streaming while reading earlier messages.\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_eq!(w.get_hidden_messages(), 40);
+    assert_eq!(
+        w.get_messages().row_count(),
+        sc_core::tools::WINDOW_SIZE * 2 + 1
+    );
+    assert!((w.invoke_chat_scroll_pos() - new_y).abs() <= 4.0);
+
+    // Returning to bottom resumes following and trims on subsequent growth.
+    w.invoke_scroll_to_bottom();
+    pump(&w)?;
+    assert_at_bottom(&w, "return to bottom after show earlier");
+    assert!(w.get_chat_following());
+    app.transcript(very_long.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "More text at bottom.\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "stream after returning to bottom");
+    assert!(w.get_messages().row_count() <= sc_core::tools::WINDOW_TRIM_AT);
 
     // Keep PointerEventButton used for real click check if needed
     let _ = PointerEventButton::Left;
@@ -1031,6 +1141,11 @@ fn long_chats_stay_responsive() -> Result<()> {
         slint::platform::update_timers_and_animations();
         let _ = w.window().take_snapshot()?;
         let open = start.elapsed();
+        assert!(
+            w.get_messages().row_count() <= sc_core::tools::WINDOW_TRIM_AT,
+            "{turns} turns: open model had {} rows",
+            w.get_messages().row_count()
+        );
         let start = std::time::Instant::now();
         for _ in 0..5 {
             app.transcript(id).apply(&sc_core::AgentEvent::TextDelta {
@@ -1039,11 +1154,22 @@ fn long_chats_stay_responsive() -> Result<()> {
             app.show_chat();
             slint::platform::update_timers_and_animations();
             let _ = w.window().take_snapshot()?;
+            assert!(
+                w.get_messages().row_count() <= sc_core::tools::WINDOW_TRIM_AT,
+                "{turns} turns: streaming model had {} rows",
+                w.get_messages().row_count()
+            );
         }
         let frame = start.elapsed() / 5;
         println!("{turns} turns: open {open:?}, frame while streaming {frame:?}");
         times.push(frame);
     }
+    assert!(
+        times[2] <= times[0] * 4,
+        "1000 turns ({:?}) exceeded 4x 20 turns ({:?})",
+        times[2],
+        times[0]
+    );
     w.hide()?;
     Ok(())
 }

@@ -82,6 +82,7 @@ pub struct App {
     runs: HashMap<Uuid, Running>,
     chat_model: Rc<VecModel<crate::ChatItem>>,
     chat_rows: Vec<sc_core::tools::Row>,
+    chat_window_start: Option<usize>,
     chat_item_count: usize,
     task_model: Rc<VecModel<crate::TaskCard>>,
     expanded_tasks: Vec<Uuid>,
@@ -173,6 +174,7 @@ impl App {
             runs: HashMap::new(),
             chat_model,
             chat_rows: Vec::new(),
+            chat_window_start: None,
             chat_item_count: 0,
             task_model,
             expanded_tasks: Vec::new(),
@@ -506,7 +508,9 @@ impl App {
         self.transcript(id).dirty_from = 0;
         self.chat_model.set_vec(Vec::new());
         self.chat_rows.clear();
+        self.chat_window_start = None;
         self.chat_item_count = 0;
+        self.window.set_hidden_messages(0);
         self.refresh_workflows();
         self.detect_questions(id);
         self.show_summary();
@@ -547,8 +551,20 @@ impl App {
         }
     }
 
+    pub fn show_earlier(&mut self) {
+        if self.chat_window_start.unwrap_or(0) == 0 {
+            return;
+        }
+        self.window.invoke_prepare_prepend();
+        self.sync_chat(true);
+    }
+
     /// Synkar chattens Slint-modell med transkriptet (bara ändrade rader).
     pub fn show_chat(&mut self) {
+        self.sync_chat(false);
+    }
+
+    fn sync_chat(&mut self, reveal_earlier: bool) {
         self.show_toolbar();
         let Some(id) = self.current else {
             self.window.set_has_chat(false);
@@ -556,7 +572,9 @@ impl App {
             self.window.set_chat_title("".into());
             self.chat_model.set_vec(Vec::new());
             self.chat_rows.clear();
+            self.chat_window_start = None;
             self.chat_item_count = 0;
+            self.window.set_hidden_messages(0);
             self.task_model.set_vec(Vec::new());
             return;
         };
@@ -588,20 +606,61 @@ impl App {
         let model = self.chat_model.clone();
         if model.row_count() == 0 {
             self.chat_rows.clear();
+            self.chat_window_start = None;
             self.chat_item_count = 0;
         }
         let prev_item_count = self.chat_item_count;
-        let prev_rows = std::mem::take(&mut self.chat_rows);
+        let prev_window_start = self.chat_window_start;
+        let mut prev_rows = std::mem::take(&mut self.chat_rows);
+        let following = self.window.get_chat_following();
         let t = self.transcript(id);
         let dirty_item = t.dirty_from;
-        let user_sent = t
-            .items
-            .iter()
-            .skip(prev_item_count)
-            .any(|i| i.msg.role == Role::User);
+        let user_sent = !reveal_earlier
+            && t.items
+                .iter()
+                .skip(prev_item_count)
+                .any(|i| i.msg.role == Role::User);
         let grouped = sc_core::tools::group(&t.tool_entries(), running);
+        let window = sc_core::tools::visible_window(
+            prev_window_start,
+            grouped.len(),
+            following || user_sent,
+            reveal_earlier,
+        );
+        let new_start = window.start;
+        let visible = &grouped[window];
+        let prev_start = prev_window_start.unwrap_or(new_start);
+        let build_row = |row: &sc_core::tools::Row| match row {
+            sc_core::tools::Row::Single(i) => ui::chat_item(&t.items[*i]),
+            sc_core::tools::Row::ToolRun(run) => {
+                ui::tool_run_item(run, &t.items, t.expanded_runs.contains(&run.range.start))
+            }
+        };
         let mut any_updated = false;
-        for (row_idx, row) in grouped.iter().enumerate() {
+        let mut skip_fresh = 0usize;
+        if model.row_count() == prev_rows.len() && !prev_rows.is_empty() && prev_start != new_start
+        {
+            if new_start < prev_start && prev_start <= grouped.len() {
+                let added = prev_start - new_start;
+                for (i, row) in visible.iter().take(added).enumerate() {
+                    model.insert(i, build_row(row));
+                }
+                let mut shifted = Vec::with_capacity(added + prev_rows.len());
+                shifted.extend_from_slice(&visible[..added]);
+                shifted.append(&mut prev_rows);
+                prev_rows = shifted;
+                skip_fresh = added;
+                any_updated = true;
+            } else if new_start > prev_start {
+                let removed = (new_start - prev_start).min(model.row_count());
+                for _ in 0..removed {
+                    model.remove(0);
+                }
+                prev_rows.drain(..removed);
+                any_updated = true;
+            }
+        }
+        for (row_idx, row) in visible.iter().enumerate().skip(skip_fresh) {
             let row_end = match row {
                 sc_core::tools::Row::Single(i) => i + 1,
                 sc_core::tools::Row::ToolRun(r) => r.range.end,
@@ -613,29 +672,28 @@ impl App {
                 continue;
             }
             any_updated = true;
-            let chat_row = match row {
-                sc_core::tools::Row::Single(i) => ui::chat_item(&t.items[*i]),
-                sc_core::tools::Row::ToolRun(run) => {
-                    ui::tool_run_item(run, &t.items, t.expanded_runs.contains(&run.range.start))
-                }
-            };
+            let chat_row = build_row(row);
             if row_idx < model.row_count() {
                 model.set_row_data(row_idx, chat_row);
             } else {
                 model.push(chat_row);
             }
         }
-        while model.row_count() > grouped.len() {
+        while model.row_count() > visible.len() {
             model.remove(model.row_count() - 1);
             any_updated = true;
         }
         let item_count = t.items.len();
         t.clean();
         self.chat_item_count = item_count;
-        self.chat_rows = grouped;
+        self.chat_rows = visible.to_vec();
+        self.chat_window_start = (!grouped.is_empty()).then_some(new_start);
+        self.window.set_hidden_messages(new_start as i32);
         let tasks_added = self.show_tasks();
         self.show_extras();
-        if user_sent {
+        if reveal_earlier {
+            // Scroll position is anchored by prepare_prepend(); do not jump.
+        } else if user_sent {
             self.window.invoke_scroll_to_bottom();
         } else if any_updated || tasks_added {
             self.window.invoke_follow_if_pinned();

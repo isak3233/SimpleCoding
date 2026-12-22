@@ -728,6 +728,47 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             }
             save(3, &format!("mobile-compact-running-{theme}.png"))?;
         }
+
+        // Long chat scrolled to top to show "Show earlier messages (N)" button.
+        let mut long_mc = Chat::new(sessions[0].clone(), true);
+        let mut lseq = 0u64;
+        for i in 1..=55 {
+            lseq += 1;
+            long_mc.apply(ServerMsg::Event {
+                at: sc_core::now() - 600 + lseq as i64 * 5,
+                session_id: long_mc.info.session_id,
+                seq: lseq,
+                event: E::User {
+                    during_work: false,
+                    text: format!("Check item {i} in the migration checklist."),
+                },
+            });
+            lseq += 1;
+            long_mc.apply(ServerMsg::Event {
+                at: sc_core::now() - 600 + lseq as i64 * 5,
+                session_id: long_mc.info.session_id,
+                seq: lseq,
+                event: E::Text {
+                    text: format!("Item {i} verified and passing."),
+                },
+            });
+        }
+        long_mc.info.running = false;
+        w.set_bubbles(ModelRc::new(VecModel::default()));
+        show_chat(&w, &mut long_mc);
+        w.invoke_scroll_to_top();
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-show-earlier-{theme}.png"))?;
+        }
     }
     Ok(())
 }
@@ -972,7 +1013,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
     w.invoke_stick_to_bottom();
     pump(&w)?;
     let mut history_items = Vec::new();
-    for i in 0..14 {
+    for i in 0..50 {
         history_items.push(sc_core::protocol::HistoryItem {
             role: sc_core::Role::User,
             label: "You".into(),
@@ -994,6 +1035,101 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
     w.invoke_stick_to_bottom();
     pump(&w)?;
     assert_at_bottom(&w, "mobile delayed history arrival");
+    assert_eq!(w.get_bubbles().row_count(), sc_core::tools::WINDOW_SIZE);
+    assert_eq!(w.get_hidden_messages(), 20);
+
+    // 8. "Show earlier messages" keeps position, reveals 80 more, and resumes following at bottom.
+    let mut very_long = Chat::new(session("/home/alex/code/VeryLong", 0, "", false), false);
+    let mut lseq = 0u64;
+    for i in 0..100 {
+        lseq += 1;
+        very_long.apply(ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: very_long.info.session_id,
+            seq: lseq,
+            event: E::User {
+                during_work: false,
+                text: format!("Earlier mobile prompt {i}"),
+            },
+        });
+        lseq += 1;
+        very_long.apply(ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: very_long.info.session_id,
+            seq: lseq,
+            event: E::Text {
+                text: format!("Earlier mobile reply {i}\n- item a\n- item b"),
+            },
+        });
+    }
+    very_long.info.running = false;
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+    show_chat(&w, &mut very_long);
+    w.invoke_stick_to_bottom();
+    pump(&w)?;
+    assert_at_bottom(&w, "open very long mobile chat");
+    assert_eq!(w.get_bubbles().row_count(), sc_core::tools::WINDOW_SIZE);
+    assert_eq!(w.get_hidden_messages(), 120);
+
+    w.invoke_scroll_to_top();
+    pump(&w)?;
+    assert!(!w.get_chat_follow());
+    let old_h = w.get_chat_content_height();
+    let old_y = w.get_chat_content_y();
+    show_earlier(&w, &mut very_long);
+    pump(&w)?;
+    assert_eq!(w.get_bubbles().row_count(), sc_core::tools::WINDOW_SIZE * 2);
+    assert_eq!(w.get_hidden_messages(), 40);
+    assert!(!w.get_chat_follow());
+    let new_h = w.get_chat_content_height();
+    let new_y = w.get_chat_content_y();
+    assert!(
+        new_h > old_h + 100.0,
+        "expected mobile content height to grow: old={old_h}, new={new_h}"
+    );
+    let expected_y = old_y - (new_h - old_h);
+    assert!(
+        (new_y - expected_y).abs() <= 4.0,
+        "mobile show earlier did not keep position: old_y={old_y}, old_h={old_h}, new_h={new_h}, expected_y={expected_y}, new_y={new_y}"
+    );
+
+    // While expanded and not at bottom, streaming never removes rows from top or jumps.
+    lseq += 1;
+    very_long.apply(ServerMsg::Event {
+        at: sc_core::now(),
+        session_id: very_long.info.session_id,
+        seq: lseq,
+        event: E::TextDelta {
+            text: "Streaming while reading earlier messages.\n".into(),
+        },
+    });
+    show_chat(&w, &mut very_long);
+    pump(&w)?;
+    assert_eq!(w.get_hidden_messages(), 40);
+    assert_eq!(
+        w.get_bubbles().row_count(),
+        sc_core::tools::WINDOW_SIZE * 2 + 1
+    );
+    assert!((w.get_chat_content_y() - new_y).abs() <= 4.0);
+
+    // Returning to bottom resumes following and trims on subsequent growth.
+    w.invoke_stick_to_bottom();
+    pump(&w)?;
+    assert_at_bottom(&w, "mobile return to bottom after show earlier");
+    assert!(w.get_chat_follow());
+    lseq += 1;
+    very_long.apply(ServerMsg::Event {
+        at: sc_core::now(),
+        session_id: very_long.info.session_id,
+        seq: lseq,
+        event: E::TextDelta {
+            text: "More streamed text at bottom.\n".into(),
+        },
+    });
+    show_chat(&w, &mut very_long);
+    pump(&w)?;
+    assert_at_bottom(&w, "mobile stream after returning to bottom");
+    assert!(w.get_bubbles().row_count() <= sc_core::tools::WINDOW_TRIM_AT);
 
     let _ = PointerEventButton::Left;
     w.hide()?;

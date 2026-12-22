@@ -354,26 +354,49 @@ export component Phone inherits Window {
     callback side-note();
     callback create(string, int, bool, bool, string);
     callback toggle-tool-run(int);
+    callback show-earlier();
     callback send();
     callback stop();
     callback forget();
     callback back();
 
+    in property <int> hidden-messages: 0;
     in-out property <bool> chat-follow: true;
     in-out property <bool> chat-suppress-scroll: false;
+    in-out property <bool> chat-prepend-pending: false;
+    private property <length> chat-prepend-old-height: 0px;
+    private property <length> chat-prepend-old-y: 0px;
     in-out property <int> chat-jump-seq: 0;
+    in-out property <int> chat-top-seq: 0;
     out property <length> chat-content-y;
     out property <length> chat-content-height;
     out property <length> chat-visible-height;
     out property <bool> chat-scroll-down-visible;
 
+    public function prepare-prepend() {
+        root.chat-prepend-old-height = root.chat-content-height;
+        root.chat-prepend-old-y = root.chat-content-y;
+        root.chat-prepend-pending = true;
+        root.chat-suppress-scroll = true;
+        root.chat-follow = false;
+    }
+
     public function stick-to-bottom() {
+        root.chat-prepend-pending = false;
         root.chat-suppress-scroll = false;
         root.chat-follow = true;
         root.chat-jump-seq += 1;
     }
 
+    public function scroll-to-top() {
+        root.chat-prepend-pending = false;
+        root.chat-suppress-scroll = false;
+        root.chat-follow = false;
+        root.chat-top-seq += 1;
+    }
+
     public function clear-scroll-suppress() {
+        root.chat-prepend-pending = false;
         root.chat-suppress-scroll = false;
     }
 
@@ -763,6 +786,7 @@ export component Phone inherits Window {
                 vertical-stretch: 1;
                 chat-scroll := Flickable {
                     property <int> jump-seq: root.chat-jump-seq;
+                    property <int> top-seq: root.chat-top-seq;
                     property <length> prev-y: 0px;
                     property <bool> at-bottom: self.content-y <= min(0px, self.height - self.content-height) + 48px;
                     property <bool> show-down: !root.chat-follow
@@ -783,6 +807,17 @@ export component Phone inherits Window {
                         self.prev-y = self.content-y;
                         self.sync-metrics();
                     }
+                    function anchor-prepended() {
+                        let delta = self.content-height - root.chat-prepend-old-height;
+                        if delta != 0px {
+                            self.content-y = max(
+                                min(0px, self.height - self.content-height),
+                                min(0px, root.chat-prepend-old-y - delta),
+                            );
+                            self.prev-y = self.content-y;
+                        }
+                        self.sync-metrics();
+                    }
                     init => {
                         if root.chat-follow {
                             self.snap();
@@ -793,8 +828,16 @@ export component Phone inherits Window {
                     changed jump-seq => {
                         self.snap();
                     }
+                    changed top-seq => {
+                        self.content-y = 0px;
+                        self.prev-y = 0px;
+                        self.sync-metrics();
+                    }
                     changed content-height => {
-                        if root.chat-suppress-scroll {
+                        if root.chat-prepend-pending {
+                            self.anchor-prepended();
+                            root.chat-follow = false;
+                        } else if root.chat-suppress-scroll {
                             root.chat-follow = self.at-bottom;
                         } else if root.chat-follow {
                             self.snap();
@@ -808,6 +851,7 @@ export component Phone inherits Window {
                         self.sync-metrics();
                     }
                     flicked => {
+                        root.chat-prepend-pending = false;
                         root.chat-suppress-scroll = false;
                         root.chat-follow = self.at-bottom;
                         self.prev-y = self.content-y;
@@ -825,10 +869,47 @@ export component Phone inherits Window {
                     changed show-down => {
                         root.chat-scroll-down-visible = self.show-down;
                     }
+                    Timer {
+                        interval: 0ms;
+                        running: root.chat-prepend-pending;
+                        triggered => {
+                            chat-scroll.anchor-prepended();
+                            root.chat-prepend-pending = false;
+                            root.chat-follow = false;
+                            root.chat-suppress-scroll = false;
+                        }
+                    }
                     history := VerticalLayout {
                         width: parent.width;
                         height: self.preferred-height;
                         spacing: 12px;
+                        if root.hidden-messages > 0: HorizontalLayout {
+                            alignment: center;
+                            padding-top: 2px;
+                            padding-bottom: 4px;
+                            Rectangle {
+                                height: 36px;
+                                border-radius: 18px;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: earlier-touch.pressed ? Theme.accent-soft : Theme.surface;
+                                accessible-role: button;
+                                accessible-label: "Show earlier messages (" + root.hidden-messages + ")";
+                                accessible-action-default => { root.show-earlier(); }
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    alignment: center;
+                                    Hint {
+                                        text: "Show earlier messages (" + root.hidden-messages + ")";
+                                        font-weight: 500;
+                                    }
+                                }
+                                earlier-touch := TouchArea {
+                                    clicked => { root.show-earlier(); }
+                                }
+                            }
+                        }
                         if root.bubbles.length == 0 && root.helpers.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
                         for msg in root.bubbles: VerticalLayout {
                             if msg.tool: Rectangle {

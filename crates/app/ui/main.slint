@@ -909,8 +909,14 @@ export component MainWindow inherits Window {
 
     callback hide-window();
 
+    in property <int> hidden-messages: 0;
+    callback show-earlier();
+
     private property <bool> chat-follow: true;
     private property <bool> chat-suppress-scroll: false;
+    private property <bool> chat-prepend-pending: false;
+    private property <length> chat-prepend-old-height: 0px;
+    private property <length> chat-prepend-old-y: 0px;
     private property <length> chat-prev-y: 0px;
     private property <bool> chat-need-snap: false;
     out property <bool> chat-following: root.chat-follow;
@@ -930,14 +936,45 @@ export component MainWindow inherits Window {
         root.chat-prev-y = chat-list.content-y;
     }
 
+    function anchor-prepended() {
+        let delta = chat-list.content-height - root.chat-prepend-old-height;
+        if delta != 0px {
+            chat-list.content-y = max(
+                min(0px, chat-list.visible-height - chat-list.content-height),
+                min(0px, root.chat-prepend-old-y - delta),
+            );
+            root.chat-prev-y = chat-list.content-y;
+        }
+    }
+
+    public function prepare-prepend() {
+        root.chat-prepend-old-height = chat-list.content-height;
+        root.chat-prepend-old-y = chat-list.content-y;
+        root.chat-prepend-pending = true;
+        root.chat-suppress-scroll = true;
+        root.chat-follow = false;
+        root.chat-need-snap = false;
+    }
+
     public function scroll-to-bottom() {
+        root.chat-prepend-pending = false;
         root.chat-suppress-scroll = false;
         root.chat-follow = true;
         root.snap-to-bottom();
         root.chat-need-snap = true;
     }
 
+    public function scroll-to-top() {
+        root.chat-prepend-pending = false;
+        root.chat-suppress-scroll = false;
+        root.chat-follow = false;
+        root.chat-need-snap = false;
+        chat-list.content-y = 0px;
+        root.chat-prev-y = 0px;
+    }
+
     public function follow-if-pinned() {
+        root.chat-prepend-pending = false;
         root.chat-suppress-scroll = false;
         if root.chat-follow {
             root.snap-to-bottom();
@@ -953,6 +990,10 @@ export component MainWindow inherits Window {
         return chat-list.content-y;
     }
 
+    public function chat-scroll-height() -> length {
+        return chat-list.content-height;
+    }
+
     public function chat-scroll-bottom() -> length {
         return min(0px, chat-list.visible-height - chat-list.content-height);
     }
@@ -965,6 +1006,17 @@ export component MainWindow inherits Window {
             if root.chat-follow && !root.chat-suppress-scroll {
                 root.snap-to-bottom();
             }
+        }
+    }
+
+    Timer {
+        interval: 0ms;
+        running: root.chat-prepend-pending;
+        triggered => {
+            root.anchor-prepended();
+            root.chat-prepend-pending = false;
+            root.chat-follow = false;
+            root.chat-suppress-scroll = false;
         }
     }
 
@@ -1339,6 +1391,7 @@ export component MainWindow inherits Window {
                         content-width: self.visible-width;
                         content-height: chat-history.preferred-height;
                         scrolled => {
+                            root.chat-prepend-pending = false;
                             root.chat-suppress-scroll = false;
                             root.chat-follow = root.near-bottom();
                             root.chat-prev-y = self.content-y;
@@ -1352,7 +1405,10 @@ export component MainWindow inherits Window {
                             root.chat-prev-y = self.content-y;
                         }
                         changed content-height => {
-                            if root.chat-suppress-scroll {
+                            if root.chat-prepend-pending {
+                                root.anchor-prepended();
+                                root.chat-follow = false;
+                            } else if root.chat-suppress-scroll {
                                 root.chat-follow = root.near-bottom();
                             } else if root.chat-follow {
                                 root.snap-to-bottom();
@@ -1367,6 +1423,40 @@ export component MainWindow inherits Window {
                         chat-history := VerticalLayout {
                             width: chat-list.visible-width;
                             alignment: start;
+                            if root.hidden-messages > 0: VerticalLayout {
+                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
+                                padding-right: self.padding-left + Ui.sm;
+                                padding-top: Ui.xs;
+                                padding-bottom: Ui.md;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        border-width: 1px;
+                                        border-color: Ui.line;
+                                        background: earlier-touch.has-hover ? Ui.hover : transparent;
+                                        accessible-role: button;
+                                        accessible-label: "Show earlier messages (" + root.hidden-messages + ")";
+                                        accessible-action-default => { root.show-earlier(); }
+                                        HorizontalLayout {
+                                            padding-left: Ui.md;
+                                            padding-right: Ui.md;
+                                            alignment: center;
+                                            Text {
+                                                text: "Show earlier messages (" + root.hidden-messages + ")";
+                                                font-size: Type.help;
+                                                color: Ui.muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        earlier-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.show-earlier(); }
+                                        }
+                                    }
+                                }
+                            }
                             for item in root.messages: VerticalLayout {
                                 padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
                                 padding-right: self.padding-left + Ui.sm;

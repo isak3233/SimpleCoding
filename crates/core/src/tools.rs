@@ -2,6 +2,42 @@
 
 use std::ops::Range;
 
+/// Default number of newest grouped rows shown (and added by each "Show earlier" click).
+pub const WINDOW_SIZE: usize = 80;
+
+/// Maximum grouped rows kept while following at the bottom before trimming back to `WINDOW_SIZE`.
+pub const WINDOW_TRIM_AT: usize = 120;
+
+/// Compute the visible slice `start..total` of grouped chat rows.
+///
+/// - `current_start`: previous window start (`None` when newly opened, empty, or reset).
+/// - `total`: total number of grouped rows.
+/// - `following`: whether the user is currently following the bottom of the chat.
+/// - `reveal_earlier`: true when the user clicked "Show earlier messages".
+///
+/// Returns `start..total` (so `start` is the count of hidden earlier rows).
+pub fn visible_window(
+    current_start: Option<usize>,
+    total: usize,
+    following: bool,
+    reveal_earlier: bool,
+) -> Range<usize> {
+    if total == 0 {
+        return 0..0;
+    }
+    let mut start = match current_start {
+        None => total.saturating_sub(WINDOW_SIZE),
+        Some(s) if s >= total => total.saturating_sub(WINDOW_SIZE),
+        Some(s) => s,
+    };
+    if reveal_earlier {
+        start = start.saturating_sub(WINDOW_SIZE);
+    } else if following && total.saturating_sub(start) >= WINDOW_TRIM_AT {
+        start = total.saturating_sub(WINDOW_SIZE);
+    }
+    start..total
+}
+
 /// Minimal view of a chat item needed for grouping consecutive tool calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry<'a> {
@@ -353,5 +389,44 @@ mod tests {
         assert_eq!(run.summary, "Bash · cargo test");
         assert_eq!(run.failed, 1);
         assert_eq!(run.failed_label, "1 failed");
+    }
+
+    #[test]
+    fn visible_window_bounds_growth_and_preserves_scrollback() {
+        // Empty and short chats.
+        assert_eq!(visible_window(None, 0, true, false), 0..0);
+        assert_eq!(visible_window(None, 30, true, false), 0..30);
+        assert_eq!(
+            visible_window(None, WINDOW_SIZE, true, false),
+            0..WINDOW_SIZE
+        );
+
+        // Opening a long chat shows the newest WINDOW_SIZE rows.
+        assert_eq!(visible_window(None, 250, true, false), 170..250);
+        assert_eq!(visible_window(None, 250, false, false), 170..250);
+
+        // Following at bottom keeps the start steady until WINDOW_TRIM_AT, then trims to WINDOW_SIZE.
+        let mut start = Some(170);
+        assert_eq!(visible_window(start, 289, true, false), 170..289);
+        let trimmed = visible_window(start, 290, true, false);
+        assert_eq!(trimmed, 210..290);
+        start = Some(trimmed.start);
+
+        // While scrolled up (not following), never remove rows from the top.
+        assert_eq!(visible_window(start, 400, false, false), 210..400);
+
+        // Clicking "Show earlier" reveals WINDOW_SIZE more and clamps at 0.
+        let w1 = visible_window(Some(130), 210, false, true);
+        assert_eq!(w1, 50..210);
+        let w2 = visible_window(Some(w1.start), 210, false, true);
+        assert_eq!(w2, 0..210);
+
+        // Returning to bottom after revealing earlier rows trims again once over limit.
+        assert_eq!(visible_window(Some(w1.start), 210, false, false), 50..210);
+        assert_eq!(visible_window(Some(w1.start), 210, true, false), 130..210);
+
+        // Replacing with a shorter chat resets safely instead of leaving an empty slice.
+        assert_eq!(visible_window(Some(170), 50, true, false), 0..50);
+        assert_eq!(visible_window(Some(170), 170, false, false), 90..170);
     }
 }
