@@ -98,7 +98,7 @@ echo 1.0
     clean(&fs::read_to_string(&log).unwrap());
     sc_adapters::discover::succeeds(&program, &["login"], 5).unwrap();
     clean(&fs::read_to_string(&log).unwrap());
-    let _ = sc_adapters::usage::probe_local(true);
+    let _ = sc_adapters::usage::probe_local();
     clean(&fs::read_to_string(&log).unwrap());
 
     // agy:s MCP-server ärver miljön och behöver chattens databas, inte tjänstens.

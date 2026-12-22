@@ -269,7 +269,7 @@ trap 'rm -rf "$sc_tmp"' EXIT INT TERM
       printf '%s\n' '{{"id":2,"method":"account/rateLimits/read"}}' >&3
       n=0
       while [ "$n" -lt 100 ]; do
-        grep -q '"id":[[:space:]]*2[,}]' "$sc_out" 2>/dev/null && break
+        grep -q '"id":[[:space:]]*2[,}}]' "$sc_out" 2>/dev/null && break
         kill -0 "$sc_pid" 2>/dev/null || break
         if sleep 0.1 2>/dev/null; then
           n=$((n + 1))
