@@ -196,6 +196,28 @@ fn wire(w: &MainWindow) {
     w.on_yolo_toggled(|on| {
         with_app(|a| a.yolo_toggled(on));
     });
+    w.on_request_trust_folder(|| {
+        with_app(|a| a.open_trust_confirmation());
+    });
+    w.on_confirm_trust_folder(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.trust_chat_folder(id, true));
+        }
+    });
+    w.on_untrust_folder(|| {
+        with_app(|a| {
+            if let Some(id) = a.current_session().map(|s| s.id) {
+                a.trust_chat_folder(id, false);
+            }
+        });
+    });
+    w.on_reset_allowed_tools(|| {
+        with_app(|a| {
+            if let Some(id) = a.current_session().map(|s| s.id) {
+                a.reset_allowed_tools(id);
+            }
+        });
+    });
     w.on_remote_control_toggled(|on| {
         with_app(|a| a.remote_control_toggled(on));
     });
