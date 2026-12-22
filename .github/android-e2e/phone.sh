@@ -60,7 +60,7 @@ if [[ "$focus" == *"com.google.android.apps.nexuslauncher"* ]]; then
 fi
 adb exec-out screencap -p > "$OUT/e2e-1-chats.png"
 # Usage gauge precedes Refresh and Settings. Only the seed turn has run.
-adb shell input tap 635 235
+adb shell input tap 547 287
 for attempt in {1..15}; do
     adb logcat -d > "$OUT/usage.log"
     if grep -F 'e2e: usage claude windows 2 input 1234' "$OUT/usage.log"; then break; fi
@@ -279,12 +279,12 @@ adb exec-out screencap -p > "$OUT/computer-projects.png"
 adb shell input tap 720 520
 sleep 2
 adb exec-out screencap -p > "$OUT/computer-options.png"
-adb shell input tap 720 1880
+adb shell input tap 720 2120
 sleep 2
 adb shell input text Hello_new_computer_chat
 sleep 2
 adb exec-out screencap -p > "$OUT/computer-prompt.png"
-adb shell input tap 720 2180
+adb shell input tap 720 2410
 sleep 6
 adb exec-out screencap -p > "$OUT/computer-created.png"
 adb logcat -d > "$OUT/created.log"
