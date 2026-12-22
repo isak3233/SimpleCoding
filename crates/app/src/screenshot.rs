@@ -663,6 +663,282 @@ pub fn run(dir: &Path) -> Result<()> {
         app.select_chat(id);
     }
 
+    // Grouped helper agents (sidebar + conversation cards) and multi-line side-agent note field.
+    {
+        let pump = |w: &MainWindow| -> Result<()> {
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                let _ = w.window().take_snapshot()?;
+            }
+            Ok(())
+        };
+        let side_rows = |w: &MainWindow| -> Vec<crate::SideRow> {
+            let m = w.get_side_rows();
+            (0..m.row_count()).map(|i| m.row_data(i).unwrap()).collect()
+        };
+
+        let project = app.store.projects()?.into_iter().next().unwrap();
+        let mut grouped = Session::new(&project, Provider::Claude);
+        grouped.title = "Grouped helpers".into();
+        app.store.upsert_session(&grouped)?;
+        let gid = grouped.id;
+        app.store.add_message(&Message::new(
+            gid,
+            Role::User,
+            "",
+            "Run the UI verification helpers in parallel and summarize the results.",
+        ))?;
+        app.store.add_message(&Message::new(
+            gid,
+            Role::Assistant,
+            "",
+            "Started three helper agents. Two have finished and one is still checking contrast across dialogs.",
+        ))?;
+        let base_ts = grouped.updated_at;
+        let t_done_1 = Task {
+            id: Uuid::new_v4(),
+            session_id: gid,
+            provider: Provider::Claude,
+            model: Some("claude-sonnet-4".into()),
+            prompt: "Group helper agents in sidebar".into(),
+            workdir: project.path.clone(),
+            worktree: None,
+            status: RunStatus::Done,
+            result: "Grouped into In progress and Done with all unit tests passing.".into(),
+            log: "Text: Updated sidebar and conversation task cards.\nTool: Bash cargo test -p simplecoding\n".into(),
+            created_at: base_ts,
+            updated_at: base_ts,
+        };
+        let t_run = Task {
+            id: Uuid::new_v4(),
+            session_id: gid,
+            provider: Provider::Codex,
+            model: Some("gpt-6.3-astra".into()),
+            prompt: "Verify dark mode contrast across modals".into(),
+            workdir: project.path.clone(),
+            worktree: Some("contrast-check".into()),
+            status: RunStatus::Running,
+            result: String::new(),
+            log: "Text: Auditing dialog surfaces and focus rings.\nTool: Read crates/app/ui/main.slint\n".into(),
+            created_at: base_ts + 1,
+            updated_at: base_ts + 1,
+        };
+        let t_done_2 = Task {
+            id: Uuid::new_v4(),
+            session_id: gid,
+            provider: Provider::Antigravity,
+            model: None,
+            prompt: "Check Android helper layout".into(),
+            workdir: project.path.clone(),
+            worktree: None,
+            status: RunStatus::Error,
+            result: "Build failed on missing SDK path.".into(),
+            log: "Tool: Bash cargo check -p simplecoding-mobile\nError: ANDROID_HOME not set\n".into(),
+            created_at: base_ts + 2,
+            updated_at: base_ts + 2,
+        };
+        app.store.upsert_task(&t_done_1)?;
+        app.store.upsert_task(&t_run)?;
+        app.store.upsert_task(&t_done_2)?;
+        app.reload();
+        app.select_chat(gid);
+        w.invoke_scroll_to_bottom();
+        pump(&w)?;
+
+        // Chat opens by itself while a helper runs; Done is collapsed by default.
+        let rows = side_rows(&w);
+        let chat_idx = rows
+            .iter()
+            .position(|r| r.kind == "chat" && r.id == gid.to_string())
+            .expect("grouped chat in sidebar");
+        ensure!(
+            rows[chat_idx].expanded,
+            "chat must auto-open while a helper runs"
+        );
+        ensure!(rows[chat_idx].tasks == 3 && rows[chat_idx].running_tasks == 1);
+        let default_slice: Vec<_> = rows[chat_idx..chat_idx + 4]
+            .iter()
+            .map(|r| (r.kind.as_str(), r.title.as_str(), r.expanded))
+            .collect();
+        ensure!(
+            default_slice
+                == [
+                    ("chat", "Grouped helpers", true),
+                    ("group", "In progress (1)", true),
+                    ("task", "Verify dark mode contrast across modals", false),
+                    ("group", "Done (2)", false),
+                ],
+            "unexpected default sidebar rows: {default_slice:?}"
+        );
+        if let Some(after) = rows.get(chat_idx + 4) {
+            ensure!(
+                after.kind != "task",
+                "Done group must be collapsed by default"
+            );
+        }
+
+        // Conversation cards are grouped into In progress (open) and Done (collapsed).
+        let groups = w.get_tasks();
+        ensure!(groups.row_count() == 2, "expected 2 task card groups");
+        let g0 = groups.row_data(0).unwrap();
+        let g1 = groups.row_data(1).unwrap();
+        ensure!(
+            g0.id == "running"
+                && g0.title == "In progress (1)"
+                && g0.expanded
+                && g0.tasks.row_count() == 1
+        );
+        ensure!(
+            g1.id == "done"
+                && g1.title == "Done (2)"
+                && !g1.expanded
+                && g1.tasks.row_count() == 2
+        );
+
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-helpers-grouped-{theme}.png"))?;
+        }
+
+        // Toggling Done in the sidebar reveals its two finished rows.
+        app.toggle_sidebar_group(gid, "done");
+        let rows_after = side_rows(&w);
+        let chat_idx2 = rows_after
+            .iter()
+            .position(|r| r.kind == "chat" && r.id == gid.to_string())
+            .expect("grouped chat after toggle");
+        let expanded_slice: Vec<_> = rows_after[chat_idx2..chat_idx2 + 6]
+            .iter()
+            .map(|r| {
+                (
+                    r.kind.as_str(),
+                    r.title.as_str(),
+                    r.status.as_str(),
+                    r.expanded,
+                )
+            })
+            .collect();
+        ensure!(
+            expanded_slice
+                == [
+                    ("chat", "Grouped helpers", "idle", true),
+                    ("group", "In progress (1)", "running", true),
+                    (
+                        "task",
+                        "Verify dark mode contrast across modals",
+                        "running",
+                        false,
+                    ),
+                    ("group", "Done (2)", "done", true),
+                    ("task", "Group helper agents in sidebar", "done", false),
+                    ("task", "Check Android helper layout", "error", false),
+                ],
+            "unexpected sidebar rows after toggling Done: {expanded_slice:?}"
+        );
+
+        // Toggling Done in conversation cards and expanding a finished task card by id.
+        app.toggle_task_group("done");
+        app.toggle_task(t_done_1.id);
+        let g1_after = w.get_tasks().row_data(1).unwrap();
+        ensure!(g1_after.expanded, "Done card group should expand on toggle");
+        ensure!(
+            g1_after.tasks.row_data(0).unwrap().expanded,
+            "toggled task card should be expanded"
+        );
+        ensure!(!g1_after.tasks.row_data(1).unwrap().expanded);
+
+        // Side agent's multi-line field: wraps, grows up to max height, resets on send.
+        app.select_chat(id);
+        w.set_side_running(true);
+        w.invoke_set_side_input_text("".into());
+        pump(&w)?;
+        let one_line = w.invoke_side_input_height();
+        let max_h = w.invoke_side_input_max_height();
+        ensure!(
+            (one_line - 32.0).abs() <= 0.5,
+            "empty side field should be one line (32px), got {one_line}"
+        );
+        ensure!(
+            max_h > one_line * 2.5,
+            "side field max height should allow multiple lines, got {max_h}"
+        );
+
+        let sent = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let sent_cb = sent.clone();
+        w.on_send_side(move |t| sent_cb.borrow_mut().push(t.to_string()));
+
+        let long_note = "Also check how the side agent handles long notes when someone writes a detailed bug report with a long identifier like desktop_side_agent_multiline_wrapping_verification_identifier_without_spaces_1234567890 so it wraps cleanly across lines.\nSecond line: verify Shift+Enter inserts a newline, Enter sends, and the icon plus status text stay aligned with the first line.";
+        w.invoke_focus_side_input();
+        w.invoke_set_side_input_text(long_note.into());
+        pump(&w)?;
+        let grown = w.invoke_side_input_height();
+        ensure!(
+            grown > one_line + 10.0,
+            "long side note should grow taller than one line: one={one_line}, grown={grown}"
+        );
+        ensure!(
+            grown <= max_h + 0.5,
+            "long side note must not exceed max height: grown={grown}, max={max_h}"
+        );
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-side-note-long-{theme}.png"))?;
+        }
+
+        // Even longer note caps at max height and scrolls internally.
+        let very_long = format!("{long_note}\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8");
+        w.invoke_set_side_input_text(very_long.clone().into());
+        pump(&w)?;
+        let capped = w.invoke_side_input_height();
+        ensure!(
+            capped <= max_h + 0.5 && (capped - max_h).abs() <= 1.0,
+            "very long note should cap at max height: capped={capped}, max={max_h}"
+        );
+        ensure!(
+            w.invoke_side_input_content_height() > capped,
+            "very long note should scroll inside once past max height"
+        );
+
+        // Sending via Enter empties the field and shrinks it back to one line.
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Return.into(),
+        });
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        pump(&w)?;
+        ensure!(sent.borrow().len() == 1 && sent.borrow()[0] == very_long);
+        ensure!(w.invoke_side_input_text().is_empty());
+        let after_send = w.invoke_side_input_height();
+        ensure!(
+            (after_send - one_line).abs() <= 0.5,
+            "side field should return to one line after send: one={one_line}, after={after_send}"
+        );
+
+        // Whitespace-only notes are not sent and stay in the field.
+        w.invoke_set_side_input_text("  \n\t ".into());
+        pump(&w)?;
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Return.into(),
+        });
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        pump(&w)?;
+        ensure!(
+            sent.borrow().len() == 1,
+            "whitespace-only note must not be sent"
+        );
+        ensure!(
+            w.invoke_side_input_text() == "  \n\t ",
+            "whitespace-only note must remain in field"
+        );
+        w.invoke_set_side_input_text("".into());
+        w.set_side_running(false);
+        w.invoke_focus_input();
+        pump(&w)?;
+    }
+
     w.invoke_set_dark(false);
     w.set_search_text("missing".into());
     app.search("missing");
@@ -1449,5 +1725,239 @@ fn security_controls_and_token_persistence() -> Result<()> {
         assert_eq!(w.get_status_text(), message);
     }
 
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
+    if std::env::var_os("SC_HELPERS_SIDE_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::desktop_helpers_grouped_and_side_note_field",
+            ])
+            .env("SC_HELPERS_SIDE_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::{Key, WindowEvent};
+
+    let pump = |w: &MainWindow| -> Result<()> {
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+    let side_rows = |w: &MainWindow| -> Vec<crate::SideRow> {
+        let m = w.get_side_rows();
+        (0..m.row_count()).map(|i| m.row_data(i).unwrap()).collect()
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/helpers", Target::Local);
+    store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Helper grouping".into();
+    store.upsert_session(&chat)?;
+    store.add_message(&Message::new(chat.id, Role::User, "", "Delegate work"))?;
+    store.add_message(&Message::new(
+        chat.id,
+        Role::Assistant,
+        "",
+        "Launched helpers.",
+    ))?;
+
+    let t_done_1 = Task {
+        id: Uuid::new_v4(),
+        session_id: chat.id,
+        provider: Provider::Claude,
+        model: None,
+        prompt: "Finished helper one".into(),
+        workdir: project.path.clone(),
+        worktree: None,
+        status: RunStatus::Done,
+        result: "ok".into(),
+        log: String::new(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    let t_run = Task {
+        id: Uuid::new_v4(),
+        session_id: chat.id,
+        provider: Provider::Codex,
+        model: None,
+        prompt: "Active helper".into(),
+        workdir: project.path.clone(),
+        worktree: None,
+        status: RunStatus::Running,
+        result: String::new(),
+        log: String::new(),
+        created_at: 2,
+        updated_at: 2,
+    };
+    let t_done_2 = Task {
+        id: Uuid::new_v4(),
+        session_id: chat.id,
+        provider: Provider::Antigravity,
+        model: None,
+        prompt: "Finished helper two".into(),
+        workdir: project.path.clone(),
+        worktree: None,
+        status: RunStatus::Cancelled,
+        result: "stopped".into(),
+        log: String::new(),
+        created_at: 3,
+        updated_at: 3,
+    };
+    store.upsert_task(&t_done_1)?;
+    store.upsert_task(&t_run)?;
+    store.upsert_task(&t_done_2)?;
+
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    app.select_chat(chat.id);
+    pump(&w)?;
+
+    // 1. Auto-open while running; sidebar kinds & order: chat, group In progress, task, group Done.
+    let rows = side_rows(&w);
+    let summary: Vec<_> = rows
+        .iter()
+        .skip(1)
+        .map(|r| (r.kind.as_str(), r.title.as_str(), r.expanded))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("chat", "Helper grouping", true),
+            ("group", "In progress (1)", true),
+            ("task", "Active helper", false),
+            ("group", "Done (2)", false),
+        ]
+    );
+
+    // Toggling Done shows its two finished rows.
+    app.toggle_sidebar_group(chat.id, "done");
+    let rows2 = side_rows(&w);
+    let summary2: Vec<_> = rows2
+        .iter()
+        .skip(1)
+        .map(|r| (r.kind.as_str(), r.title.as_str(), r.status.as_str()))
+        .collect();
+    assert_eq!(
+        summary2,
+        [
+            ("chat", "Helper grouping", "idle"),
+            ("group", "In progress (1)", "running"),
+            ("task", "Active helper", "running"),
+            ("group", "Done (2)", "done"),
+            ("task", "Finished helper one", "done"),
+            ("task", "Finished helper two", "cancelled"),
+        ]
+    );
+
+    // 2. Grouped conversation cards and toggle_task(id).
+    let groups = w.get_tasks();
+    assert_eq!(groups.row_count(), 2);
+    assert!(groups.row_data(0).unwrap().expanded);
+    assert!(!groups.row_data(1).unwrap().expanded);
+    app.toggle_task_group("done");
+    app.toggle_task(t_done_2.id);
+    let done_group = w.get_tasks().row_data(1).unwrap();
+    assert!(done_group.expanded);
+    assert!(!done_group.tasks.row_data(0).unwrap().expanded);
+    assert!(done_group.tasks.row_data(1).unwrap().expanded);
+
+    // 3. Side agent field: one line, wraps a single very long word, Shift+Enter newline,
+    //    caps at max height, scrolls, whitespace-only ignored, Enter sends & resets height.
+    let sent = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let sent_cb = sent.clone();
+    w.on_send_side(move |t| sent_cb.borrow_mut().push(t.to_string()));
+
+    let one_line = w.invoke_side_input_height();
+    let max_h = w.invoke_side_input_max_height();
+    assert!((one_line - 32.0).abs() <= 0.5);
+    assert!(max_h > one_line * 2.5);
+
+    // Single very long word without spaces wraps and grows taller than one line.
+    w.invoke_focus_side_input();
+    w.invoke_set_side_input_text("x".repeat(260).into());
+    pump(&w)?;
+    let long_word_h = w.invoke_side_input_height();
+    assert!(
+        long_word_h > one_line + 10.0,
+        "very long word without spaces must wrap: one={one_line}, got={long_word_h}"
+    );
+    assert!(long_word_h <= max_h + 0.5);
+
+    // Shift+Enter inserts a newline without sending.
+    w.invoke_set_side_input_text("First line".into());
+    pump(&w)?;
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    pump(&w)?;
+    assert!(sent.borrow().is_empty(), "Shift+Enter must not send");
+    assert!(
+        w.invoke_side_input_text().contains('\n'),
+        "Shift+Enter must insert a newline"
+    );
+    assert!(w.invoke_side_input_height() > one_line + 10.0);
+
+    // Whitespace-only note stays in the field and is not sent on Enter.
+    w.invoke_set_side_input_text("   \n  ".into());
+    pump(&w)?;
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    pump(&w)?;
+    assert!(sent.borrow().is_empty());
+    assert_eq!(w.invoke_side_input_text().as_str(), "   \n  ");
+
+    // Multi-line note beyond max lines caps at max_h, scrolls, and resets on Enter.
+    let tall = (1..=10)
+        .map(|i| format!("Line {i} of a long side note"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    w.invoke_set_side_input_text(tall.clone().into());
+    pump(&w)?;
+    let capped = w.invoke_side_input_height();
+    assert!((capped - max_h).abs() <= 1.0);
+    assert!(w.invoke_side_input_content_height() > capped);
+
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Return.into(),
+    });
+    pump(&w)?;
+    assert_eq!(sent.borrow().as_slice(), &[tall]);
+    assert_eq!(w.invoke_side_input_text().as_str(), "");
+    assert!((w.invoke_side_input_height() - one_line).abs() <= 0.5);
+    assert!((w.invoke_side_input_scroll_y()).abs() <= 0.5);
+
+    w.hide()?;
     Ok(())
 }

@@ -6,6 +6,142 @@ use crate::AgentEntry;
 pub use sc_core::summary::summary_id;
 use sc_core::summary::{self, log_entries};
 
+/// Collapsible helper-agent group under a chat (sidebar and conversation cards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HelperGroup {
+    InProgress,
+    Done,
+}
+
+impl HelperGroup {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::InProgress => "running",
+            Self::Done => "done",
+        }
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "running" => Some(Self::InProgress),
+            "done" => Some(Self::Done),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn of(status: RunStatus) -> Self {
+        match status {
+            RunStatus::Running => Self::InProgress,
+            _ => Self::Done,
+        }
+    }
+
+    pub(crate) fn default_open(self) -> bool {
+        match self {
+            Self::InProgress => true,
+            Self::Done => false,
+        }
+    }
+
+    pub(crate) fn title(self, count: usize) -> String {
+        match self {
+            Self::InProgress => format!("In progress ({count})"),
+            Self::Done => format!("Done ({count})"),
+        }
+    }
+}
+
+/// Split helper tasks into "In progress" (running) and "Done" (every other status),
+/// keeping relative order within each group.
+pub(crate) fn split_tasks(tasks: &[sc_core::Task]) -> (Vec<&sc_core::Task>, Vec<&sc_core::Task>) {
+    let mut in_progress = Vec::new();
+    let mut done = Vec::new();
+    for t in tasks {
+        match HelperGroup::of(t.status) {
+            HelperGroup::InProgress => in_progress.push(t),
+            HelperGroup::Done => done.push(t),
+        }
+    }
+    (in_progress, done)
+}
+
+/// Per-(chat, group) open/collapsed overrides with defaults ("In progress" open, "Done" collapsed).
+#[derive(Default, Debug, Clone)]
+pub(crate) struct GroupOpenState {
+    overrides: HashMap<(Uuid, HelperGroup), bool>,
+}
+
+impl GroupOpenState {
+    pub(crate) fn is_open(&self, chat: Uuid, group: HelperGroup) -> bool {
+        self.overrides
+            .get(&(chat, group))
+            .copied()
+            .unwrap_or_else(|| group.default_open())
+    }
+
+    pub(crate) fn toggle(&mut self, chat: Uuid, group: HelperGroup) -> bool {
+        let next = !self.is_open(chat, group);
+        self.overrides.insert((chat, group), next);
+        next
+    }
+
+    pub(crate) fn set_open(&mut self, chat: Uuid, group: HelperGroup, open: bool) {
+        self.overrides.insert((chat, group), open);
+    }
+
+    pub(crate) fn remove_chat(&mut self, chat: Uuid) {
+        self.overrides.retain(|(id, _), _| *id != chat);
+    }
+}
+
+/// Sidebar chat expansion state: auto-opens when a helper is running, and keeps a user
+/// collapse until a new helper starts from having none running.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct ChatHelperExpansion {
+    expanded: HashSet<Uuid>,
+    collapsed: HashSet<Uuid>,
+}
+
+impl ChatHelperExpansion {
+    pub(crate) fn is_open(&self, chat: Uuid, total: usize, running: usize) -> bool {
+        total > 0
+            && !self.collapsed.contains(&chat)
+            && (self.expanded.contains(&chat) || running > 0)
+    }
+
+    pub(crate) fn toggle(&mut self, chat: Uuid, total: usize, running: usize) -> bool {
+        if self.is_open(chat, total, running) {
+            self.expanded.remove(&chat);
+            self.collapsed.insert(chat);
+            false
+        } else {
+            self.collapsed.remove(&chat);
+            self.expanded.insert(chat);
+            true
+        }
+    }
+
+    /// Reconcile running helper counts; a collapsed chat only auto-opens again when a new
+    /// helper starts from having zero running.
+    pub(crate) fn reconcile_counts(
+        &mut self,
+        prev: &HashMap<Uuid, (usize, usize)>,
+        next: &HashMap<Uuid, (usize, usize)>,
+    ) {
+        for (id, &(_total, running)) in next {
+            let prev_running = prev.get(id).map_or(0, |&(_, r)| r);
+            if prev_running == 0 && running > 0 {
+                self.collapsed.remove(id);
+            }
+        }
+    }
+
+    pub(crate) fn remove_chat(&mut self, chat: Uuid) {
+        self.expanded.remove(&chat);
+        self.collapsed.remove(&chat);
+    }
+}
+
 fn activity(i: &chat::Item) -> summary::Activity<'_> {
     summary::Activity {
         role: i.msg.role,
@@ -22,33 +158,49 @@ impl App {
     pub(crate) fn expanded_tasks(&self) -> HashMap<Uuid, Vec<sc_core::Task>> {
         self.task_counts
             .iter()
-            .filter(|(id, (total, running))| {
-                *total > 0
-                    && !self.collapsed_chats.contains(id)
-                    && (self.expanded_chats.contains(id) || *running > 0)
-            })
+            .filter(|(id, (total, running))| self.chat_helpers.is_open(**id, *total, *running))
             .map(|(id, _)| (*id, self.store.tasks(*id).unwrap_or_default()))
             .collect()
     }
 
-    pub fn toggle_chat_tasks(&mut self, id: Uuid) {
-        let open = self.expanded_tasks().contains_key(&id);
-        if open {
-            self.expanded_chats.remove(&id);
-            self.collapsed_chats.insert(id);
+    pub(crate) fn sync_task_counts(&mut self) -> bool {
+        let counts = self.store.task_counts().unwrap_or_default();
+        if counts != self.task_counts {
+            self.chat_helpers
+                .reconcile_counts(&self.task_counts, &counts);
+            self.task_counts = counts;
+            true
         } else {
-            self.collapsed_chats.remove(&id);
-            self.expanded_chats.insert(id);
+            false
         }
+    }
+
+    pub fn toggle_chat_tasks(&mut self, id: Uuid) {
+        let (total, running) = self.task_counts.get(&id).copied().unwrap_or((0, 0));
+        self.chat_helpers.toggle(id, total, running);
         self.refresh_sidebar();
+    }
+
+    pub fn toggle_sidebar_group(&mut self, chat_id: Uuid, group: &str) {
+        if let Some(group) = HelperGroup::from_id(group) {
+            self.sidebar_groups.toggle(chat_id, group);
+            self.refresh_sidebar();
+        }
+    }
+
+    pub fn toggle_task_group(&mut self, group: &str) {
+        let Some(id) = self.current else { return };
+        let Some(group) = HelperGroup::from_id(group) else {
+            return;
+        };
+        self.window.invoke_suppress_next_scroll();
+        self.task_card_groups.toggle(id, group);
+        self.show_tasks();
     }
 
     /// Läser om antalet uppgifter och uppdaterar sidopanel och agentvy om något ändrats.
     pub(crate) fn poll_helpers(&mut self) {
-        let counts = self.store.task_counts().unwrap_or_default();
-        // Antal och antal körande ändras när en uppgift startar eller blir klar.
-        if counts != self.task_counts {
-            self.task_counts = counts;
+        if self.sync_task_counts() {
             self.refresh_sidebar();
         }
         if self.window.get_agent_open() {
@@ -58,12 +210,17 @@ impl App {
 
     pub fn select_task(&mut self, id: Uuid) {
         self.agent_view = Some(id);
-        if let Ok(Some(t)) = self.store.task(id)
-            && self.current != Some(t.session_id)
-        {
-            self.select_chat(t.session_id);
-        }
         self.window.set_agent_open(true);
+        if let Ok(Some(t)) = self.store.task(id) {
+            let group = HelperGroup::of(t.status);
+            self.task_card_groups.set_open(t.session_id, group, true);
+            if self.current != Some(t.session_id) {
+                self.select_chat(t.session_id);
+            } else {
+                self.show_tasks();
+                self.refresh_sidebar();
+            }
+        }
         self.show_agent();
     }
 
@@ -290,5 +447,124 @@ mod tests {
         assert_ne!(summary_id(session.id), sc_core::side::side_id(session.id));
         assert_eq!(age("x"), "");
         assert_eq!(age(&now_label()), "Updated just now");
+    }
+
+    fn make_task(session_id: Uuid, prompt: &str, status: RunStatus) -> sc_core::Task {
+        sc_core::Task {
+            id: Uuid::new_v4(),
+            session_id,
+            provider: Provider::Claude,
+            model: None,
+            prompt: prompt.into(),
+            workdir: "/p".into(),
+            worktree: None,
+            status,
+            result: String::new(),
+            log: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn split_tasks_separates_running_from_all_finished_statuses() {
+        let chat = Uuid::new_v4();
+        let tasks = vec![
+            make_task(chat, "done-1", RunStatus::Done),
+            make_task(chat, "run-1", RunStatus::Running),
+            make_task(chat, "err-1", RunStatus::Error),
+            make_task(chat, "run-2", RunStatus::Running),
+            make_task(chat, "cancel-1", RunStatus::Cancelled),
+        ];
+        let (in_progress, done) = split_tasks(&tasks);
+        let run_prompts: Vec<_> = in_progress.iter().map(|t| t.prompt.as_str()).collect();
+        let done_prompts: Vec<_> = done.iter().map(|t| t.prompt.as_str()).collect();
+        assert_eq!(run_prompts, ["run-1", "run-2"]);
+        assert_eq!(done_prompts, ["done-1", "err-1", "cancel-1"]);
+    }
+
+    #[test]
+    fn group_defaults_titles_and_isolated_toggles() {
+        let chat_a = Uuid::new_v4();
+        let chat_b = Uuid::new_v4();
+        let mut state = GroupOpenState::default();
+
+        assert_eq!(HelperGroup::InProgress.title(2), "In progress (2)");
+        assert_eq!(HelperGroup::Done.title(3), "Done (3)");
+        assert_eq!(HelperGroup::from_id("running"), Some(HelperGroup::InProgress));
+        assert_eq!(HelperGroup::from_id("done"), Some(HelperGroup::Done));
+        assert_eq!(HelperGroup::from_id("other"), None);
+
+        // Defaults: In progress open, Done collapsed.
+        assert!(state.is_open(chat_a, HelperGroup::InProgress));
+        assert!(!state.is_open(chat_a, HelperGroup::Done));
+
+        // Toggling Done on chat_a does not affect chat_a In progress or chat_b Done.
+        assert!(state.toggle(chat_a, HelperGroup::Done));
+        assert!(state.is_open(chat_a, HelperGroup::Done));
+        assert!(state.is_open(chat_a, HelperGroup::InProgress));
+        assert!(!state.is_open(chat_b, HelperGroup::Done));
+
+        // Toggling In progress on chat_a collapses only that group.
+        assert!(!state.toggle(chat_a, HelperGroup::InProgress));
+        assert!(!state.is_open(chat_a, HelperGroup::InProgress));
+        assert!(state.is_open(chat_b, HelperGroup::InProgress));
+
+        state.set_open(chat_b, HelperGroup::Done, true);
+        assert!(state.is_open(chat_b, HelperGroup::Done));
+        state.remove_chat(chat_b);
+        assert!(!state.is_open(chat_b, HelperGroup::Done));
+    }
+
+    #[test]
+    fn auto_open_and_user_collapse_rules() {
+        let chat = Uuid::new_v4();
+        let mut exp = ChatHelperExpansion::default();
+
+        // No helpers or only finished helpers -> collapsed by default.
+        assert!(!exp.is_open(chat, 0, 0));
+        assert!(!exp.is_open(chat, 2, 0));
+
+        // Starting a running helper auto-opens without a click.
+        let c0 = HashMap::from([(chat, (2, 0))]);
+        let c1 = HashMap::from([(chat, (3, 1))]);
+        exp.reconcile_counts(&c0, &c1);
+        assert!(exp.is_open(chat, 3, 1));
+
+        // When the last running helper finishes, an auto-opened chat collapses back to default.
+        let c_done = HashMap::from([(chat, (3, 0))]);
+        exp.reconcile_counts(&c1, &c_done);
+        assert!(!exp.is_open(chat, 3, 0));
+
+        // New helper starts (0 -> 1) -> auto-opens again.
+        let c_run1 = HashMap::from([(chat, (4, 1))]);
+        exp.reconcile_counts(&c_done, &c_run1);
+        assert!(exp.is_open(chat, 4, 1));
+
+        // User collapses it with the chat chevron -> stays collapsed.
+        assert!(!exp.toggle(chat, 4, 1));
+        assert!(!exp.is_open(chat, 4, 1));
+
+        // Another helper starts while one is already running (1 -> 2) -> stays collapsed!
+        let c_run2 = HashMap::from([(chat, (5, 2))]);
+        exp.reconcile_counts(&c_run1, &c_run2);
+        assert!(!exp.is_open(chat, 5, 2));
+
+        // All running helpers finish (2 -> 0) -> still collapsed.
+        let c_all_done = HashMap::from([(chat, (5, 0))]);
+        exp.reconcile_counts(&c_run2, &c_all_done);
+        assert!(!exp.is_open(chat, 5, 0));
+
+        // A NEW helper starts from having none running (0 -> 1) -> auto-opens again!
+        let c_new_run = HashMap::from([(chat, (6, 1))]);
+        exp.reconcile_counts(&c_all_done, &c_new_run);
+        assert!(exp.is_open(chat, 6, 1));
+
+        // User explicitly opens a collapsed chat -> stays open even after helpers finish.
+        assert!(!exp.toggle(chat, 6, 1));
+        assert!(exp.toggle(chat, 6, 1));
+        let c_finished = HashMap::from([(chat, (6, 0))]);
+        exp.reconcile_counts(&c_new_run, &c_finished);
+        assert!(exp.is_open(chat, 6, 0));
     }
 }
