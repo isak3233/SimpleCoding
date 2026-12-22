@@ -744,6 +744,11 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     }
                     ClientMsg::Cancel { session_id } => daemon.cancel(session_id),
                     ClientMsg::Attach { session_id, after_seq } => {
+                        // A followed chat may have events that are not sent yet. They must
+                        // not be skipped, so never move forward past them.
+                        let after_seq = following
+                            .get(&session_id)
+                            .map_or(after_seq, |sent| after_seq.min(*sent));
                         let replay = daemon.log.lock().unwrap().after(session_id, after_seq);
                         let mut last = after_seq;
                         for m in &replay {
