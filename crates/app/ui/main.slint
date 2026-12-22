@@ -879,9 +879,18 @@ export component MainWindow inherits Window {
     callback remove-vm(int);
     callback vm-action(string);
     callback browse(int, string);
+    callback make-folder(string);
+    in-out property <bool> new-folder-open;
+    in-out property <string> new-folder-name;
+    function close-new-folder() {
+        if root.new-folder-open { keys.focus(); }
+        root.new-folder-open = false;
+        root.new-folder-name = "";
+    }
+    changed cwd => { root.close-new-folder(); }
     callback key-file();
     changed editing => { Tip.message = ""; }
-    changed picking => { Tip.message = ""; }
+    changed picking => { Tip.message = ""; root.close-new-folder(); }
     changed phones-open => { Tip.message = ""; }
     changed removing-phone-fp => { Tip.message = ""; }
 
@@ -1052,6 +1061,10 @@ export component MainWindow inherits Window {
                     return accept;
                 }
                 return reject;
+            }
+            if root.picking && root.new-folder-open && event.text == Key.Escape {
+                if !root.busy { root.close-new-folder(); root.feedback = ""; }
+                return accept;
             }
             if root.editing || root.picking {
                 if event.text == Key.Escape && !root.busy {
@@ -2425,6 +2438,32 @@ export component MainWindow inherits Window {
                                 }
 
                                 Text { font-family: "monospace"; font-size: Type.help; text: root.cwd; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                Tooltip {
+                                    hint: "Create a folder here.";
+                                    Button { icon: @image-url("icons/plus.svg"); text: "New folder"; enabled: !root.busy && root.cwd != ""; clicked => { root.new-folder-open = true; } }
+                                }
+                            }
+                            if root.new-folder-open: HorizontalLayout {
+                                height: Ui.control;
+                                spacing: Ui.sm;
+                                Tooltip {
+                                    horizontal-stretch: 1;
+                                    hint: "Name of the new folder.";
+                                    LineEdit {
+                                        enabled: !root.busy; placeholder-text: "Folder name"; text <=> root.new-folder-name;
+                                        init => { self.focus(); }
+                                        edited => { root.feedback = ""; }
+                                        accepted => { root.make-folder(root.new-folder-name); }
+                                    }
+                                }
+                                Tooltip {
+                                    hint: "Create the folder and open it.";
+                                    Button { text: "Create"; primary: true; enabled: !root.busy && root.cwd != "" && root.new-folder-name != ""; clicked => { root.make-folder(root.new-folder-name); } }
+                                }
+                                Tooltip {
+                                    hint: "Do not create a folder.";
+                                    Button { text: "Cancel"; enabled: !root.busy; clicked => { root.close-new-folder(); root.feedback = ""; } }
+                                }
                             }
 
                             ListView {
