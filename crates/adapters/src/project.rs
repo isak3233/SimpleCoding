@@ -48,6 +48,12 @@ fn settings_below(workdir: &Path, home: Option<&Path>) -> bool {
             .any(|d| Some(d) != home && d.join(".mcp.json").exists())
 }
 
+/// Egna inställningar som Claude eller Antigravity kan köra program ur. Användaren får då
+/// frågan om mappen är betrodd.
+pub fn has_agent_settings(workdir: &Path) -> bool {
+    has_claude_settings(workdir) || agy_customizations(workdir).is_some()
+}
+
 /// Mappar i ett projekt som agy läser `mcp_config.json`, `hooks.json` och plugins från, och
 /// startar program ur utan att fråga (enligt dokumentationen i agy).
 const AGY_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];

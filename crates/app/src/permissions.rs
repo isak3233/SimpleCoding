@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 fn local_folder(store: &Store, path: &str) -> FolderTrust {
     FolderTrust {
-        has_settings: sc_adapters::has_claude_settings(path.as_ref()),
+        has_settings: sc_adapters::has_agent_settings(path.as_ref()),
         trusted: store.folder_trusted(path),
     }
 }

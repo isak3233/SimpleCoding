@@ -1278,7 +1278,7 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     if root.folder-trusted-settings: Tooltip {
-                        hint: "Skip this folder's Claude hooks and MCP servers from the next message";
+                        hint: "Skip this folder's hooks and MCP servers from the next message";
                         Button { text: "Stop trusting this folder"; clicked => { root.untrust-folder(); } }
                     }
                 }
@@ -1556,7 +1556,7 @@ export component MainWindow inherits Window {
                         padding-left: Ui.md; padding-right: Ui.xs; padding-top: Ui.xs; padding-bottom: Ui.xs;
                         spacing: Ui.sm;
                         Text {
-                            text: "This folder has its own Claude settings. They are skipped because they can run programs.";
+                            text: "This folder has its own agent settings. They are skipped because they can run programs.";
                             font-size: Type.help;
                             color: Ui.muted;
                             wrap: word-wrap;
@@ -1564,7 +1564,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                         }
                         Tooltip {
-                            hint: "Allow Claude to run hooks and MCP servers from this folder";
+                            hint: "Allow agents to run hooks and MCP servers from this folder";
                             Button { text: "Trust this folder"; clicked => { root.request-trust-folder(); } }
                         }
                     }
@@ -2014,11 +2014,11 @@ export component MainWindow inherits Window {
                 trust-form := VerticalLayout {
                     padding: Ui.xl; spacing: Ui.md;
                     Text { text: "Trust " + root.trusting-folder-path + "?"; font-size: Type.title; font-weight: 600; wrap: word-wrap; }
-                    Text { text: "Claude will run hooks and MCP servers from this folder without asking. Only do this for code you trust."; wrap: word-wrap; }
+                    Text { text: "Agents will run hooks and MCP servers from this folder without asking. Only do this for code you trust."; wrap: word-wrap; }
                     Rule {}
                     HorizontalLayout { alignment: end; spacing: Ui.sm;
-                        Tooltip { hint: "Keep skipping this folder's Claude settings"; Button { text: "Cancel"; clicked => { root.trusting-folder-id = ""; root.trusting-folder-path = ""; } } }
-                        Tooltip { hint: "Allow Claude to run hooks and MCP servers from this folder"; Button { primary: true; danger: true; text: "Trust";
+                        Tooltip { hint: "Keep skipping this folder's own settings"; Button { text: "Cancel"; clicked => { root.trusting-folder-id = ""; root.trusting-folder-path = ""; } } }
+                        Tooltip { hint: "Allow agents to run hooks and MCP servers from this folder"; Button { primary: true; danger: true; text: "Trust";
                                 clicked => {
                                     root.confirm-trust-folder(root.trusting-folder-id);
                                     root.trusting-folder-id = "";

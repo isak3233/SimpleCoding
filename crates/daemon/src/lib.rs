@@ -471,7 +471,7 @@ impl Daemon {
                 store.set_folder_trusted(&path, trusted)?;
             }
             Ok((
-                sc_adapters::has_claude_settings(dir),
+                sc_adapters::has_agent_settings(dir),
                 store.folder_trusted(&path),
             ))
         };
