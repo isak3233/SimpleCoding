@@ -430,7 +430,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         w.set_helpers_open(true);
         save(3, &format!("helpers{suffix}.png"))?;
         let collapsed_sheet_h = w.get_helpers_sheet_height();
-        w.set_helpers_done_open(true);
+        w.set_sheet_done_open(true);
         save(3, &format!("helpers-done-open{suffix}.png"))?;
         let expanded_sheet_h = w.get_helpers_sheet_height();
         assert!(
@@ -1377,8 +1377,10 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
     helpers::cards(&w, &tasks);
     pump(&w)?;
 
-    assert!(w.get_helpers_in_progress_open());
+    assert!(!w.get_helpers_in_progress_open());
     assert!(!w.get_helpers_done_open());
+    assert!(w.get_sheet_in_progress_open());
+    assert!(!w.get_sheet_done_open());
     assert_eq!(w.get_running_helpers(), 1);
     assert_eq!(w.get_helpers_in_progress().row_count(), 1);
     assert_eq!(w.get_helpers_done().row_count(), 3);
@@ -1395,24 +1397,36 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
         "Cancelled"
     );
 
-    // Chat height grows when Done group is opened in chat.
+    // Chat height grows when In progress or Done is opened in chat, without affecting the sheet.
     let chat_h_collapsed = w.get_chat_content_height();
+    w.set_helpers_in_progress_open(true);
+    pump(&w)?;
+    let chat_h_running = w.get_chat_content_height();
+    assert!(
+        chat_h_running > chat_h_collapsed + 50.0,
+        "opening In progress in chat should expand content: collapsed={chat_h_collapsed}, running={chat_h_running}"
+    );
     w.set_helpers_done_open(true);
     pump(&w)?;
     let chat_h_expanded = w.get_chat_content_height();
     assert!(
-        chat_h_expanded > chat_h_collapsed + 100.0,
-        "opening Done in chat should expand content: collapsed={chat_h_collapsed}, expanded={chat_h_expanded}"
+        chat_h_expanded > chat_h_running + 100.0,
+        "opening Done in chat should expand content: running={chat_h_running}, expanded={chat_h_expanded}"
     );
+    assert!(
+        !w.get_sheet_done_open(),
+        "chat toggle must not open sheet Done"
+    );
+    w.set_helpers_in_progress_open(false);
     w.set_helpers_done_open(false);
     pump(&w)?;
 
-    // Sheet height follows Done open/close and stays inside the safe area.
+    // Sheet height follows its own Done open/close and stays inside the safe area.
     w.set_helpers_open(true);
     pump(&w)?;
     let sheet_collapsed = w.get_helpers_sheet_height();
     assert!(sheet_collapsed > 100.0 && sheet_collapsed <= 915.0 - 60.0);
-    w.set_helpers_done_open(true);
+    w.set_sheet_done_open(true);
     pump(&w)?;
     let sheet_expanded = w.get_helpers_sheet_height();
     assert!(
@@ -1420,7 +1434,11 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
         "sheet should grow when Done opens: collapsed={sheet_collapsed}, expanded={sheet_expanded}"
     );
     assert!(sheet_expanded <= 915.0 - 60.0);
-    w.set_helpers_done_open(false);
+    assert!(
+        !w.get_helpers_done_open(),
+        "sheet toggle must not open chat Done"
+    );
+    w.set_sheet_done_open(false);
     pump(&w)?;
     assert!(
         (w.get_helpers_sheet_height() - sheet_collapsed).abs() <= 2.0,
@@ -1456,7 +1474,7 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
         ));
     }
     helpers::cards(&w, &tasks);
-    w.set_helpers_done_open(true);
+    w.set_sheet_done_open(true);
     pump(&w)?;
     assert!(
         w.get_helpers_sheet_height() <= 915.0 - 60.0,
@@ -1465,12 +1483,16 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
     );
     w.set_helpers_open(false);
 
-    // Opening another chat resets group defaults.
-    w.set_helpers_in_progress_open(false);
+    // Opening another chat resets chat groups to collapsed and sheet to In progress open.
+    w.set_helpers_in_progress_open(true);
     w.set_helpers_done_open(true);
+    w.set_sheet_in_progress_open(false);
+    w.set_sheet_done_open(true);
     helpers::reset_groups(&w);
-    assert!(w.get_helpers_in_progress_open());
+    assert!(!w.get_helpers_in_progress_open());
     assert!(!w.get_helpers_done_open());
+    assert!(w.get_sheet_in_progress_open());
+    assert!(!w.get_sheet_done_open());
 
     // 2. Side agent note card: wrapping, growth, max height, shrink on empty, keyboard height.
     helpers::cards(&w, &[]);

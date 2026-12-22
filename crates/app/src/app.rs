@@ -201,7 +201,7 @@ impl App {
             task_counts: HashMap::new(),
             chat_helpers: Default::default(),
             sidebar_groups: Default::default(),
-            task_card_groups: Default::default(),
+            task_card_groups: helpers::GroupOpenState::collapsed(),
             agent_view: None,
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),

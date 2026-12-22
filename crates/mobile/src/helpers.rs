@@ -71,8 +71,10 @@ fn card(task: &Task, now: i64) -> Helper {
 }
 
 pub(super) fn reset_groups(w: &Phone) {
-    w.set_helpers_in_progress_open(true);
+    w.set_helpers_in_progress_open(false);
     w.set_helpers_done_open(false);
+    w.set_sheet_in_progress_open(true);
+    w.set_sheet_done_open(false);
 }
 
 pub(super) fn cards(w: &Phone, tasks: &[Task]) {

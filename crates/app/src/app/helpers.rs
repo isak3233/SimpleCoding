@@ -65,28 +65,33 @@ pub(crate) fn split_tasks(tasks: &[sc_core::Task]) -> (Vec<&sc_core::Task>, Vec<
     (in_progress, done)
 }
 
-/// Per-(chat, group) open/collapsed overrides with defaults ("In progress" open, "Done" collapsed).
+/// Per-(chat, group) open/collapsed overrides. Sidebar defaults to "In progress" open and
+/// "Done" collapsed (`Default`); chat cards default to both collapsed (`collapsed`).
 #[derive(Default, Debug, Clone)]
 pub(crate) struct GroupOpenState {
+    all_collapsed: bool,
     overrides: HashMap<(Uuid, HelperGroup), bool>,
 }
 
 impl GroupOpenState {
+    pub(crate) fn collapsed() -> Self {
+        Self {
+            all_collapsed: true,
+            overrides: HashMap::new(),
+        }
+    }
+
     pub(crate) fn is_open(&self, chat: Uuid, group: HelperGroup) -> bool {
         self.overrides
             .get(&(chat, group))
             .copied()
-            .unwrap_or_else(|| group.default_open())
+            .unwrap_or_else(|| !self.all_collapsed && group.default_open())
     }
 
     pub(crate) fn toggle(&mut self, chat: Uuid, group: HelperGroup) -> bool {
         let next = !self.is_open(chat, group);
         self.overrides.insert((chat, group), next);
         next
-    }
-
-    pub(crate) fn set_open(&mut self, chat: Uuid, group: HelperGroup, open: bool) {
-        self.overrides.insert((chat, group), open);
     }
 
     pub(crate) fn remove_chat(&mut self, chat: Uuid) {
@@ -212,12 +217,9 @@ impl App {
         self.agent_view = Some(id);
         self.window.set_agent_open(true);
         if let Ok(Some(t)) = self.store.task(id) {
-            let group = HelperGroup::of(t.status);
-            self.task_card_groups.set_open(t.session_id, group, true);
             if self.current != Some(t.session_id) {
                 self.select_chat(t.session_id);
             } else {
-                self.show_tasks();
                 self.refresh_sidebar();
             }
         }
@@ -513,10 +515,19 @@ mod tests {
         assert!(!state.is_open(chat_a, HelperGroup::InProgress));
         assert!(state.is_open(chat_b, HelperGroup::InProgress));
 
-        state.set_open(chat_b, HelperGroup::Done, true);
+        state.toggle(chat_b, HelperGroup::Done);
         assert!(state.is_open(chat_b, HelperGroup::Done));
         state.remove_chat(chat_b);
         assert!(!state.is_open(chat_b, HelperGroup::Done));
+
+        // Chat card groups default to both collapsed and keep user toggles.
+        let mut chat_state = GroupOpenState::collapsed();
+        assert!(!chat_state.is_open(chat_a, HelperGroup::InProgress));
+        assert!(!chat_state.is_open(chat_a, HelperGroup::Done));
+        assert!(chat_state.toggle(chat_a, HelperGroup::InProgress));
+        assert!(chat_state.is_open(chat_a, HelperGroup::InProgress));
+        assert!(!chat_state.is_open(chat_a, HelperGroup::Done));
+        assert!(!chat_state.is_open(chat_b, HelperGroup::InProgress));
     }
 
     #[test]

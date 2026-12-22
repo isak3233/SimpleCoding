@@ -339,8 +339,10 @@ export component Phone inherits Window {
     in property <[Bubble]> bubbles;
     in property <[Helper]> helpers-in-progress;
     in property <[Helper]> helpers-done;
-    in-out property <bool> helpers-in-progress-open: true;
+    in-out property <bool> helpers-in-progress-open: false;
     in-out property <bool> helpers-done-open: false;
+    in-out property <bool> sheet-in-progress-open: true;
+    in-out property <bool> sheet-done-open: false;
     in property <int> running-helpers;
     property <int> helper-count: helpers-in-progress.length + helpers-done.length;
     property <bool> has-helpers: page == 3 && helper-count > 0;
@@ -1805,8 +1807,8 @@ export component Phone inherits Window {
                             HelperGroups {
                                 in-progress: root.helpers-in-progress;
                                 done: root.helpers-done;
-                                in-progress-open <=> root.helpers-in-progress-open;
-                                done-open <=> root.helpers-done-open;
+                                in-progress-open <=> root.sheet-in-progress-open;
+                                done-open <=> root.sheet-done-open;
                                 open-helper(id) => { root.open-helper(id); }
                             }
                         }

@@ -858,7 +858,7 @@ pub fn run(dir: &Path) -> Result<()> {
             );
         }
 
-        // Conversation cards are grouped into In progress (open) and Done (collapsed).
+        // Conversation cards start with both In progress and Done collapsed.
         let groups = w.get_tasks();
         ensure!(groups.row_count() == 2, "expected 2 task card groups");
         let g0 = groups.row_data(0).unwrap();
@@ -866,7 +866,7 @@ pub fn run(dir: &Path) -> Result<()> {
         ensure!(
             g0.id == "running"
                 && g0.title == "In progress (1)"
-                && g0.expanded
+                && !g0.expanded
                 && g0.tasks.row_count() == 1
         );
         ensure!(
@@ -1951,11 +1951,20 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
         ]
     );
 
-    // 2. Grouped conversation cards and toggle_task(id).
+    // 2. Grouped conversation cards start collapsed (even after select_task) and keep toggles.
     let groups = w.get_tasks();
     assert_eq!(groups.row_count(), 2);
-    assert!(groups.row_data(0).unwrap().expanded);
+    assert!(!groups.row_data(0).unwrap().expanded);
     assert!(!groups.row_data(1).unwrap().expanded);
+    app.select_task(t_run.id);
+    assert!(w.get_agent_open());
+    assert!(
+        !w.get_tasks().row_data(0).unwrap().expanded,
+        "select_task must not force-open the chat group"
+    );
+    w.set_agent_open(false);
+    app.toggle_task_group("running");
+    assert!(w.get_tasks().row_data(0).unwrap().expanded);
     app.toggle_task_group("done");
     app.toggle_task(t_done_2.id);
     let done_group = w.get_tasks().row_data(1).unwrap();
