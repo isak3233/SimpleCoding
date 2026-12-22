@@ -1,5 +1,7 @@
 //! Rendera demovyer utan fönstersystem eller externa agentprocesser.
-use crate::{App, CliRow, LimitBar, MainWindow, QuestionOption, QuestionView, TokenRow, UsageRow};
+use crate::{
+    App, CliRow, LimitBar, MainWindow, PhoneRow, QuestionOption, QuestionView, TokenRow, UsageRow,
+};
 use anyhow::{Result, ensure};
 use sc_core::{Message, Project, Provider, Role, RunStatus, Session, Target, Task};
 use sc_store::Store;
@@ -398,6 +400,35 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_saved_host(w.get_host());
         w.set_saved_port(w.get_port());
         save(&format!("edit-vm-{theme}.png"))?;
+        w.set_phone_rows(
+            [
+                PhoneRow {
+                    created: "2026-12-22 14:05".into(),
+                    short: "0a1b2c3d".into(),
+                    fingerprint: "SHA256:fake-phone-1".into(),
+                    comment: "simplecoding-phone-2026-12-22T14-05-0a1b2c3d".into(),
+                },
+                PhoneRow {
+                    created: "Unknown date".into(),
+                    short: "9f8e7d6c".into(),
+                    fingerprint: "SHA256:fake-phone-2".into(),
+                    comment: "simplecoding-phone-legacy".into(),
+                },
+            ]
+            .as_slice()
+            .into(),
+        );
+        w.set_phones_open(true);
+        save(&format!("paired-phones-{theme}.png"))?;
+        w.set_removing_phone_fp("SHA256:fake-phone-1".into());
+        w.set_removing_phone_short("0a1b2c3d".into());
+        w.set_removing_phone_created("2026-12-22 14:05".into());
+        save(&format!("remove-phone-confirm-{theme}.png"))?;
+        w.set_removing_phone_fp("".into());
+        w.set_removing_phone_short("".into());
+        w.set_removing_phone_created("".into());
+        w.set_phones_open(false);
+        w.set_phone_rows(Default::default());
         let fake = format!("SCPAIR2:{}:", "FAKE-PAIRING-EXAMPLE".repeat(10));
         w.set_pair_qr(slint::Image::from_rgb8(
             crate::pair_phone::qr(&fake).map_err(anyhow::Error::msg)?,
@@ -412,6 +443,24 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_picking(true);
         save(&format!("remote-folder-{theme}.png"))?;
         w.set_picking(false);
+    }
+    // Security UI states: untrusted folder notice, trust confirmation, chat options with reset.
+    app.select_chat(id);
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        w.set_folder_untrusted_notice(true);
+        save(&format!("untrusted-folder-{theme}.png"))?;
+        w.set_trusting_folder_id(id.to_string().into());
+        w.set_trusting_folder_path("/demo/SimpleCoding".into());
+        save(&format!("trust-folder-confirm-{theme}.png"))?;
+        w.set_trusting_folder_id("".into());
+        w.set_trusting_folder_path("".into());
+        w.set_folder_untrusted_notice(false);
+        w.set_folder_trusted_settings(true);
+        w.set_allowed_tools("Bash, Edit".into());
+        save(&format!("chat-options-reset-{theme}.png"))?;
+        w.set_folder_trusted_settings(false);
+        w.set_allowed_tools("".into());
     }
     // Compact tool rows & auto-scroll button screenshots (light and dark).
     {
@@ -996,5 +1045,217 @@ fn long_chats_stay_responsive() -> Result<()> {
         times.push(frame);
     }
     w.hide()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn security_controls_and_token_persistence() -> Result<()> {
+    if std::env::var_os("SC_SECURITY_UI_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::security_controls_and_token_persistence",
+            ])
+            .env("SC_SECURITY_UI_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
+    for d in [&dir_a, &dir_b] {
+        std::fs::create_dir(d.path().join(".claude"))?;
+        std::fs::write(d.path().join(".claude/settings.json"), "{}")?;
+    }
+    let path_a = dir_a.path().to_str().unwrap();
+    let path_b = dir_b.path().to_str().unwrap();
+
+    let store = Store::in_memory()?;
+    let proj_a = Project::new(path_a, Target::Local);
+    let proj_b = Project::new(path_b, Target::Local);
+    let proj_vm = Project::new("/vm/project", Target::Remote { name: "vm1".into() });
+    store.upsert_project(&proj_a)?;
+    store.upsert_project(&proj_b)?;
+    store.upsert_project(&proj_vm)?;
+
+    let chat_a = Session::new(&proj_a, Provider::Claude);
+    let chat_b = Session::new(&proj_b, Provider::Claude);
+    let chat_codex = Session::new(&proj_a, Provider::Codex);
+    let chat_vm = Session::new(&proj_vm, Provider::Claude);
+    for s in [&chat_a, &chat_b, &chat_codex, &chat_vm] {
+        store.upsert_session(s)?;
+    }
+
+    let vm_target = sc_core::config::RemoteTarget {
+        name: "vm1".into(),
+        ssh_host: "-".into(),
+        identity_file: None,
+        daemon_port: 7879,
+        sync: true,
+        sync_port: 7878,
+        local_port: 0,
+        token: Some("old-token".into()),
+    };
+    let config = sc_core::config::Config {
+        targets: vec![vm_target.clone()],
+        ..Default::default()
+    };
+    let w = MainWindow::new()?;
+    let mut app = App::new(w.clone_strong(), store, config);
+
+    // 1. Phone approvals setting round-trip.
+    app.open_settings();
+    assert!(!w.get_phone_approvals());
+    w.set_phone_approvals(true);
+    app.save_settings();
+    assert!(app.config.allow_phone_approvals);
+    let saved_cfg = sc_core::config::load()?;
+    assert!(saved_cfg.allow_phone_approvals);
+    w.set_settings_open(false);
+
+    // 2. Trusted folder notice only on Claude chats, and confirmation bound to opened session.
+    app.select_chat(chat_codex.id);
+    assert!(!w.get_folder_untrusted_notice());
+    assert!(!w.get_folder_trusted_settings());
+
+    app.select_chat(chat_a.id);
+    assert!(w.get_folder_untrusted_notice());
+    assert!(!w.get_folder_trusted_settings());
+    app.open_trust_confirmation();
+    let bound_id = Uuid::parse_str(&w.get_trusting_folder_id())?;
+    assert_eq!(bound_id, chat_a.id);
+    assert_eq!(w.get_trusting_folder_path().as_str(), path_a);
+
+    // Switch to chat_b before confirming: confirmation must still trust chat_a's folder, not chat_b's.
+    app.select_chat(chat_b.id);
+    assert!(w.get_folder_untrusted_notice());
+    app.trust_chat_folder(bound_id, true);
+    assert!(app.store.folder_trusted(path_a));
+    assert!(!app.store.folder_trusted(path_b));
+    assert!(w.get_folder_untrusted_notice());
+
+    // chat_a now shows "Stop trusting this folder" and no notice; untrusting restores notice.
+    app.select_chat(chat_a.id);
+    assert!(!w.get_folder_untrusted_notice());
+    assert!(w.get_folder_trusted_settings());
+    app.trust_chat_folder(chat_a.id, false);
+    assert!(w.get_folder_untrusted_notice());
+    assert!(!w.get_folder_trusted_settings());
+
+    // 3. Always allow updates on ApprovalResolved and clears on Reset.
+    let req = sc_core::ApprovalRequest {
+        id: "r1".into(),
+        session_id: chat_a.id,
+        tool: "Bash".into(),
+        summary: "ls".into(),
+        input_json: "{}".into(),
+        created_at: 1,
+    };
+    app.on_output(
+        chat_a.id,
+        sc_adapters::process::RunOutput::Event(sc_core::AgentEvent::ApprovalResolved {
+            request: Box::new(req),
+            answer: sc_core::ApprovalAnswer::new("r1".into(), true, true),
+            by: "Desktop".into(),
+            at: 2,
+        }),
+    );
+    assert_eq!(w.get_allowed_tools().as_str(), "Bash");
+    app.reset_allowed_tools(chat_a.id);
+    assert_eq!(w.get_allowed_tools().as_str(), "");
+
+    // 4. VM ServerMsg::FolderTrust and ServerMsg::AllowedTools refresh the current VM chat.
+    app.select_chat(chat_vm.id);
+    assert!(!w.get_folder_untrusted_notice());
+    assert_eq!(w.get_allowed_tools().as_str(), "");
+    crate::remote::handle_for_test(
+        &mut app,
+        "vm1",
+        sc_core::protocol::ServerMsg::FolderTrust {
+            path: "/vm/project".into(),
+            has_settings: true,
+            trusted: false,
+            error: None,
+        },
+    );
+    assert!(w.get_folder_untrusted_notice());
+    crate::remote::handle_for_test(
+        &mut app,
+        "vm1",
+        sc_core::protocol::ServerMsg::AllowedTools {
+            session_id: chat_vm.id,
+            tools: vec!["Bash".into(), "Edit".into()],
+        },
+    );
+    assert_eq!(w.get_allowed_tools().as_str(), "Bash, Edit");
+
+    // 5. Token rotation persists the new token even when restarted=false and panel is closed.
+    let new_tok_1 = "1".repeat(64);
+    w.set_phones_open(false);
+    let seq = app.phones_gen;
+    let still_open = crate::settings::apply_change_token(
+        &mut app,
+        seq,
+        0,
+        &vm_target,
+        &crate::phones::NewToken {
+            token: new_tok_1.clone(),
+            restarted: false,
+        },
+    );
+    assert!(!still_open);
+    assert_eq!(
+        app.config.targets[0].token.as_deref(),
+        Some(new_tok_1.as_str())
+    );
+    assert_eq!(
+        sc_core::config::load()?.targets[0].token.as_deref(),
+        Some(new_tok_1.as_str())
+    );
+    assert!(matches!(
+        crate::sync::Destination::from_config(&app.config),
+        Some(crate::sync::Destination::Vm(_, t)) if t == new_tok_1
+    ));
+    let status = w.get_status_text().to_string();
+    assert_eq!(
+        status,
+        "Token changed, but the services did not restart. Restart them on the VM."
+    );
+    assert!(!status.contains(&new_tok_1));
+
+    // Also when panel is open and restarted=false: token saved and warning shown without leaking token.
+    let new_tok_2 = "2".repeat(64);
+    w.set_vm_index(0);
+    w.set_phones_open(true);
+    let seq = app.phones_gen;
+    let still_open = crate::settings::apply_change_token(
+        &mut app,
+        seq,
+        0,
+        &vm_target,
+        &crate::phones::NewToken {
+            token: new_tok_2.clone(),
+            restarted: false,
+        },
+    );
+    assert!(still_open);
+    assert_eq!(
+        sc_core::config::load()?.targets[0].token.as_deref(),
+        Some(new_tok_2.as_str())
+    );
+    assert!(!w.get_phones_success());
+    let fb = w.get_phones_feedback().to_string();
+    assert_eq!(
+        fb,
+        "Token changed, but the services did not restart. Restart them on the VM."
+    );
+    assert!(!fb.contains(&new_tok_2));
+
     Ok(())
 }

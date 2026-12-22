@@ -496,6 +496,11 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
         .unwrap_or_default())
 }
 
+#[cfg(test)]
+pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
+    handle(app, name, msg);
+}
+
 fn handle(app: &mut App, name: &str, msg: ServerMsg) {
     let result = match msg {
         ServerMsg::Queue { session_id, items } => {
