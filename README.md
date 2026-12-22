@@ -321,13 +321,20 @@ datorn för lokala chattar.
 
 - **Sync** kan inte slå på *Full access*, byta mapp eller flytta en chat mellan dator och VM. På
   en ny dator kommer chattarna tillbaka med *Full access* av.
+- **Synkade chattar från en annan dator** når telefonen inte genom den här datorn förrän du själv
+  har skrivit i chatten, eller valt projektet för en ny chat, här. En chat som hör till den här
+  datorn tar inte emot meddelanden via sync. Fortsätter du den på en annan dator syns de nya
+  meddelandena bara där.
 - **Främmande mappar:** har projektet egna Claude-inställningar (`.claude/settings.json`,
   `.claude/settings.local.json` eller `.mcp.json`) hoppar appen över dem, eftersom de kan köra
   program utan att fråga. Det gäller inte med *Full access*. Antigravity startar MCP-servrar från
-  `.agents/` utan att fråga, och det kan appen inte stänga av. Öppna inte okända repon med
-  Antigravity. Litar du på en mapp kan det sparas per dator eller VM. Telefonen kan aldrig
-  ändra det för datorns mappar.
+  `.agents/` utan att fråga. Därför startar appen inte Antigravity som hjälpagent i ett sådant
+  projekt förrän du litar på mappen. Öppna inte okända repon med Antigravity som huvudagent.
+  Att du litar på en mapp sparas per dator eller VM. Telefonen kan aldrig ändra det för datorns
+  mappar.
 - ***Always allow*** gäller en chat i taget och kan nollställas, även medan agenten arbetar.
+  Det gäller inte meddelanden från telefonen till datorns chattar, om inte *Approve tools from
+  the phone* är på.
 - **Borttappad telefon:** dess nyckel kan tas bort från VM:en utan att röra andra nycklar. Dess
   öppna anslutning stängs, liksom andra SSH-anslutningar utan terminal; datorn ansluter igen av
   sig själv. Telefonen har också sett token. Byts även den stoppas alla agenter på VM:en, och
