@@ -2,7 +2,7 @@ use sc_core::{
     AgentEvent as E, Role, RunStatus,
     protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo},
     summary::Activity,
-    workflow_text::{LEADER, QUESTION_PROTOCOL},
+    workflows::format_instructions,
 };
 use std::collections::HashSet;
 
@@ -19,7 +19,8 @@ pub struct Chat {
     pub approvals: sc_core::Approvals,
     pub queue: Vec<sc_core::queue::QueuedMessage>,
     pub info: SessionInfo,
-    pub leader: bool,
+    pub workflow: Option<String>,
+    pub workflow_text: Option<String>,
     pub quota: String,
     pub context: (u64, u64),
     quota_after: u64,
@@ -53,12 +54,13 @@ fn summary(text: &str) -> String {
         .collect()
 }
 impl Chat {
-    pub fn new(info: SessionInfo, leader: bool) -> Self {
+    pub fn new(info: SessionInfo, workflow: Option<String>, workflow_text: Option<String>) -> Self {
         Self {
             approvals: Default::default(),
             queue: vec![],
             info,
-            leader,
+            workflow,
+            workflow_text,
             quota: String::new(),
             context: (0, 0),
             quota_after: 0,
@@ -157,11 +159,7 @@ impl Chat {
     }
     pub fn start(&self, prompt: String) -> ClientMsg {
         let s = &self.info;
-        let mut instructions = QUESTION_PROTOCOL.to_string();
-        if self.leader {
-            instructions.push_str("\n\nFollow this workflow:\n");
-            instructions.push_str(LEADER);
-        }
+        let instructions = format_instructions(self.workflow_text.as_deref());
         ClientMsg::Start {
             run: RunSpec {
                 session_id: s.session_id,
@@ -353,7 +351,7 @@ impl Chat {
 #[test]
 fn computer_history_can_resume_a_partial_reply() {
     use sc_core::protocol::HistoryItem;
-    let mut c = Chat::new(crate::session("p", 0, "", false), false);
+    let mut c = Chat::new(crate::session("p", 0, "", false), None, None);
     c.seq = 250;
     c.history(vec![HistoryItem {
         role: Role::Assistant,
@@ -379,7 +377,7 @@ mod tests {
     use uuid::Uuid;
     #[test]
     fn approval_replay_cannot_reopen_a_resolved_card() {
-        let mut chat = Chat::new(crate::session("/repo", 0, "", false), false);
+        let mut chat = Chat::new(crate::session("/repo", 0, "", false), None, None);
         let session_id = chat.info.session_id;
         let request = sc_core::ApprovalRequest {
             id: "req".into(),
@@ -424,8 +422,13 @@ mod tests {
 
     #[test]
     fn replay_and_resume() {
+        use sc_core::workflow_text::LEADER;
         let session_id = Uuid::nil();
-        let mut c = Chat::new(super::super::session("/repo", 0, "", false), true);
+        let mut c = Chat::new(
+            super::super::session("/repo", 0, "", false),
+            Some("leader".into()),
+            Some(LEADER.into()),
+        );
         c.info.session_id = session_id;
         for (i, event) in [
             E::User {
@@ -491,12 +494,16 @@ mod tests {
             panic!()
         };
         assert_eq!(run.resume.as_deref(), Some("abc"));
-        assert!(run.instructions.unwrap().ends_with(LEADER));
+        assert!(run.instructions.unwrap().ends_with(LEADER.trim()));
     }
 
     #[test]
     fn quota_snapshot_survives_replay_and_live_limits_replace_it() {
-        let mut c = Chat::new(crate::session("/repo", 0, "", false), true);
+        let mut c = Chat::new(
+            crate::session("/repo", 0, "", false),
+            Some("leader".into()),
+            Some(sc_core::workflow_text::LEADER.into()),
+        );
         c.info.last_seq = 3;
         c.set_quota(Some(&"5h 31%".to_string()));
         let limits = E::Limits {
@@ -538,9 +545,10 @@ mod tests {
 
     #[test]
     fn existing_session_without_leader() {
+        use sc_core::workflow_text::QUESTION_PROTOCOL;
         let mut info = crate::session("/work", 1, "model", true);
         info.conversation_id = Some("previous".into());
-        let mut chat = Chat::new(info.clone(), false);
+        let mut chat = Chat::new(info.clone(), None, None);
         chat.apply(ServerMsg::Event {
             session_id: uuid::Uuid::new_v4(),
             seq: 7,
@@ -563,11 +571,35 @@ mod tests {
         assert_eq!(run.resume, info.conversation_id);
         assert!(run.yolo && run.delegation);
     }
+
+    #[test]
+    fn instructions_built_from_selected_workflow() {
+        use sc_core::workflow_text::QUESTION_PROTOCOL;
+        let info = crate::session("/repo", 0, "", false);
+
+        // No workflow -> only QUESTION_PROTOCOL.
+        let none_chat = Chat::new(info.clone(), None, None);
+        let ClientMsg::Start { run } = none_chat.start("hello".into()) else {
+            panic!()
+        };
+        assert_eq!(run.instructions.as_deref(), Some(QUESTION_PROTOCOL));
+
+        // Custom workflow -> QUESTION_PROTOCOL + workflow text.
+        let body = "# Security Audit\n\nCheck every input for injection.";
+        let custom_chat = Chat::new(info, Some("security".into()), Some(body.into()));
+        let ClientMsg::Start { run } = custom_chat.start("audit".into()) else {
+            panic!()
+        };
+        let inst = run.instructions.unwrap();
+        assert!(inst.starts_with(QUESTION_PROTOCOL));
+        assert!(inst.contains("Follow this workflow chosen by the user:"));
+        assert!(inst.ends_with(body));
+    }
 }
 
 #[test]
 fn busy_composer_routes_to_queue_owner() {
-    let c = Chat::new(crate::session("/repo", 0, "", false), false);
+    let c = Chat::new(crate::session("/repo", 0, "", false), None, None);
     let host = uuid::Uuid::new_v4();
     assert!(
         matches!(c.submit(None,true,"a".into()),ClientMsg::QueueAdd{session_id,..} if session_id==c.info.session_id)

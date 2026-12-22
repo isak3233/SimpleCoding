@@ -1243,6 +1243,7 @@ impl App {
         let w = &self.window;
         w.set_phone_yolo(c.allow_phone_yolo);
         w.set_phone_approvals(c.allow_phone_approvals);
+        w.set_phone_workflows(c.allow_phone_workflows);
         w.set_computer_relay(!c.disable_computer_relay);
         w.set_server_url(c.server_url.clone().unwrap_or_default().into());
         w.set_token(c.token.clone().unwrap_or_default().into());
@@ -1278,6 +1279,7 @@ impl App {
         let mut c = self.config.clone();
         c.allow_phone_yolo = w.get_phone_yolo();
         c.allow_phone_approvals = w.get_phone_approvals();
+        c.allow_phone_workflows = w.get_phone_workflows();
         c.disable_computer_relay = !w.get_computer_relay();
         c.server_url = Some(w.get_server_url().trim().to_string()).filter(|s| !s.is_empty());
         c.token = Some(w.get_token().trim().to_string()).filter(|s| !s.is_empty());

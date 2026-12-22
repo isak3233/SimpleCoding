@@ -13,6 +13,8 @@ pub struct ComputerCapabilities {
     pub allow_yolo: bool,
     /// May the phone approve tools? Older desktops do not send this and accept.
     pub allow_approvals: bool,
+    /// May the phone create, edit, and delete global workflows on this computer?
+    pub allow_workflows: bool,
 }
 impl Default for ComputerCapabilities {
     fn default() -> Self {
@@ -22,6 +24,7 @@ impl Default for ComputerCapabilities {
             workflows: vec![],
             allow_yolo: false,
             allow_approvals: true,
+            allow_workflows: false,
         }
     }
 }
@@ -107,6 +110,33 @@ pub struct RunSpec {
     /// Intern körning utan chattpost eller användarmeddelande.
     #[serde(default)]
     pub hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkflowOp {
+    List,
+    Read {
+        id: String,
+    },
+    Save {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: String,
+        content: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -275,6 +305,23 @@ pub enum ClientMsg {
         session_id: Uuid,
         archived: bool,
     },
+    Workflow {
+        op: WorkflowOp,
+    },
+    ComputerWorkflow {
+        computer_id: Uuid,
+        op: WorkflowOp,
+    },
+    ComputerWorkflows {
+        request_id: Uuid,
+        #[serde(default)]
+        workflows: Vec<WorkflowSummary>,
+    },
+    ComputerWorkflowText {
+        request_id: Uuid,
+        id: String,
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -356,6 +403,22 @@ pub enum ServerMsg {
         request_id: Uuid,
         session_id: Uuid,
         archived: bool,
+    },
+    ComputerWorkflow {
+        request_id: Uuid,
+        op: WorkflowOp,
+    },
+    Workflows {
+        #[serde(default)]
+        computer_id: Option<Uuid>,
+        #[serde(default)]
+        workflows: Vec<WorkflowSummary>,
+    },
+    WorkflowText {
+        #[serde(default)]
+        computer_id: Option<Uuid>,
+        id: String,
+        content: String,
     },
     ComputerHistory {
         #[serde(default)]
@@ -765,5 +828,117 @@ mod tests {
         let wire = serde_json::to_value(&server).unwrap();
         assert_eq!(wire["type"], "computer_archive");
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), server);
+    }
+
+    #[test]
+    fn workflow_protocol_roundtrip_and_compat() {
+        let computer_id = Uuid::new_v4();
+        let request_id = Uuid::new_v4();
+
+        // Older capabilities without allow_workflows default it to false.
+        let older_caps: ComputerCapabilities =
+            serde_json::from_value(serde_json::json!({"allow_yolo": true})).unwrap();
+        assert!(!older_caps.allow_workflows);
+        assert!(older_caps.allow_approvals);
+
+        let ops = [
+            WorkflowOp::List,
+            WorkflowOp::Read {
+                id: "leader".into(),
+            },
+            WorkflowOp::Save {
+                id: None,
+                name: "Code Review".into(),
+                content: "# Code Review\nCheck tests.".into(),
+            },
+            WorkflowOp::Save {
+                id: Some("code-review".into()),
+                name: "Code Review".into(),
+                content: "# Code Review\nCheck tests and clippy.".into(),
+            },
+            WorkflowOp::Delete {
+                id: "code-review".into(),
+            },
+        ];
+
+        for op in &ops {
+            let vm = ClientMsg::Workflow { op: op.clone() };
+            let wire = serde_json::to_value(&vm).unwrap();
+            assert_eq!(wire["type"], "workflow");
+            assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), vm);
+
+            let pc = ClientMsg::ComputerWorkflow {
+                computer_id,
+                op: op.clone(),
+            };
+            let wire = serde_json::to_value(&pc).unwrap();
+            assert_eq!(wire["type"], "computer_workflow");
+            assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), pc);
+
+            let relayed = ServerMsg::ComputerWorkflow {
+                request_id,
+                op: op.clone(),
+            };
+            let wire = serde_json::to_value(&relayed).unwrap();
+            assert_eq!(wire["type"], "computer_workflow");
+            assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), relayed);
+        }
+
+        // Minimal ServerMsg::Workflows / WorkflowText without optional defaults.
+        let min_list: ServerMsg = serde_json::from_str(
+            r#"{"type":"workflows","workflows":[{"id":"solo","name":"Solo"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            min_list,
+            ServerMsg::Workflows {
+                computer_id: None,
+                workflows: vec![WorkflowSummary {
+                    id: "solo".into(),
+                    name: "Solo".into(),
+                    builtin: false,
+                }],
+            }
+        );
+
+        let min_text: ServerMsg =
+            serde_json::from_str(r##"{"type":"workflow_text","id":"solo","content":"# Solo"}"##)
+                .unwrap();
+        assert_eq!(
+            min_text,
+            ServerMsg::WorkflowText {
+                computer_id: None,
+                id: "solo".into(),
+                content: "# Solo".into(),
+            }
+        );
+
+        // ComputerWorkflows / ComputerWorkflowText roundtrip.
+        let reply_list = ClientMsg::ComputerWorkflows {
+            request_id,
+            workflows: vec![WorkflowSummary {
+                id: "leader".into(),
+                name: "Leader".into(),
+                builtin: true,
+            }],
+        };
+        let wire = serde_json::to_value(&reply_list).unwrap();
+        assert_eq!(wire["type"], "computer_workflows");
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(wire).unwrap(),
+            reply_list
+        );
+
+        let reply_text = ClientMsg::ComputerWorkflowText {
+            request_id,
+            id: "leader".into(),
+            content: "# Leader".into(),
+        };
+        let wire = serde_json::to_value(&reply_text).unwrap();
+        assert_eq!(wire["type"], "computer_workflow_text");
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(wire).unwrap(),
+            reply_text
+        );
     }
 }

@@ -25,6 +25,7 @@ mod models;
 mod queue;
 mod relay;
 mod usage;
+mod workflows;
 
 /// Jämför utan att avbryta vid första avvikande byte.
 fn same(a: &[u8], b: &[u8]) -> bool {
@@ -650,6 +651,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     }
                     ClientMsg::ListDir { .. } | ClientMsg::MakeDir { .. } => {
                         let Ok(reply) = tokio::task::spawn_blocking(move || folders::request(msg)).await else { break };
+                        if !send(&mut socket, &reply).await { break; }
+                    }
+                    ClientMsg::Workflow { op } => {
+                        let Ok(reply) = tokio::task::spawn_blocking(move || workflows::request(op)).await else { break };
                         if !send(&mut socket, &reply).await { break; }
                     }
                     ClientMsg::FolderTrust { path, set } => {
