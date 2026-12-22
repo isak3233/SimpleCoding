@@ -1,7 +1,11 @@
 import { CheckBox, ComboBox, LineEdit as NativeEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
+import { TableCell, TableRow, TableView, HScrollBar } from "../../core/ui/table.slint";
+export { TableCell, TableRow }
+import { Mono } from "../../core/ui/mono.slint";
+export { Mono }
 
-// Ett block i ett inlägg. kind: p, h, li, quote, code, add, del, ctx
-export struct MdBlock { kind: string, text: string, styled: styled-text }
+// Ett block i ett inlägg. kind: p, h, li, quote, code, table, add, del, ctx
+export struct MdBlock { kind: string, text: string, styled: styled-text, nowrap: bool, table-rows: [TableRow] }
 
 export struct ToolStep {
     item-index: int,
@@ -9,6 +13,7 @@ export struct ToolStep {
     summary: string,
     open: bool,
     failed: bool,
+    denied: bool,
     expanded: bool,
     blocks: [MdBlock],
     detail: [MdBlock],
@@ -283,6 +288,20 @@ component Panel inherits Rectangle {
     @children
 }
 component Rule inherits Rectangle { height: 1px; background: Ui.line; }
+component TokenWarning inherits Rectangle {
+    background: Ui.danger.with-alpha(Ui.dark ? 0.15 : 0.07);
+    border-radius: Ui.radius;
+    border-width: 1px;
+    border-color: Ui.danger.with-alpha(0.4);
+    VerticalLayout {
+        padding: Ui.md; spacing: Ui.xs;
+        Text { text: "Changing the token stops everything on the VM"; color: Ui.danger; font-weight: 600; wrap: word-wrap; }
+        Text {
+            text: "All chats and helper agents running there are cancelled, also those started from this computer. This is on purpose: someone with the old token could have started them. Your chats are kept, and you continue one by sending a new message. Other phones and computers must be paired or set up again.";
+            wrap: word-wrap;
+        }
+    }
+}
 component Section inherits VerticalLayout {
     in property <string> title;
     padding-top: Ui.lg;
@@ -359,6 +378,8 @@ component Tooltip inherits TouchArea {
 component Block inherits Rectangle {
     in property <MdBlock> block;
     in property <bool> literal;
+    property <bool> is-table: !literal && block.kind == "table";
+    property <bool> is-nowrap-code: !literal && block.kind == "code" && block.nowrap;
     property <bool> mono: literal || block.kind == "code" || block.kind == "add" || block.kind == "del" || block.kind == "ctx";
     background: block.kind == "code" ? Ui.hover
     : block.kind == "add" ? Ui.success.with-alpha(0.15)
@@ -368,8 +389,8 @@ component Block inherits Rectangle {
     VerticalLayout {
         padding-left: block.kind == "quote" ? Ui.md : (mono ? Ui.sm : 0px);
         padding-right: mono ? Ui.sm : 0px;
-        padding-top: block.kind == "code" ? Ui.sm : 1px;
-        padding-bottom: block.kind == "code" ? Ui.sm : 1px;
+        padding-top: block.kind == "code" ? Ui.sm : is-table ? Ui.xs : 1px;
+        padding-bottom: block.kind == "code" ? Ui.sm : is-table ? Ui.xs : 1px;
         if !mono && (block.kind == "p" || block.kind == "li" || block.kind == "quote"): StyledText {
             text: block.styled;
             default-color: block.kind == "quote" ? Ui.muted : Palette.foreground;
@@ -382,13 +403,55 @@ component Block inherits Rectangle {
             font-size: Type.section;
             wrap: word-wrap;
         }
-        if mono: TextInput {
+        if is-table: TableView {
+            rows: block.table-rows;
+            ink: Palette.foreground;
+            link: Ui.info;
+            line: Ui.line;
+            header-bg: Ui.hover;
+            body-bg: Ui.card;
+            font-size: Type.body;
+            radius: Ui.radius;
+            min-col-width: 110px;
+            selectable: true;
+            pan-enabled: false;
+            interactive-scrollbar: true;
+        }
+        if is-nowrap-code: VerticalLayout {
+            spacing: 2px;
+            code-flick := Flickable {
+                height: code-nowrap.preferred-height;
+                content-width: max(self.width, code-nowrap.preferred-width);
+                content-height: self.height;
+                mouse-drag-pan-enabled: false;
+                interactive: self.content-width > self.width + 1px;
+                code-nowrap := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    text: block.text;
+                    color: Palette.foreground;
+                    read-only: true;
+                    single-line: false;
+                    wrap: no-wrap;
+                    font-family: Mono.family;
+                    font-size: Type.help;
+                }
+            }
+            HScrollBar {
+                content-x <=> code-flick.content-x;
+                content-width: code-flick.content-width;
+                viewport-width: code-flick.width;
+                thumb-color: Palette.foreground;
+                interactive: true;
+            }
+        }
+        if mono && !is-nowrap-code: TextInput {
             text: block.text;
             color: block.kind == "add" ? Ui.success : block.kind == "del" ? Ui.danger : Palette.foreground;
             read-only: true;
             single-line: false;
             wrap: word-wrap;
-            font-family: "monospace";
+            font-family: Mono.family;
             font-size: Type.help;
         }
     }
@@ -484,14 +547,14 @@ component Bubble inherits Rectangle {
                             text: step.name;
                             font-size: Type.help;
                             font-weight: 600;
-                            color: step.failed ? Ui.danger : Palette.foreground;
+                            color: step.failed || step.denied ? Ui.danger : Palette.foreground;
                             vertical-alignment: center;
                             horizontal-stretch: 0;
                         }
                         Text {
                             text: step.summary;
                             font-size: Type.help;
-                            font-family: "monospace";
+                            font-family: Mono.family;
                             color: Ui.muted;
                             overflow: elide;
                             vertical-alignment: center;
@@ -625,7 +688,7 @@ component TaskView inherits Rectangle {
             read-only: true;
             single-line: false;
             wrap: word-wrap;
-            font-family: "monospace";
+            font-family: Mono.family;
             font-size: Type.caption;
         }
         if task.expanded && task.result != "": TextInput {
@@ -822,7 +885,7 @@ export component MainWindow inherits Window {
     changed running => { Tip.message = ""; }
     changed switcher-open => { Tip.message = ""; }
     changed usage-open => { Tip.message = ""; }
-    changed agent-open => { Tip.message = ""; }
+    changed agent-open => { Tip.message = ""; if !self.agent-open { root.agent-follow = false; } }
     changed summary-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
     changed trusting-folder-id => { Tip.message = ""; }
@@ -926,7 +989,7 @@ export component MainWindow inherits Window {
     in property <bool> usage-busy;
     in property <string> usage-message;
     callback open-usage();
-    callback refresh-usage(bool);
+    callback refresh-usage();
     callback show-usage();
 
     // Toppfält
@@ -1113,6 +1176,7 @@ export component MainWindow inherits Window {
     private property <length> chat-prepend-old-height: 0px;
     private property <length> chat-prepend-old-y: 0px;
     private property <length> chat-prev-y: 0px;
+    private property <length> chat-prev-bottom: 0px;
     private property <bool> chat-need-snap: false;
     out property <bool> chat-following: root.chat-follow;
     out property <bool> show-scroll-down: root.has-chat
@@ -1121,25 +1185,59 @@ export component MainWindow inherits Window {
         && chat-list.content-height > chat-list.visible-height + 4px
         && chat-list.content-y > chat-list.visible-height - chat-list.content-height + 48px;
 
+    private property <bool> agent-follow: false;
+    private property <int> agent-top-seq: 0;
+    private property <int> agent-bottom-seq: 0;
+    out property <bool> agent-following: root.agent-follow;
+    out property <length> agent-content-y;
+    out property <length> agent-content-height;
+    out property <length> agent-visible-height;
+
+    public function agent-scroll-to-top() {
+        root.agent-follow = false;
+        root.agent-top-seq += 1;
+    }
+
+    public function agent-scroll-to-bottom() {
+        root.agent-follow = true;
+        root.agent-bottom-seq += 1;
+    }
+
+    public function agent-scroll-pos() -> length {
+        return root.agent-content-y;
+    }
+
+    public function agent-scroll-height() -> length {
+        return root.agent-content-height;
+    }
+
+    public function agent-scroll-bottom() -> length {
+        return min(0px, root.agent-visible-height - root.agent-content-height);
+    }
+
     // Följer bara med när man redan är (nästan) längst ner.
     public function near-bottom() -> bool {
         return chat-list.content-y <= min(0px, chat-list.visible-height - chat-list.content-height) + 48px;
     }
 
     function snap-to-bottom() {
-        chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
-        root.chat-prev-y = chat-list.content-y;
+        let bottom = min(0px, chat-list.visible-height - chat-list.content-height);
+        chat-list.content-y = bottom;
+        root.chat-prev-y = bottom;
+        root.chat-prev-bottom = bottom;
     }
 
     function anchor-prepended() {
+        let bottom = min(0px, chat-list.visible-height - chat-list.content-height);
         let delta = chat-list.content-height - root.chat-prepend-old-height;
         if delta != 0px {
             chat-list.content-y = max(
-                min(0px, chat-list.visible-height - chat-list.content-height),
+                bottom,
                 min(0px, root.chat-prepend-old-y - delta),
             );
             root.chat-prev-y = chat-list.content-y;
         }
+        root.chat-prev-bottom = bottom;
     }
 
     public function prepare-prepend() {
@@ -1166,6 +1264,7 @@ export component MainWindow inherits Window {
         root.chat-need-snap = false;
         chat-list.content-y = 0px;
         root.chat-prev-y = 0px;
+        root.chat-prev-bottom = min(0px, chat-list.visible-height - chat-list.content-height);
     }
 
     public function follow-if-pinned() {
@@ -1654,33 +1753,76 @@ export component MainWindow inherits Window {
                         content-width: self.visible-width;
                         content-height: chat-history.preferred-height;
                         scrolled => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            let overflows = self.content-height > self.visible-height + 1px;
+                            let y = self.content-y;
                             root.chat-prepend-pending = false;
                             root.chat-suppress-scroll = false;
-                            root.chat-follow = root.near-bottom();
-                            root.chat-prev-y = self.content-y;
+                            if y > root.chat-prev-y {
+                                if overflows {
+                                    root.chat-follow = false;
+                                }
+                            } else if y < root.chat-prev-y {
+                                if !overflows || y <= bottom + 48px {
+                                    root.chat-follow = true;
+                                }
+                            }
+                            root.chat-prev-y = y;
+                            root.chat-prev-bottom = bottom;
                         }
                         changed content-y => {
-                            if !root.near-bottom() && self.content-y > root.chat-prev-y {
-                                root.chat-follow = false;
-                            } else if !root.chat-follow && !root.chat-suppress-scroll && root.near-bottom() {
-                                root.chat-follow = true;
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            let overflows = self.content-height > self.visible-height + 1px;
+                            let y = self.content-y;
+                            if y > root.chat-prev-y {
+                                let clamped = bottom > root.chat-prev-bottom && y <= bottom + 1px;
+                                if !clamped && overflows {
+                                    root.chat-follow = false;
+                                }
+                            } else if y < root.chat-prev-y {
+                                if !root.chat-suppress-scroll && !root.chat-prepend-pending && (!overflows || y <= bottom + 48px) {
+                                    root.chat-follow = true;
+                                }
                             }
-                            root.chat-prev-y = self.content-y;
+                            root.chat-prev-y = y;
+                            root.chat-prev-bottom = bottom;
                         }
                         changed content-height => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
                             if root.chat-prepend-pending {
                                 root.anchor-prepended();
                                 root.chat-follow = false;
                             } else if root.chat-suppress-scroll {
-                                root.chat-follow = root.near-bottom();
+                                // A row was expanded or collapsed: follow if the view is now at the bottom.
+                                if self.content-y > bottom + 1px {
+                                    root.chat-follow = false;
+                                    root.chat-prev-bottom = bottom;
+                                } else {
+                                    root.snap-to-bottom();
+                                    root.chat-follow = true;
+                                }
+                                root.chat-suppress-scroll = false;
                             } else if root.chat-follow {
                                 root.snap-to-bottom();
+                            } else {
+                                if self.content-y < bottom {
+                                    self.content-y = bottom;
+                                    root.chat-prev-y = bottom;
+                                }
+                                root.chat-prev-bottom = bottom;
                             }
                         }
                         changed visible-height => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
                             if root.chat-follow {
                                 root.snap-to-bottom();
                                 root.chat-need-snap = true;
+                            } else {
+                                if self.content-y < bottom {
+                                    self.content-y = bottom;
+                                    root.chat-prev-y = bottom;
+                                }
+                                root.chat-prev-bottom = bottom;
                             }
                         }
                         chat-history := VerticalLayout {
@@ -1892,8 +2034,8 @@ export component MainWindow inherits Window {
                                 background: hint-row.has-hover ? Ui.hover : transparent;
                                 HorizontalLayout {
                                     padding-left: Ui.md; padding-right: Ui.md; spacing: Ui.sm;
-                                    Text { text: hint.name; font-weight: 600; font-family: "monospace"; vertical-alignment: center; }
-                                    Text { text: hint.args; color: Ui.muted; font-family: "monospace"; font-size: Type.help; vertical-alignment: center; }
+                                    Text { text: hint.name; font-weight: 600; font-family: Mono.family; vertical-alignment: center; }
+                                    Text { text: hint.args; color: Ui.muted; font-family: Mono.family; font-size: Type.help; vertical-alignment: center; }
                                     Text { text: hint.description; color: Ui.muted; font-size: Type.help; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; overflow: elide; }
                                 }
                             }
@@ -2302,11 +2444,108 @@ export component MainWindow inherits Window {
                         Tooltip { hint: "Back to the chat"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.agent-open = false; } } }
                     }
                     Rule {}
-                    ListView {
+                    agent-scroll := ScrollView {
                         vertical-stretch: 1;
-                        for index in (root.agent-entries.length + 2): VerticalLayout {
-                            padding-right: Ui.md; padding-bottom: Ui.sm;
-                            if index == 0: Rectangle {
+                        property <int> top-seq: root.agent-top-seq;
+                        property <int> bottom-seq: root.agent-bottom-seq;
+                        property <length> prev-y: 0px;
+                        property <length> prev-bottom: 0px;
+                        content-width: self.visible-width;
+                        content-height: agent-history.preferred-height;
+                        function sync-metrics() {
+                            root.agent-content-y = self.content-y;
+                            root.agent-content-height = self.content-height;
+                            root.agent-visible-height = self.visible-height;
+                        }
+                        function snap-bottom() {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            self.content-y = bottom;
+                            self.prev-y = bottom;
+                            self.prev-bottom = bottom;
+                            self.sync-metrics();
+                        }
+                        init => {
+                            self.content-y = 0px;
+                            self.prev-y = 0px;
+                            self.prev-bottom = min(0px, self.visible-height - self.content-height);
+                            self.sync-metrics();
+                        }
+                        changed top-seq => {
+                            self.content-y = 0px;
+                            self.prev-y = 0px;
+                            self.prev-bottom = min(0px, self.visible-height - self.content-height);
+                            self.sync-metrics();
+                        }
+                        changed bottom-seq => {
+                            self.snap-bottom();
+                        }
+                        scrolled => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            let overflows = self.content-height > self.visible-height + 1px;
+                            let y = self.content-y;
+                            if y > self.prev-y {
+                                if overflows {
+                                    root.agent-follow = false;
+                                }
+                            } else if y < self.prev-y {
+                                if overflows && y <= bottom + 4px {
+                                    root.agent-follow = true;
+                                }
+                            }
+                            self.prev-y = y;
+                            self.prev-bottom = bottom;
+                            self.sync-metrics();
+                        }
+                        changed content-y => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            let overflows = self.content-height > self.visible-height + 1px;
+                            let y = self.content-y;
+                            if y > self.prev-y {
+                                let clamped = bottom > self.prev-bottom && y <= bottom + 1px;
+                                if !clamped && overflows {
+                                    root.agent-follow = false;
+                                }
+                            } else if y < self.prev-y {
+                                if overflows && y <= bottom + 4px {
+                                    root.agent-follow = true;
+                                }
+                            }
+                            self.prev-y = y;
+                            self.prev-bottom = bottom;
+                            self.sync-metrics();
+                        }
+                        changed content-height => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            if root.agent-follow {
+                                self.snap-bottom();
+                            } else {
+                                if self.content-y < bottom {
+                                    self.content-y = bottom;
+                                    self.prev-y = bottom;
+                                }
+                                self.prev-bottom = bottom;
+                                self.sync-metrics();
+                            }
+                        }
+                        changed visible-height => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            if root.agent-follow {
+                                self.snap-bottom();
+                            } else {
+                                if self.content-y < bottom {
+                                    self.content-y = bottom;
+                                    self.prev-y = bottom;
+                                }
+                                self.prev-bottom = bottom;
+                                self.sync-metrics();
+                            }
+                        }
+                        agent-history := VerticalLayout {
+                            width: agent-scroll.visible-width;
+                            alignment: start;
+                            padding-right: Ui.md;
+                            spacing: Ui.sm;
+                            Rectangle {
                                 background: Ui.info.with-alpha(Ui.dark ? 0.2 : 0.08);
                                 border-radius: Ui.round; border-width: 1px; border-color: Ui.info.with-alpha(0.4);
                                 VerticalLayout {
@@ -2315,8 +2554,7 @@ export component MainWindow inherits Window {
                                     for b in root.agent-prompt: Block { block: b; }
                                 }
                             }
-                            if index > 0 && index <= root.agent-entries.length: VerticalLayout {
-                                property <AgentEntry> e: root.agent-entries[index - 1];
+                            for e in root.agent-entries: VerticalLayout {
                                 if e.kind == "text": VerticalLayout {
                                     padding-left: Ui.md; padding-right: Ui.md; spacing: Ui.xs;
                                     for b in e.blocks: Block { block: b; }
@@ -2324,7 +2562,7 @@ export component MainWindow inherits Window {
                                 if e.kind == "tool": HorizontalLayout {
                                     padding-left: Ui.md; spacing: Ui.sm;
                                     Glyph { y: 1px; source: @image-url("icons/chevron-right.svg"); colorize: Ui.muted; }
-                                    Text { text: e.text; font-family: "monospace"; font-size: Type.help; color: Ui.muted; wrap: word-wrap; horizontal-stretch: 1; }
+                                    Text { text: e.text; font-family: Mono.family; font-size: Type.help; color: Ui.muted; wrap: word-wrap; horizontal-stretch: 1; }
                                 }
                                 if e.kind == "error" || e.kind == "failed": HorizontalLayout {
                                     padding-left: Ui.md; spacing: Ui.sm;
@@ -2332,20 +2570,17 @@ export component MainWindow inherits Window {
                                     Text { text: e.text; color: Ui.danger; font-size: Type.help; wrap: word-wrap; horizontal-stretch: 1; }
                                 }
                             }
-                            if index == root.agent-entries.length + 1: VerticalLayout {
-                                spacing: Ui.xs;
-                                if root.agent-status == "running": HorizontalLayout {
-                                    padding-left: Ui.md; spacing: Ui.sm;
-                                    StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
-                                    Text { text: "Working…"; color: Ui.info; }
-                                }
-                                if root.agent-result.length > 0: Rectangle {
-                                    background: Ui.card; border-radius: Ui.round; border-width: 1px; border-color: Ui.line;
-                                    VerticalLayout {
-                                        padding: Ui.md; spacing: Ui.xs;
-                                        Text { text: "Result"; font-size: Type.help; font-weight: 600; color: Ui.muted; }
-                                        for b in root.agent-result: Block { block: b; }
-                                    }
+                            if root.agent-status == "running": HorizontalLayout {
+                                padding-left: Ui.md; spacing: Ui.sm;
+                                StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
+                                Text { text: "Working…"; color: Ui.info; }
+                            }
+                            if root.agent-result.length > 0: Rectangle {
+                                background: Ui.card; border-radius: Ui.round; border-width: 1px; border-color: Ui.line;
+                                VerticalLayout {
+                                    padding: Ui.md; spacing: Ui.xs;
+                                    Text { text: "Result"; font-size: Type.help; font-weight: 600; color: Ui.muted; }
+                                    for b in root.agent-result: Block { block: b; }
                                 }
                             }
                         }
@@ -2415,7 +2650,7 @@ export component MainWindow inherits Window {
                         spacing: Ui.sm;
                         Text { text: "Usage"; font-size: Type.title; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                         Tooltip { hint: "Choose which computer's sign-ins to check";
-                            ComboBox { enabled: !root.usage-busy; model: root.targets; current-index <=> root.usage-target; selected => { root.show-usage(); root.refresh-usage(false); } }
+                            ComboBox { enabled: !root.usage-busy; model: root.targets; current-index <=> root.usage-target; selected => { root.show-usage(); root.refresh-usage(); } }
                         }
                         Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.usage-open = false; } } }
                     }
@@ -2457,13 +2692,10 @@ export component MainWindow inherits Window {
                         spacing: Ui.sm; height: Ui.control;
                         if root.usage-busy: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
                         Tooltip { horizontal-stretch: 1; hint: root.usage-message;
-                            Text { text: root.usage-message != "" ? root.usage-message : "Claude limits update after every Claude chat."; overflow: elide; color: Ui.muted; vertical-alignment: center; }
+                            Text { text: root.usage-message != "" ? root.usage-message : "Checks all agents directly without using quota."; overflow: elide; color: Ui.muted; vertical-alignment: center; }
                         }
-                        Tooltip { hint: "Check Claude too. This sends a tiny request (a few tokens) with Haiku.";
-                            Button { text: "Check Claude"; enabled: !root.usage-busy; clicked => { root.refresh-usage(true); } }
-                        }
-                        Tooltip { hint: "Read Codex and Antigravity limits again (free)";
-                            Button { text: "Refresh"; primary: true; enabled: !root.usage-busy; clicked => { root.refresh-usage(false); } }
+                        Tooltip { hint: "Read quota directly from all agents (free)";
+                            Button { text: "Refresh"; primary: true; enabled: !root.usage-busy; clicked => { root.refresh-usage(); } }
                         }
                     }
                 }
@@ -2829,7 +3061,7 @@ export component MainWindow inherits Window {
                                     Button { icon: @image-url("icons/up.svg"); accessible-label: "Parent folder"; enabled: !root.busy && root.cwd != "/" && root.cwd != ""; clicked => { root.browse(-1, ".."); } }
                                 }
 
-                                Text { font-family: "monospace"; font-size: Type.help; text: root.cwd; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                Text { font-family: Mono.family; font-size: Type.help; text: root.cwd; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                                 Tooltip {
                                     hint: "Create a folder here.";
                                     Button { icon: @image-url("icons/plus.svg"); text: "New folder"; enabled: !root.busy && root.cwd != ""; clicked => { root.new-folder-open = true; } }
@@ -2947,7 +3179,7 @@ export component MainWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: Ui.md;
                                         Text { text: phone.created; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                        Text { text: phone.short; font-family: "monospace"; color: Ui.muted; vertical-alignment: center; }
+                                        Text { text: phone.short; font-family: Mono.family; color: Ui.muted; vertical-alignment: center; }
                                     }
                                 }
                                 Tooltip {
@@ -2984,7 +3216,7 @@ export component MainWindow inherits Window {
                 Rule {}
                 HorizontalLayout {
                     height: Ui.control; spacing: Ui.sm;
-                    Tooltip { hint: "Give the VM a new token; everything must be set up again"; Button { text: "Change token…"; enabled: !root.phones-busy; clicked => { root.confirming-token = true; } } }
+                    Tooltip { hint: "Give the VM a new token. Stops all agents on the VM"; Button { text: "Change token…"; enabled: !root.phones-busy; clicked => { root.confirming-token = true; } } }
                     Rectangle { horizontal-stretch: 1; }
                     Tooltip { hint: "Reload paired phones from the VM"; Button { text: "Refresh"; enabled: !root.phones-busy; clicked => { root.refresh-phones(); } } }
                     Tooltip { hint: "Return to Edit VM"; Button { text: "Close"; primary: true; clicked => { root.close-phones(); } } }
@@ -3001,9 +3233,14 @@ export component MainWindow inherits Window {
                 padding: Ui.xl; spacing: Ui.md;
                 Text { text: "Remove phone " + root.removing-phone-short + "?"; font-size: Type.title; font-weight: 600; }
                 Text {
-                    text: "Remove phone deletes its key and closes its connection. If the phone was lost or stolen, change the token too: this stops all running agents on the VM, and other phones and computers must be paired again.";
+                    text: "Remove phone deletes its key and closes its connection. Running agents continue.";
                     wrap: word-wrap;
                 }
+                Text {
+                    text: "Was the phone lost or stolen? Change the token too, because the phone knows it.";
+                    wrap: word-wrap;
+                }
+                TokenWarning {}
                 Rule {}
                 HorizontalLayout {
                     alignment: end; spacing: Ui.sm;
@@ -3018,7 +3255,7 @@ export component MainWindow inherits Window {
                             root.removing-phone-created = "";
                         }
                     } }
-                    Tooltip { hint: "Delete this phone's key and rotate the VM daemon and sync token"; Button {
+                    Tooltip { hint: "Also give the VM a new token. Stops all agents on the VM"; Button {
                         primary: true;
                         danger: true;
                         text: "Remove and change token";
@@ -3042,14 +3279,15 @@ export component MainWindow inherits Window {
                 padding: Ui.xl; spacing: Ui.md;
                 Text { text: "Change the token?"; font-size: Type.title; font-weight: 600; }
                 Text {
-                    text: "This stops all running agents on the VM. All phones and other computers must be paired or set up again.";
+                    text: "Do this if someone else may know the token, for example after losing a phone.";
                     wrap: word-wrap;
                 }
+                TokenWarning {}
                 Rule {}
                 HorizontalLayout {
                     alignment: end; spacing: Ui.sm;
                     Tooltip { hint: "Keep the current token"; Button { text: "Cancel"; clicked => { root.confirming-token = false; } } }
-                    Tooltip { hint: "Rotate the VM daemon and sync token"; Button {
+                    Tooltip { hint: "Give the VM a new token and stop all its agents"; Button {
                         text: "Change token";
                         danger: true;
                         clicked => {

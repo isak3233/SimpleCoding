@@ -17,7 +17,7 @@ time = "0.3"
 arboard = { version = "3.7", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
-slint = { workspace = true, features = ["renderer-software", "unstable-winit-030"] }
+slint = { workspace = true, features = ["renderer-software", "unstable-winit-030", "unstable-fontique-012"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
 fontdb = "0.24"

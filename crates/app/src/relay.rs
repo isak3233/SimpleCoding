@@ -481,7 +481,11 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
                 at: m.created_at / 1000,
                 streaming: i.open,
                 text: if m.role == Role::Tool {
-                    sc_core::tools::one_line_summary(&m.body)
+                    if sc_core::approval::is_approval(&m.title) {
+                        sc_core::approval::compact_text(&m.body, &m.detail)
+                    } else {
+                        sc_core::tools::one_line_summary(&m.body)
+                    }
                 } else {
                     m.body.clone()
                 },
@@ -907,7 +911,7 @@ mod tests {
         let ClientMsg::ComputerHistory { approvals, .. } = history(request_id, &s, &t) else {
             panic!()
         };
-        assert_eq!(approvals.card(), Some((&r, "")));
+        assert_eq!(approvals.card(), Some(&r));
         let answer = sc_core::ApprovalAnswer::new(r.id.clone(), false, true);
         assert!(!answer.always_for_chat);
         assert_eq!(
@@ -919,12 +923,29 @@ mod tests {
             Some((request_id, s.id, Action::Answer(answer.clone())))
         );
         t.apply(&sc_core::AgentEvent::ApprovalResolved {
-            request: Box::new(r),
-            answer,
+            request: Box::new(r.clone()),
+            answer: answer.clone(),
             by: "Phone".into(),
             at: 124,
         });
-        assert!(t.approvals.card().unwrap().1.starts_with("Denied · Phone"));
+        assert!(t.approvals.card().is_none());
+        let ClientMsg::ComputerHistory {
+            approvals, items, ..
+        } = history(request_id, &s, &t)
+        else {
+            panic!()
+        };
+        assert!(approvals.card().is_none());
+        let entry = sc_core::approval::format_resolved(&r, &answer, "Phone");
+        let expected_text = sc_core::approval::compact_text(&entry.body, &entry.detail);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].role, Role::Tool);
+        assert_eq!(items[0].label, "Denied · Bash");
+        assert_eq!(items[0].text, expected_text);
+        let lines: Vec<_> = items[0].text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "gh --version");
+        assert!(lines[1].starts_with("Phone"));
         t.prompt(None, "next turn");
         assert!(t.approvals.card().is_none());
     }

@@ -65,28 +65,33 @@ pub(crate) fn split_tasks(tasks: &[sc_core::Task]) -> (Vec<&sc_core::Task>, Vec<
     (in_progress, done)
 }
 
-/// Per-(chat, group) open/collapsed overrides with defaults ("In progress" open, "Done" collapsed).
+/// Per-(chat, group) open/collapsed overrides. Sidebar defaults to "In progress" open and
+/// "Done" collapsed (`Default`); chat cards default to both collapsed (`collapsed`).
 #[derive(Default, Debug, Clone)]
 pub(crate) struct GroupOpenState {
+    all_collapsed: bool,
     overrides: HashMap<(Uuid, HelperGroup), bool>,
 }
 
 impl GroupOpenState {
+    pub(crate) fn collapsed() -> Self {
+        Self {
+            all_collapsed: true,
+            overrides: HashMap::new(),
+        }
+    }
+
     pub(crate) fn is_open(&self, chat: Uuid, group: HelperGroup) -> bool {
         self.overrides
             .get(&(chat, group))
             .copied()
-            .unwrap_or_else(|| group.default_open())
+            .unwrap_or_else(|| !self.all_collapsed && group.default_open())
     }
 
     pub(crate) fn toggle(&mut self, chat: Uuid, group: HelperGroup) -> bool {
         let next = !self.is_open(chat, group);
         self.overrides.insert((chat, group), next);
         next
-    }
-
-    pub(crate) fn set_open(&mut self, chat: Uuid, group: HelperGroup, open: bool) {
-        self.overrides.insert((chat, group), open);
     }
 
     pub(crate) fn remove_chat(&mut self, chat: Uuid) {
@@ -139,6 +144,24 @@ impl ChatHelperExpansion {
     pub(crate) fn remove_chat(&mut self, chat: Uuid) {
         self.expanded.remove(&chat);
         self.collapsed.remove(&chat);
+    }
+}
+
+/// Cached state for the open agent view so polling skips unchanged renders and updates in place.
+pub(crate) struct AgentViewCache {
+    task: sc_core::Task,
+    entries: Vec<(String, String)>,
+}
+
+fn agent_entry(kind: &str, text: &str) -> AgentEntry {
+    AgentEntry {
+        kind: kind.to_lowercase().into(),
+        blocks: if kind == "Text" {
+            ui::blocks(text).as_slice().into()
+        } else {
+            Default::default()
+        },
+        text: text.into(),
     }
 }
 
@@ -209,67 +232,86 @@ impl App {
     }
 
     pub fn select_task(&mut self, id: Uuid) {
+        let newly_opened = !self.window.get_agent_open() || self.agent_view != Some(id);
         self.agent_view = Some(id);
+        if newly_opened {
+            self.agent_cache = None;
+        }
         self.window.set_agent_open(true);
         if let Ok(Some(t)) = self.store.task(id) {
-            let group = HelperGroup::of(t.status);
-            self.task_card_groups.set_open(t.session_id, group, true);
             if self.current != Some(t.session_id) {
                 self.select_chat(t.session_id);
             } else {
-                self.show_tasks();
                 self.refresh_sidebar();
             }
         }
         self.show_agent();
     }
 
-    pub(crate) fn show_agent(&self) {
-        let w = &self.window;
+    pub(crate) fn show_agent(&mut self) {
         let Some(t) = self
             .agent_view
             .and_then(|id| self.store.task(id).ok().flatten())
         else {
-            w.set_agent_open(false);
+            self.window.set_agent_open(false);
+            self.agent_cache = None;
             return;
         };
-        let model = t.model.clone().unwrap_or_else(|| "default model".into());
+        if self.agent_cache.as_ref().is_some_and(|c| c.task == t) {
+            return;
+        }
+        let prev = self.agent_cache.take().filter(|c| c.task.id == t.id);
+        let prev_task = prev.as_ref().map(|c| &c.task);
+
+        let w = &self.window;
         w.set_agent_title(format!("{} helper", t.provider.label()).into());
         w.set_agent_status(t.status.id().into());
-        w.set_agent_subtitle(
-            format!(
-                "{} · {model}{}",
-                t.status.label(),
-                t.worktree
-                    .as_deref()
-                    .map(|wt| format!(" · worktree {wt}"))
-                    .unwrap_or_default()
-            )
-            .into(),
-        );
-        w.set_agent_prompt(ui::blocks(&t.prompt).as_slice().into());
-        let entries: Vec<AgentEntry> = log_entries(&t.log)
-            .into_iter()
-            .map(|(kind, text)| AgentEntry {
-                kind: kind.to_lowercase().into(),
-                blocks: if kind == "Text" {
-                    ui::blocks(&text).as_slice().into()
-                } else {
-                    Default::default()
-                },
-                text: text.into(),
-            })
-            .collect();
-        w.set_agent_entries(ModelRc::new(VecModel::from(entries)));
-        w.set_agent_result(
-            if t.status == RunStatus::Running {
-                Vec::new()
-            } else {
-                ui::blocks(&t.result)
+        let model = t.model.as_deref().unwrap_or("default model");
+        let worktree = t
+            .worktree
+            .as_deref()
+            .map(|wt| format!(" · worktree {wt}"))
+            .unwrap_or_default();
+        w.set_agent_subtitle(format!("{} · {model}{worktree}", t.status.label()).into());
+
+        // Replacing a block model resets the view, so only do it when the text changed.
+        if prev_task.is_none_or(|p| p.prompt != t.prompt) {
+            w.set_agent_prompt(ui::blocks(&t.prompt).as_slice().into());
+        }
+        fn result(t: &sc_core::Task) -> Option<&str> {
+            (t.status != RunStatus::Running).then_some(t.result.as_str())
+        }
+        if prev_task.is_none_or(|p| result(p) != result(&t)) {
+            let blocks = result(&t).map(ui::blocks).unwrap_or_default();
+            w.set_agent_result(blocks.as_slice().into());
+        }
+
+        let entries = log_entries(&t.log);
+        let model = &self.agent_entries_model;
+        if let Some(prev) = &prev {
+            for (i, entry) in entries.iter().enumerate() {
+                if prev.entries.get(i) != Some(entry) {
+                    let row = agent_entry(&entry.0, &entry.1);
+                    if i < model.row_count() {
+                        model.set_row_data(i, row);
+                    } else {
+                        model.push(row);
+                    }
+                }
             }
-            .as_slice()
-            .into(),
-        );
+            while model.row_count() > entries.len() {
+                model.remove(model.row_count() - 1);
+            }
+        } else {
+            let rows: Vec<AgentEntry> = entries
+                .iter()
+                .map(|(kind, text)| agent_entry(kind, text))
+                .collect();
+            model.set_vec(rows);
+            w.invoke_agent_scroll_to_top();
+        }
+
+        self.agent_cache = Some(AgentViewCache { task: t, entries });
     }
 
     // ---- Sammanfattning ----
@@ -513,10 +555,19 @@ mod tests {
         assert!(!state.is_open(chat_a, HelperGroup::InProgress));
         assert!(state.is_open(chat_b, HelperGroup::InProgress));
 
-        state.set_open(chat_b, HelperGroup::Done, true);
+        state.toggle(chat_b, HelperGroup::Done);
         assert!(state.is_open(chat_b, HelperGroup::Done));
         state.remove_chat(chat_b);
         assert!(!state.is_open(chat_b, HelperGroup::Done));
+
+        // Chat card groups default to both collapsed and keep user toggles.
+        let mut chat_state = GroupOpenState::collapsed();
+        assert!(!chat_state.is_open(chat_a, HelperGroup::InProgress));
+        assert!(!chat_state.is_open(chat_a, HelperGroup::Done));
+        assert!(chat_state.toggle(chat_a, HelperGroup::InProgress));
+        assert!(chat_state.is_open(chat_a, HelperGroup::InProgress));
+        assert!(!chat_state.is_open(chat_a, HelperGroup::Done));
+        assert!(!chat_state.is_open(chat_b, HelperGroup::InProgress));
     }
 
     #[test]

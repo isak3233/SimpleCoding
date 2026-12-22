@@ -489,8 +489,16 @@ pub(crate) fn apply_change_token(
             false,
             "Token changed, but the services did not restart. Restart them on the VM.".into(),
         ),
-        Ok(()) if removed => (true, "Phone removed and token changed.".into()),
-        Ok(()) => (true, "Token changed.".into()),
+        Ok(()) if removed => (
+            true,
+            "Phone removed and token changed. Agents on the VM were stopped; send a message to continue a chat."
+                .into(),
+        ),
+        Ok(()) => (
+            true,
+            "Token changed. Agents on the VM were stopped; send a message to continue a chat."
+                .into(),
+        ),
     };
     if still_open {
         show_phone_message(&app.window, ok, message);

@@ -121,6 +121,8 @@ pub struct App {
     task_card_groups: helpers::GroupOpenState,
     /// Hjälpagenten som visas i agentvyn.
     agent_view: Option<Uuid>,
+    agent_entries_model: Rc<VecModel<crate::AgentEntry>>,
+    agent_cache: Option<helpers::AgentViewCache>,
     /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
     summaries: HashMap<Uuid, (String, String)>,
     summary_runs: HashMap<Uuid, SideRun>,
@@ -157,10 +159,13 @@ pub fn default_leader(config: &Config) -> Provider {
 
 impl App {
     pub fn new(window: MainWindow, store: Store, config: Config) -> App {
+        ui::set_mono_font(&window);
         let chat_model = Rc::new(VecModel::default());
         let task_model = Rc::new(VecModel::default());
+        let agent_entries_model = Rc::new(VecModel::default());
         window.set_messages(ModelRc::from(chat_model.clone()));
         window.set_tasks(ModelRc::from(task_model.clone()));
+        window.set_agent_entries(ModelRc::from(agent_entries_model.clone()));
         window.set_providers(ModelRc::new(VecModel::from(
             Provider::ALL
                 .iter()
@@ -204,8 +209,10 @@ impl App {
             task_counts: HashMap::new(),
             chat_helpers: Default::default(),
             sidebar_groups: Default::default(),
-            task_card_groups: Default::default(),
+            task_card_groups: helpers::GroupOpenState::collapsed(),
             agent_view: None,
+            agent_entries_model,
+            agent_cache: None,
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
             phones_gen: 0,
@@ -525,6 +532,7 @@ impl App {
         self.chat_rows.clear();
         self.chat_window_start = None;
         self.chat_item_count = 0;
+        self.task_model.set_vec(Vec::new());
         self.task_count = 0;
         self.window.set_hidden_messages(0);
         self.refresh_workflows();
@@ -607,14 +615,13 @@ impl App {
             .transcript(id)
             .approvals
             .card()
-            .map(|(r, status)| {
+            .map(|r| {
                 let shown = r.shown();
                 crate::ApprovalView {
                     key: r.id.as_str().into(),
                     tool: shown.tool.into(),
                     summary: shown.summary.into(),
                     input: shown.input.into(),
-                    status: status.into(),
                     cut: shown.cut,
                 }
             })
@@ -691,7 +698,9 @@ impl App {
             any_updated = true;
             let chat_row = build_row(row);
             if row_idx < model.row_count() {
-                model.set_row_data(row_idx, chat_row);
+                if !ui::update_chat_item_in_place(&model, row_idx, &chat_row) {
+                    model.set_row_data(row_idx, chat_row);
+                }
             } else {
                 model.push(chat_row);
             }
@@ -723,10 +732,15 @@ impl App {
         };
         let prev = self.task_count;
         let tasks = self.store.tasks(id).unwrap_or_default();
-        let groups = ui::task_groups(id, &tasks, &self.task_card_groups, &self.expanded_tasks);
         let added = tasks.len() > prev;
         self.task_count = tasks.len();
-        self.task_model.set_vec(groups);
+        ui::sync_task_groups(
+            &self.task_model,
+            id,
+            &tasks,
+            &self.task_card_groups,
+            &self.expanded_tasks,
+        );
         added
     }
 

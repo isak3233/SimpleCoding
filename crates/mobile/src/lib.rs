@@ -26,6 +26,7 @@ use sc_core::{
     pairing::Pairing,
     protocol::{ClientMsg, ServerMsg, SessionInfo, WorkflowOp, WorkflowSummary},
 };
+use slint::fontique_012::{fontique::GenericFamily, shared_collection};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     collections::HashMap,
@@ -36,6 +37,23 @@ use std::{
 };
 use uuid::Uuid;
 slint::include_modules!();
+
+/// The real name of the system's monospace font.
+fn mono_family() -> SharedString {
+    let mut fonts = shared_collection();
+    // macOS answers Courier for the generic family.
+    if fonts.family_by_name("Menlo").is_some() {
+        return "Menlo".into();
+    }
+    let id = fonts.generic_families(GenericFamily::Monospace).next();
+    id.and_then(|id| fonts.family_name(id).map(Into::into))
+        .unwrap_or_else(|| "monospace".into())
+}
+
+fn set_mono_font(w: &Phone) {
+    static FAMILY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| mono_family().into());
+    w.global::<Mono>().set_family(FAMILY.as_str().into());
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Settings {
@@ -311,14 +329,13 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     w.set_approval(
         c.approvals
             .card()
-            .map(|(r, status)| {
+            .map(|r| {
                 let shown = r.shown();
                 ApprovalView {
                     key: r.id.as_str().into(),
                     tool: shown.tool.into(),
                     summary: shown.summary.into(),
                     input: shown.input.into(),
-                    status: status.into(),
                     cut: shown.cut,
                 }
             })
@@ -420,7 +437,9 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
         any_updated = true;
         let bubble = build_bubble(row);
         if row_idx < rows.row_count() {
-            rows.set_row_data(row_idx, bubble);
+            if !render::update_bubble_in_place(rows, row_idx, &bubble) {
+                rows.set_row_data(row_idx, bubble);
+            }
         } else {
             rows.push(bubble);
         }
@@ -724,12 +743,14 @@ impl App {
         };
         self.show_toast(w, text, "", true, Duration::from_secs(4), None);
     }
-    fn request_usage(&mut self, w: &Phone, check_claude: bool) {
+    fn request_usage(&mut self, w: &Phone) {
         if self.usage_pending.is_none() && w.get_online() {
             self.usage_pending = Some(std::time::Instant::now());
             w.set_usage_status("".into());
             w.set_usage_busy(true);
-            self.send(ClientMsg::Usage { check_claude });
+            self.send(ClientMsg::Usage {
+                check_claude: false,
+            });
         }
     }
     fn refresh(&self) {
@@ -983,7 +1004,7 @@ impl App {
                         self.send(ClientMsg::ModelCatalog);
                     }
                     if w.get_page() == 7 {
-                        self.request_usage(w, false);
+                        self.request_usage(w);
                     }
                     if w.get_page() == 10 {
                         self.wf_request_list(w, self.wf.source, true);
@@ -1379,6 +1400,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         let _ = settings.save(&path);
     }
     let w = Phone::new()?;
+    set_mono_font(&w);
     #[cfg(target_os = "android")]
     let _scanner = camera::bind(&w);
     w.set_version(env!("CARGO_PKG_VERSION").into());
@@ -1497,9 +1519,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
             helpers::detail(ui, task);
         }
     });
-    callback!(on_usage, |a, ui, check_claude| {
+    callback!(on_usage, |a, ui| {
         ui.set_page(7);
-        a.request_usage(ui, check_claude);
+        a.request_usage(ui);
     });
     callback!(on_open_workflows, |a, ui| {
         let return_page = ui.get_page();

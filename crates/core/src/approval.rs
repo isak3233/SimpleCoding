@@ -94,10 +94,101 @@ fn shown_text(text: &str) -> String {
     out
 }
 
+/// Classification of a resolved approval recorded in chat history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKind {
+    Approved,
+    AutoApproved,
+    Denied,
+}
+
+/// Formatted chat history entry for a resolved approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalEntry {
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub body: String,
+    pub detail: String,
+}
+
+const APPROVED_PREFIX: &str = "Approved · ";
+const AUTO_APPROVED_PREFIX: &str = "Auto-approved · ";
+const DENIED_PREFIX: &str = "Denied · ";
+
+/// Recognises the title of an approval item in chat history.
+pub fn kind(title: &str) -> Option<ApprovalKind> {
+    let title = title.trim();
+    if title.starts_with(APPROVED_PREFIX) {
+        Some(ApprovalKind::Approved)
+    } else if title.starts_with(AUTO_APPROVED_PREFIX) {
+        Some(ApprovalKind::AutoApproved)
+    } else if title.starts_with(DENIED_PREFIX) {
+        Some(ApprovalKind::Denied)
+    } else {
+        None
+    }
+}
+
+pub fn is_approval(title: &str) -> bool {
+    kind(title).is_some()
+}
+
+/// Formats a resolved approval as a compact chat history entry.
+pub fn format_resolved(
+    request: &ApprovalRequest,
+    answer: &ApprovalAnswer,
+    by: &str,
+) -> ApprovalEntry {
+    let shown = request.shown();
+    let (kind, prefix) = if !answer.allow {
+        (ApprovalKind::Denied, DENIED_PREFIX)
+    } else if by == "Chat rule" {
+        (ApprovalKind::AutoApproved, AUTO_APPROVED_PREFIX)
+    } else {
+        (ApprovalKind::Approved, APPROVED_PREFIX)
+    };
+    let tool = if shown.tool.trim().is_empty() {
+        "Tool"
+    } else {
+        shown.tool.as_str()
+    };
+    let title = format!("{prefix}{tool}");
+    let detail = shown_text(by.trim());
+    ApprovalEntry {
+        kind,
+        title,
+        body: shown.summary,
+        detail,
+    }
+}
+
+/// The line shown for a resolved approval: who answered (the stored `detail`) and
+/// when (unix seconds). Built when drawn, as the time label depends on today's date.
+pub fn answered(who: &str, at: i64) -> String {
+    let time = message_time::label(at);
+    match (who.is_empty(), time.is_empty()) {
+        (false, false) => format!("{who} · {time}"),
+        (true, _) => time,
+        (false, true) => who.to_owned(),
+    }
+}
+
+/// Formats an approval's command and who/when metadata for the phone's two-line
+/// `ToolStep` view: first line is a one-line summary, second line is who/when.
+pub fn compact_text(body: &str, detail: &str) -> String {
+    let first = crate::tools::one_line_summary(body);
+    let second = crate::tools::one_line_summary(detail);
+    match (first.is_empty(), second.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => first,
+        (true, false) => second,
+        (false, false) => format!("{first}\n{second}"),
+    }
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Approvals {
     pub pending: Vec<ApprovalRequest>,
-    pub last: Option<(ApprovalRequest, String)>,
 }
 
 impl Approvals {
@@ -108,18 +199,8 @@ impl Approvals {
                     self.pending.push(request.clone());
                 }
             }
-            AgentEvent::ApprovalResolved {
-                request,
-                answer,
-                by,
-                at,
-            } => {
+            AgentEvent::ApprovalResolved { request, .. } => {
                 self.pending.retain(|r| r.id != request.id);
-                let decision = if answer.allow { "Approved" } else { "Denied" };
-                self.last = Some((
-                    request.as_ref().clone(),
-                    format!("{decision} · {by} · {}", message_time::label(*at)),
-                ));
             }
             AgentEvent::User {
                 during_work: false, ..
@@ -128,11 +209,8 @@ impl Approvals {
         }
     }
 
-    pub fn card(&self) -> Option<(&ApprovalRequest, &str)> {
-        self.pending
-            .first()
-            .map(|r| (r, ""))
-            .or_else(|| self.last.as_ref().map(|(r, s)| (r, s.as_str())))
+    pub fn card(&self) -> Option<&ApprovalRequest> {
+        self.pending.first()
     }
 }
 
@@ -193,5 +271,47 @@ mod tests {
         assert_eq!(shown.input, expected);
         let exact = "a".repeat(SHOWN_LIMIT);
         assert_eq!(request("x", &exact).shown().input, exact);
+    }
+
+    #[test]
+    fn old_approvals_json_with_last_field_parses() {
+        let r = request("gh --version", "{}");
+        let json = serde_json::json!({
+            "pending": [&r],
+            "last": {
+                "request": &r,
+                "status": "Approved · Desktop · 12:00",
+            },
+        })
+        .to_string();
+        let parsed: Approvals = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.card(), Some(&r));
+    }
+
+    #[test]
+    fn chat_rule_auto_approval_leaves_no_card_and_formats_entry() {
+        let r = request("gh --version", r#"{"command":"gh --version"}"#);
+        let answer = ApprovalAnswer::new(r.id.clone(), true, false);
+        let mut approvals = Approvals::default();
+        approvals.apply(&AgentEvent::ApprovalResolved {
+            request: Box::new(r.clone()),
+            answer: answer.clone(),
+            by: "Chat rule".into(),
+            at: 124,
+        });
+        assert!(approvals.card().is_none());
+
+        let entry = format_resolved(&r, &answer, "Chat rule");
+        assert_eq!(entry.kind, ApprovalKind::AutoApproved);
+        assert_eq!(entry.title, "Auto-approved · Bash");
+        assert_eq!(entry.body, "gh --version");
+        // No time in the stored text: it would be wrong on a later day.
+        assert_eq!(entry.detail, "Chat rule");
+        assert_eq!(
+            answered(&entry.detail, 124),
+            format!("Chat rule · {}", message_time::label(124))
+        );
+        assert_eq!(kind(&entry.title), Some(ApprovalKind::AutoApproved));
+        assert!(is_approval(&entry.title));
     }
 }

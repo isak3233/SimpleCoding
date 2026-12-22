@@ -88,7 +88,8 @@ impl Chat {
             .iter()
             .map(|i| {
                 let is_tool = i.tool.is_some();
-                let failed = i.error || (is_tool && sc_core::tools::parse_name(&i.label).1);
+                let failed = !sc_core::approval::is_approval(&i.label)
+                    && (i.error || (is_tool && sc_core::tools::parse_name(&i.label).1));
                 sc_core::tools::Entry {
                     is_tool,
                     name: &i.label,
@@ -120,10 +121,13 @@ impl Chat {
     pub fn activity(&self) -> impl ExactSizeIterator<Item = Activity<'_>> {
         self.items.iter().map(|i| Activity {
             role: i.role,
-            title: i
-                .label
-                .split_once(" · ")
-                .map_or(i.label.as_str(), |(name, _)| name),
+            title: if sc_core::approval::is_approval(&i.label) {
+                i.label.as_str()
+            } else {
+                i.label
+                    .split_once(" · ")
+                    .map_or(i.label.as_str(), |(name, _)| name)
+            },
             body: &i.text,
             open: i.open,
         })
@@ -200,7 +204,9 @@ impl Chat {
         self.dirty_from = 0;
         for item in items {
             let failed = item.role == Role::Error
-                || (item.role == Role::Tool && sc_core::tools::parse_name(&item.label).1);
+                || (item.role == Role::Tool
+                    && !sc_core::approval::is_approval(&item.label)
+                    && sc_core::tools::parse_name(&item.label).1);
             self.push(item.role, &item.label, item.text, failed, item.at);
             if item.role == Role::Tool {
                 let last = self.items.last_mut().unwrap();
@@ -308,6 +314,19 @@ impl Chat {
                             self.push(Role::Assistant, self.info.provider.label(), text, false, at)
                         }
                     }
+                    E::ApprovalResolved {
+                        request,
+                        answer,
+                        by,
+                        at: resolved_at,
+                    } => {
+                        let entry = sc_core::approval::format_resolved(&request, &answer, &by);
+                        let text = sc_core::approval::compact_text(&entry.body, &entry.detail);
+                        let stream = self.stream;
+                        self.push(Role::Tool, &entry.title, text, false, resolved_at);
+                        self.items.last_mut().unwrap().tool = Some(String::new());
+                        self.stream = stream;
+                    }
                     E::ToolCall { id, name, input } => {
                         self.push(Role::Tool, &name, summary(&input), false, at);
                         let item = self.items.last_mut().unwrap();
@@ -325,7 +344,7 @@ impl Chat {
                             .iter_mut()
                             .enumerate()
                             .rev()
-                            .find(|(_, i)| i.tool.as_ref() == Some(&id))
+                            .find(|(_, i)| i.open && i.tool.as_ref() == Some(&id))
                         {
                             self.dirty_from = self.dirty_from.min(index);
 
@@ -396,7 +415,7 @@ mod tests {
             },
         };
         chat.apply(msg.clone());
-        assert_eq!(chat.approvals.card(), Some((&request, "")));
+        assert_eq!(chat.approvals.card(), Some(&request));
         let answer = sc_core::ApprovalAnswer::new(request.id.clone(), true, true);
         chat.apply(ServerMsg::Event {
             session_id,
@@ -411,13 +430,118 @@ mod tests {
         });
         chat.apply(msg);
         assert!(chat.approvals.pending.is_empty());
-        assert!(
-            chat.approvals
-                .card()
-                .unwrap()
-                .1
-                .starts_with("Approved · Desktop")
+        assert!(chat.approvals.card().is_none());
+        assert_eq!(chat.items.len(), 1);
+        assert_eq!(chat.items[0].label, "Approved · Bash");
+        let lines: Vec<_> = chat.items[0].text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "gh --version");
+        // The time is added when the row is drawn, not stored in the text.
+        assert_eq!(lines[1], "Desktop");
+        chat.toggle_run(0);
+        let rows = sc_core::tools::group(&chat.tool_entries(), false);
+        let sc_core::tools::Row::ToolRun(run) = &rows[0] else {
+            panic!("expected approval row");
+        };
+        let step =
+            slint::Model::row_data(&crate::render::tool_run(run, &chat.items, true).steps, 0)
+                .unwrap();
+        assert_eq!(
+            step.detail.as_str(),
+            format!("Desktop · {}", sc_core::message_time::label(124))
         );
+    }
+
+    #[test]
+    fn phone_auto_approval_and_streaming_text_after_approval() {
+        let mut chat = Chat::new(crate::session("/repo", 0, "", false), None, None);
+        let session_id = chat.info.session_id;
+        let req = sc_core::ApprovalRequest {
+            id: "auto".into(),
+            session_id,
+            tool: "Bash".into(),
+            summary: "cargo test".into(),
+            input_json: r#"{"command":"cargo test"}"#.into(),
+            created_at: 100,
+        };
+        chat.apply(ServerMsg::Event {
+            session_id,
+            seq: 1,
+            at: 100,
+            event: E::TextDelta {
+                text: "Running ".into(),
+            },
+        });
+        chat.apply(ServerMsg::Event {
+            session_id,
+            seq: 2,
+            at: 101,
+            event: E::ApprovalResolved {
+                request: Box::new(req.clone()),
+                answer: sc_core::ApprovalAnswer::new("auto".into(), true, false),
+                by: "Chat rule".into(),
+                at: 101,
+            },
+        });
+        assert!(chat.approvals.card().is_none());
+        chat.apply(ServerMsg::Event {
+            session_id,
+            seq: 3,
+            at: 102,
+            event: E::TextDelta {
+                text: "tests.".into(),
+            },
+        });
+        chat.apply(ServerMsg::Event {
+            session_id,
+            seq: 4,
+            at: 103,
+            event: E::Text {
+                text: "Running tests.".into(),
+            },
+        });
+        assert_eq!(chat.items.len(), 2);
+        assert_eq!(chat.items[0].role, Role::Assistant);
+        assert_eq!(chat.items[0].text, "Running tests.");
+        assert_eq!(chat.items[1].role, Role::Tool);
+        assert_eq!(chat.items[1].label, "Auto-approved · Bash");
+        let rows = sc_core::tools::group(&chat.tool_entries(), false);
+        assert_eq!(rows.len(), 2);
+        let sc_core::tools::Row::ToolRun(run) = &rows[1] else {
+            panic!("expected grouped approval row");
+        };
+        assert_eq!(run.summary, "1 approved");
+
+        // Relay history with the same two lines renders identically via render::tool_run.
+        let mut from_history = Chat::new(crate::session("/repo", 0, "", false), None, None);
+        let entry = sc_core::approval::format_resolved(
+            &req,
+            &sc_core::ApprovalAnswer::new("auto".into(), false, false),
+            "Phone",
+        );
+        let compact = sc_core::approval::compact_text(&entry.body, &entry.detail);
+        from_history.history(vec![sc_core::protocol::HistoryItem {
+            role: Role::Tool,
+            label: entry.title.clone(),
+            text: compact.clone(),
+            at: 101,
+            streaming: false,
+        }]);
+        let hrows = sc_core::tools::group(&from_history.tool_entries(), false);
+        let sc_core::tools::Row::ToolRun(hrun) = &hrows[0] else {
+            panic!("expected grouped history row");
+        };
+        let bubble = crate::render::tool_run(hrun, &from_history.items, true);
+        let step = slint::Model::row_data(&bubble.steps, 0).unwrap();
+        assert_eq!(step.name.as_str(), "Denied · Bash");
+        assert_eq!(step.summary.as_str(), "cargo test");
+        assert_eq!(entry.detail, "Phone");
+        assert_eq!(
+            step.detail.as_str(),
+            format!("Phone · {}", sc_core::message_time::label(101))
+        );
+        assert!(step.denied);
+        assert!(!step.failed);
     }
 
     #[test]

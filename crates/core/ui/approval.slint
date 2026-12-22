@@ -1,6 +1,6 @@
 import { CheckBox, ScrollView } from "std-widgets.slint";
 
-export struct ApprovalView { key: string, tool: string, summary: string, input: string, status: string, cut: bool }
+export struct ApprovalView { key: string, tool: string, summary: string, input: string, cut: bool }
 
 component Decision inherits Rectangle {
     in property <string> caption;
@@ -41,7 +41,7 @@ export component ApprovalCard inherits Rectangle {
         spacing: 6px;
         HorizontalLayout {
             spacing: 6px;
-            Text { text: root.data.status == "" ? "Claude wants to run · " + root.data.tool : root.data.status;
+            Text { text: "Claude wants to run · " + root.data.tool;
                 color: root.accent; font-weight: 600; font-size: 14px; vertical-alignment: center;
                 overflow: elide; horizontal-stretch: 1; }
             Decision { width: 84px; caption: root.expanded ? "Hide" : "Details"; ink: root.ink;
@@ -68,7 +68,7 @@ export component ApprovalCard inherits Rectangle {
                 }
             }
         }
-        if root.data.cut && root.data.status == "": Text {
+        if root.data.cut: Text {
             text: "Long command · scroll to read all of it before you approve.";
             color: root.ink; font-size: 13px; wrap: word-wrap;
         }
@@ -76,11 +76,11 @@ export component ApprovalCard inherits Rectangle {
             height: 112px;
             Text { text: root.data.input; color: root.ink; wrap: char-wrap; font-size: 14px; }
         }
-        if root.data.status == "" && !root.can-allow: Text {
+        if !root.can-allow: Text {
             text: "Approve on the computer, or turn on Approve tools from the phone in its settings.";
             color: root.ink; font-size: 14px; wrap: word-wrap;
         }
-        if root.data.status == "" && root.can-allow && root.can-always: HorizontalLayout {
+        if root.can-allow && root.can-always: HorizontalLayout {
             spacing: 6px;
             min-height: 40px;
             CheckBox {
@@ -99,7 +99,7 @@ export component ApprovalCard inherits Rectangle {
                 TouchArea { mouse-cursor: pointer; clicked => { root.always = !root.always; } }
             }
         }
-        if root.data.status == "": HorizontalLayout {
+        HorizontalLayout {
             spacing: 8px;
             if root.can-allow: Decision { caption: "Approve"; ink: root.accent;
                 tapped => { root.answer(root.data.key, true, root.can-always && root.always); } }

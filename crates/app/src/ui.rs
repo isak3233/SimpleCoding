@@ -2,13 +2,84 @@
 
 use crate::app::helpers::{GroupOpenState, HelperGroup, split_tasks};
 use crate::chat::Item;
-use crate::markdown::{self, Kind};
-use crate::{ChatItem, MdBlock, SideRow, TaskCard, TaskGroup, ToolStep};
+use crate::markdown::{self, Align, Kind};
+use crate::{
+    ChatItem, MainWindow, MdBlock, Mono, SideRow, TableCell, TableRow, TaskCard, TaskGroup,
+    ToolStep,
+};
 use sc_core::{Project, Role, Session, Task};
-use slint::{ModelRc, SharedString, StyledText, VecModel};
+use slint::fontique_012::{fontique::GenericFamily, shared_collection};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, StyledText, VecModel};
+use std::sync::LazyLock;
+
+/// The real name of the system's monospace font.
+fn mono_family() -> SharedString {
+    let mut fonts = shared_collection();
+    // macOS answers Courier for the generic family.
+    if fonts.family_by_name("Menlo").is_some() {
+        return "Menlo".into();
+    }
+    let id = fonts.generic_families(GenericFamily::Monospace).next();
+    id.and_then(|id| fonts.family_name(id).map(Into::into))
+        .unwrap_or_else(|| "monospace".into())
+}
+
+pub fn set_mono_font(window: &MainWindow) {
+    static FAMILY: LazyLock<String> = LazyLock::new(|| mono_family().into());
+    window.global::<Mono>().set_family(FAMILY.as_str().into());
+}
 
 fn styled(text: &str) -> StyledText {
     StyledText::from_markdown(text).unwrap_or_else(|_| StyledText::from_plain_text(text))
+}
+
+fn header_styled(text: &str) -> StyledText {
+    if text.trim().is_empty() {
+        return StyledText::default();
+    }
+    let md = markdown::bold_markdown(text);
+    StyledText::from_markdown(&md)
+        .or_else(|_| StyledText::from_markdown(text))
+        .unwrap_or_else(|_| StyledText::from_plain_text(text))
+}
+
+fn table_rows(table: &markdown::Table) -> ModelRc<TableRow> {
+    let weights = table.weights();
+    let min_chars = table.min_chars();
+    let min_total: usize = min_chars.iter().sum();
+    let rows: Vec<TableRow> = table
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(ri, row)| {
+            let is_header = table.header && ri == 0;
+            let cells: Vec<TableCell> = row
+                .iter()
+                .enumerate()
+                .map(|(ci, cell)| TableCell {
+                    text: cell.as_str().into(),
+                    styled: if is_header {
+                        header_styled(cell)
+                    } else {
+                        styled(cell)
+                    },
+                    share: weights.get(ci).copied().unwrap_or(1.0),
+                    min_chars: min_chars.get(ci).copied().unwrap_or(0) as i32,
+                    min_total: min_total as i32,
+                    align: table.align.get(ci).copied().unwrap_or(Align::Left).code(),
+                })
+                .collect();
+            TableRow {
+                header: is_header,
+                cells: ModelRc::new(VecModel::from(cells)),
+            }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn empty_table_rows() -> ModelRc<TableRow> {
+    ModelRc::default()
 }
 
 pub fn blocks(text: &str) -> Vec<MdBlock> {
@@ -20,9 +91,131 @@ pub fn blocks(text: &str) -> Vec<MdBlock> {
                 Kind::Paragraph | Kind::Bullet | Kind::Quote => styled(&b.text),
                 _ => StyledText::default(),
             },
+            nowrap: b.kind == Kind::Code && markdown::has_box_drawing(&b.text),
+            table_rows: b
+                .table
+                .as_ref()
+                .map(table_rows)
+                .unwrap_or_else(empty_table_rows),
             text: b.text.into(),
         })
         .collect()
+}
+
+fn cell_eq(a: &TableCell, b: &TableCell) -> bool {
+    a.text == b.text
+        && a.align == b.align
+        && a.min_chars == b.min_chars
+        && a.min_total == b.min_total
+        && (a.share - b.share).abs() < 1e-5
+}
+
+fn row_eq(a: &TableRow, b: &TableRow) -> bool {
+    a.header == b.header
+        && a.cells.row_count() == b.cells.row_count()
+        && (0..a.cells.row_count()).all(|i| {
+            a.cells
+                .row_data(i)
+                .zip(b.cells.row_data(i))
+                .is_some_and(|(x, y)| cell_eq(&x, &y))
+        })
+}
+
+fn sync_table_rows(existing: &ModelRc<TableRow>, next: &ModelRc<TableRow>) -> bool {
+    let Some(model) = existing.as_any().downcast_ref::<VecModel<TableRow>>() else {
+        return false;
+    };
+    let next_len = next.row_count();
+    for r in 0..next_len {
+        let nr = next.row_data(r).unwrap();
+        if r < model.row_count() {
+            let cur = model.row_data(r).unwrap();
+            if !row_eq(&cur, &nr) {
+                if cur.header == nr.header
+                    && let Some(cells_model) =
+                        cur.cells.as_any().downcast_ref::<VecModel<TableCell>>()
+                {
+                    let nc_len = nr.cells.row_count();
+                    for c in 0..nc_len {
+                        let nc = nr.cells.row_data(c).unwrap();
+                        if c < cells_model.row_count() {
+                            if !cell_eq(&cells_model.row_data(c).unwrap(), &nc) {
+                                cells_model.set_row_data(c, nc);
+                            }
+                        } else {
+                            cells_model.push(nc);
+                        }
+                    }
+                    while cells_model.row_count() > nc_len {
+                        cells_model.remove(cells_model.row_count() - 1);
+                    }
+                } else {
+                    model.set_row_data(r, nr);
+                }
+            }
+        } else {
+            model.push(nr);
+        }
+    }
+    while model.row_count() > next_len {
+        model.remove(model.row_count() - 1);
+    }
+    true
+}
+
+pub fn sync_blocks(existing: &ModelRc<MdBlock>, next: &ModelRc<MdBlock>) -> bool {
+    let Some(model) = existing.as_any().downcast_ref::<VecModel<MdBlock>>() else {
+        return false;
+    };
+    let next_len = next.row_count();
+    for i in 0..next_len {
+        let nb = next.row_data(i).unwrap();
+        if i < model.row_count() {
+            let mut cur = model.row_data(i).unwrap();
+            if cur.kind == nb.kind && cur.text == nb.text && cur.nowrap == nb.nowrap {
+                continue;
+            }
+            if cur.kind == "table"
+                && nb.kind == "table"
+                && sync_table_rows(&cur.table_rows, &nb.table_rows)
+            {
+                cur.text = nb.text;
+                model.set_row_data(i, cur);
+            } else {
+                model.set_row_data(i, nb);
+            }
+        } else {
+            model.push(nb);
+        }
+    }
+    while model.row_count() > next_len {
+        model.remove(model.row_count() - 1);
+    }
+    true
+}
+
+pub fn update_chat_item_in_place(
+    model: &VecModel<ChatItem>,
+    row_idx: usize,
+    next: &ChatItem,
+) -> bool {
+    let Some(mut cur) = model.row_data(row_idx) else {
+        return false;
+    };
+    if cur.role == "tool" || next.role == "tool" || cur.role != next.role || cur.title != next.title
+    {
+        return false;
+    }
+    if !sync_blocks(&cur.blocks, &next.blocks) || !sync_blocks(&cur.detail, &next.detail) {
+        return false;
+    }
+    if cur.sent != next.sent || cur.open != next.open || cur.expanded != next.expanded {
+        cur.sent = next.sent.clone();
+        cur.open = next.open;
+        cur.expanded = next.expanded;
+        model.set_row_data(row_idx, cur);
+    }
+    true
 }
 
 // Keep ordinary logs in a single selectable block, including lines starting
@@ -32,6 +225,8 @@ fn tool_output(output: &str) -> Vec<MdBlock> {
         kind: kind.into(),
         text: text.into(),
         styled: StyledText::default(),
+        nowrap: false,
+        table_rows: empty_table_rows(),
     };
     if output.is_empty() {
         Vec::new()
@@ -72,6 +267,8 @@ pub fn chat_item(item: &Item) -> ChatItem {
             kind: "p".into(),
             text: m.body.as_str().into(),
             styled: StyledText::from_plain_text(&m.body),
+            nowrap: false,
+            table_rows: empty_table_rows(),
         }],
         Role::Assistant => blocks(&crate::questions::strip(&m.body)),
         _ => blocks(&m.body),
@@ -97,10 +294,46 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
             .clone()
             .filter_map(|idx| {
                 let item = items.get(idx)?;
-                let (name, failed) = sc_core::tools::parse_name(&item.msg.title);
+                let approval = sc_core::approval::kind(&item.msg.title);
+                let (name, failed) = if approval.is_some() {
+                    (item.msg.title.as_str(), false)
+                } else {
+                    sc_core::tools::parse_name(&item.msg.title)
+                };
+                let denied = approval == Some(sc_core::ApprovalKind::Denied);
                 let summary = sc_core::tools::one_line_summary(&item.msg.body);
                 let (step_blocks, step_detail) = if item.expanded {
-                    (blocks(&item.msg.body), tool_output(&item.msg.detail))
+                    if approval.is_some() {
+                        let body = if item.msg.body.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![MdBlock {
+                                kind: "code".into(),
+                                text: item.msg.body.as_str().into(),
+                                styled: StyledText::default(),
+                                nowrap: false,
+                                table_rows: empty_table_rows(),
+                            }]
+                        };
+                        let who = sc_core::approval::answered(
+                            &item.msg.detail,
+                            item.msg.created_at / 1000,
+                        );
+                        let detail = if who.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![MdBlock {
+                                kind: "p".into(),
+                                text: who.as_str().into(),
+                                styled: StyledText::from_plain_text(&who),
+                                nowrap: false,
+                                table_rows: empty_table_rows(),
+                            }]
+                        };
+                        (body, detail)
+                    } else {
+                        (blocks(&item.msg.body), tool_output(&item.msg.detail))
+                    }
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -110,6 +343,7 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
                     summary: summary.into(),
                     open: item.open,
                     failed,
+                    denied,
                     expanded: item.expanded,
                     blocks: ModelRc::new(VecModel::from(step_blocks)),
                     detail: ModelRc::new(VecModel::from(step_detail)),
@@ -148,34 +382,111 @@ pub fn task_card(t: &Task, expanded: bool) -> TaskCard {
     }
 }
 
-pub fn task_groups(
+pub fn sync_task_groups(
+    model: &VecModel<TaskGroup>,
     chat_id: uuid::Uuid,
     tasks: &[Task],
     groups: &GroupOpenState,
     expanded_tasks: &[uuid::Uuid],
-) -> Vec<TaskGroup> {
+) -> bool {
     let (in_progress, done) = split_tasks(tasks);
-    let mut out = Vec::new();
-    for (group, items) in [
+    let desired: Vec<(SharedString, SharedString, bool, Vec<TaskCard>)> = [
         (HelperGroup::InProgress, in_progress),
         (HelperGroup::Done, done),
-    ] {
-        if items.is_empty() {
-            continue;
-        }
+    ]
+    .into_iter()
+    .filter(|(_, items)| !items.is_empty())
+    .map(|(group, items)| {
         let open = groups.is_open(chat_id, group);
         let cards: Vec<TaskCard> = items
             .into_iter()
             .map(|t| task_card(t, expanded_tasks.contains(&t.id)))
             .collect();
-        out.push(TaskGroup {
-            id: group.id().into(),
-            title: group.title(cards.len()).into(),
-            expanded: open,
-            tasks: ModelRc::new(VecModel::from(cards)),
-        });
+        (
+            group.id().into(),
+            group.title(cards.len()).into(),
+            open,
+            cards,
+        )
+    })
+    .collect();
+
+    let mut changed = false;
+    for i in (0..model.row_count()).rev() {
+        let id = model.row_data(i).unwrap().id;
+        if !desired.iter().any(|(gid, _, _, _)| *gid == id) {
+            model.remove(i);
+            changed = true;
+        }
     }
-    out
+    for (gi, (group_id, title, expanded, cards)) in desired.into_iter().enumerate() {
+        let existing_same =
+            gi < model.row_count() && model.row_data(gi).is_some_and(|g| g.id == group_id);
+        if existing_same {
+            let mut row = model.row_data(gi).unwrap();
+            let inner = row
+                .tasks
+                .as_any()
+                .downcast_ref::<VecModel<TaskCard>>()
+                .expect("mutable task card model");
+            if sync_task_cards(inner, cards) {
+                changed = true;
+            }
+            if row.title != title || row.expanded != expanded {
+                row.title = title;
+                row.expanded = expanded;
+                model.set_row_data(gi, row);
+                changed = true;
+            }
+        } else {
+            model.insert(
+                gi,
+                TaskGroup {
+                    id: group_id,
+                    title,
+                    expanded,
+                    tasks: ModelRc::new(VecModel::from(cards)),
+                },
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn sync_task_cards(model: &VecModel<TaskCard>, next: Vec<TaskCard>) -> bool {
+    let mut changed = false;
+    for i in (0..model.row_count()).rev() {
+        let id = model.row_data(i).unwrap().id;
+        if !next.iter().any(|c| c.id == id) {
+            model.remove(i);
+            changed = true;
+        }
+    }
+    for (i, card) in next.into_iter().enumerate() {
+        if i < model.row_count() {
+            let cur = model.row_data(i).unwrap();
+            if cur.id == card.id {
+                if cur != card {
+                    model.set_row_data(i, card);
+                    changed = true;
+                }
+            } else if let Some(pos) = ((i + 1)..model.row_count())
+                .find(|&j| model.row_data(j).is_some_and(|c| c.id == card.id))
+            {
+                model.remove(pos);
+                model.insert(i, card);
+                changed = true;
+            } else {
+                model.insert(i, card);
+                changed = true;
+            }
+        } else {
+            model.push(card);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn leader_short(s: &Session) -> &'static str {
@@ -563,5 +874,224 @@ mod tests {
         let log = tool_output("- one\n- two");
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].kind, "code");
+    }
+
+    #[test]
+    fn sync_task_groups_updates_in_place_and_moves_finished_tasks() {
+        let chat = uuid::Uuid::new_v4();
+        let mk = |prompt: &str, status: sc_core::RunStatus| Task {
+            id: uuid::Uuid::new_v4(),
+            session_id: chat,
+            provider: Provider::Claude,
+            model: None,
+            prompt: prompt.into(),
+            workdir: "/a".into(),
+            worktree: None,
+            status,
+            result: String::new(),
+            log: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut t1 = mk("First", sc_core::RunStatus::Running);
+        let t2 = mk("Second", sc_core::RunStatus::Running);
+        let mut tasks = vec![t1.clone(), t2.clone()];
+        let groups = GroupOpenState::collapsed();
+        let model = VecModel::<TaskGroup>::default();
+
+        assert!(sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_count(), 1);
+        let inner_ptr = model.row_data(0).unwrap().tasks.clone();
+        // Identical poll does not mutate anything or replace inner model.
+        assert!(!sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_data(0).unwrap().tasks, inner_ptr);
+
+        // Updating a task log mutates only its card in place, keeping the group's inner model.
+        t1.log.push_str("Tool: Read a.rs\n");
+        tasks[0] = t1.clone();
+        assert!(sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_data(0).unwrap().tasks, inner_ptr);
+        assert_eq!(
+            model.row_data(0).unwrap().tasks.row_data(0).unwrap().log,
+            "Tool: Read a.rs\n"
+        );
+
+        // Moving t1 to Done keeps In progress (1) and creates Done (1).
+        t1.status = sc_core::RunStatus::Done;
+        tasks[0] = t1.clone();
+        assert!(sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_count(), 2);
+        assert_eq!(model.row_data(0).unwrap().title, "In progress (1)");
+        assert_eq!(model.row_data(0).unwrap().tasks.row_count(), 1);
+        assert_eq!(model.row_data(1).unwrap().title, "Done (1)");
+        assert_eq!(model.row_data(1).unwrap().tasks.row_count(), 1);
+        assert!(
+            model
+                .row_data(1)
+                .unwrap()
+                .tasks
+                .row_data(0)
+                .unwrap()
+                .expanded
+        );
+
+        // Moving t2 to Done removes In progress and keeps Done's inner model in place.
+        let done_ptr = model.row_data(1).unwrap().tasks.clone();
+        tasks[1].status = sc_core::RunStatus::Done;
+        assert!(sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_count(), 1);
+        assert_eq!(model.row_data(0).unwrap().id, "done");
+        assert_eq!(model.row_data(0).unwrap().title, "Done (2)");
+        assert_eq!(model.row_data(0).unwrap().tasks, done_ptr);
+        assert_eq!(model.row_data(0).unwrap().tasks.row_count(), 2);
+    }
+
+    #[test]
+    fn table_conversion_rows_header_align_shares_inline_and_fallback() {
+        let md = "\
+| Namn | Antal | Detaljer |
+|:-----|:-----:|---------:|
+| **Äpple** | `3` | [Länk](https://ex.se)<br>rad 2 |
+| Päron | Vec<String> | <okänd> tagg |";
+        let bs = blocks(md);
+        assert_eq!(bs.len(), 1);
+        assert_eq!(bs[0].kind, "table");
+        assert!(!bs[0].nowrap);
+
+        let rows = &bs[0].table_rows;
+        assert_eq!(rows.row_count(), 3);
+        assert!(rows.row_data(0).unwrap().header);
+        assert!(!rows.row_data(1).unwrap().header);
+        assert!(!rows.row_data(2).unwrap().header);
+
+        let h0 = rows.row_data(0).unwrap().cells;
+        assert_eq!(h0.row_count(), 3);
+        assert_eq!(h0.row_data(0).unwrap().align, 0);
+        assert_eq!(h0.row_data(1).unwrap().align, 1);
+        assert_eq!(h0.row_data(2).unwrap().align, 2);
+        assert_eq!(
+            h0.row_data(0).unwrap().styled,
+            StyledText::from_markdown("**Namn**").unwrap()
+        );
+        let share_sum: f32 = (0..3).map(|i| h0.row_data(i).unwrap().share).sum();
+        assert!((share_sum - 1.0).abs() < 1e-4);
+
+        let r1 = rows.row_data(1).unwrap().cells;
+        assert_eq!(
+            r1.row_data(0).unwrap().styled,
+            StyledText::from_markdown("**Äpple**").unwrap()
+        );
+        assert_eq!(
+            r1.row_data(1).unwrap().styled,
+            StyledText::from_markdown("`3`").unwrap()
+        );
+        assert_eq!(
+            r1.row_data(2).unwrap().styled,
+            StyledText::from_markdown("[Länk](https://ex.se)\nrad 2").unwrap()
+        );
+
+        let r2 = rows.row_data(2).unwrap().cells;
+        assert_eq!(
+            r2.row_data(1).unwrap().styled,
+            StyledText::from_plain_text("Vec<String>")
+        );
+        assert_eq!(
+            r2.row_data(2).unwrap().styled,
+            StyledText::from_plain_text("<okänd> tagg")
+        );
+
+        // Headless drawn table keeps header = false on every row.
+        let headless = "╭───┬───╮\n│ a │ 1 │\n│ b │ 2 │\n╰───┴───╯";
+        let hbs = blocks(headless);
+        assert_eq!(hbs[0].kind, "table");
+        assert!(!hbs[0].table_rows.row_data(0).unwrap().header);
+
+        // Box-drawing code blocks set nowrap, ordinary code and tool output keep wrapping.
+        let tree = "├── src/\n│   └── main.rs\n└── Cargo.toml";
+        let tbs = blocks(tree);
+        assert_eq!(tbs[0].kind, "code");
+        assert!(tbs[0].nowrap);
+        let plain_code = blocks("```rust\nlet x = 1;\n```");
+        assert_eq!(plain_code[0].kind, "code");
+        assert!(!plain_code[0].nowrap);
+        let tool = tool_output(tree);
+        assert_eq!(tool[0].kind, "code");
+        assert!(!tool[0].nowrap);
+    }
+
+    #[test]
+    fn streaming_table_updates_in_place_without_replacing_models() {
+        let sid = uuid::Uuid::new_v4();
+        let make = |body: &str| {
+            chat_item(&Item {
+                msg: sc_core::Message::new(sid, Role::Assistant, "", body),
+                open: true,
+                tool_id: None,
+                expanded: false,
+            })
+        };
+        let model =
+            VecModel::<ChatItem>::from(vec![make("Intro\n\n| A | B |\n|---|---|\n| 1 | x")]);
+        let blocks_rc = model.row_data(0).unwrap().blocks.clone();
+        let table_rc = blocks_rc.row_data(1).unwrap().table_rows.clone();
+
+        let next = make("Intro\n\n| A | B |\n|---|---|\n| 1 | xy |\n| 2 | z |");
+        assert!(update_chat_item_in_place(&model, 0, &next));
+        assert_eq!(model.row_data(0).unwrap().blocks, blocks_rc);
+        assert_eq!(blocks_rc.row_data(1).unwrap().table_rows, table_rc);
+        assert_eq!(table_rc.row_count(), 3);
+        assert_eq!(
+            table_rc
+                .row_data(1)
+                .unwrap()
+                .cells
+                .row_data(1)
+                .unwrap()
+                .text,
+            "xy"
+        );
+        assert_eq!(
+            table_rc
+                .row_data(2)
+                .unwrap()
+                .cells
+                .row_data(1)
+                .unwrap()
+                .text,
+            "z"
+        );
+    }
+
+    #[test]
+    fn mono_font_is_real_and_fixed_width() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+
+        struct Hidden;
+        impl slint::platform::Platform for Hidden {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError>
+            {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        slint::slint! {
+            #[edition = "1.19"]
+            export component Probe inherits Window {
+                in property <string> family;
+                out property <length> narrow: a.preferred-width;
+                out property <length> wide: b.preferred-width;
+                a := Text { text: "iiii"; font-family: root.family; }
+                b := Text { text: "MMMM"; font-family: root.family; }
+            }
+        }
+
+        slint::platform::set_platform(Box::new(Hidden)).unwrap();
+        let probe = Probe::new().unwrap();
+        let family = mono_family();
+        assert!(shared_collection().family_by_name(&family).is_some());
+        probe.set_family(family);
+        assert!(probe.get_narrow() > 0.0);
+        assert_eq!(probe.get_narrow(), probe.get_wide());
     }
 }

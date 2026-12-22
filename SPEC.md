@@ -232,9 +232,12 @@ och VM-paket (Linux x64/arm64) → GitHub Release. Ingen signering.
   "edits only" (Claude `acceptEdits`, Codex `--sandbox workspace-write`, agy `--mode
   accept-edits`). Svarets sista rad `TO_AGENT: …` skickas till huvudagenten (eller köas).
 - v0.4: projekt sorteras på namn (inte senaste chat) så att de inte hoppar.
-- v0.4: kontext och kvot: Claude ur `assistant.usage`, `modelUsage.contextWindow` och
-  `rate_limit_event`; Codex ur sessionsfilens `token_count`; agy ur `result.usage` och
-  `agy usage --json`. Tokens per tur sparas lokalt i tabellen `usage` (synkas inte).
+- v0.4: kontext och kvot: under körning läses Claude ur `assistant.usage`,
+  `modelUsage.contextWindow` och `rate_limit_event`, Codex ur sessionsfilens `token_count` och
+  agy ur `result.usage`. Vid uppdatering i Usage hämtas kvoten direkt utan kvotförbrukning:
+  Claude via `claude -p … /usage` (`usage_report`), Codex via `codex app-server`
+  (`account/rateLimits/read`, reservväg ur `~/.codex/sessions`) och agy via `agy usage --json`.
+  Tokens per tur sparas lokalt i tabellen `usage` (synkas inte).
 - v0.4: `AgentEvent` har en `Unknown`-variant så att app och daemon i olika versioner tål nya
   händelser. Nya `RunSpec`-fält har `#[serde(default)]`; en gammal daemon ignorerar effort,
   workflow och sidoagentläget.

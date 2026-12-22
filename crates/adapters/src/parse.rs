@@ -67,6 +67,113 @@ fn window_name(key: &str) -> String {
     }
 }
 
+fn scope_name(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s.trim()).filter(|s| !s.is_empty()),
+        Value::Object(map) => ["display_name", "displayName", "label", "name", "title"]
+            .iter()
+            .find_map(|k| map.get(*k)?.as_str().map(str::trim))
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn title_case(s: &str) -> String {
+    let mut out = String::new();
+    for (i, word) in s.split('_').filter(|w| !w.is_empty()).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+fn claude_report_window_name(item: &Value) -> String {
+    let kind = item["kind"].as_str().unwrap_or_default();
+    let group = item["group"].as_str().unwrap_or_default();
+    let scope = scope_name(&item["scope"]);
+    match kind {
+        "session" => match scope {
+            Some(s) => format!("5 hours ({s})"),
+            None => "5 hours".into(),
+        },
+        "weekly_all" => match scope {
+            Some(s) => format!("Week ({s})"),
+            None => "Week".into(),
+        },
+        other => {
+            if let Some(rest) = other.strip_prefix("weekly_") {
+                let suffix = scope
+                    .map(str::to_string)
+                    .unwrap_or_else(|| title_case(rest));
+                format!("Week ({suffix})")
+            } else if group == "weekly" {
+                match scope {
+                    Some(s) => format!("Week ({s})"),
+                    None if other.is_empty() => "Week".into(),
+                    None => format!("Week ({})", title_case(other)),
+                }
+            } else if group == "session" {
+                match scope {
+                    Some(s) => format!("5 hours ({s})"),
+                    None => "5 hours".into(),
+                }
+            } else {
+                match scope {
+                    Some(s) => s.into(),
+                    None => title_case(other),
+                }
+            }
+        }
+    }
+}
+
+/// `usage_report` från `claude -p --output-format stream-json --verbose /usage`.
+/// Returnerar `None` om ingen rad innehåller `usage_report` (äldre Claude Code).
+pub fn claude_usage_report(text: &str) -> Option<Vec<LimitWindow>> {
+    let report = text.lines().rev().find_map(|line| {
+        if !line.contains("\"usage_report\"") {
+            return None;
+        }
+        let v = serde_json::from_str::<Value>(line).ok()?;
+        let report = v.get("usage_report")?;
+        report.is_object().then(|| report.clone())
+    })?;
+    let mut out: Vec<LimitWindow> = report["rate_limits"]["limits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let percent = item["percent"].as_f64()?;
+            let name = claude_report_window_name(item);
+            if name.is_empty() {
+                return None;
+            }
+            Some(LimitWindow {
+                name,
+                used_percent: percent.clamp(0.0, 100.0),
+                resets_at: item["resets_at"]
+                    .as_str()
+                    .and_then(unix_from_rfc3339)
+                    .or_else(|| item["resets_at"].as_i64()),
+            })
+        })
+        .collect();
+    out.sort_by_key(|w| match w.name.as_str() {
+        "5 hours" => 0,
+        "Week" => 1,
+        s if s.starts_with("5 hours") => 2,
+        s if s.starts_with("Week") => 3,
+        _ => 4,
+    });
+    Some(out)
+}
+
 /// `rate_limit_event` från Claude Code: `unifiedWindows.<namn>.utilization` (0–1).
 fn claude_limits(info: &Value) -> Vec<LimitWindow> {
     let mut out: Vec<LimitWindow> = info["unifiedWindows"]
@@ -284,10 +391,116 @@ fn codex_rollout(thread: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Senaste Codex-kvoten på den här datorn (ur den nyaste sessionsfilen).
-pub fn codex_latest_limits() -> Option<Vec<LimitWindow>> {
+fn codex_window_name(minutes: u64) -> String {
+    match minutes {
+        300 => "5 hours".into(),
+        10080 => "Week".into(),
+        m if m > 0 && m % 1440 == 0 => format!("{} days", m / 1440),
+        m if m >= 60 => format!("{} hours", m / 60),
+        m => format!("{m} min"),
+    }
+}
+
+fn codex_session_windows(rate_limits: &Value) -> Vec<LimitWindow> {
+    ["primary", "secondary"]
+        .iter()
+        .filter_map(|k| {
+            let w = &rate_limits[*k];
+            let minutes = w["window_minutes"].as_u64()?;
+            Some(LimitWindow {
+                name: codex_window_name(minutes),
+                used_percent: w["used_percent"].as_f64()?.clamp(0.0, 100.0),
+                resets_at: w["resets_at"].as_i64(),
+            })
+        })
+        .collect()
+}
+
+/// Tolkar en JSON-RPC-rad från `codex app-server`. Returnerar `None` för andra rader än svar `id: 2`.
+pub fn codex_app_server_line(line: &str) -> Option<Result<Vec<LimitWindow>, String>> {
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    if v["id"].as_i64() != Some(2) {
+        return None;
+    }
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        let msg = err["message"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Could not read quota from Codex.");
+        return Some(Err(msg.into()));
+    }
+    let rl = if v["result"]["rateLimits"].is_object() {
+        &v["result"]["rateLimits"]
+    } else {
+        &v["result"]["rateLimitsByLimitId"]["codex"]
+    };
+    let windows: Vec<LimitWindow> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|k| {
+            let w = &rl[*k];
+            let minutes = w["windowDurationMins"].as_u64()?;
+            Some(LimitWindow {
+                name: codex_window_name(minutes),
+                used_percent: w["usedPercent"].as_f64()?.clamp(0.0, 100.0),
+                resets_at: w["resetsAt"].as_i64(),
+            })
+        })
+        .collect();
+    if windows.is_empty() {
+        Some(Err("Could not read quota from Codex.".into()))
+    } else {
+        Some(Ok(windows))
+    }
+}
+
+/// Tolkar utdata från `codex app-server` och hämtar svaret på `account/rateLimits/read` (`id: 2`).
+pub fn codex_app_server_limits(text: &str) -> Result<Vec<LimitWindow>, String> {
+    text.lines()
+        .find_map(codex_app_server_line)
+        .unwrap_or_else(|| Err("Could not read quota from Codex.".into()))
+}
+
+/// Sista icke-tomma `token_count`-kvoten i en eller flera sessionsrader (för reservvägen).
+/// Fönster vars `resets_at` passerat `now` blir 0 % utan återställningstid.
+pub fn codex_session_limits(text: &str, now: i64) -> Option<(Vec<LimitWindow>, Option<i64>)> {
+    for line in text.lines().rev() {
+        if !line.contains("\"token_count\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let p = if v["payload"].is_object() {
+            &v["payload"]
+        } else {
+            &v
+        };
+        if p["type"].as_str() != Some("token_count") {
+            continue;
+        }
+        let mut windows = codex_session_windows(&p["rate_limits"]);
+        if windows.is_empty() {
+            continue;
+        }
+        for w in &mut windows {
+            if w.resets_at.is_some_and(|r| r <= now) {
+                w.used_percent = 0.0;
+                w.resets_at = None;
+            }
+        }
+        let at = v["timestamp"]
+            .as_str()
+            .and_then(unix_from_rfc3339)
+            .or_else(|| p["timestamp"].as_str().and_then(unix_from_rfc3339));
+        return Some((windows, at));
+    }
+    None
+}
+
+/// Senaste Codex-kvoten på den här datorn (reservväg ur de 10 nyaste sessionsfilerna).
+pub fn codex_latest_limits(now: i64) -> Option<(Vec<LimitWindow>, i64)> {
     let root = codex_home()?.join("sessions");
-    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     let mut dirs = vec![root];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -301,17 +514,27 @@ pub fn codex_latest_limits() -> Option<Vec<LimitWindow>> {
                 && entry.file_name().to_string_lossy().starts_with("rollout-")
                 && path.extension().is_some_and(|ext| ext == "jsonl")
                 && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
-                && newest.as_ref().is_none_or(|(t, _)| modified > *t)
             {
-                newest = Some((modified, path));
+                files.push((modified, path));
             }
         }
     }
-    let text = std::fs::read_to_string(newest?.1).ok()?;
-    codex_token_count(&text).into_iter().find_map(|e| match e {
-        AgentEvent::Limits { windows } => Some(windows),
-        _ => None,
-    })
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (modified, path) in files.into_iter().take(10) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if let Some((windows, ts)) = codex_session_limits(&text, now) {
+            let at = ts.unwrap_or_else(|| {
+                modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(now)
+            });
+            return Some((windows, at));
+        }
+    }
+    None
 }
 
 /// `agy usage --json`: grupper med fönster och hur stor del som återstår.
@@ -348,20 +571,57 @@ pub fn agy_usage(text: &str) -> Vec<LimitWindow> {
     out
 }
 
-/// `2026-12-20T08:00:06Z` → Unix-sekunder (bara UTC-formatet som agy skriver).
+/// RFC 3339 (`2026-12-20T08:00:06Z`, `+01:00`, `-05:30`, med ev. bråksekunder) → Unix-sekunder.
 pub fn unix_from_rfc3339(s: &str) -> Option<i64> {
-    let s = s.trim().trim_end_matches('Z');
-    let (date, time) = s.split_once('T')?;
+    let s = s.trim();
+    let (date, rest) = s.split_once('T').or_else(|| s.split_once('t'))?;
+    let (time_part, offset_secs) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
+        (t, 0i64)
+    } else if let Some(pos) = rest.rfind(['+', '-']) {
+        let (t, off) = rest.split_at(pos);
+        let sign = if off.starts_with('-') { -1i64 } else { 1i64 };
+        let off = &off[1..];
+        let (oh, om) = if let Some((h, m)) = off.split_once(':') {
+            (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+        } else if off.len() == 4 {
+            (off[..2].parse::<i64>().ok()?, off[2..].parse::<i64>().ok()?)
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        (t, sign * (oh * 3600 + om * 60))
+    } else {
+        (rest, 0i64)
+    };
     let mut d = date.split('-').map(|x| x.parse::<i64>());
     let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let mut t = time
-        .split(':')
-        .map(|x| x.split('.').next().unwrap_or("0").parse::<i64>());
+    if d.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time_whole, frac) = match time_part.split_once('.') {
+        Some((whole, frac)) => (whole, Some(frac)),
+        None => (time_part, None),
+    };
+    if let Some(frac) = frac
+        && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut t = time_whole.split(':').map(|x| x.parse::<i64>());
     let (h, min, sec) = (
         t.next()?.ok()?,
         t.next()?.ok()?,
         t.next().unwrap_or(Ok(0)).ok()?,
     );
+    if t.next().is_some()
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
     // Dagar sedan 1970-01-01 (Howard Hinnants algoritm).
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -370,14 +630,7 @@ pub fn unix_from_rfc3339(s: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h * 3600 + min * 60 + sec)
-}
-
-/// Claudes kvot ur en `rate_limit_event`-rad.
-pub fn claude_limits_line(line: &str) -> Vec<LimitWindow> {
-    serde_json::from_str::<Value>(line)
-        .map(|v| claude_limits(&v["rate_limit_info"]))
-        .unwrap_or_default()
+    Some(days * 86_400 + h * 3600 + min * 60 + sec - offset_secs)
 }
 
 /// Kontext och kvot ur sista `token_count`-raden i en Codex-sessionsfil.
@@ -404,23 +657,7 @@ pub fn codex_token_count(text: &str) -> Vec<AgentEvent> {
             window: u64_of(&info["model_context_window"]),
         });
     }
-    let windows: Vec<LimitWindow> = ["primary", "secondary"]
-        .iter()
-        .filter_map(|k| {
-            let w = &p["rate_limits"][*k];
-            let minutes = w["window_minutes"].as_u64()?;
-            Some(LimitWindow {
-                name: match minutes {
-                    300 => "5 hours".into(),
-                    10080 => "Week".into(),
-                    m if m % 1440 == 0 => format!("{} days", m / 1440),
-                    m => format!("{} hours", m / 60),
-                },
-                used_percent: w["used_percent"].as_f64()?.clamp(0.0, 100.0),
-                resets_at: w["resets_at"].as_i64(),
-            })
-        })
-        .collect();
+    let windows = codex_session_windows(&p["rate_limits"]);
     if !windows.is_empty() {
         out.push(AgentEvent::Limits { windows });
     }
@@ -867,5 +1104,92 @@ mod usage_tests {
             }
             e => panic!("{e:?}"),
         }
+    }
+
+    #[test]
+    fn rfc3339_handles_offsets_and_fractional_seconds() {
+        let base = unix_from_rfc3339("2026-12-22T04:40:00Z").unwrap();
+        assert_eq!(unix_from_rfc3339("2026-12-22T04:40:00+00:00"), Some(base));
+        assert_eq!(unix_from_rfc3339("2026-12-22T05:40:00+01:00"), Some(base));
+        assert_eq!(unix_from_rfc3339("2026-12-21T23:10:00-05:30"), Some(base));
+        assert_eq!(unix_from_rfc3339("2026-12-22T04:40:00.824Z"), Some(base));
+        assert_eq!(
+            unix_from_rfc3339("2026-12-22T05:40:00.123456+01:00"),
+            Some(base)
+        );
+        assert_eq!(unix_from_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_from_rfc3339("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(unix_from_rfc3339("not-a-timestamp"), None);
+        assert_eq!(unix_from_rfc3339("2026-12-22T04:40:00.abcZ"), None);
+    }
+
+    #[test]
+    fn claude_usage_report_parses_limits_scopes_and_order() {
+        let stream = r#"{"type":"system","subtype":"init","session_id":"s1"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"usage"}]},"usage_report":{"session":{},"rate_limits":{"limits":[{"kind":"weekly_opus","group":"weekly","percent":12,"resets_at":"2026-12-23T21:00:00+00:00","scope":null},{"kind":"weekly_all","group":"weekly","percent":67,"resets_at":"2026-12-23T21:00:00+00:00","scope":null},{"kind":"weekly_model","group":"weekly","percent":9,"resets_at":null,"scope":{"display_name":"Sonnet"}},{"kind":"weekly_custom","group":"weekly","percent":5,"resets_at":null,"scope":"Haiku"},{"kind":"session","group":"session","percent":43,"resets_at":"2026-12-22T04:40:00+00:00","scope":null}]}}}
+{"type":"result","subtype":"success","is_error":false}"#;
+        let w = claude_usage_report(stream).unwrap();
+        assert_eq!(w.len(), 5);
+        assert_eq!(w[0].name, "5 hours");
+        assert_eq!(w[0].used_percent, 43.0);
+        assert_eq!(
+            w[0].resets_at,
+            unix_from_rfc3339("2026-12-22T04:40:00+00:00")
+        );
+        assert_eq!(w[1].name, "Week");
+        assert_eq!(w[1].used_percent, 67.0);
+        assert_eq!(w[2].name, "Week (Opus)");
+        assert_eq!(w[3].name, "Week (Sonnet)");
+        assert_eq!(w[4].name, "Week (Haiku)");
+
+        let old_stream = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}
+{"type":"result","subtype":"success","is_error":false}"#;
+        assert_eq!(claude_usage_report(old_stream), None);
+    }
+
+    #[test]
+    fn codex_app_server_parses_reply_nulls_and_errors() {
+        let ok_stream = r#"{"id":1,"result":{"userAgent":"simplecoding"}}
+{"method":"configWarning","params":{}}
+{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1797925874},"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1798331801}}}}
+"#;
+        let w = codex_app_server_limits(ok_stream).unwrap();
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].name, "5 hours");
+        assert_eq!(w[0].used_percent, 0.0);
+        assert_eq!(w[0].resets_at, Some(1_797_925_874));
+        assert_eq!(w[1].name, "Week");
+        assert_eq!(w[1].used_percent, 100.0);
+        assert_eq!(w[1].resets_at, Some(1_798_331_801));
+
+        let partial = r#"{"id":2,"result":{"rateLimits":{"primary":null,"secondary":{"usedPercent":45,"windowDurationMins":10080,"resetsAt":1798331801}}}}"#;
+        let w = codex_app_server_limits(partial).unwrap();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].name, "Week");
+
+        let both_null = r#"{"id":2,"result":{"rateLimits":{"primary":null,"secondary":null}}}"#;
+        assert!(codex_app_server_limits(both_null).is_err());
+
+        let err = r#"{"id":2,"error":{"code":-32000,"message":"Not signed in"}}"#;
+        assert_eq!(codex_app_server_limits(err).unwrap_err(), "Not signed in");
+    }
+
+    #[test]
+    fn codex_session_fallback_skips_nulls_and_expires_passed_windows() {
+        let text = concat!(
+            r#"{"timestamp":"2026-12-21T21:15:15.824Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":57.0,"window_minutes":300,"resets_at":1000},"secondary":{"used_percent":28.0,"window_minutes":10080,"resets_at":5000}}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-22T02:56:10.333Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":null,"secondary":null}}}"#,
+            "\n"
+        );
+        let (windows, at) = codex_session_limits(text, 2000).unwrap();
+        assert_eq!(at, unix_from_rfc3339("2026-12-21T21:15:15.824Z"));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].name, "5 hours");
+        assert_eq!(windows[0].used_percent, 0.0);
+        assert_eq!(windows[0].resets_at, None);
+        assert_eq!(windows[1].name, "Week");
+        assert_eq!(windows[1].used_percent, 28.0);
+        assert_eq!(windows[1].resets_at, Some(5000));
     }
 }

@@ -1,3 +1,18 @@
+# SimpleCoding v0.19.0: kvot direkt från agenterna, riktiga tabeller och lugnare chattvy
+
+Senast uppdaterad 2026-12-22. Kod: Antigravity. Planering, granskning och sammanslagning: Opus.
+- **Usage direkt:** Refresh frågar alla tre CLI:erna utan att förbruka kvot, på datorn, mot VM:en och på mobilen: Claude med
+  `/usage`, Codex med `app-server` (sessionsfilerna som reserv, med rätt ålder) och agy med `usage --json`. *Check Claude* är
+  borttagen. Fel visas per agent och senast kända värden ligger kvar.
+- **Tabeller:** Markdown-tabeller och ritade tabeller visas som riktiga tabeller, och kod använder systemets typsnitt med
+  fast bredd.
+- **Godkännanden** syns på verktygsraden i stället för som ett kort som ligger kvar.
+- **Hjälpagenter** i chatten är hopfällda från början, och chatten behåller sin plats när de uppdateras.
+- **Tokenbyte:** texten säger tydligt att det stoppar alla agenter på VM:en.
+Ej verifierat: riktig telefon och SSH från en riktig dator. Kräver daemon v0.19.0 för direkt usage på mobilen.
+
+---
+
 # SimpleCoding v0.18.0: arkivera från mobilen, tydliga knappar och workflows i appen
 
 Senast uppdaterad 2026-12-22. Kod: Antigravity (arkivering, knappar, workflows på mobilen och datorn), Claude Sonnet
