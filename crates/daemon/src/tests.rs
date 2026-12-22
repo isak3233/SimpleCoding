@@ -30,6 +30,7 @@ case "$prompt" in
         *) exit 1;;
     esac;;
   *SOV*) sleep 30;;
+  *STUBBORN*) trap '' TERM; echo $$ > pid; n=0; while [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done;;
   *READ_NOTE*)
     IFS= read -r extra
     case "$extra" in *"check search"*) ;; *) exit 1;; esac;;
@@ -1049,4 +1050,65 @@ fn folder_trust_is_read_and_changed_per_folder() {
         assert_eq!(ask(bad, Some(true)), (false, false, true));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_stops_agents_that_ignore_sigterm() {
+    fake_agents();
+    let d = Daemon::new(&tmp("shutdown"), None).unwrap();
+    let dir = tmp("stubborn");
+    let mut run = spec("STUBBORN");
+    run.workdir = dir.display().to_string();
+    let id = run.session_id;
+    d.start(run).unwrap();
+    let pid_file = dir.join("pid");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pid: i32 = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let alive = || {
+        // En zombie som ingen hunnit ta hand om räknas som död.
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with('Z'))
+    };
+    if cfg!(target_os = "linux") {
+        assert!(alive());
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let start = std::time::Instant::now();
+    rt.block_on(d.shutdown());
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!alive());
+    assert!(!d.running().contains(&id));
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_is_a_stop_signal() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut stop = std::pin::pin!(stop_signal());
+        // Efter första väntan är hanteraren på plats; annars skulle signalen döda testet.
+        tokio::select! {
+            () = &mut stop => panic!("no signal was sent"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(std::time::Duration::from_secs(5), stop)
+            .await
+            .unwrap();
+    });
 }

@@ -344,12 +344,21 @@ impl Daemon {
             }
             match out {
                 RunOutput::Event(event) => {
-                    if let AgentEvent::ApprovalResolved { answer, .. } = &event
+                    if let AgentEvent::ApprovalResolved {
+                        answer, request, ..
+                    } = &event
                         && answer.always_for_chat
-                        && let Err(e) = sc_store::Store::open(&me.db_path)
-                            .and_then(|s| s.remember_approval(&event))
                     {
-                        eprintln!("Cannot remember approval: {e}");
+                        // Låst som i `allowed_tools`, så att en nollställning inte görs om.
+                        let runs = me.runs.lock().unwrap();
+                        if runs
+                            .get(&id)
+                            .is_some_and(|r| r.handle.allows(&request.tool))
+                            && let Err(e) = sc_store::Store::open(&me.db_path)
+                                .and_then(|s| s.remember_approval(&event))
+                        {
+                            eprintln!("Cannot remember approval: {e}");
+                        }
                     }
                     match &event {
                         AgentEvent::TextDelta { text } if side => reply.push_str(text),
@@ -509,6 +518,40 @@ impl Daemon {
             run.handle.cancel();
         }
     }
+
+    /// Stoppar alla agenter innan processen avslutas, på under en sekund: skripten som
+    /// startar om tjänsten utan systemd väntar inte längre.
+    pub async fn shutdown(&self) {
+        let handles: Vec<_> = {
+            let runs = self.runs.lock().unwrap();
+            runs.values().map(|r| r.handle.clone()).collect()
+        };
+        self.stop_all();
+        for _ in 0..12 {
+            if self.running().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // Barn som struntar i SIGTERM, även om agenten själv redan avslutats.
+        for handle in handles {
+            handle.kill_now();
+        }
+    }
+}
+
+/// Ctrl+C, eller SIGTERM från `systemctl stop`, `pkill` och installationsskriptet.
+pub async fn stop_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Ett fel som börjar körningen men aldrig startar processen visas som händelse + done.

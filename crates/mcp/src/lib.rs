@@ -195,6 +195,8 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
         .args(["-c", NO_HOOKS])
         .args(["-c", "safe.bareRepository=explicit"])
         .args(["-c", "core.fsmonitor=false"])
+        // En hämtning av saknade objekt kan köra kommandon ur repots inställningar.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .arg("-C")
         .arg(dir)
         .args(args);
@@ -205,18 +207,76 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Repots egna filterkommandon (`filter.*.smudge` m.fl.), som git kör när filer checkas ut.
+/// Användarens globala filter, som Git LFS, räknas inte. Inkluderade filer räknas som repots.
+fn repo_filter(dir: &str) -> Result<Option<String>> {
+    let list = git(dir, &["config", "--show-scope", "--name-only", "--list"])
+        .ok_or_else(|| anyhow::anyhow!("Cannot read the Git settings in {dir}."))?;
+    Ok(list
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(scope, _)| matches!(*scope, "local" | "worktree"))
+        .map(|(_, key)| key)
+        .find(|key| {
+            key.starts_with("filter.")
+                && [".smudge", ".process", ".clean"]
+                    .iter()
+                    .any(|end| key.ends_with(end))
+        })
+        .map(str::to_string))
+}
+
 /// Skapar ett eget worktree på grenen `simplecoding/<kort id>` om `dir` är ett git-repo.
-pub fn create_worktree(dir: &str, task_id: Uuid) -> Option<(String, String)> {
-    let top = git(dir, &["rev-parse", "--show-toplevel"])?;
+/// `allowed`: användaren litar på mappen eller har slagit på Full access.
+pub fn create_worktree(
+    dir: &str,
+    task_id: Uuid,
+    allowed: bool,
+) -> Result<Option<(String, String)>> {
+    let Some(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
+        return Ok(None);
+    };
     // Ett repo utan commits kan inte få ett worktree.
-    git(&top, &["rev-parse", "--verify", "HEAD"])?;
+    if git(&top, &["rev-parse", "--verify", "HEAD"]).is_none() {
+        return Ok(None);
+    }
+    let check = |dir: &str| match repo_filter(dir)? {
+        Some(key) if !allowed => anyhow::bail!(
+            "No worktree was created: the repository's own Git settings define {key}, a command \
+             that would run without asking, and this folder is not trusted. Use a readonly task, \
+             or ask the user to trust the folder in SimpleCoding."
+        ),
+        _ => Ok(()),
+    };
+    check(&top)?;
     let short = &task_id.simple().to_string()[..8];
     let branch = format!("simplecoding/{short}");
     let path = sc_core::data_dir().join("worktrees").join(short);
-    sc_core::private::create_dir(path.parent()?).ok()?;
+    if let Some(parent) = path.parent() {
+        sc_core::private::create_dir(parent)?;
+    }
     let path_s = path.display().to_string();
-    git(&top, &["worktree", "add", "-b", &branch, &path_s, "HEAD"])?;
-    Some((path_s, branch))
+    let add = ["worktree", "add", "--no-checkout", "-b"];
+    if git(&top, &[&add[..], &[&branch, &path_s, "HEAD"]].concat()).is_none() {
+        return Ok(None);
+    }
+    // `includeIf` kan ge andra inställningar i det nya worktree:t, så fråga igen där.
+    let done = check(&path_s).and_then(|()| {
+        git(&path_s, &["reset", "--hard", "--no-recurse-submodules"])
+            .map(|_| ())
+            .ok_or_else(|| anyhow::anyhow!("Git could not check out the files in {path_s}."))
+    });
+    if let Err(e) = done {
+        remove_worktree(&top, &path_s, &branch);
+        return Err(e);
+    }
+    Ok(Some((path_s, branch)))
+}
+
+/// Bara för ett worktree som ingen agent hunnit arbeta i.
+fn remove_worktree(top: &str, path: &str, branch: &str) {
+    git(top, &["worktree", "remove", "--force", path]);
+    git(top, &["branch", "-D", branch]);
 }
 
 fn clamp_wait(v: &Value) -> Duration {
@@ -396,7 +456,7 @@ impl Server {
         let worktree = if readonly {
             None
         } else {
-            create_worktree(&workdir, task_id)
+            create_worktree(&workdir, task_id, self.ctx.trusted || self.ctx.yolo)?
         };
         let run_dir = worktree
             .as_ref()
@@ -450,6 +510,12 @@ impl Server {
         let (cmd, parser) = match sc_adapters::prepare_helper(&spec, self.ctx.trusted) {
             Ok(x) => x,
             Err(e) => {
+                if let Some((path, branch)) = &worktree
+                    && let Some(top) = git(&workdir, &["rev-parse", "--show-toplevel"])
+                {
+                    remove_worktree(&top, path, branch);
+                    task.worktree = None;
+                }
                 task.status = RunStatus::Error;
                 task.result = e.clone();
                 task.updated_at = sc_core::now_millis();
