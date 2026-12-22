@@ -81,6 +81,7 @@ fn phone_turns_are_stricter_than_the_users_own() {
     assert!(app.store.owned_projects().unwrap().is_empty());
     app.new_chat(Some(project.id));
     assert!(app.store.owned_projects().unwrap().contains(&project.id));
+    app.select_chat(id);
 
     // Telefonen når inte en pågående tur som kör verktyg utan att fråga.
     app.send_from_phone(id, "phone".into());
