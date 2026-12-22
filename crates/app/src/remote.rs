@@ -496,7 +496,7 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
         .unwrap_or_default())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
     handle(app, name, msg);
 }

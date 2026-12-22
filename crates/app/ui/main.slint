@@ -129,7 +129,7 @@ global Ui {
     out property <color> veil: #00000066;
 }
 component Spinner inherits Rectangle {
-    in property <color> color: Ui.info;
+    in property <color> tint: Ui.info;
     width: 14px;
     height: 14px;
     horizontal-stretch: 0;
@@ -141,7 +141,7 @@ component Spinner inherits Rectangle {
         border-radius: 1.5px;
         x: 5.5px + 4.5px * Math.cos(self.a);
         y: 5.5px + 4.5px * Math.sin(self.a);
-        background: root.color;
+        background: root.tint;
         opacity: 0.25 + 0.375 * (1.0 + Math.sin(root.phase - self.a));
     }
 }
@@ -186,7 +186,7 @@ component Button inherits Rectangle {
         padding-left: root.text == "" ? 4px : 12px;
         padding-right: self.padding-left;
         spacing: 8px;
-        if root.busy: Spinner { y: (parent.height - self.height) / 2; color: root.primary ? white : Ui.info; }
+        if root.busy: Spinner { y: (parent.height - self.height) / 2; tint: root.primary ? white : Ui.info; }
         if !root.busy && root.icon.width > 0: Image { width: 16px; height: 16px; y: (parent.height - self.height) / 2; source: root.icon; colorize: root.ink; }
         if root.text != "": Text { text: root.text; color: root.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: center; font-weight: root.primary ? 600 : 400; }
         if root.shortcut != "": Text { text: root.shortcut; color: root.ink; font-size: Type.caption; vertical-alignment: center; }
@@ -3407,7 +3407,7 @@ export component MainWindow inherits Window {
                                         }
                                         if root.wf-ai-busy: HorizontalLayout {
                                             spacing: Ui.sm;
-                                            Spinner { y: (parent.height - self.height) / 2; color: Ui.info; }
+                                            Spinner { y: (parent.height - self.height) / 2; tint: Ui.info; }
                                             Text {
                                                 text: "Writing with " + root.wf-ai-agent + "… The result will appear as an unsaved draft below.";
                                                 font-size: Type.help;

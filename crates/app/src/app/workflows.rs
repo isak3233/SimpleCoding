@@ -158,8 +158,7 @@ impl App {
         {
             let name = core_wf::title(&self.wf.draft)
                 .or_else(|| {
-                    (!self.wf.new_display_name.is_empty())
-                        .then(|| self.wf.new_display_name.clone())
+                    (!self.wf.new_display_name.is_empty()).then(|| self.wf.new_display_name.clone())
                 })
                 .unwrap_or_else(|| id.clone());
             let overrides_global = *scope == Scope::Project

@@ -314,8 +314,7 @@ pub fn save(dir: &Path, id: &str, content: &str, scope: Scope) -> Result<Workflo
             MAX_BYTES / 1024
         ));
     }
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Could not create workflows folder: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create workflows folder: {e}"))?;
     std::fs::write(&path, content).map_err(|e| format!("Could not save workflow: {e}"))?;
     let name = title(content).unwrap_or_else(|| id.to_string());
     Ok(Workflow {
@@ -612,7 +611,13 @@ mod tests {
     #[test]
     fn save_read_list_delete_and_size_limit() {
         let dir = TempDir::new("crud");
-        let wf = save(dir.path(), "review", "# PR Review\nCheck tests.", Scope::Global).unwrap();
+        let wf = save(
+            dir.path(),
+            "review",
+            "# PR Review\nCheck tests.",
+            Scope::Global,
+        )
+        .unwrap();
         assert_eq!(wf.id, "review");
         assert_eq!(wf.name, "PR Review");
         assert_eq!(wf.scope, Scope::Global);
@@ -649,7 +654,13 @@ mod tests {
         let global = root.path().join("global");
         let project = root.path().join("project");
         ensure_defaults(&global);
-        save(&project, "solo", "# Project Solo\nLocal rules.", Scope::Project).unwrap();
+        save(
+            &project,
+            "solo",
+            "# Project Solo\nLocal rules.",
+            Scope::Project,
+        )
+        .unwrap();
         save(&project, "ui", "No heading here", Scope::Project).unwrap();
 
         let merged = list_merged(Some(&global), Some(&project));
