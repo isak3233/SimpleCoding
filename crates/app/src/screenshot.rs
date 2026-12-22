@@ -646,10 +646,15 @@ pub fn run(dir: &Path) -> Result<()> {
         }
         app.reload();
         app.select_chat(long_demo.id);
-        w.invoke_scroll_to_top();
-        for _ in 0..3 {
-            slint::platform::update_timers_and_animations();
-            let _ = w.window().take_snapshot()?;
+        // The list must be laid out before it can be scrolled.
+        for top in [false, true] {
+            if top {
+                w.invoke_scroll_to_top();
+            }
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                let _ = w.window().take_snapshot()?;
+            }
         }
         for theme in ["light", "dark"] {
             w.invoke_set_dark(theme == "dark");

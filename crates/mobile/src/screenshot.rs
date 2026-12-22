@@ -756,10 +756,15 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         long_mc.info.running = false;
         w.set_bubbles(ModelRc::new(VecModel::default()));
         show_chat(&w, &mut long_mc);
-        w.invoke_scroll_to_top();
-        for _ in 0..3 {
-            slint::platform::update_timers_and_animations();
-            let _ = w.window().take_snapshot()?;
+        // The list must be laid out before it can be scrolled.
+        for top in [false, true] {
+            if top {
+                w.invoke_scroll_to_top();
+            }
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                let _ = w.window().take_snapshot()?;
+            }
         }
         for theme in ["dark", "light"] {
             if theme == "dark" {
