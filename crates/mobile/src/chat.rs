@@ -26,6 +26,7 @@ pub struct Chat {
     pub items: Vec<Item>,
     pub expanded_runs: HashSet<usize>,
     pub rows: Vec<sc_core::tools::Row>,
+    pub window_start: Option<usize>,
     pub rendered_items: usize,
     pub seq: u64,
     replies: usize,
@@ -64,6 +65,7 @@ impl Chat {
             items: vec![],
             expanded_runs: HashSet::new(),
             rows: vec![],
+            window_start: None,
             rendered_items: 0,
             seq: 0,
             replies: 0,
@@ -83,13 +85,14 @@ impl Chat {
         self.items
             .iter()
             .map(|i| {
-                let (_, suffix_failed) = sc_core::tools::parse_name(&i.label);
+                let is_tool = i.tool.is_some();
+                let failed = i.error || (is_tool && sc_core::tools::parse_name(&i.label).1);
                 sc_core::tools::Entry {
-                    is_tool: i.tool.is_some(),
+                    is_tool,
                     name: &i.label,
                     body: &i.text,
                     open: i.open,
-                    failed: i.error || suffix_failed,
+                    failed,
                 }
             })
             .collect()
@@ -192,6 +195,7 @@ impl Chat {
         self.items.clear();
         self.expanded_runs.clear();
         self.rows.clear();
+        self.window_start = None;
         self.rendered_items = 0;
         self.stream = None;
         self.seq = 0;

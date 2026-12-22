@@ -385,13 +385,14 @@ impl Transcript {
         self.items
             .iter()
             .map(|i| {
-                let (_, suffix_failed) = sc_core::tools::parse_name(&i.msg.title);
+                let is_tool = i.msg.role == Role::Tool;
+                let failed = is_tool && sc_core::tools::parse_name(&i.msg.title).1;
                 sc_core::tools::Entry {
-                    is_tool: i.msg.role == Role::Tool,
+                    is_tool,
                     name: &i.msg.title,
                     body: &i.msg.body,
                     open: i.open,
-                    failed: suffix_failed,
+                    failed,
                 }
             })
             .collect()

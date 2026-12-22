@@ -190,7 +190,19 @@ fn show_queue(w: &Phone, items: &[sc_core::queue::QueuedMessage]) {
         .collect();
     w.set_queue_rows(ModelRc::from(rows.as_slice()));
 }
+fn show_earlier(w: &Phone, c: &mut Chat) {
+    if c.window_start.unwrap_or(0) == 0 {
+        return;
+    }
+    w.invoke_prepare_prepend();
+    sync_chat(w, c, true);
+}
+
 fn show_chat(w: &Phone, c: &mut Chat) {
+    sync_chat(w, c, false);
+}
+
+fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     w.set_approval(
         c.approvals
             .card()
@@ -220,66 +232,106 @@ fn show_chat(w: &Phone, c: &mut Chat) {
         .expect("mutable chat model");
     if rows.row_count() == 0 {
         c.rows.clear();
+        c.window_start = None;
         c.rendered_items = 0;
     }
     let prev_items = c.rendered_items;
-    let user_sent = c
-        .items
-        .iter()
-        .skip(prev_items)
-        .any(|i| i.role == sc_core::Role::User);
+    let prev_window_start = c.window_start;
+    let mut prev_rows = std::mem::take(&mut c.rows);
+    let following = w.get_chat_follow();
+    let user_sent = !reveal_earlier
+        && c.items
+            .iter()
+            .skip(prev_items)
+            .any(|i| i.role == sc_core::Role::User);
     let grouped = sc_core::tools::group(&c.tool_entries(), running);
+    let window = sc_core::tools::visible_window(
+        prev_window_start,
+        grouped.len(),
+        following || user_sent,
+        reveal_earlier,
+    );
+    let new_start = window.start;
+    let visible = &grouped[window];
+    let prev_start = prev_window_start.unwrap_or(new_start);
+    let build_bubble = |row: &sc_core::tools::Row| match row {
+        sc_core::tools::Row::Single(i) => {
+            let item = &c.items[*i];
+            let b = render::bubble(
+                &item.label,
+                &item.text,
+                item.error,
+                item.tool.is_some(),
+                item.at,
+            );
+            #[cfg(debug_assertions)]
+            if !b.tool && !b.sent.is_empty() {
+                println!("e2e: daemon bubble time {}", b.sent);
+            }
+            #[cfg(debug_assertions)]
+            if item.label == "Side agent" {
+                println!("e2e: side reply");
+            }
+            b
+        }
+        sc_core::tools::Row::ToolRun(run) => {
+            render::tool_run(run, &c.items, c.expanded_runs.contains(&run.range.start))
+        }
+    };
     let mut any_updated = false;
-    for (row_idx, row) in grouped.iter().enumerate() {
+    let mut skip_fresh = 0usize;
+    if rows.row_count() == prev_rows.len() && !prev_rows.is_empty() && prev_start != new_start {
+        if new_start < prev_start && prev_start <= grouped.len() {
+            let added = prev_start - new_start;
+            for (i, row) in visible.iter().take(added).enumerate() {
+                rows.insert(i, build_bubble(row));
+            }
+            let mut shifted = Vec::with_capacity(added + prev_rows.len());
+            shifted.extend_from_slice(&visible[..added]);
+            shifted.append(&mut prev_rows);
+            prev_rows = shifted;
+            skip_fresh = added;
+            any_updated = true;
+        } else if new_start > prev_start {
+            let removed = (new_start - prev_start).min(rows.row_count());
+            for _ in 0..removed {
+                rows.remove(0);
+            }
+            prev_rows.drain(..removed);
+            any_updated = true;
+        }
+    }
+    for (row_idx, row) in visible.iter().enumerate().skip(skip_fresh) {
         let row_end = match row {
             sc_core::tools::Row::Single(i) => i + 1,
             sc_core::tools::Row::ToolRun(r) => r.range.end,
         };
         let changed = row_idx >= rows.row_count()
-            || c.rows.get(row_idx) != Some(row)
+            || prev_rows.get(row_idx) != Some(row)
             || row_end > c.dirty_from;
         if !changed {
             continue;
         }
         any_updated = true;
-        let bubble = match row {
-            sc_core::tools::Row::Single(i) => {
-                let item = &c.items[*i];
-                let b = render::bubble(
-                    &item.label,
-                    &item.text,
-                    item.error,
-                    item.tool.is_some(),
-                    item.at,
-                );
-                #[cfg(debug_assertions)]
-                if !b.tool && !b.sent.is_empty() {
-                    println!("e2e: daemon bubble time {}", b.sent);
-                }
-                #[cfg(debug_assertions)]
-                if item.label == "Side agent" {
-                    println!("e2e: side reply");
-                }
-                b
-            }
-            sc_core::tools::Row::ToolRun(run) => {
-                render::tool_run(run, &c.items, c.expanded_runs.contains(&run.range.start))
-            }
-        };
+        let bubble = build_bubble(row);
         if row_idx < rows.row_count() {
             rows.set_row_data(row_idx, bubble);
         } else {
             rows.push(bubble);
         }
     }
-    while rows.row_count() > grouped.len() {
+    while rows.row_count() > visible.len() {
         rows.remove(rows.row_count() - 1);
         any_updated = true;
     }
-    c.rows = grouped;
+    c.rows = visible.to_vec();
+    c.window_start = (!grouped.is_empty()).then_some(new_start);
     c.rendered_items = c.items.len();
     c.dirty_from = c.items.len();
-    if user_sent {
+    w.set_hidden_messages(new_start as i32);
+    if reveal_earlier {
+        // Scroll position is anchored by prepare_prepend(); do not jump.
+    } else if user_sent {
         w.invoke_stick_to_bottom();
     } else if any_updated {
         w.invoke_clear_scroll_suppress();
@@ -408,6 +460,8 @@ impl App {
         w.set_readonly("".into());
         w.set_chat_follow(true);
         w.set_chat_suppress_scroll(false);
+        w.set_chat_prepend_pending(false);
+        w.set_hidden_messages(0);
         w.set_page(1);
         w.set_draft("".into());
         w.set_bubbles(Default::default());
@@ -1175,6 +1229,11 @@ pub fn run(dir: PathBuf) -> Result<()> {
     callback!(on_toggle_tool_run, |a, ui, start| {
         if let Some(c) = a.chat.as_mut().or(a.readonly_chat.as_mut()) {
             toggle_tool_run(ui, c, start.max(0) as usize);
+        }
+    });
+    callback!(on_show_earlier, |a, ui| {
+        if let Some(c) = a.chat.as_mut().or(a.readonly_chat.as_mut()) {
+            show_earlier(ui, c);
         }
     });
     callback!(on_send, |a, ui| {
