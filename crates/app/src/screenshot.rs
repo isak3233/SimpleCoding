@@ -442,6 +442,11 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_settings_open(false);
         w.set_picking(true);
         save(&format!("remote-folder-{theme}.png"))?;
+        w.set_new_folder_open(true);
+        w.set_new_folder_name("my-project".into());
+        save(&format!("new-folder-{theme}.png"))?;
+        w.set_new_folder_open(false);
+        w.set_new_folder_name("".into());
         w.set_picking(false);
     }
     // Security UI states: untrusted folder notice, trust confirmation, chat options with reset.

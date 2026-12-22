@@ -5,6 +5,10 @@ use crate::{
 };
 use sc_core::config::{self, RemoteTarget};
 use slint::{ModelRc, SharedString, VecModel};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Numret på mappväljarens senaste SSH-anrop. Svar på äldre anrop slängs.
+static FOLDER_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 pub fn model(names: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
@@ -265,11 +269,44 @@ fn browse(app: &mut App, i: i32, name: &str) {
     w.set_picking(true);
     w.set_busy(true);
     w.set_feedback("Loading folders…".into());
+    let hint = "\nCancel and paste the VM path, for example /home/user/project.";
+    request_folders(move || vm_setup::folders(&t, &path).map_err(|e| format!("{e}{hint}")));
+}
+
+fn make_folder(app: &mut App, name: &str) {
+    let w = &app.window;
+    let Some(t) = app
+        .config
+        .targets
+        .get(w.get_picker_index() as usize)
+        .cloned()
+    else {
+        return;
+    };
+    let cwd = w.get_cwd().to_string();
+    if !w.get_picking() || w.get_busy() || cwd.is_empty() {
+        return;
+    }
+    let name = name.to_owned();
+    w.set_busy(true);
+    w.set_feedback("Creating folder…".into());
+    request_folders(move || vm_setup::make_folder(&t, &cwd, &name));
+}
+
+/// Kör anropet utanför UI-tråden och visar mappen det svarar med.
+fn request_folders(run: impl FnOnce() -> Result<(String, Vec<String>), String> + Send + 'static) {
+    let request = FOLDER_REQUEST.fetch_add(1, Ordering::Relaxed) + 1;
     std::thread::spawn(move || {
-        let result = vm_setup::folders(&t, &path);
+        let result = run();
         post(move |a| {
+            if request != FOLDER_REQUEST.load(Ordering::Relaxed) {
+                return;
+            }
             let w = &a.window;
             w.set_busy(false);
+            if !w.get_picking() {
+                return;
+            }
             w.set_success(false);
             match result {
                 Ok((cwd, names)) => {
@@ -277,10 +314,7 @@ fn browse(app: &mut App, i: i32, name: &str) {
                     w.set_folders(model(names));
                     w.set_feedback("".into());
                 }
-                Err(e) => w.set_feedback(
-                    format!("{e}\nCancel and paste the VM path, for example /home/user/project.")
-                        .into(),
-                ),
+                Err(e) => w.set_feedback(e.into()),
             }
         });
     });
@@ -595,6 +629,9 @@ pub fn wire(w: &MainWindow) {
     });
     w.on_browse(|i, name| {
         with_app(|a| browse(a, i, &name));
+    });
+    w.on_make_folder(|name| {
+        with_app(|a| make_folder(a, &name));
     });
 }
 

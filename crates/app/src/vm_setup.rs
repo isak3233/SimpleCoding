@@ -88,6 +88,14 @@ pub fn folders(t: &RemoteTarget, path: &str) -> Result<(String, Vec<String>), St
     list_folders(path, |script| ssh(t, script))
 }
 
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Skriver mappens sökväg och sedan dess undermappar, allt NUL-avslutat.
+const PRINT_FOLDERS: &str =
+    r#"printf '%s\0' "$PWD" && find . -mindepth 1 -maxdepth 1 -type d -print0"#;
+
 fn list_folders(
     path: &str,
     run: impl FnOnce(&str) -> Result<String, String>,
@@ -95,11 +103,12 @@ fn list_folders(
     let dir = if path.is_empty() {
         "\"$HOME\"".into()
     } else {
-        format!("'{}'", path.replace('\'', "'\"'\"'"))
+        quote(path)
     };
-    let output = run(&format!(
-        r#"CDPATH=; cd {dir} && printf '%s\0' "$PWD" && find . -mindepth 1 -maxdepth 1 -type d -print0"#
-    ))?;
+    parse_folders(&run(&format!("CDPATH=; cd {dir} && {PRINT_FOLDERS}"))?)
+}
+
+fn parse_folders(output: &str) -> Result<(String, Vec<String>), String> {
     let mut entries = output.split_terminator('\0');
     let cwd = entries
         .next()
@@ -110,6 +119,49 @@ fn list_folders(
         .collect::<Vec<_>>();
     names.sort();
     Ok((cwd.into(), names))
+}
+
+/// Skapar mappen `name` i `cwd` och listar den nya mappen.
+pub fn make_folder(
+    t: &RemoteTarget,
+    cwd: &str,
+    name: &str,
+) -> Result<(String, Vec<String>), String> {
+    create_folder(cwd, name, |script| ssh(t, script))
+}
+
+fn create_folder(
+    cwd: &str,
+    name: &str,
+    run: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(String, Vec<String>), String> {
+    // Samma regler som telefonen, plus styrtecken (även NUL).
+    let name = name.trim();
+    if cwd.is_empty()
+        || matches!(name, "" | "." | "..")
+        || name.contains('/')
+        || name.contains(char::is_control)
+    {
+        return Err("Enter a single folder name.".into());
+    }
+    let dir = quote(cwd);
+    let new = quote(name);
+    let local = quote(&format!("./{name}"));
+    let output = run(&format!(
+        r#"CDPATH=; cd {dir} || exit
+if ! err=$(mkdir -- {new} 2>&1); then
+if [ -d {local} ]; then printf 'exists\0'; else printf 'failed\0%s' "$err"; fi
+exit 0
+fi
+cd {local} && {PRINT_FOLDERS}"#
+    ))?;
+    if output == "exists\0" {
+        return Err(format!("A folder named {name} already exists."));
+    }
+    if let Some(e) = output.strip_prefix("failed\0") {
+        return Err(format!("Cannot create the folder: {}", e.trim()));
+    }
+    parse_folders(&output)
 }
 
 pub fn install(
@@ -196,6 +248,69 @@ exit 3 # SECRET
         assert_eq!(cwd, "/home/dev's files");
         assert_eq!(names, ["src", "two words"]);
         assert!(list_folders("", |_| Err("SSH unavailable".into())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_folder_under_sh() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("it's here");
+        fs::create_dir(&root).unwrap();
+        let root_str = root.to_str().unwrap();
+        let sh = |script: &str| {
+            let out = Command::new("sh")
+                .args(["-c", script])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+            }
+            Ok(String::from_utf8(out.stdout).unwrap())
+        };
+        for name in [
+            "two words",
+            "it's",
+            "say \"hi\"",
+            "$(touch x)",
+            "`touch x`",
+            "-p",
+            "-",
+            "a\\b;*",
+        ] {
+            let (cwd, names) = create_folder(root_str, &format!("  {name} "), sh).unwrap();
+            assert_eq!(cwd, format!("{root_str}/{name}"));
+            assert!(names.is_empty());
+            assert!(root.join(name).is_dir(), "{name}");
+            assert_eq!(
+                create_folder(root_str, name, sh).unwrap_err(),
+                format!("A folder named {name} already exists.")
+            );
+        }
+        assert!(!root.join("x").exists());
+        assert!(!root.join("two words/x").exists());
+
+        fs::write(root.join("file"), "").unwrap();
+        let e = create_folder(root_str, "file", sh).unwrap_err();
+        assert!(e.starts_with("Cannot create the folder:"), "{e}");
+
+        for name in ["", "  ", ".", "..", "a/b", "/tmp", "a\0b", "a\nb"] {
+            let result = create_folder(root_str, name, |_| panic!("must not run"));
+            assert!(result.is_err(), "{name:?}");
+        }
+        assert!(create_folder("", "a", |_| panic!("must not run")).is_err());
+
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        // Root får skriva ändå.
+        if fs::write(locked.join("probe"), "").is_err() {
+            let e = create_folder(locked.to_str().unwrap(), "new", sh).unwrap_err();
+            assert!(e.starts_with("Cannot create the folder:"), "{e}");
+            assert!(!locked.join("new").exists());
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

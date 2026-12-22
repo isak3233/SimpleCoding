@@ -164,8 +164,8 @@ mörka/ljusa tema.
   Mac `~/Library/Application Support/simplecoding`, Windows `%APPDATA%\simplecoding`.
 - **Projekt:** **Add project** (nere till vänster eller på startsidan) öppnar en dialog där du
   väljer *Where is the folder?* (den här datorn eller en VM). **Browse…** öppnar en
-  native mappdialog lokalt, eller en inbyggd mappväljare över SSH för en VM. Du kan
-  också klistra in sökvägen. Projektnamnet är mappens namn. **New chat** startar en chat i
+  native mappdialog lokalt, eller en inbyggd mappväljare över SSH för en VM. I den kan du även
+  skapa en ny mapp (**New folder**). Du kan också klistra in sökvägen. Projektnamnet är mappens namn. **New chat** startar en chat i
   valt projekt.
 - **Kortkommandon:** Ctrl/Cmd+N *New chat*, Ctrl/Cmd+K *Switch chats*, Ctrl/Cmd+, *Settings*,
   Enter skickar, Shift+Enter ny rad. **Stop** dödar ledaren och alla hjälpagenter.
