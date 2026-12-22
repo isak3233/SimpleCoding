@@ -79,6 +79,9 @@ pub struct ToolRun {
 /// and returns `(clean_name, failed)`.
 pub fn parse_name(raw: &str) -> (&str, bool) {
     let trimmed = raw.trim();
+    if crate::approval::is_approval(trimmed) {
+        return (trimmed, false);
+    }
     if let Some(name) = trimmed.strip_suffix(" (failed)") {
         return (non_empty(name), true);
     }
@@ -155,11 +158,25 @@ pub fn group(items: &[Entry<'_>], chat_running: bool) -> Vec<Row> {
 }
 
 fn summarize_run(range: Range<usize>, slice: &[Entry<'_>], active_tail: bool) -> ToolRun {
-    let count = slice.len();
-    let steps = step_label(count);
+    let mut count = 0usize;
     let mut failed = 0usize;
+    let mut approved = 0usize;
+    let mut denied = 0usize;
+    let mut first_tool: Option<&Entry<'_>> = None;
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for entry in slice {
+        if let Some(kind) = crate::approval::kind(entry.name) {
+            match kind {
+                crate::approval::ApprovalKind::Approved
+                | crate::approval::ApprovalKind::AutoApproved => approved += 1,
+                crate::approval::ApprovalKind::Denied => denied += 1,
+            }
+            continue;
+        }
+        count += 1;
+        if first_tool.is_none() {
+            first_tool = Some(entry);
+        }
         let (name, suffix_failed) = parse_name(entry.name);
         if entry.failed || suffix_failed {
             failed += 1;
@@ -170,13 +187,28 @@ fn summarize_run(range: Range<usize>, slice: &[Entry<'_>], active_tail: bool) ->
             counts.push((name, 1));
         }
     }
+    let steps = if count > 0 {
+        step_label(count)
+    } else {
+        let total = approved + denied;
+        if total == 1 {
+            "1 approval".into()
+        } else {
+            format!("{total} approvals")
+        }
+    };
     let failed_label = if failed > 0 {
         format!("{failed} failed")
     } else {
         String::new()
     };
 
-    if active_tail && let Some(current) = slice.iter().rev().find(|e| e.open) {
+    if active_tail
+        && let Some(current) = slice
+            .iter()
+            .rev()
+            .find(|e| e.open && !crate::approval::is_approval(e.name))
+    {
         let (name, _) = parse_name(current.name);
         let detail = one_line_summary(current.body);
         let summary = if detail.is_empty() {
@@ -195,9 +227,21 @@ fn summarize_run(range: Range<usize>, slice: &[Entry<'_>], active_tail: bool) ->
         };
     }
 
-    let summary = if count == 1 {
-        let (name, _) = parse_name(slice[0].name);
-        let detail = one_line_summary(slice[0].body);
+    let mut approval_parts = Vec::new();
+    if approved > 0 {
+        approval_parts.push(format!("{approved} approved"));
+    }
+    if denied > 0 {
+        approval_parts.push(format!("{denied} denied"));
+    }
+    let approval_suffix = approval_parts.join(" · ");
+
+    let mut summary = if count == 0 {
+        approval_suffix.clone()
+    } else if count == 1 {
+        let tool = first_tool.unwrap();
+        let (name, _) = parse_name(tool.name);
+        let detail = one_line_summary(tool.body);
         if detail.is_empty() {
             format!("{steps} · {name}")
         } else {
@@ -209,6 +253,10 @@ fn summarize_run(range: Range<usize>, slice: &[Entry<'_>], active_tail: bool) ->
         let breakdown: Vec<String> = counts.iter().map(|(n, c)| format!("{n} {c}")).collect();
         format!("{steps} · {}", breakdown.join(", "))
     };
+    if count > 0 && !approval_suffix.is_empty() {
+        summary.push_str(" · ");
+        summary.push_str(&approval_suffix);
+    }
 
     ToolRun {
         range,

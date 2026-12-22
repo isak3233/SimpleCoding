@@ -166,23 +166,30 @@ impl Cache {
                         .unwrap_or(role_str)
                 };
                 let is_tool = role_str == "tool";
-                let failed =
-                    role_str == "error" || (is_tool && sc_core::tools::parse_name(label).1);
-                let mut text = if is_tool {
-                    sc_core::tools::one_line_summary(body)
+                let is_approval = is_tool && sc_core::approval::is_approval(label);
+                let failed = role_str == "error"
+                    || (is_tool && !is_approval && sc_core::tools::parse_name(label).1);
+                let text = if is_approval {
+                    let detail = m.data["detail"].as_str().unwrap_or_default();
+                    sc_core::approval::compact_text(body, detail)
                 } else {
-                    body.to_string()
-                };
-                if is_tool
-                    && let Some(detail) = m.data["detail"].as_str()
-                    && !detail.trim().is_empty()
-                {
-                    let line = sc_core::tools::one_line_summary(detail);
-                    if !line.is_empty() {
-                        text.push('\n');
-                        text.push_str(&line);
+                    let mut text = if is_tool {
+                        sc_core::tools::one_line_summary(body)
+                    } else {
+                        body.to_string()
+                    };
+                    if is_tool
+                        && let Some(detail) = m.data["detail"].as_str()
+                        && !detail.trim().is_empty()
+                    {
+                        let line = sc_core::tools::one_line_summary(detail);
+                        if !line.is_empty() {
+                            text.push('\n');
+                            text.push_str(&line);
+                        }
                     }
-                }
+                    text
+                };
                 crate::chat::Item {
                     at,
                     role,

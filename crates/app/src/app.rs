@@ -603,14 +603,13 @@ impl App {
             .transcript(id)
             .approvals
             .card()
-            .map(|(r, status)| {
+            .map(|r| {
                 let shown = r.shown();
                 crate::ApprovalView {
                     key: r.id.as_str().into(),
                     tool: shown.tool.into(),
                     summary: shown.summary.into(),
                     input: shown.input.into(),
-                    status: status.into(),
                     cut: shown.cut,
                 }
             })

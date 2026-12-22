@@ -4,7 +4,7 @@ export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
 export struct Row { needs-approval: bool, title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
-export struct ToolStep { name: string, summary: string, detail: string, running: bool, failed: bool }
+export struct ToolStep { name: string, summary: string, detail: string, running: bool, failed: bool, denied: bool }
 export struct Bubble {
     sent: string,
     label: string,
@@ -1067,7 +1067,7 @@ export component Phone inherits Window {
                                                 spacing: 8px;
                                                 Hint {
                                                     text: step.name;
-                                                    color: step.failed ? Theme.danger : Theme.accent;
+                                                    color: step.failed || step.denied ? Theme.danger : Theme.accent;
                                                     font-size: 13px;
                                                     font-weight: 600;
                                                     horizontal-stretch: 0;

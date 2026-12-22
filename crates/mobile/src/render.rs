@@ -70,7 +70,13 @@ pub fn tool_run(
             .clone()
             .filter_map(|idx| {
                 let item = items.get(idx)?;
-                let (name, suffix_failed) = sc_core::tools::parse_name(&item.label);
+                let approval = sc_core::approval::kind(&item.label);
+                let (name, suffix_failed) = if approval.is_some() {
+                    (item.label.as_str(), false)
+                } else {
+                    sc_core::tools::parse_name(&item.label)
+                };
+                let denied = approval == Some(sc_core::ApprovalKind::Denied);
                 let summary = sc_core::tools::one_line_summary(&item.text);
                 let detail = second_line_summary(&item.text);
                 Some(ToolStep {
@@ -78,7 +84,8 @@ pub fn tool_run(
                     summary: summary.into(),
                     detail: detail.into(),
                     running: item.open,
-                    failed: item.error || suffix_failed,
+                    failed: approval.is_none() && (item.error || suffix_failed),
+                    denied,
                 })
             })
             .collect()

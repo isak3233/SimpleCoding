@@ -86,7 +86,8 @@ impl Chat {
             .iter()
             .map(|i| {
                 let is_tool = i.tool.is_some();
-                let failed = i.error || (is_tool && sc_core::tools::parse_name(&i.label).1);
+                let failed = !sc_core::approval::is_approval(&i.label)
+                    && (i.error || (is_tool && sc_core::tools::parse_name(&i.label).1));
                 sc_core::tools::Entry {
                     is_tool,
                     name: &i.label,
@@ -118,10 +119,13 @@ impl Chat {
     pub fn activity(&self) -> impl ExactSizeIterator<Item = Activity<'_>> {
         self.items.iter().map(|i| Activity {
             role: i.role,
-            title: i
-                .label
-                .split_once(" · ")
-                .map_or(i.label.as_str(), |(name, _)| name),
+            title: if sc_core::approval::is_approval(&i.label) {
+                i.label.as_str()
+            } else {
+                i.label
+                    .split_once(" · ")
+                    .map_or(i.label.as_str(), |(name, _)| name)
+            },
             body: &i.text,
             open: i.open,
         })
@@ -202,7 +206,9 @@ impl Chat {
         self.dirty_from = 0;
         for item in items {
             let failed = item.role == Role::Error
-                || (item.role == Role::Tool && sc_core::tools::parse_name(&item.label).1);
+                || (item.role == Role::Tool
+                    && !sc_core::approval::is_approval(&item.label)
+                    && sc_core::tools::parse_name(&item.label).1);
             self.push(item.role, &item.label, item.text, failed, item.at);
             if item.role == Role::Tool {
                 let last = self.items.last_mut().unwrap();
@@ -310,6 +316,20 @@ impl Chat {
                             self.push(Role::Assistant, self.info.provider.label(), text, false, at)
                         }
                     }
+                    E::ApprovalResolved {
+                        request,
+                        answer,
+                        by,
+                        at: resolved_at,
+                    } => {
+                        let entry =
+                            sc_core::approval::format_resolved(&request, &answer, &by, resolved_at);
+                        let text = sc_core::approval::compact_text(&entry.body, &entry.detail);
+                        let stream = self.stream;
+                        self.push(Role::Tool, &entry.title, text, false, resolved_at);
+                        self.items.last_mut().unwrap().tool = Some(String::new());
+                        self.stream = stream;
+                    }
                     E::ToolCall { id, name, input } => {
                         self.push(Role::Tool, &name, summary(&input), false, at);
                         let item = self.items.last_mut().unwrap();
@@ -327,7 +347,7 @@ impl Chat {
                             .iter_mut()
                             .enumerate()
                             .rev()
-                            .find(|(_, i)| i.tool.as_ref() == Some(&id))
+                            .find(|(_, i)| i.open && i.tool.as_ref() == Some(&id))
                         {
                             self.dirty_from = self.dirty_from.min(index);
 
