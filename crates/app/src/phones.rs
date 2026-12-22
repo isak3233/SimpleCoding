@@ -326,6 +326,53 @@ esac"#,
             }
         }
 
+        #[test]
+        fn a_reused_pid_is_not_killed() {
+            let tmp = home();
+            let home = tmp.path();
+            let line = format!("restrict {} {OLD}\n", key(2));
+            let print = phone(&line).unwrap().fingerprint;
+            // Struntar i TERM. `listed`: finns kvar bland anslutningarna efteråt.
+            for listed in [true, false] {
+                fs::write(home.join(".ssh/authorized_keys"), &line).unwrap();
+                let _ = fs::remove_file(home.join("calls"));
+                let ready = home.join("ready");
+                let _ = fs::remove_file(&ready);
+                let mut stubborn = Command::new("/bin/sh")
+                    .args(["-c", "trap '' TERM; : > \"$0\"; exec /usr/bin/sleep 60"])
+                    .arg(&ready)
+                    .spawn()
+                    .unwrap();
+                while !ready.exists() {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let mut own = sleeper();
+                stub(
+                    home,
+                    "ps",
+                    &format!(
+                        r#"me=$(id -un)
+case "$*" in
+    *ppid=*) [ "$4" = {own} ] && echo 1 || echo " {own}"; exit;;
+esac
+echo x >> "$HOME/calls"
+echo " {own} sshd: $me@notty"
+[ {listed} = false ] && [ "$(wc -l < "$HOME/calls")" -gt 2 ] || echo " {pid} sshd: $me""#,
+                        own = own.id(),
+                        pid = stubborn.id(),
+                    ),
+                );
+                let closed = revoke_with(&print, |s| sh(home, s));
+                let alive = stubborn.try_wait().unwrap().is_none();
+                for child in [&mut stubborn, &mut own] {
+                    let _ = child.kill();
+                    child.wait().unwrap();
+                }
+                closed.unwrap();
+                assert_eq!(alive, !listed);
+            }
+        }
+
         fn installed(home: &Path) -> std::path::PathBuf {
             let config = home.join(".config/simplecoding");
             fs::create_dir_all(&config).unwrap();
@@ -349,11 +396,23 @@ esac"#,
         fn changes_the_token_and_restarts_both_services() {
             let tmp = home();
             let home = tmp.path();
-            stub(home, "systemctl", r#"echo "$*" >> "$HOME/calls""#);
+            stub(
+                home,
+                "systemctl",
+                r#"echo "$*" >> "$HOME/calls"; echo "$XDG_RUNTIME_DIR" > "$HOME/xdg""#,
+            );
             assert!(change_token_with(|s| sh(home, s)).is_err());
             let config = installed(home);
             let new = change_token_with(|s| sh(home, s)).unwrap();
             assert!(new.restarted);
+            let uid = Command::new("id").arg("-u").output().unwrap().stdout;
+            let runtime = format!("/run/user/{}", String::from_utf8(uid).unwrap().trim());
+            if Path::new(&runtime).is_dir() {
+                assert_eq!(
+                    fs::read_to_string(home.join("xdg")).unwrap().trim(),
+                    runtime
+                );
+            }
             for name in ["daemon", "server"] {
                 let file = config.join(format!("{name}.env"));
                 assert_eq!(
@@ -396,6 +455,9 @@ esac"#,
             let tmp = home();
             let home = tmp.path();
             let config = installed(home);
+            fs::write(config.join("daemon.log"), "").unwrap();
+            fs::set_permissions(config.join("daemon.log"), fs::Permissions::from_mode(0o644))
+                .unwrap();
             stub(
                 home,
                 "nohup",
@@ -409,7 +471,7 @@ esac"#,
                     "/.local/bin/simplecoding-{name} {} /a b/{name}\n",
                     new.token
                 )));
-                assert!(config.join(format!("{name}.log")).exists());
+                assert_eq!(mode(&config.join(format!("{name}.log"))), 0o600);
             }
             // En gammal process som inte dör godtar fortfarande den gamla token.
             stub(home, "pgrep", "exit 0");

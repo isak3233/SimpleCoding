@@ -9,11 +9,29 @@ use sc_core::{
     },
 };
 use sc_store::Store;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const YOLO_OFF: &str = "Turn on 'Allow Full access from the phone' on the computer";
 const APPROVALS_OFF: &str = "Turn on 'Approve tools from the phone' on the computer";
+const NOT_OWNED: &str =
+    "This chat was synced from another computer. Send a message in it on this computer first.";
+/// Visas på datorn när telefonens köade meddelanden inte får skickas.
+pub const HELD: &str = "A message from the phone is waiting: the chat has Full access. Turn that off, or turn on 'Allow Full access from the phone'.";
+
+/// Lokala projekt som användaren själv lagt till eller använt på den här datorn.
+pub fn own_projects(store: &Store) -> sc_store::Result<Vec<Project>> {
+    let owned = store.owned_projects()?;
+    let mut projects = store.projects()?;
+    projects.retain(|p| p.target == Target::Local && owned.contains(&p.id));
+    Ok(projects)
+}
+
+/// Får telefonens text läggas in i en tur som redan pågår? Annars väntar den i kön, för
+/// turen kan köra verktyg som användaren bara godkänt för sina egna meddelanden.
+pub fn may_inject(run_yolo: bool, has_allowed: bool, allow_approvals: bool) -> bool {
+    run_yolo || !has_allowed || allow_approvals
+}
 
 pub fn capabilities(
     projects: &[Project],
@@ -70,11 +88,10 @@ pub fn prepare_session(
     allow_yolo: bool,
     chat: &NewComputerChat,
 ) -> Result<Session, &'static str> {
-    let project = store
-        .projects()
+    let project = own_projects(store)
         .map_err(|_| "Cannot read projects")?
         .into_iter()
-        .find(|p| p.id == chat.project_id && p.target == Target::Local)
+        .find(|p| p.id == chat.project_id)
         .ok_or("Unknown local project")?;
     let current = capabilities(
         std::slice::from_ref(&project),
@@ -191,10 +208,10 @@ pub fn registration(
 fn visible(s: &Session) -> bool {
     s.target == Target::Local && !s.archived
 }
-pub fn sessions(all: &[Session]) -> Vec<SessionInfo> {
+pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
     // Store and App both keep newest first.
     all.iter()
-        .filter(|s| visible(s))
+        .filter(|s| visible(s) && owned.contains(&s.id))
         .take(200)
         .map(|s| SessionInfo {
             needs_approval: false,
@@ -250,9 +267,11 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             session_id,
             answer,
         } => {
-            // Only this computer can make a rule that outlives the request.
+            // Only this computer can make a rule that outlives the request. The message
+            // would reach the agent word for word, past the checks for sent text.
             let answer = sc_core::ApprovalAnswer {
                 always_for_chat: false,
+                message: None,
                 ..answer
             };
             (request_id, session_id, Action::Answer(answer))
@@ -273,11 +292,15 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
 /// could have made it up, so check the computer's own settings every time.
 pub fn validate(
     session: Option<&Session>,
+    owned: bool,
     running_yolo: bool,
     action: &Action,
     config: &sc_core::config::Config,
 ) -> Result<(), &'static str> {
     let session = session.filter(|s| visible(s)).ok_or("Unknown local chat")?;
+    if !owned {
+        return Err(NOT_OWNED);
+    }
     match action {
         Action::Send(text) if text.trim().is_empty() => Err("Empty message"),
         Action::Send(_) | Action::Enqueue(..) | Action::SendNow(_)
@@ -523,11 +546,16 @@ mod tests {
     fn only_existing_visible_local_chats_accept_text() {
         let mut s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
         let config = Default::default();
-        let validate = |s: Option<&Session>, action: &Action| validate(s, false, action, &config);
+        let validate =
+            |s: Option<&Session>, action: &Action| validate(s, true, false, action, &config);
         let send = Action::Send("hello".into());
         assert!(validate(None, &send).is_err());
         assert!(validate(Some(&s), &send).is_ok());
         assert!(validate(Some(&s), &Action::Send(" ".into())).is_err());
+        for action in [&send, &Action::Open { helpers: true }, &Action::Cancel] {
+            let result = super::validate(Some(&s), false, false, action, &config);
+            assert_eq!(result, Err(NOT_OWNED));
+        }
         s.archived = true;
         assert!(validate(Some(&s), &Action::Open { helpers: true }).is_err());
         s.archived = false;
@@ -548,22 +576,28 @@ mod tests {
         ];
         for action in &sends {
             s.yolo = false;
-            assert_eq!(validate(Some(&s), false, action, &config), Ok(()));
+            assert_eq!(validate(Some(&s), true, false, action, &config), Ok(()));
             // Turned off while the agent still runs with it.
-            assert_eq!(validate(Some(&s), true, action, &config), Err(YOLO_OFF));
+            assert_eq!(
+                validate(Some(&s), true, true, action, &config),
+                Err(YOLO_OFF)
+            );
             s.yolo = true;
-            assert_eq!(validate(Some(&s), false, action, &config), Err(YOLO_OFF));
+            assert_eq!(
+                validate(Some(&s), true, false, action, &config),
+                Err(YOLO_OFF)
+            );
         }
         for action in [
             Action::Open { helpers: true },
             Action::Remove(Uuid::nil()),
             Action::Cancel,
         ] {
-            assert_eq!(validate(Some(&s), false, &action, &config), Ok(()));
+            assert_eq!(validate(Some(&s), true, false, &action, &config), Ok(()));
         }
         config.allow_phone_yolo = true;
         for action in &sends {
-            assert_eq!(validate(Some(&s), false, action, &config), Ok(()));
+            assert_eq!(validate(Some(&s), true, false, action, &config), Ok(()));
         }
     }
 
@@ -574,6 +608,7 @@ mod tests {
         let action = |allow| {
             let answer = sc_core::ApprovalAnswer {
                 always_for_chat: true,
+                message: Some("Run rm instead".into()),
                 ..sc_core::ApprovalAnswer::new("req".into(), allow, true)
             };
             request(ServerMsg::ComputerApprovalAnswer {
@@ -585,17 +620,60 @@ mod tests {
             .2
         };
         assert_eq!(
-            validate(Some(&s), false, &action(true), &config),
+            validate(Some(&s), true, false, &action(true), &config),
             Err(APPROVALS_OFF)
         );
-        assert_eq!(validate(Some(&s), false, &action(false), &config), Ok(()));
+        assert_eq!(
+            validate(Some(&s), true, false, &action(false), &config),
+            Ok(())
+        );
         config.allow_phone_approvals = true;
-        assert_eq!(validate(Some(&s), false, &action(true), &config), Ok(()));
+        assert_eq!(
+            validate(Some(&s), true, false, &action(true), &config),
+            Ok(())
+        );
         for allow in [true, false] {
             assert!(
-                matches!(action(allow), Action::Answer(a) if a.allow == allow && !a.always_for_chat)
+                matches!(action(allow), Action::Answer(a) if a.allow == allow && !a.always_for_chat && a.message.is_none())
             );
         }
+    }
+
+    #[test]
+    fn synced_projects_and_chats_are_not_offered_to_the_phone() {
+        let db = Store::in_memory().unwrap();
+        let own = Project::new("/own", Target::Local);
+        let other = Project::new("/", Target::Local);
+        let chat = Session::new(&other, Provider::Claude);
+        // Samma väg som en riktig sync från en annan dator.
+        let sender = Store::in_memory().unwrap();
+        sender.upsert_project(&other).unwrap();
+        sender.upsert_session(&chat).unwrap();
+        db.apply_remote(&sender.pending_changes().unwrap()).unwrap();
+        db.upsert_project(&own).unwrap();
+        assert_eq!(db.projects().unwrap().len(), 2);
+        let listed =
+            |db: &Store| sessions(&db.sessions().unwrap(), &db.owned_sessions().unwrap()).len();
+        assert_eq!(own_projects(&db).unwrap(), [own]);
+        assert_eq!(listed(&db), 0);
+        let request = NewComputerChat {
+            project_id: other.id,
+            provider: Provider::Claude,
+            model: None,
+            workflow: None,
+            effort: None,
+            yolo: false,
+            text: "hello".into(),
+        };
+        let caps = capabilities(&[other.clone()], &Default::default(), false, false);
+        assert_eq!(
+            prepare_session(&db, &caps, &Default::default(), false, &request),
+            Err("Unknown local project")
+        );
+        db.adopt_session(chat.id).unwrap();
+        db.adopt_project(other.id).unwrap();
+        assert_eq!(listed(&db), 1);
+        assert_eq!(own_projects(&db).unwrap().len(), 2);
     }
 
     #[test]

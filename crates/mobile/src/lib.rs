@@ -818,8 +818,17 @@ fn private_dir(files: &Path) -> Result<PathBuf> {
 /// Flyttar filer från äldre versioner. `settings.json` sist, så att ett avbrott görs om.
 fn move_private(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
-    let mut names: Vec<_> = fs::read_dir(from)?
+    let all: Vec<_> = fs::read_dir(from)?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    // Kan finnas kvar efter en avbruten sparning.
+    for name in &all {
+        if name == "settings.tmp" || (name.starts_with("sync-") && name.ends_with(".partial")) {
+            let _ = fs::remove_file(from.join(name));
+        }
+    }
+    let mut names: Vec<_> = all
+        .into_iter()
         .filter(|n| n == "settings.json" || (n.starts_with("sync-") && n.ends_with(".json")))
         .collect();
     names.sort_by_key(|n| n == "settings.json");
@@ -831,8 +840,6 @@ fn move_private(from: &Path, to: &Path) -> Result<()> {
             fs::rename(old, new)?;
         }
     }
-    // Kan finnas kvar efter en avbruten sparning.
-    let _ = fs::remove_file(from.join("settings.tmp"));
     Ok(())
 }
 
@@ -1286,6 +1293,7 @@ mod private_files {
             "settings.json",
             "settings.tmp",
             "sync-1.json",
+            "sync-2.partial",
             "e2e-pairing.txt",
         ] {
             fs::write(files.join(name), "old").unwrap();

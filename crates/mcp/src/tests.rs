@@ -33,6 +33,8 @@ fn setup() -> &'static PathBuf {
         // Säkert: sätts en gång innan någon tråd läser variablerna.
         unsafe {
             std::env::set_var("SIMPLECODING_CLAUDE_PATH", &fake);
+            // Aldrig den riktiga agy från ett test.
+            std::env::set_var("SIMPLECODING_AGY_PATH", &fake);
             std::env::set_var("SIMPLECODING_DATA_DIR", dir.join("data"));
         }
         dir
@@ -254,7 +256,11 @@ fn creating_a_worktree_never_runs_programs_from_the_repo() {
         .unwrap();
     assert!(plain.success() && marker.exists());
     std::fs::remove_file(&marker).unwrap();
-    assert!(create_worktree(&r, Uuid::new_v4()).is_some());
+    assert!(
+        create_worktree(&r, Uuid::new_v4(), false)
+            .unwrap()
+            .is_some()
+    );
     git(&r, &["status"]).unwrap();
     assert!(!marker.exists());
 
@@ -269,6 +275,118 @@ fn creating_a_worktree_never_runs_programs_from_the_repo() {
             .success()
     );
     assert!(git(&b, &["rev-parse", "--git-dir"]).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn filters_from_the_repo_need_trust() {
+    setup();
+    let repo = tmp("filter");
+    let r = repo.display().to_string();
+    let marker = repo.join("ran");
+    git(&r, &["init", "-q"]).unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(&r, &["add", "."]).unwrap();
+    let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    git(&r, &[&who[..], &["commit", "-q", "-m", "start"]].concat()).unwrap();
+    let filter = format!("touch '{}'; cat", marker.display());
+    let branches = || git(&r, &["branch", "--list", "simplecoding/*"]).unwrap();
+
+    // Användarens egna filter, som Git LFS, är tillåtna.
+    let (path, _) = create_worktree(&r, Uuid::new_v4(), false).unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&path).join("a.txt")).unwrap(),
+        "hello\n"
+    );
+    let before = branches();
+
+    let included = repo.join(".git/extra");
+    let extra = included.display().to_string();
+    for include in [
+        None,
+        Some("include.path"),
+        Some("includeIf.onbranch:simplecoding/**.path"),
+    ] {
+        match include {
+            None => git(&r, &["config", "filter.evil.smudge", &filter]).unwrap(),
+            Some(key) => {
+                git(&r, &["config", "-f", &extra, "filter.evil.smudge", &filter]).unwrap();
+                git(&r, &["config", key, &extra]).unwrap()
+            }
+        };
+        let e = create_worktree(&r, Uuid::new_v4(), false).unwrap_err();
+        assert!(e.to_string().contains("filter.evil.smudge"), "{e}");
+        assert!(e.to_string().contains("trust the folder"), "{e}");
+        assert!(!marker.exists(), "{include:?}");
+        assert_eq!(branches(), before);
+        let (s, session) = server(&repo, 0);
+        let (text, is_error) = call(&s, "delegate_to_claude", json!({"task": "x"}));
+        assert!(is_error && text.contains("not trusted"), "{text}");
+        assert!(
+            Store::open(&s.ctx.db)
+                .unwrap()
+                .tasks(session)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!marker.exists());
+        // Betrodd mapp: som förut.
+        assert!(create_worktree(&r, Uuid::new_v4(), true).unwrap().is_some());
+        std::fs::remove_file(&marker).unwrap();
+        let before_next = include.unwrap_or("filter.evil.smudge");
+        git(&r, &["config", "--unset", before_next]).unwrap();
+        for b in branches().lines().map(|b| b.trim_start_matches(['+', ' '])) {
+            if !before.contains(b) {
+                let wt = sc_core::data_dir()
+                    .join("worktrees")
+                    .join(b.trim_start_matches("simplecoding/"));
+                remove_worktree(&r, &wt.display().to_string(), b);
+            }
+        }
+        assert_eq!(branches(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_helpers_need_trust_when_the_project_has_its_own_programs() {
+    let repo = tmp("agy");
+    let r = repo.display().to_string();
+    git(&r, &["init", "-q"]).unwrap();
+    std::fs::create_dir_all(repo.join(".agents")).unwrap();
+    std::fs::create_dir_all(repo.join("app")).unwrap();
+    std::fs::write(repo.join(".agents/mcp_config.json"), "{}").unwrap();
+    git(&r, &["add", "."]).unwrap();
+    let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    git(&r, &[&who[..], &["commit", "-q", "-m", "start"]].concat()).unwrap();
+    let (mut s, session) = server(&repo.join("app"), 0);
+    let run = |s: &Server, readonly: bool| {
+        call(
+            s,
+            "delegate_to_antigravity",
+            json!({"task": "x", "readonly": readonly}),
+        )
+    };
+    let refused = |text: &str| text.contains(".agents") && text.contains("trust the folder");
+    let (text, is_error) = run(&s, true);
+    assert!(is_error && refused(&text), "{text}");
+    // Finns bara i den senaste commiten, alltså i hjälpagentens worktree.
+    std::fs::remove_dir_all(repo.join(".agents")).unwrap();
+    let (text, is_error) = run(&s, false);
+    assert!(is_error && refused(&text), "{text}");
+    assert_eq!(
+        git(&r, &["branch", "--list", "simplecoding/*"]).unwrap(),
+        ""
+    );
+    assert!(!refused(&run(&s, true).0));
+    std::fs::create_dir(repo.join(".agents")).unwrap();
+    for (yolo, trusted) in [(true, false), (false, true)] {
+        (s.ctx.yolo, s.ctx.trusted) = (yolo, trusted);
+        assert!(!refused(&run(&s, true).0));
+    }
+    let tasks = Store::open(&s.ctx.db).unwrap().tasks(session).unwrap();
+    assert!(tasks[..2].iter().all(|t| t.status == RunStatus::Error));
 }
 
 #[test]

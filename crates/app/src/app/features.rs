@@ -22,6 +22,15 @@ impl App {
         self.enqueue(id, text, sc_core::queue::Source::User);
     }
     pub(crate) fn enqueue(&mut self, id: Uuid, text: String, source: sc_core::queue::Source) {
+        self.enqueue_from(id, text, source, false);
+    }
+    pub(crate) fn enqueue_from(
+        &mut self,
+        id: Uuid,
+        text: String,
+        source: sc_core::queue::Source,
+        phone: bool,
+    ) {
         if text.trim().is_empty() {
             return;
         }
@@ -37,7 +46,11 @@ impl App {
             );
             return;
         }
-        let key = self.queued.entry(id).or_default().add(text, source);
+        let q = self.queued.entry(id).or_default();
+        let key = q.add(text, source);
+        if phone {
+            q.mark_from_phone(key);
+        }
         self.save_queue(id);
         if !self.runs.contains_key(&id) {
             if self
@@ -56,13 +69,35 @@ impl App {
         }
         self.show_extras();
     }
-    fn advance(&mut self, id: Uuid) {
-        if let Some(item) = self.queued.get_mut(&id).and_then(|q| q.take_next()) {
-            self.start_turn(id, &item.text, &item.text);
+    /// Telefonen startar en tur, eller ställer texten i kön om agenten arbetar.
+    pub(crate) fn send_from_phone(&mut self, id: Uuid, text: String) {
+        if self.runs.contains_key(&id) {
+            self.enqueue_from(id, text, sc_core::queue::Source::User, true);
+        } else {
+            self.start_turn_from(id, &text, &text, true);
+        }
+    }
+    /// Turen räknas som telefonens, även om användaren skrev meddelandet.
+    pub(crate) fn send_now_from_phone(&mut self, session_id: Uuid, id: Uuid) {
+        if let Some(q) = self.queued.get_mut(&session_id) {
+            q.mark_from_phone(id);
+        }
+        self.queue_action(session_id, id, true);
+    }
+    pub(crate) fn advance(&mut self, id: Uuid) {
+        // Inställningarna kan ha ändrats sedan telefonens meddelande ställdes i kön.
+        let phone = self.config.allow_phone_yolo || !self.session(id).is_some_and(|s| s.yolo);
+        let Some(q) = self.queued.get_mut(&id) else {
+            return;
+        };
+        if let Some((i, item)) = q.take_sendable(phone) {
+            self.start_turn_from(id, &item.text, &item.text, item.from_phone);
             if !self.runs.contains_key(&id) {
-                self.queued.entry(id).or_default().0.insert(0, item);
+                self.queued.entry(id).or_default().0.insert(i, item);
             }
             self.save_queue(id);
+        } else if !q.is_empty() {
+            self.status(crate::relay::HELD);
         }
     }
     pub(crate) fn queue_action(&mut self, session_id: Uuid, id: Uuid, now: bool) {
@@ -82,9 +117,16 @@ impl App {
         let claude = self
             .session(session_id)
             .is_some_and(|s| s.leader == Provider::Claude);
+        let yolo = self.runs_with_full_access(session_id)
+            || self.session(session_id).is_some_and(|s| s.yolo);
         let Some(q) = self.queued.get_mut(&session_id) else {
             return;
         };
+        let from_phone = q.0.iter().any(|m| m.id == id && m.from_phone);
+        if now && from_phone && yolo && !self.config.allow_phone_yolo {
+            self.status(crate::relay::HELD);
+            return;
+        }
         if !now {
             q.remove(id);
             if self.restart.get(&session_id) == Some(&id) {
@@ -93,6 +135,12 @@ impl App {
         } else if let Some(run) = self.runs.get(&session_id) {
             if claude {
                 if let RunCtl::Local(handle) = &run.ctl
+                    && (!from_phone
+                        || crate::relay::may_inject(
+                            run.yolo,
+                            handle.has_allowed(),
+                            self.config.allow_phone_approvals,
+                        ))
                     && let Some(m) = q.0.iter().find(|m| m.id == id)
                     && handle.inject(&m.text)
                 {
@@ -765,7 +813,7 @@ impl App {
             edits_only: true,
             hidden: true,
         };
-        match self.start_spec(&session.target, spec) {
+        match self.start_spec(&session.target, spec, false) {
             Ok(ctl) => {
                 self.side_runs.insert(
                     id,

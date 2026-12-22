@@ -39,19 +39,25 @@ pub fn command(t: &RemoteTarget) -> Result<Command, String> {
     Ok(cmd)
 }
 
+/// Det enda som inloggningsskalet tolkar. Skrivet så att sh, zsh, fish och csh läser det
+/// likadant: enkla citattecken utan radbrytning, `\` eller `!`. Skriptet kommer på stdin,
+/// så det syns inte heller i processlistan. Det läses klart innan något körs, så att inget
+/// program i skriptet kan äta upp resten.
+const RUN_STDIN: &str = r#"/bin/sh -c 'eval "$(cat)"'"#;
+
+/// Kör ett POSIX-skript på VM:en, vilket inloggningsskal användaren än har.
 pub fn ssh(t: &RemoteTarget, script: &str) -> Result<String, String> {
-    let out = command(t)?
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=8",
-            "--",
-            &t.ssh_host,
-            script,
-        ])
-        .output()
-        .map_err(|e| format!("Cannot start SSH: {e}"))?;
+    let mut cmd = command(t)?;
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "--",
+        &t.ssh_host,
+        RUN_STDIN,
+    ]);
+    let out = with_stdin(cmd, script).map_err(|e| format!("Cannot start SSH: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "SSH failed ({}): {}",
@@ -60,6 +66,22 @@ pub fn ssh(t: &RemoteTarget, script: &str) -> Result<String, String> {
         ));
     }
     String::from_utf8(out.stdout).map_err(|_| "Expected UTF-8 output from SSH.".into())
+}
+
+fn with_stdin(mut cmd: Command, text: &str) -> std::io::Result<std::process::Output> {
+    use std::{io::Write, process::Stdio};
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pipe = child.stdin.take();
+    std::thread::scope(|s| {
+        // Egen tråd: ssh kan skriva mycket på stderr innan det läser. Bryts anslutningen
+        // säger slutstatusen och stderr mer än skrivfelet.
+        s.spawn(move || pipe.map(|mut p| p.write_all(text.as_bytes())));
+        child.wait_with_output()
+    })
 }
 
 pub fn folders(t: &RemoteTarget, path: &str) -> Result<(String, Vec<String>), String> {
@@ -127,6 +149,43 @@ mod tests {
             ["build", "lab"]
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn scripts_run_under_sh_whatever_the_login_shell_is() {
+        // Tecken som fish eller csh tolkar inom enkla citattecken.
+        assert!(!RUN_STDIN.contains(['\\', '!', '\n']));
+        let mut tested = 0;
+        for shell in ["sh", "bash", "dash", "zsh", "fish", "csh", "tcsh"] {
+            let run = |script: &str| {
+                let mut cmd = Command::new(shell);
+                cmd.args(["-c", RUN_STDIN]);
+                with_stdin(cmd, script)
+            };
+            let script = r#"set -eu
+list="a b"
+n=0; for x in $list; do n=$((n+1)); done
+cat
+printf '%s|%s\n' "$n" 'it'"'"'s \ !'
+tr '\0' ' ' < /proc/$$/cmdline 2>/dev/null | grep -c SECRET || true
+exit 3 # SECRET
+"#;
+            let Ok(out) = run(script) else { continue };
+            tested += 1;
+            assert_eq!(out.status.code(), Some(3), "{shell}");
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                "2|it's \\ !\n0\n",
+                "{shell}"
+            );
+        }
+        assert!(tested >= 1);
+        // Mer än en pipe rymmer, åt båda hållen.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", RUN_STDIN]);
+        let big = format!("printf %s '{}'", "x".repeat(300_000));
+        assert_eq!(with_stdin(cmd, &big).unwrap().stdout.len(), 300_000);
+    }
+
     #[test]
     fn browse_quoted_folder() {
         let (cwd, names) = list_folders("/home/dev's files", |script| {

@@ -4,6 +4,12 @@ bindir="$HOME/.local/bin"
 config="$HOME/.config/simplecoding"
 units="$HOME/.config/systemd/user"
 
+# A login without a terminal can lack this, and systemctl --user then fails.
+runtime="/run/user/$(id -u)"
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "$runtime" ]; then
+    export XDG_RUNTIME_DIR="$runtime"
+fi
+
 # Check both services before changing anything.
 for name in daemon server; do
     envfile="$config/$name.env"
@@ -45,6 +51,9 @@ restart() {
     sleep 1
     # The old process would keep accepting the old token.
     if pgrep -u "$(id -u)" -fx "$bin" >/dev/null 2>&1; then return 1; fi
+    # The file may be older than umask above.
+    : >> "$config/$1.log"
+    chmod 600 "$config/$1.log"
     (
         while IFS= read -r line || [ -n "$line" ]; do
             case "$line" in SIMPLECODING_*=*) export "$line";; esac

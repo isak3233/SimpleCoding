@@ -14,7 +14,7 @@ sc-store.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 ureq.workspace = true

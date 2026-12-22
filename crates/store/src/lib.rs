@@ -80,7 +80,10 @@ CREATE INDEX IF NOT EXISTS usage_by_time ON usage(created_at);
 ";
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
-const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
+/// `owned` synkas aldrig: raden skapades eller togs över på den här datorn, se `sync`.
+const ADDED_COLUMNS: [(&str, &str, &str); 5] = [
+    ("projects", "owned", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "effort", "TEXT"),
     ("sessions", "workflow", "TEXT"),
@@ -224,17 +227,86 @@ impl Store {
             }
         }
         c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        Ok(Store(c))
+        let store = Store(c);
+        store.own_existing_rows()?;
+        Ok(store)
+    }
+
+    /// Engång per databas: allt lokalt som fanns före `owned` räknas som datorns eget.
+    /// En markör i `meta` i stället för versionen, som en äldre app kan skriva tillbaka.
+    fn own_existing_rows(&self) -> Result<()> {
+        const DONE: &str = "owned_rows";
+        if self.meta(DONE)?.is_some() {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.0,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        // En annan process kan ha hunnit före medan vi väntade på låset.
+        if self.meta(DONE)?.is_none() {
+            for table in ["projects", "sessions"] {
+                let sql =
+                    format!("UPDATE {table} SET owned=1 WHERE substr(target,1,7) <> 'remote:'");
+                tx.execute(&sql, [])?;
+            }
+            self.set_meta(DONE, "1")?;
+        }
+        tx.commit()
+    }
+
+    // ---- Ägda rader ----
+
+    /// Användaren skriver själv i chatten på den här datorn.
+    pub fn adopt_session(&self, id: Uuid) -> Result<()> {
+        self.adopt("sessions", id)
+    }
+
+    /// Användaren väljer själv projektet för en ny chat på den här datorn.
+    pub fn adopt_project(&self, id: Uuid) -> Result<()> {
+        self.adopt("projects", id)
+    }
+
+    fn adopt(&self, table: &str, id: Uuid) -> Result<()> {
+        let sql = format!(
+            "UPDATE {table} SET owned=1 WHERE id=?1 AND owned=0 AND substr(target,1,7) <> 'remote:'"
+        );
+        self.0.execute(&sql, [id.to_string()])?;
+        Ok(())
+    }
+
+    /// Lokala projekt och chattar som telefonen får använda. Rader som bara kommit via sync
+    /// är inte med, för dem kan den som styr servern ha hittat på.
+    pub fn owned_projects(&self) -> Result<std::collections::HashSet<Uuid>> {
+        self.owned("projects")
+    }
+
+    pub fn owned_sessions(&self) -> Result<std::collections::HashSet<Uuid>> {
+        self.owned("sessions")
+    }
+
+    fn owned(&self, table: &str) -> Result<std::collections::HashSet<Uuid>> {
+        let mut q = self.0.prepare(&format!(
+            "SELECT id FROM {table} WHERE owned=1 AND deleted_at IS NULL"
+        ))?;
+        q.query_map([], |r| uuid_col(r, 0))?.collect()
     }
 
     // ---- Projekt ----
 
     pub fn upsert_project(&self, p: &Project) -> Result<()> {
         self.0.execute(
-            "INSERT INTO projects (id, name, path, target, updated_at, dirty) VALUES (?1,?2,?3,?4,?5,1)
+            "INSERT INTO projects (id, name, path, target, updated_at, dirty, owned)
+             VALUES (?1,?2,?3,?4,?5,1,substr(?4,1,7) <> 'remote:')
              ON CONFLICT(id) DO UPDATE SET name=?2, path=?3, target=?4, updated_at=?5,
                  deleted_at=NULL, dirty=1",
-            params![p.id.to_string(), p.name, p.path, p.target.key(), p.updated_at],
+            params![
+                p.id.to_string(),
+                p.name,
+                p.path,
+                p.target.key(),
+                p.updated_at
+            ],
         )?;
         Ok(())
     }
@@ -285,8 +357,8 @@ impl Store {
         self.0.execute(
             "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
                  remote_control, conversation_id, status, updated_at, archived, effort, workflow,
-                 dirty)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,1)
+                 dirty, owned)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,1,substr(?7,1,7) <> 'remote:')
              ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
                  workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
                  status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15,
@@ -740,6 +812,53 @@ pub(crate) mod tests {
         let sessions = store.sessions().unwrap();
         assert_eq!(sessions.len(), 1);
         assert!(!sessions[0].archived);
+        assert_eq!(store.owned_sessions().unwrap().len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_rows_from_before_the_upgrade_are_owned_and_only_once() {
+        let dir = std::env::temp_dir().join(format!("sc-owned-{}", Uuid::new_v4()));
+        let path = dir.join("data.db");
+        let (project, session) = {
+            let store = Store::open(&path).unwrap();
+            let (p, s) = sample(&store);
+            let vm = Project::new("/vm", Target::Remote { name: "vm".into() });
+            store.upsert_project(&vm).unwrap();
+            // Som databasen såg ut före uppgraderingen.
+            store
+                .0
+                .execute_batch(
+                    "ALTER TABLE projects DROP COLUMN owned; ALTER TABLE sessions DROP COLUMN owned;
+                     DELETE FROM meta WHERE key='owned_rows'; PRAGMA user_version=3;",
+                )
+                .unwrap();
+            (p.id, s.id)
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.owned_projects().unwrap(), [project].into());
+        assert_eq!(store.owned_sessions().unwrap(), [session].into());
+        // En äldre app skriver tillbaka sitt versionsnummer; synkade rader förblir främmande.
+        store
+            .0
+            .execute_batch("UPDATE sessions SET owned=0; PRAGMA user_version=2;")
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(store.owned_sessions().unwrap().is_empty());
+        // Att spara raden räcker inte, bara att användaren tar över den.
+        store
+            .update_session(session, |s| s.archived = true)
+            .unwrap();
+        assert!(store.owned_sessions().unwrap().is_empty());
+        store.adopt_session(session).unwrap();
+        assert_eq!(store.owned_sessions().unwrap(), [session].into());
+        assert!(
+            !serde_json::to_string(&store.pending_changes().unwrap())
+                .unwrap()
+                .contains("owned")
+        );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

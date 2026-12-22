@@ -146,7 +146,7 @@ impl App {
                 return;
             }
         };
-        match self.start_spec(&session.target, spec) {
+        match self.start_spec(&session.target, spec, false) {
             Ok(ctl) => {
                 self.summary_runs.insert(
                     id,

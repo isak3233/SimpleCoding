@@ -20,11 +20,10 @@ async fn main() -> anyhow::Result<()> {
         "simplecoding-daemon listening on {address} (data in {})",
         data.display()
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    daemon.stop_all();
+    tokio::select! {
+        result = axum::serve(listener, app) => result?,
+        () = simplecoding_daemon::stop_signal() => {}
+    }
+    daemon.shutdown().await;
     Ok(())
 }

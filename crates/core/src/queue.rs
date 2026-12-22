@@ -18,6 +18,9 @@ pub struct QueuedMessage {
     pub source: Source,
     #[serde(default)]
     pub created_at: i64,
+    /// Skrivet eller skickat från telefonen till en chat på datorn, som då är strängare.
+    #[serde(default)]
+    pub from_phone: bool,
 }
 impl QueuedMessage {
     pub fn badge(&self) -> &'static str {
@@ -61,6 +64,7 @@ impl Queue {
             text,
             source,
             created_at: crate::now(),
+            from_phone: false,
         });
         id
     }
@@ -71,6 +75,16 @@ impl Queue {
     pub fn take_next(&mut self) -> Option<QueuedMessage> {
         let id = self.0.first()?.id;
         self.remove(id)
+    }
+    /// Nästa meddelande och dess plats. Telefonens hoppas över om de inte får skickas nu.
+    pub fn take_sendable(&mut self, phone: bool) -> Option<(usize, QueuedMessage)> {
+        let i = self.0.iter().position(|m| phone || !m.from_phone)?;
+        Some((i, self.0.remove(i)))
+    }
+    pub fn mark_from_phone(&mut self, id: Uuid) {
+        for m in self.0.iter_mut().filter(|m| m.id == id) {
+            m.from_phone = true;
+        }
     }
     pub fn force(&mut self, id: Uuid) -> bool {
         let Some(item) = self.remove(id) else {
@@ -86,6 +100,19 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phone_messages_can_be_held_back() {
+        let mut q = Queue::default();
+        let phone = q.add("phone".into(), Source::User);
+        let mine = q.add("mine".into(), Source::User);
+        q.mark_from_phone(phone);
+        let saved = serde_json::to_string(&q).unwrap();
+        assert_eq!(serde_json::from_str::<Queue>(&saved).unwrap(), q);
+        let (i, item) = q.take_sendable(false).unwrap();
+        assert_eq!((i, item.id), (1, mine));
+        assert_eq!(q.take_sendable(false), None);
+        assert_eq!(q.take_sendable(true).unwrap().1.id, phone);
+    }
     #[test]
     fn ordered_force_and_remove() {
         let mut q = Queue::default();

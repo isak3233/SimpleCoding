@@ -224,7 +224,7 @@ fn computer_host() {
     send(
         &mut ws,
         ClientMsg::ComputerSessions {
-            sessions: relay::sessions(&store.sessions().unwrap()),
+            sessions: relay::sessions(&store.sessions().unwrap(), &store.owned_sessions().unwrap()),
         },
     );
     loop {
@@ -262,13 +262,16 @@ fn computer_host() {
                 &mut ws,
                 ClientMsg::ComputerChatCreated {
                     request_id,
-                    session: relay::sessions(std::slice::from_ref(&s)).remove(0),
+                    session: relay::sessions(std::slice::from_ref(&s), &[s.id].into()).remove(0),
                 },
             );
             send(
                 &mut ws,
                 ClientMsg::ComputerSessions {
-                    sessions: relay::sessions(&store.sessions().unwrap()),
+                    sessions: relay::sessions(
+                        &store.sessions().unwrap(),
+                        &store.owned_sessions().unwrap(),
+                    ),
                 },
             );
             (request_id, s.id, Action::Send(chat.text))
@@ -279,6 +282,7 @@ fn computer_host() {
         };
         if let Err(message) = relay::validate(
             store.session(id).unwrap().as_ref(),
+            store.owned_sessions().unwrap().contains(&id),
             false,
             &action,
             &Default::default(),

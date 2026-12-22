@@ -19,10 +19,30 @@ impl Default for Permissions {
     }
 }
 
+/// Verktyg med *Always allow* i den pågående turen.
+#[derive(Default)]
+pub(super) struct Allowed {
+    pub tools: Vec<String>,
+    /// Räknas upp vid varje nollställning. Ett svar från före den får inte lägga till igen.
+    resets: u64,
+}
+
+impl Allowed {
+    pub fn new(tools: Vec<String>) -> Self {
+        Self { tools, resets: 0 }
+    }
+    pub fn reset(&mut self) {
+        self.tools.clear();
+        self.resets += 1;
+    }
+}
+
 pub(super) struct Pending {
     pub request: ApprovalRequest,
     pub deadline: Instant,
     pub decision: Option<(ApprovalAnswer, &'static str)>,
+    /// `Allowed::resets` när svaret gavs.
+    pub resets: u64,
 }
 
 pub(super) fn response(r: &ApprovalRequest, a: &ApprovalAnswer) -> Value {
@@ -37,17 +57,23 @@ pub(super) fn response(r: &ApprovalRequest, a: &ApprovalAnswer) -> Value {
 }
 
 impl Pending {
-    pub fn decide(&mut self, answer: ApprovalAnswer, by: &'static str) -> bool {
+    pub fn decide(
+        &mut self,
+        answer: ApprovalAnswer,
+        by: &'static str,
+        allowed: &std::sync::Mutex<Allowed>,
+    ) -> bool {
         if self.decision.is_some() || Instant::now() >= self.deadline {
             return false;
         }
+        self.resets = allowed.lock().unwrap().resets;
         self.decision = Some((answer, by));
         true
     }
 
     pub fn resolve(
         self,
-        allowed: &std::sync::Mutex<Vec<String>>,
+        allowed: &std::sync::Mutex<Allowed>,
         write: impl FnOnce(Value) -> bool,
     ) -> AgentEvent {
         let request = self.request;
@@ -62,8 +88,10 @@ impl Pending {
         }
         if answer.allow && answer.always_for_chat {
             let mut allowed = allowed.lock().unwrap();
-            if !allowed.contains(&request.tool) {
-                allowed.push(request.tool.clone());
+            if allowed.resets != self.resets {
+                answer.always_for_chat = false;
+            } else if !allowed.tools.contains(&request.tool) {
+                allowed.tools.push(request.tool.clone());
             }
         }
         AgentEvent::ApprovalResolved {
@@ -93,4 +121,43 @@ fn haiku_stdio_round_trip() {
             serde_json::from_str::<Value>(lines.next().unwrap()).unwrap()
         );
     }
+}
+
+#[test]
+fn an_answer_from_before_a_reset_only_counts_once() {
+    let allowed = std::sync::Mutex::new(Allowed::default());
+    let always = |reset: bool| {
+        let mut p = Pending {
+            request: ApprovalRequest {
+                id: "1".into(),
+                session_id: uuid::Uuid::nil(),
+                tool: "Bash".into(),
+                summary: String::new(),
+                input_json: "{}".into(),
+                created_at: 0,
+            },
+            deadline: Instant::now() + Duration::from_secs(60),
+            decision: None,
+            resets: 0,
+        };
+        assert!(p.decide(
+            ApprovalAnswer::new("1".into(), true, true),
+            "User",
+            &allowed
+        ));
+        let event = p.resolve(&allowed, |_| {
+            // Nollställningen kommer medan svaret skrivs till agenten.
+            if reset {
+                allowed.lock().unwrap().reset();
+            }
+            true
+        });
+        let AgentEvent::ApprovalResolved { answer, .. } = event else {
+            panic!()
+        };
+        assert!(answer.allow);
+        (answer.always_for_chat, allowed.lock().unwrap().tools.len())
+    };
+    assert_eq!(always(true), (false, 0));
+    assert_eq!(always(false), (true, 1));
 }

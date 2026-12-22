@@ -7,7 +7,7 @@ pub mod process;
 mod project;
 pub mod usage;
 
-pub use project::{git_root, has_claude_settings};
+pub use project::{agy_customizations, git_root, has_claude_settings};
 
 use sc_core::protocol::RunSpec;
 use sc_core::{AgentAdapter, CommandSpec, EventParser, McpServer, Provider, RunRequest};
@@ -323,6 +323,19 @@ pub fn prepare_helper(
     run: &RunSpec,
     trusted: bool,
 ) -> Result<(Command, Box<dyn EventParser>), String> {
+    // Ledaren får starta hjälpagenter utan att fråga, så här finns ingen som kan säga nej.
+    if run.provider == Provider::Antigravity
+        && !run.yolo
+        && !trusted
+        && let Some(found) = agy_customizations(Path::new(&run.workdir))
+    {
+        return Err(format!(
+            "Antigravity was not started: it would run programs from {} without asking, and this \
+             folder is not trusted. Use another agent, or ask the user to trust the folder in \
+             SimpleCoding.",
+            found.display()
+        ));
+    }
     prepare_inner(run, None, false, false, trusted).map(|p| (p.cmd, p.parser))
 }
 
