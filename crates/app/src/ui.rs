@@ -429,7 +429,14 @@ mod tests {
             groups: &groups,
             selected: None,
         };
-        let rows = sidebar(&[p.clone()], &[s.clone()], None, None, false, &h);
+        let rows = sidebar(
+            std::slice::from_ref(&p),
+            std::slice::from_ref(&s),
+            None,
+            None,
+            false,
+            &h,
+        );
         let summary: Vec<_> = rows
             .iter()
             .map(|r| (r.kind.to_string(), r.title.to_string(), r.expanded))
