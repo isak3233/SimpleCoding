@@ -416,12 +416,14 @@ impl App {
         w.set_folders(ModelRc::from(folders.as_slice()));
         show_rights(w, &self.computers);
     }
-    fn request_usage(&mut self, w: &Phone, check_claude: bool) {
+    fn request_usage(&mut self, w: &Phone) {
         if self.usage_pending.is_none() && w.get_online() {
             self.usage_pending = Some(std::time::Instant::now());
             w.set_usage_status("".into());
             w.set_usage_busy(true);
-            self.send(ClientMsg::Usage { check_claude });
+            self.send(ClientMsg::Usage {
+                check_claude: false,
+            });
         }
     }
     fn refresh(&self) {
@@ -604,7 +606,7 @@ impl App {
                         self.send(ClientMsg::ModelCatalog);
                     }
                     if w.get_page() == 7 {
-                        self.request_usage(w, false);
+                        self.request_usage(w);
                     }
                     if self.computers.current.is_none()
                         && let Some(c) = &self.chat
@@ -1014,9 +1016,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
             helpers::detail(ui, task);
         }
     });
-    callback!(on_usage, |a, ui, check_claude| {
+    callback!(on_usage, |a, ui| {
         ui.set_page(7);
-        a.request_usage(ui, check_claude);
+        a.request_usage(ui);
     });
     callback!(on_refresh, |a, ui| {
         if ui.get_online() {

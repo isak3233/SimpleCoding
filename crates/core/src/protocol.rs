@@ -229,6 +229,8 @@ pub enum ClientMsg {
 
     ModelCatalog,
     Usage {
+        /// Kept for wire compatibility with older clients and daemons; ignored by current daemons.
+        /// New clients send `false` so older daemons do not run a Haiku prompt.
         #[serde(default)]
         check_claude: bool,
     },

@@ -893,7 +893,7 @@ export component MainWindow inherits Window {
     in property <bool> usage-busy;
     in property <string> usage-message;
     callback open-usage();
-    callback refresh-usage(bool);
+    callback refresh-usage();
     callback show-usage();
 
     // Toppfält
@@ -2469,7 +2469,7 @@ export component MainWindow inherits Window {
                         spacing: Ui.sm;
                         Text { text: "Usage"; font-size: Type.title; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                         Tooltip { hint: "Choose which computer's sign-ins to check";
-                            ComboBox { enabled: !root.usage-busy; model: root.targets; current-index <=> root.usage-target; selected => { root.show-usage(); root.refresh-usage(false); } }
+                            ComboBox { enabled: !root.usage-busy; model: root.targets; current-index <=> root.usage-target; selected => { root.show-usage(); root.refresh-usage(); } }
                         }
                         Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.usage-open = false; } } }
                     }
@@ -2511,13 +2511,10 @@ export component MainWindow inherits Window {
                         spacing: Ui.sm; height: Ui.control;
                         if root.usage-busy: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
                         Tooltip { horizontal-stretch: 1; hint: root.usage-message;
-                            Text { text: root.usage-message != "" ? root.usage-message : "Claude limits update after every Claude chat."; overflow: elide; color: Ui.muted; vertical-alignment: center; }
+                            Text { text: root.usage-message != "" ? root.usage-message : "Checks all agents directly without using quota."; overflow: elide; color: Ui.muted; vertical-alignment: center; }
                         }
-                        Tooltip { hint: "Check Claude too. This sends a tiny request (a few tokens) with Haiku.";
-                            Button { text: "Check Claude"; enabled: !root.usage-busy; clicked => { root.refresh-usage(true); } }
-                        }
-                        Tooltip { hint: "Read Codex and Antigravity limits again (free)";
-                            Button { text: "Refresh"; primary: true; enabled: !root.usage-busy; clicked => { root.refresh-usage(false); } }
+                        Tooltip { hint: "Read quota directly from all agents (free)";
+                            Button { text: "Refresh"; primary: true; enabled: !root.usage-busy; clicked => { root.refresh-usage(); } }
                         }
                     }
                 }

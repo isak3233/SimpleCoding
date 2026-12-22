@@ -368,7 +368,7 @@ export component Phone inherits Window {
     in property <[UsageCard]> usage-cards;
     in property <string> usage-status;
     in property <bool> usage-busy;
-    callback usage(bool);
+    callback usage();
     in property <string> project;
     in-out property <string> draft;
     private property <bool> confirming;
@@ -586,7 +586,7 @@ export component Phone inherits Window {
                     }
                     summarize-touch := TouchArea { clicked => { root.summarize(); } }
                 }
-                if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(false); } }
+                if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(); } }
                 if root.page == 1: Action { caption: "Refresh"; width: 84px; tapped => { root.refresh(); } }
                 if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
             }
@@ -737,13 +737,11 @@ export component Phone inherits Window {
                             }
                         }
                     }
-                    Hint { text: "Check Claude runs a tiny Haiku request and uses a small amount of your quota."; wrap: word-wrap; }
                 }
             }
             if root.page == 7: HorizontalLayout {
                 spacing: 10px;
-                Action { caption: root.usage-busy ? "Checking…" : "Refresh"; primary: true; enabled: root.online && !root.usage-busy; tapped => { root.usage(false); } }
-                Action { caption: "Check Claude"; enabled: root.online && !root.usage-busy; tapped => { root.usage(true); } }
+                Action { caption: root.usage-busy ? "Checking…" : "Refresh"; primary: true; enabled: root.online && !root.usage-busy; tapped => { root.usage(); } }
             }
 
             if root.page == 8: Flickable {

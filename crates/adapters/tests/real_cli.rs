@@ -137,3 +137,23 @@ fn antigravity_effort_and_instructions() {
     report("agy", &e, s);
     assert_eq!(s, RunStatus::Done);
 }
+
+#[test]
+#[ignore]
+fn usage_probe_local_reads_all_three_clis() {
+    let readings = sc_adapters::usage::probe_local();
+    assert_eq!(readings.len(), 3);
+    for r in &readings {
+        println!("== {} (at {}): {:?}", r.provider.label(), r.at, r.result);
+    }
+    for r in readings {
+        let windows = r
+            .result
+            .unwrap_or_else(|e| panic!("{} failed: {e}", r.provider.label()));
+        assert!(
+            !windows.is_empty(),
+            "{} returned no windows",
+            r.provider.label()
+        );
+    }
+}
