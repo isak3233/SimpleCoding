@@ -1357,6 +1357,36 @@ fn desktop_chat_scrolling_and_tool_rows() -> Result<()> {
     assert!(w.get_chat_following());
     assert!(!w.get_show_scroll_down());
 
+    // Expanding and collapsing at the bottom keeps following.
+    app.toggle_run(tool_run_start);
+    pump(&w)?;
+    assert!(!w.get_chat_following());
+    app.toggle_run(tool_run_start);
+    pump(&w)?;
+    assert!(w.get_chat_following(), "collapse at bottom must follow");
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "\nAfter collapse:\n- one\n- two\n- three\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "stream after expand and collapse");
+
+    // Expanded and left open: streaming does not move the view.
+    app.toggle_run(tool_run_start);
+    pump(&w)?;
+    let pos_expanded = w.invoke_chat_scroll_pos();
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "\nWhile expanded:\n- one\n- two\n- three\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert!((w.invoke_chat_scroll_pos() - pos_expanded).abs() <= 4.0);
+    app.toggle_run(tool_run_start);
+    w.invoke_scroll_to_bottom();
+    pump(&w)?;
+
     // 5. Expanding a tool row must not make the view jump (and survives streaming).
     let pos_before_expand = w.invoke_chat_scroll_pos();
     app.toggle_run(tool_run_start);
@@ -2532,9 +2562,7 @@ fn desktop_tables_render_scroll_and_stream() -> Result<()> {
     let mut first_table_rc = None;
     for chunk in chunks {
         app.transcript(chat.id)
-            .apply(&sc_core::AgentEvent::TextDelta {
-                text: chunk.into(),
-            });
+            .apply(&sc_core::AgentEvent::TextDelta { text: chunk.into() });
         app.show_chat();
         pump(&w)?;
         let pos_now = w.invoke_chat_scroll_pos();

@@ -1232,6 +1232,40 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
     assert!(w.get_chat_follow());
     assert!(!w.get_chat_scroll_down_visible());
 
+    // Expanding and collapsing at the bottom keeps following.
+    toggle_tool_run(&w, &mut c, tool_run_start);
+    pump(&w)?;
+    assert!(!w.get_chat_follow());
+    toggle_tool_run(&w, &mut c, tool_run_start);
+    pump(&w)?;
+    assert!(w.get_chat_follow(), "collapse at bottom must follow");
+    push(
+        &mut c,
+        E::TextDelta {
+            text: "\nAfter collapse:\n- one\n- two\n- three\n".into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    assert_at_bottom(&w, "stream after expand and collapse");
+
+    // Expanded and left open: streaming does not move the view.
+    toggle_tool_run(&w, &mut c, tool_run_start);
+    pump(&w)?;
+    let y_expanded = w.get_chat_content_y();
+    push(
+        &mut c,
+        E::TextDelta {
+            text: "\nWhile expanded:\n- one\n- two\n- three\n".into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    assert!((w.get_chat_content_y() - y_expanded).abs() <= 4.0);
+    toggle_tool_run(&w, &mut c, tool_run_start);
+    w.invoke_stick_to_bottom();
+    pump(&w)?;
+
     // 6. Expanding a tool row does not make the view jump (and survives streaming).
     let y_before_expand = w.get_chat_content_y();
     toggle_tool_run(&w, &mut c, tool_run_start);
@@ -2099,12 +2133,7 @@ fn mobile_tables_render_scroll_and_stream() -> Result<()> {
     ];
     let mut first_table_rc = None;
     for chunk in chunks {
-        push(
-            &mut c,
-            E::TextDelta {
-                text: chunk.into(),
-            },
-        );
+        push(&mut c, E::TextDelta { text: chunk.into() });
         show_chat(&w, &mut c);
         pump(&w)?;
         let y_now = w.get_chat_content_y();

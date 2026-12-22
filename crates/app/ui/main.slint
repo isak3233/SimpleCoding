@@ -1662,11 +1662,15 @@ export component MainWindow inherits Window {
                                 root.anchor-prepended();
                                 root.chat-follow = false;
                             } else if root.chat-suppress-scroll {
-                                if root.chat-follow && self.content-y > bottom + 1px {
+                                // A row was expanded or collapsed: follow if the view is now at the bottom.
+                                if self.content-y > bottom + 1px {
                                     root.chat-follow = false;
+                                    root.chat-prev-bottom = bottom;
+                                } else {
+                                    root.snap-to-bottom();
+                                    root.chat-follow = true;
                                 }
                                 root.chat-suppress-scroll = false;
-                                root.chat-prev-bottom = bottom;
                             } else if root.chat-follow {
                                 root.snap-to-bottom();
                             } else {

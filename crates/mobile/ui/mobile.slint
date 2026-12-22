@@ -1000,11 +1000,15 @@ export component Phone inherits Window {
                             self.anchor-prepended();
                             root.chat-follow = false;
                         } else if root.chat-suppress-scroll {
-                            if root.chat-follow && self.content-y > bottom + 1px {
+                            // A row was expanded or collapsed: follow if the view is now at the bottom.
+                            if self.content-y > bottom + 1px {
                                 root.chat-follow = false;
+                                self.prev-bottom = bottom;
+                            } else {
+                                self.snap();
+                                root.chat-follow = true;
                             }
                             root.chat-suppress-scroll = false;
-                            self.prev-bottom = bottom;
                         } else if root.chat-follow {
                             self.snap();
                         } else {
