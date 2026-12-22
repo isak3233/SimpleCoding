@@ -6,7 +6,7 @@ use crate::AgentEntry;
 pub use sc_core::summary::summary_id;
 use sc_core::summary::{self, log_entries};
 
-/// Collapsible helper-agent group under a chat (sidebar and conversation cards).
+/// Collapsible helper-agent group under a chat in the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum HelperGroup {
     InProgress,
@@ -65,27 +65,19 @@ pub(crate) fn split_tasks(tasks: &[sc_core::Task]) -> (Vec<&sc_core::Task>, Vec<
     (in_progress, done)
 }
 
-/// Per-(chat, group) open/collapsed overrides. Sidebar defaults to "In progress" open and
-/// "Done" collapsed (`Default`); chat cards default to both collapsed (`collapsed`).
+/// Per-(chat, group) open/collapsed overrides in the sidebar. Defaults to "In progress"
+/// open and "Done" collapsed.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct GroupOpenState {
-    all_collapsed: bool,
     overrides: HashMap<(Uuid, HelperGroup), bool>,
 }
 
 impl GroupOpenState {
-    pub(crate) fn collapsed() -> Self {
-        Self {
-            all_collapsed: true,
-            overrides: HashMap::new(),
-        }
-    }
-
     pub(crate) fn is_open(&self, chat: Uuid, group: HelperGroup) -> bool {
         self.overrides
             .get(&(chat, group))
             .copied()
-            .unwrap_or_else(|| !self.all_collapsed && group.default_open())
+            .unwrap_or_else(|| group.default_open())
     }
 
     pub(crate) fn toggle(&mut self, chat: Uuid, group: HelperGroup) -> bool {
@@ -209,16 +201,6 @@ impl App {
             self.sidebar_groups.toggle(chat_id, group);
             self.refresh_sidebar();
         }
-    }
-
-    pub fn toggle_task_group(&mut self, group: &str) {
-        let Some(id) = self.current else { return };
-        let Some(group) = HelperGroup::from_id(group) else {
-            return;
-        };
-        self.window.invoke_suppress_next_scroll();
-        self.task_card_groups.toggle(id, group);
-        self.show_tasks();
     }
 
     /// Läser om antalet uppgifter och uppdaterar sidopanel och agentvy om något ändrats.
@@ -559,15 +541,6 @@ mod tests {
         assert!(state.is_open(chat_b, HelperGroup::Done));
         state.remove_chat(chat_b);
         assert!(!state.is_open(chat_b, HelperGroup::Done));
-
-        // Chat card groups default to both collapsed and keep user toggles.
-        let mut chat_state = GroupOpenState::collapsed();
-        assert!(!chat_state.is_open(chat_a, HelperGroup::InProgress));
-        assert!(!chat_state.is_open(chat_a, HelperGroup::Done));
-        assert!(chat_state.toggle(chat_a, HelperGroup::InProgress));
-        assert!(chat_state.is_open(chat_a, HelperGroup::InProgress));
-        assert!(!chat_state.is_open(chat_a, HelperGroup::Done));
-        assert!(!chat_state.is_open(chat_b, HelperGroup::InProgress));
     }
 
     #[test]

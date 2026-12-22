@@ -143,14 +143,6 @@ fn wire(w: &MainWindow) {
     w.on_toggle_item(|i| {
         with_app(|a| a.toggle_item(i.max(0) as usize));
     });
-    w.on_toggle_task(|id| {
-        if let Some(id) = uuid(&id) {
-            with_app(|a| a.toggle_task(id));
-        }
-    });
-    w.on_toggle_task_group(|group| {
-        with_app(|a| a.toggle_task_group(&group));
-    });
     w.on_answer_approval(|key, allow, always| {
         with_app(|app| {
             if let Some(s) = app.current_session() {

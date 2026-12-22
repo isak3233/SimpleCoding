@@ -85,9 +85,6 @@ pub struct App {
     chat_rows: Vec<sc_core::tools::Row>,
     chat_window_start: Option<usize>,
     chat_item_count: usize,
-    task_model: Rc<VecModel<crate::TaskGroup>>,
-    task_count: usize,
-    expanded_tasks: Vec<Uuid>,
     search_hits: Option<Vec<Uuid>>,
     pub remote: crate::remote::Remotes,
     pub sync: crate::sync::State,
@@ -116,9 +113,8 @@ pub struct App {
     task_counts: HashMap<Uuid, (usize, usize)>,
     /// Chattar som användaren fällt ut eller ihop i sidopanelen.
     chat_helpers: helpers::ChatHelperExpansion,
-    /// Grupptillstånd ("In progress" / "Done") per chat i sidopanelen och i chattvyn.
+    /// Grupptillstånd ("In progress" / "Done") per chat i sidopanelen.
     sidebar_groups: helpers::GroupOpenState,
-    task_card_groups: helpers::GroupOpenState,
     /// Hjälpagenten som visas i agentvyn.
     agent_view: Option<Uuid>,
     agent_entries_model: Rc<VecModel<crate::AgentEntry>>,
@@ -161,10 +157,8 @@ impl App {
     pub fn new(window: MainWindow, store: Store, config: Config) -> App {
         ui::set_mono_font(&window);
         let chat_model = Rc::new(VecModel::default());
-        let task_model = Rc::new(VecModel::default());
         let agent_entries_model = Rc::new(VecModel::default());
         window.set_messages(ModelRc::from(chat_model.clone()));
-        window.set_tasks(ModelRc::from(task_model.clone()));
         window.set_agent_entries(ModelRc::from(agent_entries_model.clone()));
         window.set_providers(ModelRc::new(VecModel::from(
             Provider::ALL
@@ -187,9 +181,6 @@ impl App {
             chat_rows: Vec::new(),
             chat_window_start: None,
             chat_item_count: 0,
-            task_model,
-            task_count: 0,
-            expanded_tasks: Vec::new(),
             search_hits: None,
             remote: Default::default(),
             sync: Default::default(),
@@ -209,7 +200,6 @@ impl App {
             task_counts: HashMap::new(),
             chat_helpers: Default::default(),
             sidebar_groups: Default::default(),
-            task_card_groups: helpers::GroupOpenState::collapsed(),
             agent_view: None,
             agent_entries_model,
             agent_cache: None,
@@ -476,7 +466,6 @@ impl App {
         self.task_counts.remove(&id);
         self.chat_helpers.remove_chat(id);
         self.sidebar_groups.remove_chat(id);
-        self.task_card_groups.remove_chat(id);
         self.sessions.retain(|s| s.id != id);
         if self.current == Some(id) {
             self.current = None;
@@ -532,8 +521,6 @@ impl App {
         self.chat_rows.clear();
         self.chat_window_start = None;
         self.chat_item_count = 0;
-        self.task_model.set_vec(Vec::new());
-        self.task_count = 0;
         self.window.set_hidden_messages(0);
         self.refresh_workflows();
         self.detect_questions(id);
@@ -599,8 +586,6 @@ impl App {
             self.chat_window_start = None;
             self.chat_item_count = 0;
             self.window.set_hidden_messages(0);
-            self.task_model.set_vec(Vec::new());
-            self.task_count = 0;
             return;
         };
         let running = self.runs.contains_key(&id);
@@ -715,33 +700,14 @@ impl App {
         self.chat_rows = visible.to_vec();
         self.chat_window_start = (!grouped.is_empty()).then_some(new_start);
         self.window.set_hidden_messages(new_start as i32);
-        let tasks_added = self.show_tasks();
         self.show_extras();
         if reveal_earlier {
             // Scroll position is anchored by prepare_prepend(); do not jump.
         } else if user_sent {
             self.window.invoke_scroll_to_bottom();
-        } else if any_updated || tasks_added {
+        } else if any_updated {
             self.window.invoke_follow_if_pinned();
         }
-    }
-
-    pub fn show_tasks(&mut self) -> bool {
-        let Some(id) = self.current else {
-            return false;
-        };
-        let prev = self.task_count;
-        let tasks = self.store.tasks(id).unwrap_or_default();
-        let added = tasks.len() > prev;
-        self.task_count = tasks.len();
-        ui::sync_task_groups(
-            &self.task_model,
-            id,
-            &tasks,
-            &self.task_card_groups,
-            &self.expanded_tasks,
-        );
-        added
     }
 
     pub fn toggle_run(&mut self, start: usize) {
@@ -775,19 +741,6 @@ impl App {
             }
             t.clean();
         }
-    }
-
-    pub fn toggle_task(&mut self, task_id: Uuid) {
-        if self.current.is_none() {
-            return;
-        }
-        self.window.invoke_suppress_next_scroll();
-        if let Some(pos) = self.expanded_tasks.iter().position(|x| *x == task_id) {
-            self.expanded_tasks.remove(pos);
-        } else {
-            self.expanded_tasks.push(task_id);
-        }
-        self.show_tasks();
     }
 
     pub(crate) fn info(&mut self, id: Uuid, text: &str) {
@@ -1327,11 +1280,8 @@ impl App {
         crate::sync::start(self);
     }
 
-    /// Uppdaterar uppgiftskorten medan den aktuella chatten kör (anropas varje sekund).
+    /// Polls helper counts, the open agent view, and relayed computer tasks.
     pub fn poll_tasks(&mut self) {
-        if self.current.is_some_and(|id| self.runs.contains_key(&id)) {
-            self.show_tasks();
-        }
         self.poll_helpers();
         crate::remote::poll_helpers(self);
     }

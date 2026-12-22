@@ -612,8 +612,8 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 if app.sync_task_counts() {
                     app.refresh_sidebar();
                 }
-                if app.show_tasks() {
-                    app.window.invoke_follow_if_pinned();
+                if app.window.get_agent_open() {
+                    app.show_agent();
                 }
                 if task.status != sc_core::RunStatus::Running {
                     crate::sync::start_with(app, true);

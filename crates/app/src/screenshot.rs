@@ -858,21 +858,6 @@ pub fn run(dir: &Path) -> Result<()> {
             );
         }
 
-        // Conversation cards start with both In progress and Done collapsed.
-        let groups = w.get_tasks();
-        ensure!(groups.row_count() == 2, "expected 2 task card groups");
-        let g0 = groups.row_data(0).unwrap();
-        let g1 = groups.row_data(1).unwrap();
-        ensure!(
-            g0.id == "running"
-                && g0.title == "In progress (1)"
-                && !g0.expanded
-                && g0.tasks.row_count() == 1
-        );
-        ensure!(
-            g1.id == "done" && g1.title == "Done (2)" && !g1.expanded && g1.tasks.row_count() == 2
-        );
-
         for theme in ["light", "dark"] {
             w.invoke_set_dark(theme == "dark");
             save(&format!("desktop-helpers-grouped-{theme}.png"))?;
@@ -913,17 +898,6 @@ pub fn run(dir: &Path) -> Result<()> {
                 ],
             "unexpected sidebar rows after toggling Done: {expanded_slice:?}"
         );
-
-        // Toggling Done in conversation cards and expanding a finished task card by id.
-        app.toggle_task_group("done");
-        app.toggle_task(t_done_1.id);
-        let g1_after = w.get_tasks().row_data(1).unwrap();
-        ensure!(g1_after.expanded, "Done card group should expand on toggle");
-        ensure!(
-            g1_after.tasks.row_data(0).unwrap().expanded,
-            "toggled task card should be expanded"
-        );
-        ensure!(!g1_after.tasks.row_data(1).unwrap().expanded);
 
         // Side agent's multi-line field: wraps, grows up to max height, resets on send.
         app.select_chat(id);
@@ -1178,7 +1152,6 @@ pub fn run(dir: &Path) -> Result<()> {
     w.set_search_text("".into());
     app.search("");
     w.set_messages(Default::default());
-    w.set_tasks(Default::default());
     save("empty-chat.png")?;
     w.set_has_chat(false);
     w.set_has_chats(false);
@@ -2135,26 +2108,10 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
         ]
     );
 
-    // 2. Grouped conversation cards start collapsed (even after select_task) and keep toggles.
-    let groups = w.get_tasks();
-    assert_eq!(groups.row_count(), 2);
-    assert!(!groups.row_data(0).unwrap().expanded);
-    assert!(!groups.row_data(1).unwrap().expanded);
+    // 2. Opening a helper from the sidebar shows the agent view.
     app.select_task(t_run.id);
     assert!(w.get_agent_open());
-    assert!(
-        !w.get_tasks().row_data(0).unwrap().expanded,
-        "select_task must not force-open the chat group"
-    );
     w.set_agent_open(false);
-    app.toggle_task_group("running");
-    assert!(w.get_tasks().row_data(0).unwrap().expanded);
-    app.toggle_task_group("done");
-    app.toggle_task(t_done_2.id);
-    let done_group = w.get_tasks().row_data(1).unwrap();
-    assert!(done_group.expanded);
-    assert!(!done_group.tasks.row_data(0).unwrap().expanded);
-    assert!(done_group.tasks.row_data(1).unwrap().expanded);
 
     // 3. Side agent field: one line, wraps a single very long word, Shift+Enter newline,
     //    caps at max height, scrolls, whitespace-only ignored, Enter sends & resets height.
@@ -2368,19 +2325,10 @@ fn desktop_helper_scrolling() -> Result<()> {
     app.select_chat(chat.id);
     pump(&w)?;
 
-    // 1. Groups start collapsed in chat.
-    let groups = w.get_tasks();
-    assert_eq!(groups.row_count(), 2);
-    assert!(!groups.row_data(0).unwrap().expanded);
-    assert!(!groups.row_data(1).unwrap().expanded);
-
-    // 2. Expand "In progress" group and first card, scroll to bottom, then scroll up 20px.
-    app.toggle_task_group("running");
-    app.toggle_task(t1.id);
-    pump(&w)?;
+    // 1. Scroll chat to bottom, then scroll up 20px.
     w.invoke_scroll_to_bottom();
     pump(&w)?;
-    assert_chat_at_bottom(&w, "expanded helper card at bottom");
+    assert_chat_at_bottom(&w, "chat at bottom");
     assert!(w.get_chat_following());
 
     let chat_pos = slint::LogicalPosition::new(700.0, 350.0);
@@ -2401,7 +2349,7 @@ fn desktop_helper_scrolling() -> Result<()> {
         "expected small scroll within 48px of bottom: pos={scrolled_pos}, bottom={bottom_before}"
     );
 
-    // Repeated show_tasks + streaming must keep scroll position put.
+    // Repeated helper polling + streaming must keep scroll position put.
     for i in 0..4 {
         t1.log
             .push_str(&format!("Text: Live update {i} while user scrolled up.\n"));
@@ -2412,7 +2360,7 @@ fn desktop_helper_scrolling() -> Result<()> {
                 text: format!("Stream chunk {i}\n"),
             });
         app.show_chat();
-        app.show_tasks();
+        app.poll_helpers();
         pump(&w)?;
         let pos_now = w.invoke_chat_scroll_pos();
         assert!(
@@ -2421,15 +2369,13 @@ fn desktop_helper_scrolling() -> Result<()> {
         );
     }
 
-    // Moving t2 from In progress to Done updates groups in place without jumping.
+    // Moving t2 from In progress to Done updates the sidebar without jumping chat scroll.
     t2.status = RunStatus::Done;
     t2.result = "Spacing looks good.".into();
     t2.updated_at += 1;
     app.store.upsert_task(&t2)?;
-    app.show_tasks();
+    app.poll_helpers();
     pump(&w)?;
-    assert_eq!(w.get_tasks().row_data(0).unwrap().tasks.row_count(), 1);
-    assert_eq!(w.get_tasks().row_data(1).unwrap().tasks.row_count(), 2);
     assert!(
         (w.invoke_chat_scroll_pos() - scrolled_pos).abs() <= 2.0,
         "moving task to Done jumped chat scroll"

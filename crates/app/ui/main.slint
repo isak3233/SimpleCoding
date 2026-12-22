@@ -69,25 +69,6 @@ export struct LimitBar { name: string, percent: float, label: string, reset: str
 export struct UsageRow { provider: string, source: string, bars: [LimitBar] }
 export struct TokenRow { label: string, value: string }
 
-export struct TaskCard {
-    id: string,
-    provider: string,
-    prompt: string,
-    status-id: string,
-    status: string,
-    result: string,
-    log: string,
-    worktree: string,
-    expanded: bool,
-}
-
-export struct TaskGroup {
-    id: string,
-    title: string,
-    expanded: bool,
-    tasks: [TaskCard],
-}
-
 export struct CliRow { name: string, detail: string, ok: bool, missing: bool, login: bool }
 export struct PhoneRow { created: string, short: string, fingerprint: string, comment: string }
 export struct WorkflowRow {
@@ -616,95 +597,6 @@ component Bubble inherits Rectangle {
     }
 }
 
-component HelperGroupHeader inherits Rectangle {
-    in property <string> title;
-    in property <bool> expanded;
-    in property <length> indent: 0px;
-    callback toggle();
-    height: 28px;
-    border-radius: Ui.radius;
-    background: area.has-hover ? Ui.hover : transparent;
-    accessible-role: button;
-    accessible-label: title + (expanded ? ", expanded" : ", collapsed");
-    accessible-action-default => { root.toggle(); }
-    area := Tooltip {
-        hint: root.expanded ? "Hide " + root.title + " helper agents" : "Show " + root.title + " helper agents";
-        mouse-cursor: pointer;
-        clicked => { root.toggle(); }
-    }
-    HorizontalLayout {
-        padding-left: root.indent;
-        padding-right: Ui.xs;
-        spacing: Ui.xs;
-        Image {
-            width: 14px;
-            height: 14px;
-            y: (parent.height - self.height) / 2;
-            source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-            colorize: Ui.muted;
-        }
-        Text {
-            text: root.title;
-            font-size: Type.help;
-            font-weight: 600;
-            color: Ui.muted;
-            overflow: elide;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-        }
-    }
-}
-
-component TaskView inherits Rectangle {
-    in property <TaskCard> task;
-    callback toggle();
-    background: Ui.card;
-    border-radius: Ui.round;
-    border-width: 1px;
-    border-color: Ui.line;
-    VerticalLayout {
-        padding: Ui.md;
-        spacing: Ui.xs;
-        HorizontalLayout {
-            Glyph { y: (parent.height - self.height) / 2; source: task.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); }
-            Text { text: "Task for " + task.provider; vertical-alignment: center; font-weight: 600; }
-
-            Rectangle { horizontal-stretch: 1; }
-            Pill { label: task.status == "done" ? "Done" : task.status; status: task.status-id; }
-        }
-        Text {
-            text: task.prompt;
-            wrap: word-wrap;
-            max-height: task.expanded ? 100000px : 40px;
-            overflow: elide;
-        }
-        if task.worktree != "": Text {
-            text: "Worktree: " + task.worktree;
-            font-size: Type.caption;
-            color: Ui.muted;
-        }
-        if task.expanded && task.log != "": TextInput {
-            text: task.log;
-            read-only: true;
-            single-line: false;
-            wrap: word-wrap;
-            font-family: Mono.family;
-            font-size: Type.caption;
-        }
-        if task.expanded && task.result != "": TextInput {
-            text: task.result;
-            read-only: true;
-            single-line: false;
-            wrap: word-wrap;
-        }
-    }
-    Tooltip { hint: "Show or hide the task log and result.";
-        height: 40px;
-        y: 0;
-        clicked => { root.toggle(); }
-    }
-}
-
 component LockedChoice inherits Rectangle {
     in property <string> value;
     height: Ui.control;
@@ -945,11 +837,8 @@ export component MainWindow inherits Window {
     in property <bool> has-chat;
     in property <string> chat-title;
     in property <[ChatItem]> messages;
-    in property <[TaskGroup]> tasks;
     callback toggle-run(int);
     callback toggle-item(int);
-    callback toggle-task(string);
-    callback toggle-task-group(string);
     in property <bool> running;
     in property <string> status-text;
     callback send(string);
@@ -1180,7 +1069,7 @@ export component MainWindow inherits Window {
     private property <bool> chat-need-snap: false;
     out property <bool> chat-following: root.chat-follow;
     out property <bool> show-scroll-down: root.has-chat
-        && (root.messages.length + root.tasks.length > 0)
+        && root.messages.length > 0
         && !root.chat-follow
         && chat-list.content-height > chat-list.visible-height + 4px
         && chat-list.content-y > chat-list.visible-height - chat-list.content-height + 48px;
@@ -1733,7 +1622,7 @@ export component MainWindow inherits Window {
                         Help { width: 108px; text: label; vertical-alignment: center; }
                     }
                 }
-                if root.has-chat && root.messages.length + root.tasks.length == 0: VerticalLayout {
+                if root.has-chat && root.messages.length == 0: VerticalLayout {
                     alignment: center; vertical-stretch: 1; spacing: Ui.md;
                     Text { text: "Describe a task for " + root.agent; horizontal-alignment: center; font-size: Type.title; font-weight: 600; }
                     Help { text: "It can read and edit files here: " + root.target-label; horizontal-alignment: center; }
@@ -1744,7 +1633,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle {
-                    visible: root.has-chat && root.messages.length + root.tasks.length > 0;
+                    visible: root.has-chat && root.messages.length > 0;
                     max-height: self.visible ? 100000px : 0px;
                     vertical-stretch: 1;
                     chat-list := ScrollView {
@@ -1871,26 +1760,6 @@ export component MainWindow inherits Window {
                                     item: item;
                                     toggle => { root.toggle-run(item.run-start); }
                                     toggle-step(item-index) => { root.toggle-item(item-index); }
-                                }
-                            }
-                            for group in root.tasks: VerticalLayout {
-                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
-                                padding-right: self.padding-left + Ui.sm;
-                                padding-bottom: Ui.sm;
-                                spacing: Ui.sm;
-                                HelperGroupHeader {
-                                    title: group.title;
-                                    expanded: group.expanded;
-                                    indent: Ui.xs;
-                                    toggle => { root.toggle-task-group(group.id); }
-                                }
-                                if group.expanded: VerticalLayout {
-                                    spacing: Ui.md;
-                                    padding-bottom: Ui.sm;
-                                    for task in group.tasks: TaskView {
-                                        task: task;
-                                        toggle => { root.toggle-task(task.id); }
-                                    }
                                 }
                             }
                         }
