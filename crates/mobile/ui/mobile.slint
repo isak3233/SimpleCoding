@@ -234,6 +234,8 @@ import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
 export { QueueRow }
 export component Phone inherits Window {
     in property <ApprovalView> approval;
+    in property <bool> approval-can-allow: true;
+    in property <bool> approval-can-always: true;
     callback answer-approval(string, bool, bool);
     in property <[QueueRow]> queue-rows;
     callback queue-action(string,bool);
@@ -1007,6 +1009,7 @@ export component Phone inherits Window {
             if root.page == 3 && root.readonly == "" && root.approval.key != "": ApprovalCard {
                 data: root.approval;
                 ink: Theme.ink; accent: Theme.accent; danger: Theme.danger;
+                can-allow: root.approval-can-allow; can-always: root.approval-can-always;
                 answer(key, allow, always) => { root.answer-approval(key,allow,always); }
             }
             if root.page == 3 && root.readonly == "" && root.side-working: Rectangle {
