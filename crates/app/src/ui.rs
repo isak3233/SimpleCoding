@@ -3,9 +3,31 @@
 use crate::app::helpers::{GroupOpenState, HelperGroup, split_tasks};
 use crate::chat::Item;
 use crate::markdown::{self, Align, Kind};
-use crate::{ChatItem, MdBlock, SideRow, TableCell, TableRow, TaskCard, TaskGroup, ToolStep};
+use crate::{
+    ChatItem, MainWindow, MdBlock, Mono, SideRow, TableCell, TableRow, TaskCard, TaskGroup,
+    ToolStep,
+};
 use sc_core::{Project, Role, Session, Task};
-use slint::{Model, ModelRc, SharedString, StyledText, VecModel};
+use slint::fontique_012::{fontique::GenericFamily, shared_collection};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, StyledText, VecModel};
+use std::sync::LazyLock;
+
+/// The real name of the system's monospace font.
+fn mono_family() -> SharedString {
+    let mut fonts = shared_collection();
+    // macOS answers Courier for the generic family.
+    if fonts.family_by_name("Menlo").is_some() {
+        return "Menlo".into();
+    }
+    let id = fonts.generic_families(GenericFamily::Monospace).next();
+    id.and_then(|id| fonts.family_name(id).map(Into::into))
+        .unwrap_or_else(|| "monospace".into())
+}
+
+pub fn set_mono_font(window: &MainWindow) {
+    static FAMILY: LazyLock<String> = LazyLock::new(|| mono_family().into());
+    window.global::<Mono>().set_family(FAMILY.as_str().into());
+}
 
 fn styled(text: &str) -> StyledText {
     StyledText::from_markdown(text).unwrap_or_else(|_| StyledText::from_plain_text(text))
@@ -996,7 +1018,8 @@ mod tests {
                 expanded: false,
             })
         };
-        let model = VecModel::<ChatItem>::from(vec![make("Intro\n\n| A | B |\n|---|---|\n| 1 | x")]);
+        let model =
+            VecModel::<ChatItem>::from(vec![make("Intro\n\n| A | B |\n|---|---|\n| 1 | x")]);
         let blocks_rc = model.row_data(0).unwrap().blocks.clone();
         let table_rc = blocks_rc.row_data(1).unwrap().table_rows.clone();
 
@@ -1025,5 +1048,38 @@ mod tests {
                 .text,
             "z"
         );
+    }
+
+    #[test]
+    fn mono_font_is_real_and_fixed_width() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+
+        struct Hidden;
+        impl slint::platform::Platform for Hidden {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError>
+            {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        slint::slint! {
+            #[edition = "1.19"]
+            export component Probe inherits Window {
+                in property <string> family;
+                out property <length> narrow: a.preferred-width;
+                out property <length> wide: b.preferred-width;
+                a := Text { text: "iiii"; font-family: root.family; }
+                b := Text { text: "MMMM"; font-family: root.family; }
+            }
+        }
+
+        slint::platform::set_platform(Box::new(Hidden)).unwrap();
+        let probe = Probe::new().unwrap();
+        let family = mono_family();
+        assert!(shared_collection().family_by_name(&family).is_some());
+        probe.set_family(family);
+        assert!(probe.get_narrow() > 0.0);
+        assert_eq!(probe.get_narrow(), probe.get_wide());
     }
 }

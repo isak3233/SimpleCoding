@@ -1,6 +1,8 @@
 import { CheckBox, ComboBox, LineEdit as NativeEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
 import { TableCell, TableRow, TableView, HScrollBar } from "../../core/ui/table.slint";
 export { TableCell, TableRow }
+import { Mono } from "../../core/ui/mono.slint";
+export { Mono }
 
 // Ett block i ett inlägg. kind: p, h, li, quote, code, table, add, del, ctx
 export struct MdBlock { kind: string, text: string, styled: styled-text, nowrap: bool, table-rows: [TableRow] }
@@ -387,7 +389,7 @@ component Block inherits Rectangle {
                     read-only: true;
                     single-line: false;
                     wrap: no-wrap;
-                    font-family: "monospace";
+                    font-family: Mono.family;
                     font-size: Type.help;
                 }
             }
@@ -405,7 +407,7 @@ component Block inherits Rectangle {
             read-only: true;
             single-line: false;
             wrap: word-wrap;
-            font-family: "monospace";
+            font-family: Mono.family;
             font-size: Type.help;
         }
     }
@@ -508,7 +510,7 @@ component Bubble inherits Rectangle {
                         Text {
                             text: step.summary;
                             font-size: Type.help;
-                            font-family: "monospace";
+                            font-family: Mono.family;
                             color: Ui.muted;
                             overflow: elide;
                             vertical-alignment: center;
@@ -642,7 +644,7 @@ component TaskView inherits Rectangle {
             read-only: true;
             single-line: false;
             wrap: word-wrap;
-            font-family: "monospace";
+            font-family: Mono.family;
             font-size: Type.caption;
         }
         if task.expanded && task.result != "": TextInput {
@@ -1899,8 +1901,8 @@ export component MainWindow inherits Window {
                                 background: hint-row.has-hover ? Ui.hover : transparent;
                                 HorizontalLayout {
                                     padding-left: Ui.md; padding-right: Ui.md; spacing: Ui.sm;
-                                    Text { text: hint.name; font-weight: 600; font-family: "monospace"; vertical-alignment: center; }
-                                    Text { text: hint.args; color: Ui.muted; font-family: "monospace"; font-size: Type.help; vertical-alignment: center; }
+                                    Text { text: hint.name; font-weight: 600; font-family: Mono.family; vertical-alignment: center; }
+                                    Text { text: hint.args; color: Ui.muted; font-family: Mono.family; font-size: Type.help; vertical-alignment: center; }
                                     Text { text: hint.description; color: Ui.muted; font-size: Type.help; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; overflow: elide; }
                                 }
                             }
@@ -2427,7 +2429,7 @@ export component MainWindow inherits Window {
                                 if e.kind == "tool": HorizontalLayout {
                                     padding-left: Ui.md; spacing: Ui.sm;
                                     Glyph { y: 1px; source: @image-url("icons/chevron-right.svg"); colorize: Ui.muted; }
-                                    Text { text: e.text; font-family: "monospace"; font-size: Type.help; color: Ui.muted; wrap: word-wrap; horizontal-stretch: 1; }
+                                    Text { text: e.text; font-family: Mono.family; font-size: Type.help; color: Ui.muted; wrap: word-wrap; horizontal-stretch: 1; }
                                 }
                                 if e.kind == "error" || e.kind == "failed": HorizontalLayout {
                                     padding-left: Ui.md; spacing: Ui.sm;
@@ -2914,7 +2916,7 @@ export component MainWindow inherits Window {
                                     Button { icon: @image-url("icons/up.svg"); accessible-label: "Parent folder"; enabled: !root.busy && root.cwd != "/" && root.cwd != ""; clicked => { root.browse(-1, ".."); } }
                                 }
 
-                                Text { font-family: "monospace"; font-size: Type.help; text: root.cwd; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                Text { font-family: Mono.family; font-size: Type.help; text: root.cwd; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                                 Tooltip {
                                     hint: "Create a folder here.";
                                     Button { icon: @image-url("icons/plus.svg"); text: "New folder"; enabled: !root.busy && root.cwd != ""; clicked => { root.new-folder-open = true; } }
@@ -3032,7 +3034,7 @@ export component MainWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: Ui.md;
                                         Text { text: phone.created; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                        Text { text: phone.short; font-family: "monospace"; color: Ui.muted; vertical-alignment: center; }
+                                        Text { text: phone.short; font-family: Mono.family; color: Ui.muted; vertical-alignment: center; }
                                     }
                                 }
                                 Tooltip {

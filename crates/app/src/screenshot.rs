@@ -2532,9 +2532,7 @@ fn desktop_tables_render_scroll_and_stream() -> Result<()> {
     let mut first_table_rc = None;
     for chunk in chunks {
         app.transcript(chat.id)
-            .apply(&sc_core::AgentEvent::TextDelta {
-                text: chunk.into(),
-            });
+            .apply(&sc_core::AgentEvent::TextDelta { text: chunk.into() });
         app.show_chat();
         pump(&w)?;
         let pos_now = w.invoke_chat_scroll_pos();

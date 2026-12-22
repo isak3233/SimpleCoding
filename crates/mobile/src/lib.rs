@@ -25,6 +25,7 @@ use sc_core::{
     pairing::Pairing,
     protocol::{ClientMsg, ServerMsg, SessionInfo},
 };
+use slint::fontique_012::{fontique::GenericFamily, shared_collection};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     collections::HashMap,
@@ -35,6 +36,23 @@ use std::{
 };
 use uuid::Uuid;
 slint::include_modules!();
+
+/// The real name of the system's monospace font.
+fn mono_family() -> SharedString {
+    let mut fonts = shared_collection();
+    // macOS answers Courier for the generic family.
+    if fonts.family_by_name("Menlo").is_some() {
+        return "Menlo".into();
+    }
+    let id = fonts.generic_families(GenericFamily::Monospace).next();
+    id.and_then(|id| fonts.family_name(id).map(Into::into))
+        .unwrap_or_else(|| "monospace".into())
+}
+
+fn set_mono_font(w: &Phone) {
+    static FAMILY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| mono_family().into());
+    w.global::<Mono>().set_family(FAMILY.as_str().into());
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Settings {
@@ -914,6 +932,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         Settings::default()
     };
     let w = Phone::new()?;
+    set_mono_font(&w);
     #[cfg(target_os = "android")]
     let _scanner = camera::bind(&w);
     w.set_version(env!("CARGO_PKG_VERSION").into());
