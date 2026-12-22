@@ -111,14 +111,16 @@ pub(super) fn belongs_to(store: &Store, name: &str, id: Uuid, owner: Option<Uuid
 
 /// Sparar en uppgift om den hör till VM:en och inte tar över en annan chats uppgift.
 pub(super) fn save_task(store: &Store, name: &str, task: &sc_core::Task) -> Result<bool> {
+    let existing = store.task(task.id)?;
     let ours = belongs_to(store, name, task.session_id, None)?
-        && store
-            .task(task.id)?
+        && existing
+            .as_ref()
             .is_none_or(|t| t.session_id == task.session_id);
-    if ours {
-        store.upsert_task(task)?;
+    if !ours || existing.as_ref() == Some(task) {
+        return Ok(false);
     }
-    Ok(ours)
+    store.upsert_task(task)?;
+    Ok(true)
 }
 
 struct Replay {
@@ -369,7 +371,16 @@ mod tests {
         }
         assert_eq!(store.task(task.id).unwrap().unwrap().result, "real");
         task.id = Uuid::new_v4();
+        task.status = RunStatus::Running;
         assert!(save_task(&store, "vm", &task).unwrap());
+        assert!(!save_task(&store, "vm", &task).unwrap());
+        task.status = RunStatus::Cancelled;
+        task.result = "Agent exited".into();
+        task.updated_at = 2;
+        assert!(save_task(&store, "vm", &task).unwrap());
+        let saved = store.task(task.id).unwrap().unwrap();
+        assert_eq!(saved.status, RunStatus::Cancelled);
+        assert_eq!(saved.updated_at, 2);
     }
 
     #[test]

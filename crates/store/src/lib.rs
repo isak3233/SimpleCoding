@@ -578,9 +578,38 @@ impl Store {
     pub fn fail_running_tasks(&self, session_id: Uuid, reason: &str) -> Result<usize> {
         self.0.execute(
             "UPDATE tasks SET status='cancelled', result=CASE WHEN result='' THEN ?2 ELSE result END,
-                 updated_at=?3, dirty=1
+                 updated_at=MAX(updated_at+1, ?3), dirty=1
              WHERE session_id=?1 AND status='running'",
             params![session_id.to_string(), reason, sc_core::now_millis()],
+        )
+    }
+
+    /// Mark every running task across all sessions as cancelled (e.g. daemon restart).
+    pub fn fail_all_running_tasks(&self, reason: &str) -> Result<usize> {
+        self.0.execute(
+            "UPDATE tasks SET status='cancelled', result=CASE WHEN result='' THEN ?1 ELSE result END,
+                 updated_at=MAX(updated_at+1, ?2), dirty=1
+             WHERE status='running'",
+            params![reason, sc_core::now_millis()],
+        )
+    }
+
+    /// Mark running tasks of local sessions as cancelled (e.g. desktop restart).
+    pub fn fail_local_running_tasks(&self, reason: &str) -> Result<usize> {
+        self.0.execute(
+            "UPDATE tasks SET status='cancelled', result=CASE WHEN result='' THEN ?1 ELSE result END,
+                 updated_at=MAX(updated_at+1, ?2), dirty=1
+             WHERE status='running'
+               AND session_id IN (SELECT id FROM sessions WHERE target='local')",
+            params![reason, sc_core::now_millis()],
+        )
+    }
+
+    pub fn has_running_tasks(&self, session_id: Uuid) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE session_id=?1 AND status='running')",
+            [session_id.to_string()],
+            |r| r.get(0),
         )
     }
 
@@ -936,6 +965,109 @@ pub(crate) mod tests {
         assert_eq!(store.task(task.id).unwrap().unwrap(), task);
         assert_eq!(store.tasks(session.id).unwrap(), [task.clone()]);
         assert_eq!(store.task_counts().unwrap()[&session.id], (1, 0));
+    }
+
+    #[test]
+    fn fail_running_tasks_variants_update_status_timestamp_and_dirty() {
+        let store = Store::in_memory().unwrap();
+        let (_, local_session) = sample(&store);
+        let remote_project = Project::new("/vm/repo", Target::Remote { name: "vm".into() });
+        store.upsert_project(&remote_project).unwrap();
+        let remote_session = Session::new(&remote_project, Provider::Claude);
+        store.upsert_session(&remote_session).unwrap();
+
+        let make = |session_id, status, result: &str, updated_at| Task {
+            id: Uuid::new_v4(),
+            session_id,
+            provider: Provider::Codex,
+            model: None,
+            prompt: "work".into(),
+            workdir: "/tmp/repo".into(),
+            worktree: None,
+            status,
+            result: result.into(),
+            log: String::new(),
+            created_at: 10,
+            updated_at,
+        };
+        let now = sc_core::now_millis();
+        let local_running = make(local_session.id, RunStatus::Running, "", now + 5000);
+        let local_done = make(local_session.id, RunStatus::Done, "finished", now);
+        let remote_running = make(remote_session.id, RunStatus::Running, "partial", now);
+        for t in [&local_running, &local_done, &remote_running] {
+            store.upsert_task(t).unwrap();
+        }
+        // Clear dirty flags so we can verify only modified rows become dirty again.
+        store
+            .0
+            .execute("UPDATE tasks SET dirty = 0", [])
+            .unwrap();
+
+        assert!(store.has_running_tasks(local_session.id).unwrap());
+        assert_eq!(
+            store.fail_local_running_tasks("App restarted").unwrap(),
+            1
+        );
+        assert!(!store.has_running_tasks(local_session.id).unwrap());
+        assert!(store.has_running_tasks(remote_session.id).unwrap());
+
+        let got_local = store.task(local_running.id).unwrap().unwrap();
+        assert_eq!(got_local.status, RunStatus::Cancelled);
+        assert_eq!(got_local.result, "App restarted");
+        assert!(got_local.updated_at > local_running.updated_at);
+
+        let got_done = store.task(local_done.id).unwrap().unwrap();
+        assert_eq!(got_done, local_done);
+
+        let got_remote = store.task(remote_running.id).unwrap().unwrap();
+        assert_eq!(got_remote, remote_running);
+
+        let dirty_ids: Vec<_> = store
+            .pending_changes()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.table == "tasks")
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(dirty_ids, [local_running.id.to_string()]);
+
+        // Now fail_all_running_tasks catches the remote session's running task too,
+        // preserving its non-empty result.
+        assert_eq!(
+            store
+                .fail_all_running_tasks("The VM service restarted")
+                .unwrap(),
+            1
+        );
+        let got_remote = store.task(remote_running.id).unwrap().unwrap();
+        assert_eq!(got_remote.status, RunStatus::Cancelled);
+        assert_eq!(got_remote.result, "partial");
+        assert!(got_remote.updated_at > remote_running.updated_at);
+        assert!(!store.has_running_tasks(remote_session.id).unwrap());
+
+        // Another store holding a stale 'running' copy accepts the newer cancelled row via sync.
+        let peer = Store::in_memory().unwrap();
+        let server = crate::sync::ServerStore::in_memory().unwrap();
+        let peer_proj = Project::new("/vm/repo", Target::Remote { name: "vm".into() });
+        peer.upsert_project(&peer_proj).unwrap();
+        let mut peer_sess = Session::new(&peer_proj, Provider::Claude);
+        peer_sess.id = remote_session.id;
+        peer.upsert_session(&peer_sess).unwrap();
+        peer.upsert_task(&remote_running).unwrap();
+        struct Direct<'a>(&'a crate::sync::ServerStore);
+        impl crate::sync::Transport for Direct<'_> {
+            fn push(&mut self, c: &[crate::sync::Change]) -> anyhow::Result<crate::sync::PushResult> {
+                Ok(self.0.push(c)?)
+            }
+            fn changes(&mut self, since: i64) -> anyhow::Result<crate::sync::ChangesPage> {
+                Ok(self.0.changes_since(since, 100)?)
+            }
+        }
+        crate::sync::sync(&store, &mut Direct(&server)).unwrap();
+        crate::sync::sync(&peer, &mut Direct(&server)).unwrap();
+        let synced = peer.task(remote_running.id).unwrap().unwrap();
+        assert_eq!(synced.status, RunStatus::Cancelled);
+        assert_eq!(synced.updated_at, got_remote.updated_at);
     }
 
     #[test]

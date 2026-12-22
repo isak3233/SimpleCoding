@@ -262,12 +262,18 @@ pub struct Daemon {
 impl Daemon {
     pub fn new(data_dir: &Path, mcp_exe: Option<PathBuf>) -> anyhow::Result<Arc<Daemon>> {
         sc_core::private::own_dir(data_dir)?;
+        let db_path = data_dir.join("simplecoding.db");
+        if db_path.exists()
+            && let Ok(store) = sc_store::Store::open(&db_path)
+        {
+            let _ = store.fail_all_running_tasks("The VM service restarted");
+        }
         let (tx, _) = broadcast::channel(4096);
         Ok(Arc::new(Daemon {
             relay: Default::default(),
             agy_models: Default::default(),
             log: Mutex::new(EventLog::open(&data_dir.join("events.db"))?),
-            db_path: data_dir.join("simplecoding.db"),
+            db_path,
             runs: Mutex::new(HashMap::new()),
             seqs: Mutex::new(HashMap::new()),
             tx,
@@ -413,11 +419,18 @@ impl Daemon {
                     let mut runs = me.runs.lock().unwrap();
                     let restart = runs.remove(&id).is_some_and(|r| r.restart.is_some());
                     let pause = quota || (status == RunStatus::Cancelled && !restart);
-                    if main && pause {
-                        let _ = me.log.lock().unwrap().0.execute(
-                            "UPDATE sessions SET paused=1 WHERE session_id=?",
-                            [id.to_string()],
-                        );
+                    if main {
+                        if pause {
+                            let _ = me.log.lock().unwrap().0.execute(
+                                "UPDATE sessions SET paused=1 WHERE session_id=?",
+                                [id.to_string()],
+                            );
+                        }
+                        if me.db_path.exists()
+                            && let Ok(store) = sc_store::Store::open(&me.db_path)
+                        {
+                            let _ = store.fail_running_tasks(id, "Agent exited");
+                        }
                     }
                     me.emit(id, provider, |seq| ServerMsg::Done {
                         at: sc_core::now(),
@@ -527,6 +540,9 @@ impl Daemon {
 
     /// Uppgifter för en session (för uppgiftskorten i appen).
     fn tasks(&self, session: Uuid) -> Vec<sc_core::Task> {
+        if !self.db_path.exists() {
+            return Vec::new();
+        }
         sc_store::Store::open(&self.db_path)
             .and_then(|s| s.tasks(session))
             .unwrap_or_default()
@@ -608,6 +624,23 @@ fn session_of(msg: &ServerMsg) -> Option<(Uuid, u64)> {
 async fn send(socket: &mut WebSocket, msg: &ServerMsg) -> bool {
     let text = serde_json::to_string(msg).unwrap_or_default();
     socket.send(WsMessage::Text(text.into())).await.is_ok()
+}
+
+async fn send_tasks(
+    socket: &mut WebSocket,
+    daemon: &Daemon,
+    session_id: Uuid,
+    sent_tasks: &mut HashMap<Uuid, i64>,
+) -> bool {
+    for task in daemon.tasks(session_id) {
+        if sent_tasks.get(&task.id) != Some(&task.updated_at) {
+            sent_tasks.insert(task.id, task.updated_at);
+            if !send(socket, &ServerMsg::Task { task }).await {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static str) {
@@ -701,6 +734,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         }
                         following.insert(session_id, last);
                         if !send(&mut socket, &daemon.snapshot(session_id)).await { break; }
+                        if !send_tasks(&mut socket, &daemon, session_id, &mut sent_tasks).await {
+                            break;
+                        }
                     }
                     ClientMsg::Sessions => {
                         let reply = {
@@ -770,7 +806,13 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                 match following.get(&id) {
                     Some(last) if seq > *last => {
                         following.insert(id, seq);
+                        let is_done = matches!(msg, ServerMsg::Done { .. });
                         if !send(&mut socket, &msg).await { break; }
+                        if is_done
+                            && !send_tasks(&mut socket, &daemon, id, &mut sent_tasks).await
+                        {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -778,11 +820,8 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
             _ = task_timer.tick() => {
                 let ids: Vec<Uuid> = following.keys().copied().collect();
                 for id in ids {
-                    for task in daemon.tasks(id) {
-                        if sent_tasks.get(&task.id) != Some(&task.updated_at) {
-                            sent_tasks.insert(task.id, task.updated_at);
-                            if !send(&mut socket, &ServerMsg::Task { task }).await { return; }
-                        }
+                    if !send_tasks(&mut socket, &daemon, id, &mut sent_tasks).await {
+                        return;
                     }
                 }
             }

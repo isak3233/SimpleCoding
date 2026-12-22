@@ -1392,3 +1392,176 @@ fn relay_routes_computer_archive_to_online_desktop() {
         other => panic!("expected ComputerArchive, got {other:?}"),
     }
 }
+
+fn seed_task(
+    store: &sc_store::Store,
+    session_id: Uuid,
+    status: RunStatus,
+    updated_at: i64,
+) -> sc_core::Task {
+    if store.session(session_id).unwrap().is_none() {
+        let mut project = Project::new("/tmp", Target::Local);
+        project.id = Uuid::new_v5(&Uuid::NAMESPACE_URL, b"/tmp");
+        store.upsert_project(&project).unwrap();
+        let mut session = Session::new(&project, Provider::Claude);
+        session.id = session_id;
+        store.upsert_session(&session).unwrap();
+    }
+    let task = sc_core::Task {
+        id: Uuid::new_v4(),
+        session_id,
+        provider: Provider::Codex,
+        model: None,
+        prompt: "helper work".into(),
+        workdir: "/tmp".into(),
+        worktree: None,
+        status,
+        result: if status == RunStatus::Done {
+            "finished".into()
+        } else {
+            String::new()
+        },
+        log: String::new(),
+        created_at: 100,
+        updated_at,
+    };
+    store.upsert_task(&task).unwrap();
+    task
+}
+
+#[test]
+fn daemon_start_cancels_running_tasks_and_handles_missing_db() {
+    let dir = tmp("start-tasks");
+    // Brand-new VM has no simplecoding.db yet.
+    assert!(!dir.join("simplecoding.db").exists());
+    let _fresh = Daemon::new(&dir, None).unwrap();
+
+    let s1 = Uuid::new_v4();
+    let s2 = Uuid::new_v4();
+    let (running1, done1, running2) = {
+        let store = sc_store::Store::open(&dir.join("simplecoding.db")).unwrap();
+        let t1 = seed_task(&store, s1, RunStatus::Running, 500);
+        let t2 = seed_task(&store, s1, RunStatus::Done, 500);
+        let t3 = seed_task(&store, s2, RunStatus::Running, 500);
+        (t1, t2, t3)
+    };
+
+    let _restarted = Daemon::new(&dir, None).unwrap();
+    let store = sc_store::Store::open(&dir.join("simplecoding.db")).unwrap();
+    for orig in [&running1, &running2] {
+        let got = store.task(orig.id).unwrap().unwrap();
+        assert_eq!(got.status, RunStatus::Cancelled);
+        assert_eq!(got.result, "The VM service restarted");
+        assert!(got.updated_at > orig.updated_at);
+    }
+    assert_eq!(store.task(done1.id).unwrap().unwrap(), done1);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_exit_cancels_only_main_chat_running_tasks_and_notifies_followers() {
+    fake_agents();
+    let dir = tmp("exit-tasks");
+    let daemon = Daemon::new(&dir, None).unwrap();
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let (a_running, a_done, b_running) = {
+        let store = sc_store::Store::open(&dir.join("simplecoding.db")).unwrap();
+        let r_a = seed_task(&store, chat_a, RunStatus::Running, 500);
+        let d_a = seed_task(&store, chat_a, RunStatus::Done, 500);
+        let r_b = seed_task(&store, chat_b, RunStatus::Running, 500);
+        (r_a, d_a, r_b)
+    };
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    let serve_daemon = daemon.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, router(serve_daemon, "hemlig"))
+                .await
+                .unwrap();
+        });
+    });
+
+    let mut ws = connect(&addr, "hemlig").unwrap();
+
+    // Side-agent run must not cancel the main chat's helpers.
+    let mut side = spec("SIDE_TASK");
+    side.session_id = sc_core::side::side_id(chat_a);
+    side.edits_only = true;
+    send(&mut ws, &ClientMsg::Start { run: side });
+    let (_, status) = until_done(&mut ws);
+    assert_eq!(status, RunStatus::Done);
+    {
+        let store = sc_store::Store::open(&dir.join("simplecoding.db")).unwrap();
+        assert_eq!(
+            store.task(a_running.id).unwrap().unwrap().status,
+            RunStatus::Running
+        );
+    }
+
+    // Hidden run on the same session_id must also not cancel helpers.
+    let mut hidden = spec("hej");
+    hidden.session_id = chat_a;
+    hidden.hidden = true;
+    send(&mut ws, &ClientMsg::Start { run: hidden });
+    let (_, status) = until_done(&mut ws);
+    assert_eq!(status, RunStatus::Done);
+    {
+        let store = sc_store::Store::open(&dir.join("simplecoding.db")).unwrap();
+        assert_eq!(
+            store.task(a_running.id).unwrap().unwrap().status,
+            RunStatus::Running
+        );
+    }
+
+    // Main run exit cancels chat_a's running task and sends the update to followers.
+    let mut main_run = spec("hej");
+    main_run.session_id = chat_a;
+    send(&mut ws, &ClientMsg::Start { run: main_run });
+    let (_, status) = until_done(&mut ws);
+    assert_eq!(status, RunStatus::Done);
+
+    // Follower receives the cancelled task right after Done (plus the done task).
+    let mut received = HashMap::new();
+    while !received.contains_key(&a_running.id) {
+        if let ServerMsg::Task { task } = recv(&mut ws) {
+            received.insert(task.id, task);
+        }
+    }
+    let pushed = &received[&a_running.id];
+    assert_eq!(pushed.status, RunStatus::Cancelled);
+    assert_eq!(pushed.result, "Agent exited");
+    assert!(pushed.updated_at > a_running.updated_at);
+
+    // Done task in chat_a and running task in chat_b are untouched.
+    let store = sc_store::Store::open(&dir.join("simplecoding.db")).unwrap();
+    assert_eq!(store.task(a_done.id).unwrap().unwrap(), a_done);
+    assert_eq!(store.task(b_running.id).unwrap().unwrap(), b_running);
+
+    // A fresh follower attaching after exit immediately receives the corrected task.
+    let mut late = connect(&addr, "hemlig").unwrap();
+    send(
+        &mut late,
+        &ClientMsg::Attach {
+            session_id: chat_a,
+            after_seq: 999,
+        },
+    );
+    let mut got_late = None;
+    for _ in 0..5 {
+        if let ServerMsg::Task { task } = recv(&mut late)
+            && task.id == a_running.id
+        {
+            got_late = Some(task);
+            break;
+        }
+    }
+    let got_late = got_late.expect("late follower should receive cancelled task");
+    assert_eq!(got_late.status, RunStatus::Cancelled);
+    assert_eq!(got_late.updated_at, pushed.updated_at);
+}

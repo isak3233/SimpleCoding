@@ -28,6 +28,7 @@ pub struct Connection {
     imports: import::Imports,
     replay_through: HashMap<Uuid, u64>,
     following: HashSet<Uuid>,
+    checked_tasks: HashSet<Uuid>,
     relay: relay::Relay,
 }
 
@@ -297,6 +298,7 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
             imports: Default::default(),
             replay_through: Default::default(),
             following: Default::default(),
+            checked_tasks: Default::default(),
             relay: Default::default(),
         },
     );
@@ -555,7 +557,25 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                         app.remote.refresh = true;
                         let _ = app.remote.connections[name].tx.send(attach);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if !app.has_run(info.session_id)
+                            && app
+                                .store
+                                .has_running_tasks(info.session_id)
+                                .unwrap_or(false)
+                            && import::belongs_to(&app.store, name, info.session_id, None)
+                                .unwrap_or(false)
+                            && let Some(c) = app.remote.connections.get_mut(name)
+                            && c.checked_tasks.insert(info.session_id)
+                        {
+                            let after_seq =
+                                stored_seq(&app.store, info.session_id).unwrap_or_default();
+                            let _ = c.tx.send(ClientMsg::Attach {
+                                session_id: info.session_id,
+                                after_seq,
+                            });
+                        }
+                    }
                     Err(e) => {
                         app.status(format!("Cannot import VM chat: {e}"));
                         continue;
@@ -594,6 +614,9 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 }
                 if app.show_tasks() {
                     app.window.invoke_follow_if_pinned();
+                }
+                if task.status != sc_core::RunStatus::Running {
+                    crate::sync::start_with(app, true);
                 }
             }
         }),

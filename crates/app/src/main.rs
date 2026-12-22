@@ -48,6 +48,7 @@ fn main() -> anyhow::Result<()> {
     let store = sc_store::Store::open(&store_path)
         .map_err(|e| anyhow::anyhow!("could not open {}: {e}", store_path.display()))?;
     let _ = store.reset_running();
+    let _ = store.fail_local_running_tasks("App restarted");
     let (config, config_error) = match sc_core::config::load() {
         Ok(c) => (c, None),
         Err(e) => (Default::default(), Some(format!("{e:#}"))),
