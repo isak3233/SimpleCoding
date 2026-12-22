@@ -559,6 +559,87 @@ fn is_partial_box_border(line: &str) -> bool {
         })
 }
 
+/// Terminal columns of a character: enough for CJK, emoji and combining marks.
+/// A wrong guess only makes a row fail to match, so the table stays as code.
+fn display_width(c: char) -> usize {
+    match c {
+        '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}' => 0,
+        '\u{1100}'..='\u{115f}'
+        | '\u{2e80}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe30}'..='\u{fe4f}'
+        | '\u{ff00}'..='\u{ff60}'
+        | '\u{ffe0}'..='\u{ffe6}'
+        | '\u{1f300}'..='\u{1faff}'
+        | '\u{20000}'..='\u{3fffd}' => 2,
+        _ => 1,
+    }
+}
+
+/// Display columns of the border's joins and corners.
+fn join_columns(border: &str) -> Vec<usize> {
+    border
+        .chars()
+        .enumerate()
+        .filter(|&(_, c)| !is_box_horiz(c) && !matches!(c, '-' | '=' | ' '))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Splits a row only where the border has its joins, so that a separator inside a
+/// value stays in the value. `None` if the row does not line up with the border.
+fn split_at_columns(
+    line: &str,
+    joins: &[usize],
+    is_sep: fn(char) -> bool,
+    incomplete: bool,
+) -> Option<Vec<String>> {
+    let mut cells = vec![String::new()];
+    let mut joins = joins.iter().peekable();
+    let mut col = 0;
+    for c in line.chars() {
+        match joins.peek() {
+            Some(&&join) if col >= join => {
+                if col != join || !is_sep(c) {
+                    return None;
+                }
+                joins.next();
+                cells.push(String::new());
+            }
+            _ => cells.last_mut()?.push(c),
+        }
+        col += display_width(c);
+    }
+    if joins.peek().is_some() && !incomplete {
+        return None;
+    }
+    Some(cells.iter().map(|c| c.trim().to_string()).collect())
+}
+
+/// Cells of a row with outer borders. Rows with too many cells are split by the
+/// border's columns; if that fails they are returned as they are, too long.
+fn fit_row(
+    cells: Vec<String>,
+    line: &str,
+    joins: &[usize],
+    is_sep: fn(char) -> bool,
+    incomplete: bool,
+) -> Vec<String> {
+    let cols = joins.len() - 1;
+    if cells.len() <= cols {
+        return cells;
+    }
+    let Some(mut split) = split_at_columns(line.trim(), joins, is_sep, incomplete) else {
+        return cells;
+    };
+    split.remove(0);
+    if split.len() > cols && split.last().is_some_and(String::is_empty) {
+        split.pop();
+    }
+    split
+}
+
 fn parse_box_content(line: &str, allow_unclosed: bool) -> Option<Vec<String>> {
     let s = line.trim();
     let mut chars = s.chars();
@@ -581,6 +662,7 @@ fn parse_box_content(line: &str, allow_unclosed: bool) -> Option<Vec<String>> {
 
 fn parse_box_table(lines: &[&str]) -> Option<(Block, usize)> {
     let cols = box_border_cols(lines.first()?, BOX_TOP_L, BOX_TOP_J, BOX_TOP_R)?;
+    let joins = join_columns(lines[0].trim());
     let mut groups: Vec<Vec<Vec<String>>> = Vec::new();
     let mut cur: Vec<Vec<String>> = Vec::new();
     let mut consumed = 1;
@@ -601,7 +683,7 @@ fn parse_box_table(lines: &[&str]) -> Option<(Block, usize)> {
             groups.push(std::mem::take(&mut cur));
             consumed += 1;
         } else if let Some(cells) = parse_box_content(line, is_last) {
-            cur.push(cells);
+            cur.push(fit_row(cells, line, &joins, is_box_vert, is_last));
             consumed += 1;
         } else if is_last && is_partial_box_border(line) {
             consumed += 1;
@@ -670,8 +752,15 @@ fn parse_borderless_box_table(lines: &[&str]) -> Option<(Block, usize)> {
         return None;
     }
     let cols = box_borderless_cols(lines[1])?;
-    let header = parse_borderless_box_content(lines[0])?;
-    if header.len() != cols {
+    let joins = join_columns(lines[1].trim_end());
+    let fit = |cells: Vec<String>, line: &str, incomplete: bool| {
+        if cells.len() <= cols {
+            return cells;
+        }
+        split_at_columns(line.trim_end(), &joins, is_box_vert, incomplete).unwrap_or(cells)
+    };
+    let header = fit(parse_borderless_box_content(lines[0])?, lines[0], false);
+    if header.len() < cols {
         return None;
     }
     let mut groups: Vec<Vec<Vec<String>>> = vec![vec![header]];
@@ -686,7 +775,7 @@ fn parse_borderless_box_table(lines: &[&str]) -> Option<(Block, usize)> {
             groups.push(std::mem::take(&mut cur));
             consumed += 1;
         } else if let Some(cells) = parse_borderless_box_content(line) {
-            cur.push(cells);
+            cur.push(fit(cells, line, consumed + 1 == lines.len()));
             consumed += 1;
         } else {
             break;
@@ -750,6 +839,7 @@ fn parse_ascii_content(line: &str, allow_unclosed: bool) -> Option<Vec<String>> 
 
 fn parse_ascii_table(lines: &[&str]) -> Option<(Block, usize)> {
     let cols = ascii_border_cols(lines.first()?)?;
+    let joins = join_columns(lines[0].trim());
     let mut groups: Vec<Vec<Vec<String>>> = Vec::new();
     let mut cur: Vec<Vec<String>> = Vec::new();
     let mut consumed = 1;
@@ -764,7 +854,7 @@ fn parse_ascii_table(lines: &[&str]) -> Option<(Block, usize)> {
             groups.push(std::mem::take(&mut cur));
             consumed += 1;
         } else if let Some(cells) = parse_ascii_content(line, is_last) {
-            cur.push(cells);
+            cur.push(fit_row(cells, line, &joins, |c| c == '|', is_last));
             consumed += 1;
         } else if is_last && is_partial_ascii_border(line) {
             consumed += 1;
@@ -786,6 +876,10 @@ fn parse_ascii_table(lines: &[&str]) -> Option<(Block, usize)> {
 }
 
 fn build_drawn_table(cols: usize, groups: Vec<Vec<Vec<String>>>, raw: &[&str]) -> Block {
+    // Never drop text: a row that does not fit leaves the whole table as code.
+    if groups.iter().flatten().any(|row| row.len() > cols) {
+        return block(Kind::Code, raw.join("\n"));
+    }
     let header = groups.len() >= 2;
     let rows = match groups.len() {
         1 => groups
@@ -1145,6 +1239,65 @@ Inledning
             t.rows,
             vec![vec!["Namn", "Pris"], vec!["Bok", "99"], vec!["Penna", "15"],]
         );
+    }
+
+    fn rows(md: &str) -> Vec<Vec<String>> {
+        let blocks = parse(md);
+        assert_eq!(kinds(&blocks), [Kind::Table], "{md}");
+        blocks[0].table.clone().unwrap().rows
+    }
+
+    #[test]
+    fn separators_inside_drawn_cells_are_kept() {
+        let mysql = "\
++----+------+
+| id | name |
++----+------+
+| 1  | a|b  |
++----+------+";
+        assert_eq!(rows(mysql)[1], ["1", "a|b"]);
+        let boxed = "\
+┌────┬──────┐
+│ id │ name │
+├────┼──────┤
+│ 漢 │ a│b  │
+└────┴──────┘";
+        assert_eq!(rows(boxed)[1], ["漢", "a│b"]);
+        let borderless = "\
+ id │ name
+────┼──────
+ 1  │ a│b";
+        assert_eq!(rows(borderless)[1], ["1", "a│b"]);
+        // The row that is still streaming may be incomplete.
+        let top = "+----+------+\n| id | name |\n+----+------+\n";
+        for tail in ["| 1  | a|b", "| 1  | a|b|", "| 1"] {
+            let got = rows(&format!("{top}{tail}"));
+            assert_eq!(got[1].len(), 2, "{tail}");
+        }
+        assert_eq!(rows(&format!("{top}| 1  | a|b"))[1], ["1", "a|b"]);
+    }
+
+    #[test]
+    fn drawn_rows_that_do_not_fit_stay_as_code() {
+        let ascii = "\
++----+------+
+| id | name |
++----+------+
+| 1000 | a|b |
+| 2  | c    |
++----+------+";
+        let boxed = "\
+┌────┬──────┐
+│ id │ name │
+├────┼──────┤
+│ 1000 │ a│b │
+└────┴──────┘";
+        for md in [ascii, boxed] {
+            let blocks = parse(md);
+            assert_eq!(kinds(&blocks), [Kind::Code]);
+            assert_eq!(blocks[0].text, md);
+            assert_eq!(kinds(&parse(&format!("```\n{md}\n```"))), [Kind::Code]);
+        }
     }
 
     #[test]
