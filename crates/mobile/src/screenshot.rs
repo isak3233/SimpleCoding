@@ -936,6 +936,107 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             save(3, &format!("mobile-approvals-expanded-{theme}.png"))?;
         }
     }
+
+    // Tables (3-column with long text, bold, code, Swedish; box-drawn table; file tree; wide 7-column).
+    {
+        let mut tc = Chat::new(sessions[0].clone(), true);
+        let mut tseq = 0u64;
+        for event in [
+            E::User {
+                during_work: false,
+                text: "Show a summary table, a box-drawn table, and the project tree.".into(),
+            },
+            E::Text {
+                text: concat!(
+                    "## Tabellöversikt\n\n",
+                    "| Modul | Förklaring | Tid |\n",
+                    "|:------|:-----------|----:|\n",
+                    "| **Kärna** | Parsar GFM-tabeller, ritade ramar och svenska bokstäver som **å, ä och ö** utan problem. | `12 ms` |\n",
+                    "| **Gränssnitt** | Justerar kolumnbredder efter [viktning](https://slint.dev) så långa texter radbryts snyggt. | `42 ms` |\n",
+                    "| **Åtgärder** | Behåller rullningsläget medan nya rader strömmas in. | `8 ms` |\n\n",
+                    "┌───────────┬───────┬────────────────┐\n",
+                    "│ Ort       │ Antal │ Anmärkning     │\n",
+                    "├───────────┼───────┼────────────────┤\n",
+                    "│ Göteborg  │ 12    │ Öppet vardagar │\n",
+                    "│ Örebro    │ 7     │ Kräver `v0.18` │\n",
+                    "└───────────┴───────┴────────────────┘\n\n",
+                    "crates/\n",
+                    "├── core/\n",
+                    "│   ├── src/markdown.rs\n",
+                    "│   └── ui/table.slint\n",
+                    "├── app/\n",
+                    "│   └── ui/main.slint\n",
+                    "└── mobile/\n",
+                    "    └── ui/mobile.slint",
+                )
+                .into(),
+            },
+        ] {
+            tseq += 1;
+            tc.apply(ServerMsg::Event {
+                at: sc_core::now() - 20 + tseq as i64 * 2,
+                session_id: tc.info.session_id,
+                seq: tseq,
+                event,
+            });
+        }
+        tc.info.running = false;
+        w.set_bubbles(ModelRc::new(VecModel::default()));
+        show_chat(&w, &mut tc);
+        w.invoke_stick_to_bottom();
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-tables-{theme}.png"))?;
+        }
+
+        let mut wc = Chat::new(sessions[0].clone(), true);
+        let mut wseq = 0u64;
+        for event in [
+            E::User {
+                during_work: false,
+                text: "Show the 7-column cluster table and wide diagram.".into(),
+            },
+            E::Text {
+                text: concat!(
+                    "## Wide 7-column table\n\n",
+                    "| ID | Region | Status | Owner | Latency | Build | Notes |\n",
+                    "|:---|:-------|:------:|:------|--------:|:-----:|:------|\n",
+                    "| 1 | Stockholm | **OK** | Åsa | `18 ms` | #412 | All checks green |\n",
+                    "| 2 | Göteborg | **OK** | Örjan | `24 ms` | #413 | Synced cleanly |\n",
+                    "| 3 | Malmö | `warn` | Björn | `91 ms` | #414 | Retry queue active |\n",
+                    "| 4 | Umeå | **OK** | Märta | `31 ms` | #415 | Fresh cache build |\n\n",
+                    "┌───────────────────────────┐      ┌───────────────────────────┐      ┌───────────────────┐\n",
+                    "│ Client (Desktop / Mobile) │ ───► │ Relay (wss / sync server) │ ───► │ Agent (Claude/AI) │\n",
+                    "└───────────────────────────┘      └───────────────────────────┘      └───────────────────┘",
+                )
+                .into(),
+            },
+        ] {
+            wseq += 1;
+            wc.apply(ServerMsg::Event {
+                at: sc_core::now() - 20 + wseq as i64 * 2,
+                session_id: wc.info.session_id,
+                seq: wseq,
+                event,
+            });
+        }
+        wc.info.running = false;
+        w.set_bubbles(ModelRc::new(VecModel::default()));
+        show_chat(&w, &mut wc);
+        w.invoke_stick_to_bottom();
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-table-wide-{theme}.png"))?;
+        }
+    }
     Ok(())
 }
 
@@ -1873,6 +1974,156 @@ fn mobile_helper_scrolling() -> Result<()> {
     helpers::detail(&w, &t1);
     pump(&w)?;
     assert_detail_at_bottom(&w, "helper detail follows again at bottom");
+
+    w.hide()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn mobile_tables_render_scroll_and_stream() -> Result<()> {
+    if std::env::var_os("SC_MOBILE_TABLES_TEST").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::mobile_tables_render_scroll_and_stream",
+            ])
+            .env("SC_MOBILE_TABLES_TEST", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let pump = |w: &Phone| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let w = Phone::new()?;
+    w.invoke_preview_dark();
+    w.show()?;
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+
+    let info = session("/home/alex/code/SimpleCoding", 0, "", false);
+    let mut c = Chat::new(info, true);
+    let mut seq = 0u64;
+    let mut push = |c: &mut Chat, event: E| {
+        seq += 1;
+        c.apply(ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: c.info.session_id,
+            seq,
+            event,
+        });
+    };
+    for i in 0..8 {
+        push(
+            &mut c,
+            E::User {
+                during_work: false,
+                text: format!("Earlier prompt {i}"),
+            },
+        );
+        push(
+            &mut c,
+            E::Text {
+                text: format!("Earlier reply {i}.\n- Line A\n- Line B"),
+            },
+        );
+    }
+    let mut wide = String::from(
+        "| ID | Region | Status | Owner | Latency | Build | Notes |\n|:---|:-------|:------:|:------|--------:|:-----:|:------|\n",
+    );
+    for i in 1..=12 {
+        wide.push_str(&format!(
+            "| {i} | Region {i} | **OK** | Åsa | `{i}0 ms` | #{i}00 | Row note {i} |\n"
+        ));
+    }
+    push(&mut c, E::Text { text: wide });
+    show_chat(&w, &mut c);
+    w.invoke_stick_to_bottom();
+    w.set_page(3);
+    pump(&w)?;
+
+    // 1. Vertical wheel directly over the wide 7-column table must scroll the mobile chat.
+    let before_wheel = w.get_chat_content_y();
+    let table_pos = slint::LogicalPosition::new(206.0, 450.0);
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: table_pos,
+        delta_x: 0.0,
+        delta_y: 120.0,
+    });
+    pump(&w)?;
+    let after_wheel = w.get_chat_content_y();
+    assert!(
+        after_wheel > before_wheel + 20.0,
+        "wheel over wide table must scroll mobile chat: before={before_wheel}, after={after_wheel}"
+    );
+    assert!(!w.get_chat_follow());
+
+    // 2. Vertical drag/swipe directly over the wide 7-column table must also scroll the mobile chat.
+    let before_drag = w.get_chat_content_y();
+    let start = slint::LogicalPosition::new(206.0, 380.0);
+    w.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: PointerEventButton::Left,
+    });
+    for step in 1..=8 {
+        w.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(206.0, 380.0 + step as f32 * 16.0),
+        });
+    }
+    w.window().dispatch_event(WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(206.0, 508.0),
+        button: PointerEventButton::Left,
+    });
+    pump(&w)?;
+    let after_drag = w.get_chat_content_y();
+    assert!(
+        after_drag > before_drag + 20.0,
+        "vertical drag over wide table must scroll mobile chat: before={before_drag}, after={after_drag}"
+    );
+
+    // 3. Streaming a table while scrolled up keeps scroll position put and updates table_rows in place.
+    let chunks = [
+        "| Kol A | Kol B | Kol C |\n|:------|:-----:|------:|\n",
+        "| **År** | `2026` | 10 |\n",
+        "| **Öre** | `2027` | 20 |\n",
+        "| **Äng** | `2028` | 30 |\n",
+    ];
+    let mut first_table_rc = None;
+    for chunk in chunks {
+        push(
+            &mut c,
+            E::TextDelta {
+                text: chunk.into(),
+            },
+        );
+        show_chat(&w, &mut c);
+        pump(&w)?;
+        let y_now = w.get_chat_content_y();
+        assert!(
+            (y_now - after_drag).abs() <= 2.0,
+            "streaming table moved mobile scroll position: expected={after_drag}, got={y_now}"
+        );
+        let bubbles = w.get_bubbles();
+        let last = bubbles.row_data(bubbles.row_count() - 1).unwrap();
+        let tbl = last.blocks.row_data(0).unwrap().table_rows;
+        if let Some(prev) = &first_table_rc {
+            assert_eq!(
+                prev, &tbl,
+                "table_rows model must update in place while streaming"
+            );
+        } else {
+            first_table_rc = Some(tbl);
+        }
+    }
 
     w.hide()?;
     Ok(())

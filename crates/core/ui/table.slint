@@ -1,0 +1,169 @@
+export struct TableCell {
+    text: string,
+    styled: styled-text,
+    share: float,
+    // 0 = left, 1 = center, 2 = right
+    align: int,
+}
+
+export struct TableRow {
+    header: bool,
+    cells: [TableCell],
+}
+
+export component HScrollBar inherits Rectangle {
+    in-out property <length> content-x;
+    in property <length> content-width;
+    in property <length> viewport-width;
+    in property <color> thumb-color;
+    in property <bool> interactive: true;
+
+    property <length> max-scroll: max(0px, content-width - viewport-width);
+    property <bool> needed: max-scroll > 1px;
+    property <length> track-w: max(1px, self.width - 8px);
+    property <length> thumb-w: needed ? clamp(track-w * (viewport-width / max(1px, content-width)), 28px, track-w) : track-w;
+    property <length> travel: max(1px, track-w - thumb-w);
+    property <float> ratio: max-scroll > 0px ? clamp(-content-x / max-scroll, 0, 1) : 0;
+
+    height: needed ? (interactive ? 12px : 7px) : 0px;
+    visible: needed;
+
+    Rectangle {
+        x: 4px + root.ratio * root.travel;
+        y: (parent.height - self.height) / 2;
+        width: root.thumb-w;
+        height: root.interactive ? 6px : 3px;
+        border-radius: self.height / 2;
+        background: root.thumb-color.with-alpha(touch.pressed ? 0.55 : touch.has-hover ? 0.42 : 0.28);
+    }
+
+    touch := TouchArea {
+        enabled: root.needed && root.interactive;
+        mouse-cursor: pointer;
+        property <length> drag-start-mouse-x;
+        property <length> drag-start-content-x;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                let thumb-x = 4px + root.ratio * root.travel;
+                if self.mouse-x < thumb-x || self.mouse-x > thumb-x + root.thumb-w {
+                    let target = clamp((self.mouse-x - 4px - root.thumb-w / 2) / root.travel, 0, 1);
+                    root.content-x = -target * root.max-scroll;
+                }
+                drag-start-mouse-x = self.mouse-x;
+                drag-start-content-x = root.content-x;
+            }
+        }
+        moved => {
+            if self.pressed {
+                let dx = self.mouse-x - drag-start-mouse-x;
+                let next = drag-start-content-x - (dx / root.travel) * root.max-scroll;
+                root.content-x = clamp(next, -root.max-scroll, 0px);
+            }
+        }
+    }
+}
+
+export component TableView inherits VerticalLayout {
+    in property <[TableRow]> rows;
+    in property <color> ink;
+    in property <color> link;
+    in property <color> line;
+    in property <color> header-bg;
+    in property <color> body-bg: transparent;
+    in property <length> font-size: 13px;
+    in property <length> radius: 6px;
+    in property <length> min-col-width: 110px;
+    in property <bool> selectable: false;
+    in property <bool> pan-enabled: false;
+    in property <bool> interactive-scrollbar: false;
+
+    private property <int> cols: rows.length > 0 ? rows[0].cells.length : 0;
+    private property <length> inner-width: max(0px, frame.width - 2px);
+    private property <length> table-width: max(inner-width, cols * min-col-width);
+    private property <bool> overflows: table-width > inner-width + 1px;
+
+    spacing: 2px;
+
+    frame := Rectangle {
+        border-radius: root.radius;
+        background: root.body-bg;
+        clip: true;
+        height: flick.height + 2px;
+
+        flick := Flickable {
+            x: 1px;
+            y: 1px;
+            width: root.inner-width;
+            height: grid.preferred-height;
+            content-width: root.table-width;
+            content-height: self.height;
+            mouse-drag-pan-enabled: root.pan-enabled;
+            interactive: root.overflows;
+
+            grid := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: root.table-width;
+                for row[ri] in root.rows: Rectangle {
+                    background: row.header ? root.header-bg : transparent;
+                    VerticalLayout {
+                        if ri > 0: Rectangle {
+                            height: 1px;
+                            background: root.line;
+                        }
+                        HorizontalLayout {
+                            for cell[ci] in row.cells: Rectangle {
+                                property <length> col-w: cell.share * root.table-width;
+                                width: col-w;
+                                min-height: root.font-size * 1.4 + 12px;
+                                horizontal-stretch: 0;
+                                clip: true;
+                                if ci > 0: Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: 1px;
+                                    height: parent.height;
+                                    background: root.line;
+                                }
+                                VerticalLayout {
+                                    padding-left: ci > 0 ? 9px : 8px;
+                                    padding-right: 8px;
+                                    padding-top: 6px;
+                                    padding-bottom: 6px;
+                                    StyledText {
+                                        width: max(0px, col-w - (ci > 0 ? 17px : 16px));
+                                        text: cell.styled;
+                                        default-color: root.ink;
+                                        default-font-size: root.font-size;
+                                        link-color: root.link;
+                                        selectable: root.selectable;
+                                        horizontal-alignment: cell.align == 1 ? TextHorizontalAlignment.center
+                                            : cell.align == 2 ? TextHorizontalAlignment.right
+                                            : TextHorizontalAlignment.left;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Crisp outer rounded border drawn over row/header fills.
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            border-radius: root.radius;
+            border-width: 1px;
+            border-color: root.line;
+        }
+    }
+
+    HScrollBar {
+        content-x <=> flick.content-x;
+        content-width: root.table-width;
+        viewport-width: root.inner-width;
+        thumb-color: root.ink;
+        interactive: root.interactive-scrollbar;
+    }
+}

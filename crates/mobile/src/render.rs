@@ -1,6 +1,51 @@
-use crate::{Bubble, MdBlock, ToolStep};
-use sc_core::markdown::{self, Kind};
-use slint::{ModelRc, SharedString, StyledText, VecModel};
+use crate::{Bubble, MdBlock, TableCell, TableRow, ToolStep};
+use sc_core::markdown::{self, Align, Kind};
+use slint::{Model, ModelRc, SharedString, StyledText, VecModel};
+
+fn styled(text: &str) -> StyledText {
+    StyledText::from_markdown(text).unwrap_or_else(|_| StyledText::from_plain_text(text))
+}
+
+fn header_styled(text: &str) -> StyledText {
+    if text.trim().is_empty() {
+        return StyledText::default();
+    }
+    let md = markdown::bold_markdown(text);
+    StyledText::from_markdown(&md)
+        .or_else(|_| StyledText::from_markdown(text))
+        .unwrap_or_else(|_| StyledText::from_plain_text(text))
+}
+
+fn table_rows(table: &markdown::Table) -> ModelRc<TableRow> {
+    let weights = table.weights();
+    let rows: Vec<TableRow> = table
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(ri, row)| {
+            let is_header = table.header && ri == 0;
+            let cells: Vec<TableCell> = row
+                .iter()
+                .enumerate()
+                .map(|(ci, cell)| TableCell {
+                    text: cell.as_str().into(),
+                    styled: if is_header {
+                        header_styled(cell)
+                    } else {
+                        styled(cell)
+                    },
+                    share: weights.get(ci).copied().unwrap_or(1.0),
+                    align: table.align.get(ci).copied().unwrap_or(Align::Left).code(),
+                })
+                .collect();
+            TableRow {
+                header: is_header,
+                cells: ModelRc::new(VecModel::from(cells)),
+            }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
 
 pub fn blocks(body: &str) -> Vec<MdBlock> {
     markdown::parse(body)
@@ -15,18 +60,139 @@ pub fn blocks(body: &str) -> Vec<MdBlock> {
             }
             .unwrap_or(("", &b.text));
             let styled = match b.kind {
-                Kind::Paragraph | Kind::Bullet | Kind::Quote => StyledText::from_markdown(text)
-                    .unwrap_or_else(|_| StyledText::from_plain_text(text)),
+                Kind::Paragraph | Kind::Bullet | Kind::Quote => styled(text),
                 _ => StyledText::default(),
             };
             MdBlock {
                 kind: b.kind.id().into(),
                 marker: marker.into(),
+                nowrap: b.kind == Kind::Code && markdown::has_box_drawing(&b.text),
+                table_rows: b
+                    .table
+                    .as_ref()
+                    .map(table_rows)
+                    .unwrap_or_else(ModelRc::default),
                 text: text.into(),
                 styled,
             }
         })
         .collect()
+}
+
+fn cell_eq(a: &TableCell, b: &TableCell) -> bool {
+    a.text == b.text && a.align == b.align && (a.share - b.share).abs() < 1e-5
+}
+
+fn row_eq(a: &TableRow, b: &TableRow) -> bool {
+    a.header == b.header
+        && a.cells.row_count() == b.cells.row_count()
+        && (0..a.cells.row_count()).all(|i| {
+            a.cells
+                .row_data(i)
+                .zip(b.cells.row_data(i))
+                .is_some_and(|(x, y)| cell_eq(&x, &y))
+        })
+}
+
+fn sync_table_rows(existing: &ModelRc<TableRow>, next: &ModelRc<TableRow>) -> bool {
+    let Some(model) = existing.as_any().downcast_ref::<VecModel<TableRow>>() else {
+        return false;
+    };
+    let next_len = next.row_count();
+    for r in 0..next_len {
+        let nr = next.row_data(r).unwrap();
+        if r < model.row_count() {
+            let cur = model.row_data(r).unwrap();
+            if !row_eq(&cur, &nr) {
+                if cur.header == nr.header
+                    && let Some(cells_model) =
+                        cur.cells.as_any().downcast_ref::<VecModel<TableCell>>()
+                {
+                    let nc_len = nr.cells.row_count();
+                    for c in 0..nc_len {
+                        let nc = nr.cells.row_data(c).unwrap();
+                        if c < cells_model.row_count() {
+                            if !cell_eq(&cells_model.row_data(c).unwrap(), &nc) {
+                                cells_model.set_row_data(c, nc);
+                            }
+                        } else {
+                            cells_model.push(nc);
+                        }
+                    }
+                    while cells_model.row_count() > nc_len {
+                        cells_model.remove(cells_model.row_count() - 1);
+                    }
+                } else {
+                    model.set_row_data(r, nr);
+                }
+            }
+        } else {
+            model.push(nr);
+        }
+    }
+    while model.row_count() > next_len {
+        model.remove(model.row_count() - 1);
+    }
+    true
+}
+
+pub fn sync_blocks(existing: &ModelRc<MdBlock>, next: &ModelRc<MdBlock>) -> bool {
+    let Some(model) = existing.as_any().downcast_ref::<VecModel<MdBlock>>() else {
+        return false;
+    };
+    let next_len = next.row_count();
+    for i in 0..next_len {
+        let nb = next.row_data(i).unwrap();
+        if i < model.row_count() {
+            let mut cur = model.row_data(i).unwrap();
+            if cur.kind == nb.kind
+                && cur.marker == nb.marker
+                && cur.text == nb.text
+                && cur.nowrap == nb.nowrap
+            {
+                continue;
+            }
+            if cur.kind == "table"
+                && nb.kind == "table"
+                && sync_table_rows(&cur.table_rows, &nb.table_rows)
+            {
+                cur.text = nb.text;
+                model.set_row_data(i, cur);
+            } else {
+                model.set_row_data(i, nb);
+            }
+        } else {
+            model.push(nb);
+        }
+    }
+    while model.row_count() > next_len {
+        model.remove(model.row_count() - 1);
+    }
+    true
+}
+
+pub fn update_bubble_in_place(model: &VecModel<Bubble>, row_idx: usize, next: &Bubble) -> bool {
+    let Some(mut cur) = model.row_data(row_idx) else {
+        return false;
+    };
+    if cur.tool || next.tool || cur.label != next.label || cur.error != next.error {
+        return false;
+    }
+    if !sync_blocks(&cur.blocks, &next.blocks) {
+        return false;
+    }
+    if cur.sent != next.sent
+        || cur.body != next.body
+        || cur.running != next.running
+        || cur.expanded != next.expanded
+    {
+        cur.sent = next.sent.clone();
+        cur.body = next.body.clone();
+        cur.running = next.running;
+        cur.expanded = next.expanded;
+        model.set_row_data(row_idx, cur);
+    }
+    true
 }
 
 pub fn bubble(label: &str, body: &str, error: bool, tool: bool, at: i64) -> Bubble {
@@ -172,6 +338,119 @@ mod tests {
         assert_eq!(
             b.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(),
             ["del", "add", "ctx"]
+        );
+    }
+
+    #[test]
+    fn table_conversion_rows_header_align_shares_inline_and_fallback() {
+        let md = "\
+| Namn | Antal | Detaljer |
+|:-----|:-----:|---------:|
+| **Äpple** | `3` | [Länk](https://ex.se)<br>rad 2 |
+| Päron | Vec<String> | <okänd> tagg |";
+        let bs = blocks(md);
+        assert_eq!(bs.len(), 1);
+        assert_eq!(bs[0].kind, "table");
+        assert!(!bs[0].nowrap);
+
+        let rows = &bs[0].table_rows;
+        assert_eq!(rows.row_count(), 3);
+        assert!(rows.row_data(0).unwrap().header);
+        assert!(!rows.row_data(1).unwrap().header);
+        assert!(!rows.row_data(2).unwrap().header);
+
+        let h0 = rows.row_data(0).unwrap().cells;
+        assert_eq!(h0.row_count(), 3);
+        assert_eq!(h0.row_data(0).unwrap().align, 0);
+        assert_eq!(h0.row_data(1).unwrap().align, 1);
+        assert_eq!(h0.row_data(2).unwrap().align, 2);
+        assert_eq!(
+            h0.row_data(0).unwrap().styled,
+            StyledText::from_markdown("**Namn**").unwrap()
+        );
+        let share_sum: f32 = (0..3).map(|i| h0.row_data(i).unwrap().share).sum();
+        assert!((share_sum - 1.0).abs() < 1e-4);
+
+        let r1 = rows.row_data(1).unwrap().cells;
+        assert_eq!(
+            r1.row_data(0).unwrap().styled,
+            StyledText::from_markdown("**Äpple**").unwrap()
+        );
+        assert_eq!(
+            r1.row_data(1).unwrap().styled,
+            StyledText::from_markdown("`3`").unwrap()
+        );
+        assert_eq!(
+            r1.row_data(2).unwrap().styled,
+            StyledText::from_markdown("[Länk](https://ex.se)\nrad 2").unwrap()
+        );
+
+        let r2 = rows.row_data(2).unwrap().cells;
+        assert_eq!(
+            r2.row_data(1).unwrap().styled,
+            StyledText::from_plain_text("Vec<String>")
+        );
+        assert_eq!(
+            r2.row_data(2).unwrap().styled,
+            StyledText::from_plain_text("<okänd> tagg")
+        );
+
+        let headless = "╭───┬───╮\n│ a │ 1 │\n│ b │ 2 │\n╰───┴───╯";
+        let hbs = blocks(headless);
+        assert_eq!(hbs[0].kind, "table");
+        assert!(!hbs[0].table_rows.row_data(0).unwrap().header);
+
+        let tree = "├── src/\n│   └── main.rs\n└── Cargo.toml";
+        let tbs = blocks(tree);
+        assert_eq!(tbs[0].kind, "code");
+        assert!(tbs[0].nowrap);
+        let plain_code = blocks("```rust\nlet x = 1;\n```");
+        assert_eq!(plain_code[0].kind, "code");
+        assert!(!plain_code[0].nowrap);
+    }
+
+    #[test]
+    fn streaming_table_updates_in_place_without_replacing_models() {
+        let model = VecModel::<Bubble>::from(vec![bubble(
+            "Claude",
+            "Intro\n\n| A | B |\n|---|---|\n| 1 | x",
+            false,
+            false,
+            0,
+        )]);
+        let blocks_rc = model.row_data(0).unwrap().blocks.clone();
+        let table_rc = blocks_rc.row_data(1).unwrap().table_rows.clone();
+
+        let next = bubble(
+            "Claude",
+            "Intro\n\n| A | B |\n|---|---|\n| 1 | xy |\n| 2 | z |",
+            false,
+            false,
+            0,
+        );
+        assert!(update_bubble_in_place(&model, 0, &next));
+        assert_eq!(model.row_data(0).unwrap().blocks, blocks_rc);
+        assert_eq!(blocks_rc.row_data(1).unwrap().table_rows, table_rc);
+        assert_eq!(table_rc.row_count(), 3);
+        assert_eq!(
+            table_rc
+                .row_data(1)
+                .unwrap()
+                .cells
+                .row_data(1)
+                .unwrap()
+                .text,
+            "xy"
+        );
+        assert_eq!(
+            table_rc
+                .row_data(2)
+                .unwrap()
+                .cells
+                .row_data(1)
+                .unwrap()
+                .text,
+            "z"
         );
     }
 }

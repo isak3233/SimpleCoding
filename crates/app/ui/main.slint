@@ -1,7 +1,9 @@
 import { CheckBox, ComboBox, LineEdit as NativeEdit, ListView, ScrollView, Palette } from "std-widgets.slint";
+import { TableCell, TableRow, TableView, HScrollBar } from "../../core/ui/table.slint";
+export { TableCell, TableRow }
 
-// Ett block i ett inlägg. kind: p, h, li, quote, code, add, del, ctx
-export struct MdBlock { kind: string, text: string, styled: styled-text }
+// Ett block i ett inlägg. kind: p, h, li, quote, code, table, add, del, ctx
+export struct MdBlock { kind: string, text: string, styled: styled-text, nowrap: bool, table-rows: [TableRow] }
 
 export struct ToolStep {
     item-index: int,
@@ -330,6 +332,8 @@ component Tooltip inherits TouchArea {
 component Block inherits Rectangle {
     in property <MdBlock> block;
     in property <bool> literal;
+    property <bool> is-table: !literal && block.kind == "table";
+    property <bool> is-nowrap-code: !literal && block.kind == "code" && block.nowrap;
     property <bool> mono: literal || block.kind == "code" || block.kind == "add" || block.kind == "del" || block.kind == "ctx";
     background: block.kind == "code" ? Ui.hover
     : block.kind == "add" ? Ui.success.with-alpha(0.15)
@@ -339,8 +343,8 @@ component Block inherits Rectangle {
     VerticalLayout {
         padding-left: block.kind == "quote" ? Ui.md : (mono ? Ui.sm : 0px);
         padding-right: mono ? Ui.sm : 0px;
-        padding-top: block.kind == "code" ? Ui.sm : 1px;
-        padding-bottom: block.kind == "code" ? Ui.sm : 1px;
+        padding-top: block.kind == "code" ? Ui.sm : is-table ? Ui.xs : 1px;
+        padding-bottom: block.kind == "code" ? Ui.sm : is-table ? Ui.xs : 1px;
         if !mono && (block.kind == "p" || block.kind == "li" || block.kind == "quote"): StyledText {
             text: block.styled;
             default-color: block.kind == "quote" ? Ui.muted : Palette.foreground;
@@ -353,7 +357,49 @@ component Block inherits Rectangle {
             font-size: Type.section;
             wrap: word-wrap;
         }
-        if mono: TextInput {
+        if is-table: TableView {
+            rows: block.table-rows;
+            ink: Palette.foreground;
+            link: Ui.info;
+            line: Ui.line;
+            header-bg: Ui.hover;
+            body-bg: Ui.card;
+            font-size: Type.body;
+            radius: Ui.radius;
+            min-col-width: 110px;
+            selectable: true;
+            pan-enabled: false;
+            interactive-scrollbar: true;
+        }
+        if is-nowrap-code: VerticalLayout {
+            spacing: 2px;
+            code-flick := Flickable {
+                height: code-nowrap.preferred-height;
+                content-width: max(self.width, code-nowrap.preferred-width);
+                content-height: self.height;
+                mouse-drag-pan-enabled: false;
+                interactive: self.content-width > self.width + 1px;
+                code-nowrap := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    text: block.text;
+                    color: Palette.foreground;
+                    read-only: true;
+                    single-line: false;
+                    wrap: no-wrap;
+                    font-family: "monospace";
+                    font-size: Type.help;
+                }
+            }
+            HScrollBar {
+                content-x <=> code-flick.content-x;
+                content-width: code-flick.content-width;
+                viewport-width: code-flick.width;
+                thumb-color: Palette.foreground;
+                interactive: true;
+            }
+        }
+        if mono && !is-nowrap-code: TextInput {
             text: block.text;
             color: block.kind == "add" ? Ui.success : block.kind == "del" ? Ui.danger : Palette.foreground;
             read-only: true;

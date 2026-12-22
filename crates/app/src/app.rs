@@ -693,7 +693,9 @@ impl App {
             any_updated = true;
             let chat_row = build_row(row);
             if row_idx < model.row_count() {
-                model.set_row_data(row_idx, chat_row);
+                if !ui::update_chat_item_in_place(&model, row_idx, &chat_row) {
+                    model.set_row_data(row_idx, chat_row);
+                }
             } else {
                 model.push(chat_row);
             }

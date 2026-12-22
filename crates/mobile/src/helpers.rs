@@ -145,10 +145,14 @@ pub(super) fn tick(w: &Phone, tasks: &[Task]) {
 
 fn blocks_equal(existing: &ModelRc<MdBlock>, next: &[MdBlock]) -> bool {
     existing.row_count() == next.len()
-        && next
-            .iter()
-            .enumerate()
-            .all(|(i, b)| existing.row_data(i).as_ref() == Some(b))
+        && next.iter().enumerate().all(|(i, b)| {
+            existing.row_data(i).is_some_and(|a| {
+                a.kind == b.kind
+                    && a.marker == b.marker
+                    && a.text == b.text
+                    && a.nowrap == b.nowrap
+            })
+        })
 }
 
 fn log_entry_equal(a: &Bubble, b: &Bubble) -> bool {

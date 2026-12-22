@@ -314,7 +314,9 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
         any_updated = true;
         let bubble = build_bubble(row);
         if row_idx < rows.row_count() {
-            rows.set_row_data(row_idx, bubble);
+            if !render::update_bubble_in_place(rows, row_idx, &bubble) {
+                rows.set_row_data(row_idx, bubble);
+            }
         } else {
             rows.push(bubble);
         }

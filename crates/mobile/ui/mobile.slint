@@ -1,9 +1,11 @@
 import { ComboBox, Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint";
+import { TableCell, TableRow, TableView, HScrollBar } from "../../core/ui/table.slint";
+export { TableCell, TableRow }
 
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
 export struct Row { needs-approval: bool, title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
-export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
+export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text, nowrap: bool, table-rows: [TableRow] }
 export struct ToolStep { name: string, summary: string, detail: string, running: bool, failed: bool, denied: bool }
 export struct Bubble {
     sent: string,
@@ -152,7 +154,21 @@ component MdBlockView inherits VerticalLayout {
             link-color: Theme.accent;
         }
     }
-    if block.kind == "code": Rectangle {
+    if block.kind == "table": TableView {
+        rows: block.table-rows;
+        ink: Theme.ink;
+        link: Theme.accent;
+        line: Theme.border;
+        header-bg: Theme.surface;
+        body-bg: transparent;
+        font-size: 14px;
+        radius: 8px;
+        min-col-width: 90px;
+        selectable: false;
+        pan-enabled: true;
+        interactive-scrollbar: false;
+    }
+    if block.kind == "code" && !block.nowrap: Rectangle {
         background: Theme.surface;
         border-radius: 10px;
         border-width: 1px;
@@ -165,6 +181,38 @@ component MdBlockView inherits VerticalLayout {
                 font-family: "monospace";
                 font-size: 13px;
                 wrap: word-wrap;
+            }
+        }
+    }
+    if block.kind == "code" && block.nowrap: Rectangle {
+        background: Theme.surface;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.border;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 4px;
+            code-flick := Flickable {
+                height: code-nowrap.preferred-height;
+                content-width: max(self.width, code-nowrap.preferred-width);
+                content-height: self.height;
+                interactive: self.content-width > self.width + 1px;
+                code-nowrap := Text {
+                    x: 0px;
+                    y: 0px;
+                    text: block.text;
+                    color: Theme.ink;
+                    font-family: "monospace";
+                    font-size: 13px;
+                    wrap: no-wrap;
+                }
+            }
+            HScrollBar {
+                content-x <=> code-flick.content-x;
+                content-width: code-flick.content-width;
+                viewport-width: code-flick.width;
+                thumb-color: Theme.ink;
+                interactive: false;
             }
         }
     }

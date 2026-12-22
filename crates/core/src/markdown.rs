@@ -24,6 +24,57 @@ pub enum Align {
     Right,
 }
 
+impl Align {
+    pub fn code(self) -> i32 {
+        match self {
+            Align::Left => 0,
+            Align::Center => 1,
+            Align::Right => 2,
+        }
+    }
+}
+
+/// Wraps each non-empty line in `**...**` for bold table headers while preserving
+/// inline code spans and stripping redundant `**` outside code spans.
+pub fn bold_markdown(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return String::new();
+            }
+            let mut cleaned = String::with_capacity(trimmed.len());
+            let bytes = trimmed.as_bytes();
+            let mut i = 0;
+            let mut in_code = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    in_code = !in_code;
+                    cleaned.push('`');
+                    i += 1;
+                } else if !in_code
+                    && i + 1 < bytes.len()
+                    && bytes[i] == b'*'
+                    && bytes[i + 1] == b'*'
+                {
+                    i += 2;
+                } else {
+                    let ch = trimmed[i..].chars().next().unwrap();
+                    cleaned.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            let cleaned = cleaned.trim();
+            if cleaned.is_empty() {
+                String::new()
+            } else {
+                format!("**{cleaned}**")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl Table {
     /// Relativa kolumnbredder (summa 1.0) utifrån längsta cell och längsta enskilda ord,
     /// med golv så att en väldigt bred kolumn inte trycker ihop övriga till noll.
@@ -440,7 +491,7 @@ fn is_box_drawing(c: char) -> bool {
     ('\u{2500}'..='\u{257F}').contains(&c)
 }
 
-fn has_box_drawing(line: &str) -> bool {
+pub fn has_box_drawing(line: &str) -> bool {
     line.chars().any(is_box_drawing)
 }
 

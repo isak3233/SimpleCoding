@@ -1017,6 +1017,89 @@ pub fn run(dir: &Path) -> Result<()> {
         pump(&w)?;
     }
 
+    // Tables (3-column with long text, bold, code, Swedish; box-drawn table; file tree; wide 7-column).
+    {
+        let project = Project::new("/demo/Tables", Target::Local);
+        app.store.upsert_project(&project)?;
+        let mut tchat = Session::new(&project, Provider::Claude);
+        tchat.title = "Table rendering".into();
+        app.store.upsert_session(&tchat)?;
+        app.store.add_message(&Message::new(
+            tchat.id,
+            Role::User,
+            "",
+            "Show a summary table, a box-drawn table, and the project tree.",
+        ))?;
+        app.store.add_message(&Message::new(
+            tchat.id,
+            Role::Assistant,
+            "",
+            concat!(
+                "## Tabellöversikt\n\n",
+                "| Modul | Förklaring | Tid |\n",
+                "|:------|:-----------|----:|\n",
+                "| **Kärna** | Parsar GFM-tabeller, ritade ramar och svenska bokstäver som **å, ä och ö** utan problem. | `12 ms` |\n",
+                "| **Gränssnitt** | Justerar kolumnbredder efter [viktning](https://slint.dev) så långa texter radbryts snyggt i varje cell. | `42 ms` |\n",
+                "| **Åtgärder** | Behåller rullningsläget medan nya rader strömmas in från agenten. | `8 ms` |\n\n",
+                "┌───────────┬────────┬───────────────────────┐\n",
+                "│ Ort       │ Antal  │ Anmärkning            │\n",
+                "├───────────┼────────┼───────────────────────┤\n",
+                "│ Göteborg  │ 12     │ Öppet vardagar        │\n",
+                "│ Örebro    │ 7      │ Kräver `v0.18`        │\n",
+                "└───────────┴────────┴───────────────────────┘\n\n",
+                "crates/\n",
+                "├── core/\n",
+                "│   ├── src/markdown.rs\n",
+                "│   └── ui/table.slint\n",
+                "├── app/\n",
+                "│   └── ui/main.slint\n",
+                "└── mobile/\n",
+                "    └── ui/mobile.slint",
+            ),
+        ))?;
+        app.reload();
+        app.select_chat(tchat.id);
+        w.invoke_scroll_to_bottom();
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-tables-{theme}.png"))?;
+        }
+
+        let mut wchat = Session::new(&project, Provider::Claude);
+        wchat.title = "Wide table".into();
+        app.store.upsert_session(&wchat)?;
+        app.store.add_message(&Message::new(
+            wchat.id,
+            Role::User,
+            "",
+            "Show the 7-column cluster table and wide architecture diagram.",
+        ))?;
+        app.store.add_message(&Message::new(
+            wchat.id,
+            Role::Assistant,
+            "",
+            concat!(
+                "## Wide 7-column table\n\n",
+                "| ID | Region | Status | Owner | Latency | Build | Notes |\n",
+                "|:---|:-------|:------:|:------|--------:|:-----:|:------|\n",
+                "| 1 | Stockholm | **OK** | Åsa | `18 ms` | #412 | All checks green |\n",
+                "| 2 | Göteborg | **OK** | Örjan | `24 ms` | #413 | Synced cleanly |\n",
+                "| 3 | Malmö | `warn` | Björn | `91 ms` | #414 | Retry queue active |\n",
+                "| 4 | Umeå | **OK** | Märta | `31 ms` | #415 | Fresh cache build |\n\n",
+                "┌───────────────────────────┐      ┌───────────────────────────┐      ┌───────────────────┐\n",
+                "│ Client (Desktop / Mobile) │ ───► │ Relay (wss / sync server) │ ───► │ Agent (Claude/AI) │\n",
+                "└───────────────────────────┘      └───────────────────────────┘      └───────────────────┘",
+            ),
+        ))?;
+        app.reload();
+        app.select_chat(wchat.id);
+        w.invoke_scroll_to_bottom();
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-table-wide-{theme}.png"))?;
+        }
+    }
+
     w.invoke_set_dark(false);
     w.set_search_text("missing".into());
     app.search("missing");
@@ -2352,6 +2435,125 @@ fn desktop_helper_scrolling() -> Result<()> {
     app.poll_helpers();
     pump(&w)?;
     assert_agent_at_bottom(&w, "agent view follows again after scrolling to bottom");
+
+    w.hide()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_tables_render_scroll_and_stream() -> Result<()> {
+    if std::env::var_os("SC_DESKTOP_TABLES_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::desktop_tables_render_scroll_and_stream",
+            ])
+            .env("SC_DESKTOP_TABLES_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::WindowEvent;
+
+    let pump = |w: &MainWindow| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/Tables", Target::Local);
+    store.upsert_project(&project)?;
+    let chat = Session::new(&project, Provider::Claude);
+    store.upsert_session(&chat)?;
+    for i in 0..10 {
+        store.add_message(&Message::new(
+            chat.id,
+            Role::User,
+            "",
+            &format!("Earlier prompt {i}"),
+        ))?;
+        store.add_message(&Message::new(
+            chat.id,
+            Role::Assistant,
+            "",
+            &format!("Earlier answer {i} with enough text to push the chat past one viewport."),
+        ))?;
+    }
+    let mut wide = String::from(
+        "| ID | Region | Status | Owner | Latency | Build | Notes |\n|:---|:-------|:------:|:------|--------:|:-----:|:------|\n",
+    );
+    for i in 1..=12 {
+        wide.push_str(&format!(
+            "| {i} | Region {i} | **OK** | Åsa | `{i}0 ms` | #{i}00 | Row note {i} |\n"
+        ));
+    }
+    store.add_message(&Message::new(chat.id, Role::Assistant, "", &wide))?;
+
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1024, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    app.select_chat(chat.id);
+    w.invoke_scroll_to_bottom();
+    pump(&w)?;
+
+    // Vertical wheel directly over the wide 7-column table must scroll the chat.
+    let before = w.invoke_chat_scroll_pos();
+    let table_pos = slint::LogicalPosition::new(640.0, 420.0);
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: table_pos,
+        delta_x: 0.0,
+        delta_y: 120.0,
+    });
+    pump(&w)?;
+    let after = w.invoke_chat_scroll_pos();
+    assert!(
+        after > before + 20.0,
+        "wheel over wide table must scroll desktop chat: before={before}, after={after}"
+    );
+    assert!(!w.get_chat_following());
+
+    // Stream a new table while scrolled up -> scroll position stays put and table model updates in place.
+    let chunks = [
+        "| Kol A | Kol B | Kol C |\n|:------|:-----:|------:|\n",
+        "| **År** | `2026` | 10 |\n",
+        "| **Öre** | `2027` | 20 |\n",
+        "| **Äng** | `2028` | 30 |\n",
+    ];
+    let mut first_table_rc = None;
+    for chunk in chunks {
+        app.transcript(chat.id)
+            .apply(&sc_core::AgentEvent::TextDelta {
+                text: chunk.into(),
+            });
+        app.show_chat();
+        pump(&w)?;
+        let pos_now = w.invoke_chat_scroll_pos();
+        assert!(
+            (pos_now - after).abs() <= 2.0,
+            "streaming table moved desktop scroll position: expected={after}, got={pos_now}"
+        );
+        let msgs = w.get_messages();
+        let last = msgs.row_data(msgs.row_count() - 1).unwrap();
+        let tbl = last.blocks.row_data(0).unwrap().table_rows;
+        if let Some(prev) = &first_table_rc {
+            assert_eq!(
+                prev, &tbl,
+                "table_rows model must update in place while streaming"
+            );
+        } else {
+            first_table_rc = Some(tbl);
+        }
+    }
 
     w.hide()?;
     Ok(())
