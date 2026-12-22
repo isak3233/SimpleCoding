@@ -793,7 +793,7 @@ export component MainWindow inherits Window {
     changed running => { Tip.message = ""; }
     changed switcher-open => { Tip.message = ""; }
     changed usage-open => { Tip.message = ""; }
-    changed agent-open => { Tip.message = ""; }
+    changed agent-open => { Tip.message = ""; if !self.agent-open { root.agent-follow = false; } }
     changed summary-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
     changed trusting-folder-id => { Tip.message = ""; }
@@ -1027,6 +1027,7 @@ export component MainWindow inherits Window {
     private property <length> chat-prepend-old-height: 0px;
     private property <length> chat-prepend-old-y: 0px;
     private property <length> chat-prev-y: 0px;
+    private property <length> chat-prev-bottom: 0px;
     private property <bool> chat-need-snap: false;
     out property <bool> chat-following: root.chat-follow;
     out property <bool> show-scroll-down: root.has-chat
@@ -1035,25 +1036,59 @@ export component MainWindow inherits Window {
         && chat-list.content-height > chat-list.visible-height + 4px
         && chat-list.content-y > chat-list.visible-height - chat-list.content-height + 48px;
 
+    private property <bool> agent-follow: false;
+    private property <int> agent-top-seq: 0;
+    private property <int> agent-bottom-seq: 0;
+    out property <bool> agent-following: root.agent-follow;
+    out property <length> agent-content-y;
+    out property <length> agent-content-height;
+    out property <length> agent-visible-height;
+
+    public function agent-scroll-to-top() {
+        root.agent-follow = false;
+        root.agent-top-seq += 1;
+    }
+
+    public function agent-scroll-to-bottom() {
+        root.agent-follow = true;
+        root.agent-bottom-seq += 1;
+    }
+
+    public function agent-scroll-pos() -> length {
+        return root.agent-content-y;
+    }
+
+    public function agent-scroll-height() -> length {
+        return root.agent-content-height;
+    }
+
+    public function agent-scroll-bottom() -> length {
+        return min(0px, root.agent-visible-height - root.agent-content-height);
+    }
+
     // Följer bara med när man redan är (nästan) längst ner.
     public function near-bottom() -> bool {
         return chat-list.content-y <= min(0px, chat-list.visible-height - chat-list.content-height) + 48px;
     }
 
     function snap-to-bottom() {
-        chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
-        root.chat-prev-y = chat-list.content-y;
+        let bottom = min(0px, chat-list.visible-height - chat-list.content-height);
+        chat-list.content-y = bottom;
+        root.chat-prev-y = bottom;
+        root.chat-prev-bottom = bottom;
     }
 
     function anchor-prepended() {
+        let bottom = min(0px, chat-list.visible-height - chat-list.content-height);
         let delta = chat-list.content-height - root.chat-prepend-old-height;
         if delta != 0px {
             chat-list.content-y = max(
-                min(0px, chat-list.visible-height - chat-list.content-height),
+                bottom,
                 min(0px, root.chat-prepend-old-y - delta),
             );
             root.chat-prev-y = chat-list.content-y;
         }
+        root.chat-prev-bottom = bottom;
     }
 
     public function prepare-prepend() {
@@ -1080,6 +1115,7 @@ export component MainWindow inherits Window {
         root.chat-need-snap = false;
         chat-list.content-y = 0px;
         root.chat-prev-y = 0px;
+        root.chat-prev-bottom = min(0px, chat-list.visible-height - chat-list.content-height);
     }
 
     public function follow-if-pinned() {
@@ -1540,33 +1576,72 @@ export component MainWindow inherits Window {
                         content-width: self.visible-width;
                         content-height: chat-history.preferred-height;
                         scrolled => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            let overflows = self.content-height > self.visible-height + 1px;
+                            let y = self.content-y;
                             root.chat-prepend-pending = false;
                             root.chat-suppress-scroll = false;
-                            root.chat-follow = root.near-bottom();
-                            root.chat-prev-y = self.content-y;
+                            if y > root.chat-prev-y {
+                                if overflows {
+                                    root.chat-follow = false;
+                                }
+                            } else if y < root.chat-prev-y {
+                                if !overflows || y <= bottom + 48px {
+                                    root.chat-follow = true;
+                                }
+                            }
+                            root.chat-prev-y = y;
+                            root.chat-prev-bottom = bottom;
                         }
                         changed content-y => {
-                            if !root.near-bottom() && self.content-y > root.chat-prev-y {
-                                root.chat-follow = false;
-                            } else if !root.chat-follow && !root.chat-suppress-scroll && root.near-bottom() {
-                                root.chat-follow = true;
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            let overflows = self.content-height > self.visible-height + 1px;
+                            let y = self.content-y;
+                            if y > root.chat-prev-y {
+                                let clamped = bottom > root.chat-prev-bottom && y <= bottom + 1px;
+                                if !clamped && overflows {
+                                    root.chat-follow = false;
+                                }
+                            } else if y < root.chat-prev-y {
+                                if !root.chat-suppress-scroll && !root.chat-prepend-pending && (!overflows || y <= bottom + 48px) {
+                                    root.chat-follow = true;
+                                }
                             }
-                            root.chat-prev-y = self.content-y;
+                            root.chat-prev-y = y;
+                            root.chat-prev-bottom = bottom;
                         }
                         changed content-height => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
                             if root.chat-prepend-pending {
                                 root.anchor-prepended();
                                 root.chat-follow = false;
                             } else if root.chat-suppress-scroll {
-                                root.chat-follow = root.near-bottom();
+                                if root.chat-follow && self.content-y > bottom + 1px {
+                                    root.chat-follow = false;
+                                }
+                                root.chat-suppress-scroll = false;
+                                root.chat-prev-bottom = bottom;
                             } else if root.chat-follow {
                                 root.snap-to-bottom();
+                            } else {
+                                if self.content-y < bottom {
+                                    self.content-y = bottom;
+                                    root.chat-prev-y = bottom;
+                                }
+                                root.chat-prev-bottom = bottom;
                             }
                         }
                         changed visible-height => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
                             if root.chat-follow {
                                 root.snap-to-bottom();
                                 root.chat-need-snap = true;
+                            } else {
+                                if self.content-y < bottom {
+                                    self.content-y = bottom;
+                                    root.chat-prev-y = bottom;
+                                }
+                                root.chat-prev-bottom = bottom;
                             }
                         }
                         chat-history := VerticalLayout {
@@ -2188,11 +2263,108 @@ export component MainWindow inherits Window {
                         Tooltip { hint: "Back to the chat"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.agent-open = false; } } }
                     }
                     Rule {}
-                    ListView {
+                    agent-scroll := ScrollView {
                         vertical-stretch: 1;
-                        for index in (root.agent-entries.length + 2): VerticalLayout {
-                            padding-right: Ui.md; padding-bottom: Ui.sm;
-                            if index == 0: Rectangle {
+                        property <int> top-seq: root.agent-top-seq;
+                        property <int> bottom-seq: root.agent-bottom-seq;
+                        property <length> prev-y: 0px;
+                        property <length> prev-bottom: 0px;
+                        content-width: self.visible-width;
+                        content-height: agent-history.preferred-height;
+                        function sync-metrics() {
+                            root.agent-content-y = self.content-y;
+                            root.agent-content-height = self.content-height;
+                            root.agent-visible-height = self.visible-height;
+                        }
+                        function snap-bottom() {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            self.content-y = bottom;
+                            self.prev-y = bottom;
+                            self.prev-bottom = bottom;
+                            self.sync-metrics();
+                        }
+                        init => {
+                            self.content-y = 0px;
+                            self.prev-y = 0px;
+                            self.prev-bottom = min(0px, self.visible-height - self.content-height);
+                            self.sync-metrics();
+                        }
+                        changed top-seq => {
+                            self.content-y = 0px;
+                            self.prev-y = 0px;
+                            self.prev-bottom = min(0px, self.visible-height - self.content-height);
+                            self.sync-metrics();
+                        }
+                        changed bottom-seq => {
+                            self.snap-bottom();
+                        }
+                        scrolled => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            let overflows = self.content-height > self.visible-height + 1px;
+                            let y = self.content-y;
+                            if y > self.prev-y {
+                                if overflows {
+                                    root.agent-follow = false;
+                                }
+                            } else if y < self.prev-y {
+                                if overflows && y <= bottom + 4px {
+                                    root.agent-follow = true;
+                                }
+                            }
+                            self.prev-y = y;
+                            self.prev-bottom = bottom;
+                            self.sync-metrics();
+                        }
+                        changed content-y => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            let overflows = self.content-height > self.visible-height + 1px;
+                            let y = self.content-y;
+                            if y > self.prev-y {
+                                let clamped = bottom > self.prev-bottom && y <= bottom + 1px;
+                                if !clamped && overflows {
+                                    root.agent-follow = false;
+                                }
+                            } else if y < self.prev-y {
+                                if overflows && y <= bottom + 4px {
+                                    root.agent-follow = true;
+                                }
+                            }
+                            self.prev-y = y;
+                            self.prev-bottom = bottom;
+                            self.sync-metrics();
+                        }
+                        changed content-height => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            if root.agent-follow {
+                                self.snap-bottom();
+                            } else {
+                                if self.content-y < bottom {
+                                    self.content-y = bottom;
+                                    self.prev-y = bottom;
+                                }
+                                self.prev-bottom = bottom;
+                                self.sync-metrics();
+                            }
+                        }
+                        changed visible-height => {
+                            let bottom = min(0px, self.visible-height - self.content-height);
+                            if root.agent-follow {
+                                self.snap-bottom();
+                            } else {
+                                if self.content-y < bottom {
+                                    self.content-y = bottom;
+                                    self.prev-y = bottom;
+                                }
+                                self.prev-bottom = bottom;
+                                self.sync-metrics();
+                            }
+                        }
+                        agent-history := VerticalLayout {
+                            width: agent-scroll.visible-width;
+                            alignment: start;
+                            padding-right: Ui.md;
+                            spacing: Ui.sm;
+                            Rectangle {
                                 background: Ui.info.with-alpha(Ui.dark ? 0.2 : 0.08);
                                 border-radius: Ui.round; border-width: 1px; border-color: Ui.info.with-alpha(0.4);
                                 VerticalLayout {
@@ -2201,8 +2373,7 @@ export component MainWindow inherits Window {
                                     for b in root.agent-prompt: Block { block: b; }
                                 }
                             }
-                            if index > 0 && index <= root.agent-entries.length: VerticalLayout {
-                                property <AgentEntry> e: root.agent-entries[index - 1];
+                            for e in root.agent-entries: VerticalLayout {
                                 if e.kind == "text": VerticalLayout {
                                     padding-left: Ui.md; padding-right: Ui.md; spacing: Ui.xs;
                                     for b in e.blocks: Block { block: b; }
@@ -2218,20 +2389,17 @@ export component MainWindow inherits Window {
                                     Text { text: e.text; color: Ui.danger; font-size: Type.help; wrap: word-wrap; horizontal-stretch: 1; }
                                 }
                             }
-                            if index == root.agent-entries.length + 1: VerticalLayout {
-                                spacing: Ui.xs;
-                                if root.agent-status == "running": HorizontalLayout {
-                                    padding-left: Ui.md; spacing: Ui.sm;
-                                    StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
-                                    Text { text: "Working…"; color: Ui.info; }
-                                }
-                                if root.agent-result.length > 0: Rectangle {
-                                    background: Ui.card; border-radius: Ui.round; border-width: 1px; border-color: Ui.line;
-                                    VerticalLayout {
-                                        padding: Ui.md; spacing: Ui.xs;
-                                        Text { text: "Result"; font-size: Type.help; font-weight: 600; color: Ui.muted; }
-                                        for b in root.agent-result: Block { block: b; }
-                                    }
+                            if root.agent-status == "running": HorizontalLayout {
+                                padding-left: Ui.md; spacing: Ui.sm;
+                                StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
+                                Text { text: "Working…"; color: Ui.info; }
+                            }
+                            if root.agent-result.length > 0: Rectangle {
+                                background: Ui.card; border-radius: Ui.round; border-width: 1px; border-color: Ui.line;
+                                VerticalLayout {
+                                    padding: Ui.md; spacing: Ui.xs;
+                                    Text { text: "Result"; font-size: Type.help; font-weight: 600; color: Ui.muted; }
+                                    for b in root.agent-result: Block { block: b; }
                                 }
                             }
                         }

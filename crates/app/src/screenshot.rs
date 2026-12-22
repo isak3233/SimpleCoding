@@ -2056,3 +2056,303 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
     w.hide()?;
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_helper_scrolling() -> Result<()> {
+    if std::env::var_os("SC_DESKTOP_HELPER_SCROLL_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "screenshot::desktop_helper_scrolling"])
+            .env("SC_DESKTOP_HELPER_SCROLL_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::WindowEvent;
+
+    let pump = |w: &MainWindow| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+    let assert_chat_at_bottom = |w: &MainWindow, label: &str| {
+        let pos = w.invoke_chat_scroll_pos();
+        let bottom = w.invoke_chat_scroll_bottom();
+        assert!(
+            bottom < -100.0,
+            "{label}: expected scrollable chat, got bottom={bottom}"
+        );
+        assert!(
+            (pos - bottom).abs() <= 4.0,
+            "{label}: expected chat at bottom ({bottom}), got pos={pos}"
+        );
+    };
+    let assert_agent_at_bottom = |w: &MainWindow, label: &str| {
+        let pos = w.invoke_agent_scroll_pos();
+        let bottom = w.invoke_agent_scroll_bottom();
+        assert!(
+            bottom < -100.0,
+            "{label}: expected scrollable agent view, got bottom={bottom}"
+        );
+        assert!(
+            (pos - bottom).abs() <= 4.0,
+            "{label}: expected agent at bottom ({bottom}), got pos={pos}"
+        );
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/helper-scroll", Target::Local);
+    store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Helper scrolling".into();
+    store.upsert_session(&chat)?;
+    for i in 0..10 {
+        store.add_message(&Message::new(
+            chat.id,
+            Role::User,
+            "",
+            &format!("Task step {i}: verify scrolling with helpers."),
+        ))?;
+        store.add_message(&Message::new(
+            chat.id,
+            Role::Assistant,
+            "",
+            &format!("Working on step {i}.\n- Detail A\n- Detail B"),
+        ))?;
+    }
+    let mut t1 = Task {
+        id: Uuid::new_v4(),
+        session_id: chat.id,
+        provider: Provider::Codex,
+        model: Some("gpt-6.3-astra".into()),
+        prompt: "Run the full test suite and report any failures.".into(),
+        workdir: project.path.clone(),
+        worktree: Some("helper-1".into()),
+        status: RunStatus::Running,
+        result: String::new(),
+        log: (0..25)
+            .map(|i| {
+                format!("Text: Checking item {i} in the workspace.\nTool: Read src/file_{i}.rs\n")
+            })
+            .collect(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    let mut t2 = Task {
+        id: Uuid::new_v4(),
+        session_id: chat.id,
+        provider: Provider::Claude,
+        model: None,
+        prompt: "Audit layout spacing".into(),
+        workdir: project.path.clone(),
+        worktree: None,
+        status: RunStatus::Running,
+        result: String::new(),
+        log: "Text: Auditing layout.\n".into(),
+        created_at: 2,
+        updated_at: 2,
+    };
+    let t_done = Task {
+        id: Uuid::new_v4(),
+        session_id: chat.id,
+        provider: Provider::Antigravity,
+        model: None,
+        prompt: "Already finished helper".into(),
+        workdir: project.path.clone(),
+        worktree: None,
+        status: RunStatus::Done,
+        result: "Done.".into(),
+        log: "Text: Finished.\n".into(),
+        created_at: 3,
+        updated_at: 3,
+    };
+    store.upsert_task(&t1)?;
+    store.upsert_task(&t2)?;
+    store.upsert_task(&t_done)?;
+
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    app.select_chat(chat.id);
+    pump(&w)?;
+
+    // 1. Groups start collapsed in chat.
+    let groups = w.get_tasks();
+    assert_eq!(groups.row_count(), 2);
+    assert!(!groups.row_data(0).unwrap().expanded);
+    assert!(!groups.row_data(1).unwrap().expanded);
+
+    // 2. Expand "In progress" group and first card, scroll to bottom, then scroll up 20px.
+    app.toggle_task_group("running");
+    app.toggle_task(t1.id);
+    pump(&w)?;
+    w.invoke_scroll_to_bottom();
+    pump(&w)?;
+    assert_chat_at_bottom(&w, "expanded helper card at bottom");
+    assert!(w.get_chat_following());
+
+    let chat_pos = slint::LogicalPosition::new(700.0, 350.0);
+    let bottom_before = w.invoke_chat_scroll_bottom();
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: chat_pos,
+        delta_x: 0.0,
+        delta_y: 20.0,
+    });
+    pump(&w)?;
+    let scrolled_pos = w.invoke_chat_scroll_pos();
+    assert!(
+        !w.get_chat_following(),
+        "a 20px upward scroll must turn chat follow off immediately"
+    );
+    assert!(
+        scrolled_pos > bottom_before + 5.0 && scrolled_pos < bottom_before + 48.0,
+        "expected small scroll within 48px of bottom: pos={scrolled_pos}, bottom={bottom_before}"
+    );
+
+    // Repeated show_tasks + streaming must keep scroll position put.
+    for i in 0..4 {
+        t1.log
+            .push_str(&format!("Text: Live update {i} while user scrolled up.\n"));
+        t1.updated_at += 1;
+        app.store.upsert_task(&t1)?;
+        app.transcript(chat.id)
+            .apply(&sc_core::AgentEvent::TextDelta {
+                text: format!("Stream chunk {i}\n"),
+            });
+        app.show_chat();
+        app.show_tasks();
+        pump(&w)?;
+        let pos_now = w.invoke_chat_scroll_pos();
+        assert!(
+            (pos_now - scrolled_pos).abs() <= 2.0,
+            "chat jumped during round {i}: expected={scrolled_pos}, got={pos_now}"
+        );
+    }
+
+    // Moving t2 from In progress to Done updates groups in place without jumping.
+    t2.status = RunStatus::Done;
+    t2.result = "Spacing looks good.".into();
+    t2.updated_at += 1;
+    app.store.upsert_task(&t2)?;
+    app.show_tasks();
+    pump(&w)?;
+    assert_eq!(w.get_tasks().row_data(0).unwrap().tasks.row_count(), 1);
+    assert_eq!(w.get_tasks().row_data(1).unwrap().tasks.row_count(), 2);
+    assert!(
+        (w.invoke_chat_scroll_pos() - scrolled_pos).abs() <= 2.0,
+        "moving task to Done jumped chat scroll"
+    );
+
+    // 3. Scrolling down back to bottom re-enables follow.
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: chat_pos,
+        delta_x: 0.0,
+        delta_y: -400.0,
+    });
+    pump(&w)?;
+    assert!(
+        w.get_chat_following(),
+        "scrolling down to bottom must re-enable follow"
+    );
+    assert_chat_at_bottom(&w, "after scrolling back to bottom");
+    app.transcript(chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "Following again at bottom.\nLine 2\nLine 3\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_chat_at_bottom(&w, "follows new stream at bottom");
+
+    // 4. Agent view: starts at top, stays put on 20px upward scroll while log grows, follows at bottom.
+    app.select_task(t1.id);
+    pump(&w)?;
+    assert!(w.get_agent_open());
+    assert!(
+        w.invoke_agent_scroll_pos().abs() <= 1.0,
+        "newly opened agent view must start at top, got {}",
+        w.invoke_agent_scroll_pos()
+    );
+    assert!(!w.get_agent_following());
+
+    // Polling unchanged or growing log while at top keeps position at top.
+    app.poll_helpers();
+    pump(&w)?;
+    t1.log
+        .push_str("Text: Another entry while reading from top.\n");
+    app.store.upsert_task(&t1)?;
+    app.poll_helpers();
+    pump(&w)?;
+    assert!(
+        w.invoke_agent_scroll_pos().abs() <= 1.0,
+        "agent view jumped away from top while log grew: {}",
+        w.invoke_agent_scroll_pos()
+    );
+
+    // At the bottom of agent view, growing log follows.
+    w.invoke_agent_scroll_to_bottom();
+    pump(&w)?;
+    assert_agent_at_bottom(&w, "agent view scrolled to bottom");
+    assert!(w.get_agent_following());
+    t1.log
+        .push_str("Text: Entry while following at bottom.\nTool: Bash cargo test\n");
+    app.store.upsert_task(&t1)?;
+    app.poll_helpers();
+    pump(&w)?;
+    assert_agent_at_bottom(&w, "agent view follows at bottom");
+
+    // Scroll up 20px from bottom in agent view -> follow turns off, stays put as log grows.
+    let agent_pos = slint::LogicalPosition::new(580.0, 360.0);
+    let agent_bottom = w.invoke_agent_scroll_bottom();
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: agent_pos,
+        delta_x: 0.0,
+        delta_y: 20.0,
+    });
+    pump(&w)?;
+    let agent_scrolled = w.invoke_agent_scroll_pos();
+    assert!(
+        !w.get_agent_following(),
+        "a 20px upward scroll in agent view must turn follow off"
+    );
+    assert!(
+        agent_scrolled > agent_bottom + 5.0 && agent_scrolled < agent_bottom + 48.0,
+        "expected small upward scroll in agent view: pos={agent_scrolled}, bottom={agent_bottom}"
+    );
+    for i in 0..3 {
+        t1.log
+            .push_str(&format!("Text: Growing log line {i} while scrolled up.\n"));
+        app.store.upsert_task(&t1)?;
+        app.poll_helpers();
+        pump(&w)?;
+        let now_pos = w.invoke_agent_scroll_pos();
+        assert!(
+            (now_pos - agent_scrolled).abs() <= 2.0,
+            "agent view jumped on log growth {i}: expected={agent_scrolled}, got={now_pos}"
+        );
+    }
+
+    // Scroll back down to very bottom -> follows again.
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: agent_pos,
+        delta_x: 0.0,
+        delta_y: -200.0,
+    });
+    pump(&w)?;
+    assert!(w.get_agent_following());
+    t1.log.push_str("Text: Final entry while following.\n");
+    app.store.upsert_task(&t1)?;
+    app.poll_helpers();
+    pump(&w)?;
+    assert_agent_at_bottom(&w, "agent view follows again after scrolling to bottom");
+
+    w.hide()?;
+    Ok(())
+}

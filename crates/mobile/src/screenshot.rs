@@ -1578,3 +1578,302 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
     w.hide()?;
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn mobile_helper_scrolling() -> Result<()> {
+    if std::env::var_os("SC_MOBILE_HELPER_SCROLL_TEST").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "screenshot::mobile_helper_scrolling"])
+            .env("SC_MOBILE_HELPER_SCROLL_TEST", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::WindowEvent;
+
+    let pump = |w: &Phone| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+    let assert_chat_at_bottom = |w: &Phone, label: &str| {
+        let y = w.get_chat_content_y();
+        let bottom = (w.get_chat_visible_height() - w.get_chat_content_height()).min(0.0);
+        assert!(
+            bottom < -100.0,
+            "{label}: expected scrollable mobile chat, got bottom={bottom}"
+        );
+        assert!(
+            (y - bottom).abs() <= 4.0,
+            "{label}: expected mobile chat at bottom ({bottom}), got y={y}"
+        );
+    };
+    let assert_detail_at_bottom = |w: &Phone, label: &str| {
+        let y = w.get_detail_content_y();
+        let bottom = (w.get_detail_visible_height() - w.get_detail_content_height()).min(0.0);
+        assert!(
+            bottom < -100.0,
+            "{label}: expected scrollable helper detail, got bottom={bottom}"
+        );
+        assert!(
+            (y - bottom).abs() <= 4.0,
+            "{label}: expected detail at bottom ({bottom}), got y={y}"
+        );
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let w = Phone::new()?;
+    w.invoke_preview_dark();
+    w.show()?;
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    w.set_online(true);
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+
+    let info = session("/home/alex/code/SimpleCoding", 0, "", false);
+    let mut c = Chat::new(info, true);
+    let mut seq = 0u64;
+    let mut push = |c: &mut Chat, event: E| {
+        seq += 1;
+        c.apply(ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: c.info.session_id,
+            seq,
+            event,
+        });
+    };
+    for i in 0..8 {
+        push(
+            &mut c,
+            E::User {
+                during_work: false,
+                text: format!("Mobile helper prompt {i}"),
+            },
+        );
+        push(
+            &mut c,
+            E::Text {
+                text: format!("Reply {i}.\n- Line A\n- Line B"),
+            },
+        );
+    }
+
+    let now = sc_core::now_millis();
+    let mut t1 = sc_core::Task {
+        id: Uuid::new_v4(),
+        session_id: c.info.session_id,
+        provider: Provider::Codex,
+        model: Some("GPT-5".into()),
+        prompt: "Run the mobile scroll checks and report results.".into(),
+        workdir: c.info.workdir.clone(),
+        worktree: Some("fix/scroll".into()),
+        status: sc_core::RunStatus::Running,
+        result: String::new(),
+        log: (0..20)
+            .map(|i| format!("Text: Checking mobile item {i}.\nTool: Read src/file_{i}.rs\n"))
+            .collect(),
+        created_at: now - 30_000,
+        updated_at: now,
+    };
+    let mut t2 = sc_core::Task {
+        id: Uuid::new_v4(),
+        session_id: c.info.session_id,
+        provider: Provider::Claude,
+        model: Some("Sonnet".into()),
+        prompt: "Review spacing".into(),
+        workdir: c.info.workdir.clone(),
+        worktree: None,
+        status: sc_core::RunStatus::Running,
+        result: String::new(),
+        log: "Text: Reviewing.\n".into(),
+        created_at: now - 20_000,
+        updated_at: now,
+    };
+    let t_done = sc_core::Task {
+        id: Uuid::new_v4(),
+        session_id: c.info.session_id,
+        provider: Provider::Antigravity,
+        model: None,
+        prompt: "Finished helper".into(),
+        workdir: c.info.workdir.clone(),
+        worktree: None,
+        status: sc_core::RunStatus::Done,
+        result: "All good.".into(),
+        log: "Text: Done.\n".into(),
+        created_at: now - 60_000,
+        updated_at: now - 40_000,
+    };
+    let mut tasks = vec![t1.clone(), t2.clone(), t_done];
+
+    helpers::reset_groups(&w);
+    helpers::cards(&w, &tasks);
+    show_chat(&w, &mut c);
+    w.invoke_stick_to_bottom();
+    w.set_page(3);
+    pump(&w)?;
+
+    // 1. Groups start collapsed in chat, while sheet defaults to In progress open.
+    assert!(!w.get_helpers_in_progress_open());
+    assert!(!w.get_helpers_done_open());
+    assert!(w.get_sheet_in_progress_open());
+    assert!(!w.get_sheet_done_open());
+
+    // 2. Expand "In progress" in chat, jump to bottom, scroll up 20px -> stays put on cards/stream.
+    w.set_helpers_in_progress_open(true);
+    w.invoke_stick_to_bottom();
+    pump(&w)?;
+    assert_chat_at_bottom(&w, "mobile expanded helper group at bottom");
+    assert!(w.get_chat_follow());
+
+    let chat_pos = slint::LogicalPosition::new(200.0, 400.0);
+    let bottom_before = (w.get_chat_visible_height() - w.get_chat_content_height()).min(0.0);
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: chat_pos,
+        delta_x: 0.0,
+        delta_y: 20.0,
+    });
+    pump(&w)?;
+    let scrolled_y = w.get_chat_content_y();
+    assert!(
+        !w.get_chat_follow(),
+        "20px upward scroll on mobile must turn follow off immediately"
+    );
+    assert!(
+        scrolled_y > bottom_before + 5.0 && scrolled_y < bottom_before + 48.0,
+        "expected small upward scroll within 48px of bottom: y={scrolled_y}, bottom={bottom_before}"
+    );
+
+    for i in 0..4 {
+        t1.log.push_str(&format!("Text: Update {i}.\n"));
+        t1.updated_at += 1000;
+        tasks[0] = t1.clone();
+        helpers::cards(&w, &tasks);
+        helpers::tick(&w, &tasks);
+        push(
+            &mut c,
+            E::TextDelta {
+                text: format!("Mobile stream chunk {i}\n"),
+            },
+        );
+        show_chat(&w, &mut c);
+        pump(&w)?;
+        let y_now = w.get_chat_content_y();
+        assert!(
+            (y_now - scrolled_y).abs() <= 2.0,
+            "mobile chat jumped on round {i}: expected={scrolled_y}, got={y_now}"
+        );
+    }
+
+    // Moving t2 from In progress to Done updates in place and keeps scroll position.
+    t2.status = sc_core::RunStatus::Done;
+    t2.updated_at = sc_core::now_millis();
+    tasks[1] = t2.clone();
+    helpers::cards(&w, &tasks);
+    pump(&w)?;
+    assert_eq!(w.get_helpers_in_progress().row_count(), 1);
+    assert_eq!(w.get_helpers_done().row_count(), 2);
+    assert!(
+        (w.get_chat_content_y() - scrolled_y).abs() <= 2.0,
+        "moving task to Done jumped mobile chat scroll"
+    );
+
+    // 3. Scroll down to bottom -> follows again.
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: chat_pos,
+        delta_x: 0.0,
+        delta_y: -400.0,
+    });
+    pump(&w)?;
+    assert!(w.get_chat_follow());
+    assert_chat_at_bottom(&w, "mobile after scrolling back to bottom");
+    push(
+        &mut c,
+        E::TextDelta {
+            text: "Following at bottom again.\nLine 2\nLine 3\n".into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    assert_chat_at_bottom(&w, "mobile follows new stream at bottom");
+
+    // 4. Helper detail: starts at top, stays put on 20px upward scroll while log grows, follows at bottom.
+    helpers::detail(&w, &t1);
+    pump(&w)?;
+    assert!(w.get_detail_open());
+    assert!(
+        w.get_detail_content_y().abs() <= 1.0,
+        "newly opened helper detail must start at top, got {}",
+        w.get_detail_content_y()
+    );
+    assert!(!w.get_detail_follow());
+
+    // Appending while at top keeps position at top.
+    t1.log.push_str("Text: Appended while reading top.\n");
+    helpers::detail(&w, &t1);
+    pump(&w)?;
+    assert!(
+        w.get_detail_content_y().abs() <= 1.0,
+        "helper detail jumped from top on log growth: {}",
+        w.get_detail_content_y()
+    );
+
+    // At the bottom of detail, growing log follows.
+    w.invoke_detail_scroll_to_bottom();
+    pump(&w)?;
+    assert_detail_at_bottom(&w, "helper detail scrolled to bottom");
+    assert!(w.get_detail_follow());
+    t1.log
+        .push_str("Text: Appended while following.\nTool: Shell cargo test\n");
+    helpers::detail(&w, &t1);
+    pump(&w)?;
+    assert_detail_at_bottom(&w, "helper detail follows at bottom");
+
+    // Scroll up 20px from bottom -> follow turns off, stays put as log grows.
+    let detail_pos = slint::LogicalPosition::new(200.0, 450.0);
+    let detail_bottom = (w.get_detail_visible_height() - w.get_detail_content_height()).min(0.0);
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: detail_pos,
+        delta_x: 0.0,
+        delta_y: 20.0,
+    });
+    pump(&w)?;
+    let detail_scrolled = w.get_detail_content_y();
+    assert!(
+        !w.get_detail_follow(),
+        "20px upward scroll in helper detail must turn follow off"
+    );
+    assert!(
+        detail_scrolled > detail_bottom + 5.0 && detail_scrolled < detail_bottom + 48.0,
+        "expected small upward scroll in detail: y={detail_scrolled}, bottom={detail_bottom}"
+    );
+    for i in 0..3 {
+        t1.log
+            .push_str(&format!("Text: Detail log line {i} while scrolled up.\n"));
+        helpers::detail(&w, &t1);
+        pump(&w)?;
+        let y_now = w.get_detail_content_y();
+        assert!(
+            (y_now - detail_scrolled).abs() <= 2.0,
+            "helper detail jumped on log growth {i}: expected={detail_scrolled}, got={y_now}"
+        );
+    }
+
+    // Scroll back down to bottom -> follows again.
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: detail_pos,
+        delta_x: 0.0,
+        delta_y: -200.0,
+    });
+    pump(&w)?;
+    assert!(w.get_detail_follow());
+    t1.log
+        .push_str("Text: Final detail line while following.\n");
+    helpers::detail(&w, &t1);
+    pump(&w)?;
+    assert_detail_at_bottom(&w, "helper detail follows again at bottom");
+
+    w.hide()?;
+    Ok(())
+}

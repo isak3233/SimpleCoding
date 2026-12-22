@@ -269,9 +269,10 @@ component HelperGroupHeader inherits Rectangle {
 component HelperGroups inherits VerticalLayout {
     in property <[Helper]> in-progress;
     in property <[Helper]> done;
-    in-out property <bool> in-progress-open: true;
+    in-out property <bool> in-progress-open: false;
     in-out property <bool> done-open: false;
     callback open-helper(string);
+    callback toggled();
     spacing: 10px;
     if in-progress.length > 0: VerticalLayout {
         spacing: 8px;
@@ -280,7 +281,7 @@ component HelperGroups inherits VerticalLayout {
             count: root.in-progress.length;
             expanded: root.in-progress-open;
             accent: true;
-            tapped => { root.in-progress-open = !root.in-progress-open; }
+            tapped => { root.toggled(); root.in-progress-open = !root.in-progress-open; }
         }
         if root.in-progress-open: VerticalLayout {
             spacing: 10px;
@@ -297,7 +298,7 @@ component HelperGroups inherits VerticalLayout {
             count: root.done.length;
             expanded: root.done-open;
             accent: false;
-            tapped => { root.done-open = !root.done-open; }
+            tapped => { root.toggled(); root.done-open = !root.done-open; }
         }
         if root.done-open: VerticalLayout {
             spacing: 10px;
@@ -462,6 +463,23 @@ export component Phone inherits Window {
     out property <length> chat-content-height;
     out property <length> chat-visible-height;
     out property <bool> chat-scroll-down-visible;
+
+    in-out property <bool> detail-follow: false;
+    in-out property <int> detail-top-seq: 0;
+    in-out property <int> detail-bottom-seq: 0;
+    out property <length> detail-content-y;
+    out property <length> detail-content-height;
+    out property <length> detail-visible-height;
+
+    public function detail-scroll-to-top() {
+        root.detail-follow = false;
+        root.detail-top-seq += 1;
+    }
+
+    public function detail-scroll-to-bottom() {
+        root.detail-follow = true;
+        root.detail-bottom-seq += 1;
+    }
 
     public function prepare-prepend() {
         root.chat-prepend-old-height = root.chat-content-height;
@@ -878,7 +896,7 @@ export component Phone inherits Window {
                     property <int> jump-seq: root.chat-jump-seq;
                     property <int> top-seq: root.chat-top-seq;
                     property <length> prev-y: 0px;
-                    property <bool> at-bottom: self.content-y <= min(0px, self.height - self.content-height) + 48px;
+                    property <length> prev-bottom: 0px;
                     property <bool> show-down: !root.chat-follow
                         && self.content-height > self.height + 4px
                         && self.content-y > self.height - self.content-height + 48px;
@@ -893,25 +911,31 @@ export component Phone inherits Window {
                         root.chat-scroll-down-visible = self.show-down;
                     }
                     function snap() {
-                        self.content-y = min(0px, self.height - self.content-height);
-                        self.prev-y = self.content-y;
+                        let bottom = min(0px, self.height - self.content-height);
+                        self.content-y = bottom;
+                        self.prev-y = bottom;
+                        self.prev-bottom = bottom;
                         self.sync-metrics();
                     }
                     function anchor-prepended() {
+                        let bottom = min(0px, self.height - self.content-height);
                         let delta = self.content-height - root.chat-prepend-old-height;
                         if delta != 0px {
                             self.content-y = max(
-                                min(0px, self.height - self.content-height),
+                                bottom,
                                 min(0px, root.chat-prepend-old-y - delta),
                             );
                             self.prev-y = self.content-y;
                         }
+                        self.prev-bottom = bottom;
                         self.sync-metrics();
                     }
                     init => {
                         if root.chat-follow {
                             self.snap();
                         } else {
+                            self.prev-y = self.content-y;
+                            self.prev-bottom = min(0px, self.height - self.content-height);
                             self.sync-metrics();
                         }
                     }
@@ -921,39 +945,79 @@ export component Phone inherits Window {
                     changed top-seq => {
                         self.content-y = 0px;
                         self.prev-y = 0px;
+                        self.prev-bottom = min(0px, self.height - self.content-height);
                         self.sync-metrics();
                     }
                     changed content-height => {
+                        let bottom = min(0px, self.height - self.content-height);
                         if root.chat-prepend-pending {
                             self.anchor-prepended();
                             root.chat-follow = false;
                         } else if root.chat-suppress-scroll {
-                            root.chat-follow = self.at-bottom;
+                            if root.chat-follow && self.content-y > bottom + 1px {
+                                root.chat-follow = false;
+                            }
+                            root.chat-suppress-scroll = false;
+                            self.prev-bottom = bottom;
                         } else if root.chat-follow {
                             self.snap();
+                        } else {
+                            if self.content-y < bottom {
+                                self.content-y = bottom;
+                                self.prev-y = bottom;
+                            }
+                            self.prev-bottom = bottom;
                         }
                         self.sync-metrics();
                     }
                     changed height => {
+                        let bottom = min(0px, self.height - self.content-height);
                         if root.chat-follow {
                             self.snap();
+                        } else {
+                            if self.content-y < bottom {
+                                self.content-y = bottom;
+                                self.prev-y = bottom;
+                            }
+                            self.prev-bottom = bottom;
                         }
                         self.sync-metrics();
                     }
                     flicked => {
+                        let bottom = min(0px, self.height - self.content-height);
+                        let overflows = self.content-height > self.height + 1px;
+                        let y = self.content-y;
                         root.chat-prepend-pending = false;
                         root.chat-suppress-scroll = false;
-                        root.chat-follow = self.at-bottom;
-                        self.prev-y = self.content-y;
+                        if y > self.prev-y {
+                            if overflows {
+                                root.chat-follow = false;
+                            }
+                        } else if y < self.prev-y {
+                            if !overflows || y <= bottom + 48px {
+                                root.chat-follow = true;
+                            }
+                        }
+                        self.prev-y = y;
+                        self.prev-bottom = bottom;
                         self.sync-metrics();
                     }
                     changed content-y => {
-                        if !self.at-bottom && self.content-y > self.prev-y {
-                            root.chat-follow = false;
-                        } else if !root.chat-follow && !root.chat-suppress-scroll && self.at-bottom {
-                            root.chat-follow = true;
+                        let bottom = min(0px, self.height - self.content-height);
+                        let overflows = self.content-height > self.height + 1px;
+                        let y = self.content-y;
+                        if y > self.prev-y {
+                            let clamped = bottom > self.prev-bottom && y <= bottom + 1px;
+                            if !clamped && overflows {
+                                root.chat-follow = false;
+                            }
+                        } else if y < self.prev-y {
+                            if !root.chat-suppress-scroll && !root.chat-prepend-pending && (!overflows || y <= bottom + 48px) {
+                                root.chat-follow = true;
+                            }
                         }
-                        self.prev-y = self.content-y;
+                        self.prev-y = y;
+                        self.prev-bottom = bottom;
                         self.sync-metrics();
                     }
                     changed show-down => {
@@ -1151,6 +1215,7 @@ export component Phone inherits Window {
                             in-progress-open <=> root.helpers-in-progress-open;
                             done-open <=> root.helpers-done-open;
                             open-helper(id) => { root.open-helper(id); }
+                            toggled => { root.suppress-next-scroll(); }
                         }
                     }
                 }
@@ -1837,12 +1902,97 @@ export component Phone inherits Window {
                 Flickable {
                     content-width: self.width;
                     content-height: detail.height;
-                    property <length> previous-height: 0px;
-                    changed content-height => {
-                        if self.content-y + self.previous-height <= self.height + 24px {
-                            self.content-y = min(0px, self.height - self.content-height);
+                    property <int> top-seq: root.detail-top-seq;
+                    property <int> bottom-seq: root.detail-bottom-seq;
+                    property <length> prev-y: 0px;
+                    property <length> prev-bottom: 0px;
+                    function sync-metrics() {
+                        root.detail-content-y = self.content-y;
+                        root.detail-content-height = self.content-height;
+                        root.detail-visible-height = self.height;
+                    }
+                    function snap-bottom() {
+                        let bottom = min(0px, self.height - self.content-height);
+                        self.content-y = bottom;
+                        self.prev-y = bottom;
+                        self.prev-bottom = bottom;
+                        self.sync-metrics();
+                    }
+                    init => {
+                        self.content-y = 0px;
+                        self.prev-y = 0px;
+                        self.prev-bottom = min(0px, self.height - self.content-height);
+                        self.sync-metrics();
+                    }
+                    changed top-seq => {
+                        self.content-y = 0px;
+                        self.prev-y = 0px;
+                        self.prev-bottom = min(0px, self.height - self.content-height);
+                        self.sync-metrics();
+                    }
+                    changed bottom-seq => {
+                        self.snap-bottom();
+                    }
+                    flicked => {
+                        let bottom = min(0px, self.height - self.content-height);
+                        let overflows = self.content-height > self.height + 1px;
+                        let y = self.content-y;
+                        if y > self.prev-y {
+                            if overflows {
+                                root.detail-follow = false;
+                            }
+                        } else if y < self.prev-y {
+                            if overflows && y <= bottom + 4px {
+                                root.detail-follow = true;
+                            }
                         }
-                        self.previous-height = self.content-height;
+                        self.prev-y = y;
+                        self.prev-bottom = bottom;
+                        self.sync-metrics();
+                    }
+                    changed content-y => {
+                        let bottom = min(0px, self.height - self.content-height);
+                        let overflows = self.content-height > self.height + 1px;
+                        let y = self.content-y;
+                        if y > self.prev-y {
+                            let clamped = bottom > self.prev-bottom && y <= bottom + 1px;
+                            if !clamped && overflows {
+                                root.detail-follow = false;
+                            }
+                        } else if y < self.prev-y {
+                            if overflows && y <= bottom + 4px {
+                                root.detail-follow = true;
+                            }
+                        }
+                        self.prev-y = y;
+                        self.prev-bottom = bottom;
+                        self.sync-metrics();
+                    }
+                    changed content-height => {
+                        let bottom = min(0px, self.height - self.content-height);
+                        if root.detail-follow {
+                            self.snap-bottom();
+                        } else {
+                            if self.content-y < bottom {
+                                self.content-y = bottom;
+                                self.prev-y = bottom;
+                            }
+                            self.prev-bottom = bottom;
+                            self.sync-metrics();
+                        }
+                    }
+                    changed height => {
+                        let bottom = min(0px, self.height - self.content-height);
+                        if root.detail-follow {
+                            self.snap-bottom();
+                        } else {
+                            if self.content-y < bottom {
+                                self.content-y = bottom;
+                                self.prev-y = bottom;
+                            }
+                            self.prev-bottom = bottom;
+                            self.sync-metrics();
+                        }
                     }
                     detail := VerticalLayout {
                         width: parent.width; height: self.preferred-height; spacing: 14px;

@@ -120,6 +120,8 @@ pub struct App {
     task_card_groups: helpers::GroupOpenState,
     /// Hjälpagenten som visas i agentvyn.
     agent_view: Option<Uuid>,
+    agent_entries_model: Rc<VecModel<crate::AgentEntry>>,
+    agent_cache: Option<helpers::AgentViewCache>,
     /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
     summaries: HashMap<Uuid, (String, String)>,
     summary_runs: HashMap<Uuid, SideRun>,
@@ -156,8 +158,10 @@ impl App {
     pub fn new(window: MainWindow, store: Store, config: Config) -> App {
         let chat_model = Rc::new(VecModel::default());
         let task_model = Rc::new(VecModel::default());
+        let agent_entries_model = Rc::new(VecModel::default());
         window.set_messages(ModelRc::from(chat_model.clone()));
         window.set_tasks(ModelRc::from(task_model.clone()));
+        window.set_agent_entries(ModelRc::from(agent_entries_model.clone()));
         window.set_providers(ModelRc::new(VecModel::from(
             Provider::ALL
                 .iter()
@@ -203,6 +207,8 @@ impl App {
             sidebar_groups: Default::default(),
             task_card_groups: helpers::GroupOpenState::collapsed(),
             agent_view: None,
+            agent_entries_model,
+            agent_cache: None,
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
             phones_gen: 0,
@@ -521,6 +527,7 @@ impl App {
         self.chat_rows.clear();
         self.chat_window_start = None;
         self.chat_item_count = 0;
+        self.task_model.set_vec(Vec::new());
         self.task_count = 0;
         self.window.set_hidden_messages(0);
         self.refresh_workflows();
@@ -718,10 +725,15 @@ impl App {
         };
         let prev = self.task_count;
         let tasks = self.store.tasks(id).unwrap_or_default();
-        let groups = ui::task_groups(id, &tasks, &self.task_card_groups, &self.expanded_tasks);
         let added = tasks.len() > prev;
         self.task_count = tasks.len();
-        self.task_model.set_vec(groups);
+        ui::sync_task_groups(
+            &self.task_model,
+            id,
+            &tasks,
+            &self.task_card_groups,
+            &self.expanded_tasks,
+        );
         added
     }
 

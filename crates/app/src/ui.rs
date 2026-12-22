@@ -5,7 +5,7 @@ use crate::chat::Item;
 use crate::markdown::{self, Kind};
 use crate::{ChatItem, MdBlock, SideRow, TaskCard, TaskGroup, ToolStep};
 use sc_core::{Project, Role, Session, Task};
-use slint::{ModelRc, SharedString, StyledText, VecModel};
+use slint::{Model, ModelRc, SharedString, StyledText, VecModel};
 
 fn styled(text: &str) -> StyledText {
     StyledText::from_markdown(text).unwrap_or_else(|_| StyledText::from_plain_text(text))
@@ -177,34 +177,111 @@ pub fn task_card(t: &Task, expanded: bool) -> TaskCard {
     }
 }
 
-pub fn task_groups(
+pub fn sync_task_groups(
+    model: &VecModel<TaskGroup>,
     chat_id: uuid::Uuid,
     tasks: &[Task],
     groups: &GroupOpenState,
     expanded_tasks: &[uuid::Uuid],
-) -> Vec<TaskGroup> {
+) -> bool {
     let (in_progress, done) = split_tasks(tasks);
-    let mut out = Vec::new();
-    for (group, items) in [
+    let desired: Vec<(SharedString, SharedString, bool, Vec<TaskCard>)> = [
         (HelperGroup::InProgress, in_progress),
         (HelperGroup::Done, done),
-    ] {
-        if items.is_empty() {
-            continue;
-        }
+    ]
+    .into_iter()
+    .filter(|(_, items)| !items.is_empty())
+    .map(|(group, items)| {
         let open = groups.is_open(chat_id, group);
         let cards: Vec<TaskCard> = items
             .into_iter()
             .map(|t| task_card(t, expanded_tasks.contains(&t.id)))
             .collect();
-        out.push(TaskGroup {
-            id: group.id().into(),
-            title: group.title(cards.len()).into(),
-            expanded: open,
-            tasks: ModelRc::new(VecModel::from(cards)),
-        });
+        (
+            group.id().into(),
+            group.title(cards.len()).into(),
+            open,
+            cards,
+        )
+    })
+    .collect();
+
+    let mut changed = false;
+    for i in (0..model.row_count()).rev() {
+        let id = model.row_data(i).unwrap().id;
+        if !desired.iter().any(|(gid, _, _, _)| *gid == id) {
+            model.remove(i);
+            changed = true;
+        }
     }
-    out
+    for (gi, (group_id, title, expanded, cards)) in desired.into_iter().enumerate() {
+        let existing_same =
+            gi < model.row_count() && model.row_data(gi).is_some_and(|g| g.id == group_id);
+        if existing_same {
+            let mut row = model.row_data(gi).unwrap();
+            let inner = row
+                .tasks
+                .as_any()
+                .downcast_ref::<VecModel<TaskCard>>()
+                .expect("mutable task card model");
+            if sync_task_cards(inner, cards) {
+                changed = true;
+            }
+            if row.title != title || row.expanded != expanded {
+                row.title = title;
+                row.expanded = expanded;
+                model.set_row_data(gi, row);
+                changed = true;
+            }
+        } else {
+            model.insert(
+                gi,
+                TaskGroup {
+                    id: group_id,
+                    title,
+                    expanded,
+                    tasks: ModelRc::new(VecModel::from(cards)),
+                },
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn sync_task_cards(model: &VecModel<TaskCard>, next: Vec<TaskCard>) -> bool {
+    let mut changed = false;
+    for i in (0..model.row_count()).rev() {
+        let id = model.row_data(i).unwrap().id;
+        if !next.iter().any(|c| c.id == id) {
+            model.remove(i);
+            changed = true;
+        }
+    }
+    for (i, card) in next.into_iter().enumerate() {
+        if i < model.row_count() {
+            let cur = model.row_data(i).unwrap();
+            if cur.id == card.id {
+                if cur != card {
+                    model.set_row_data(i, card);
+                    changed = true;
+                }
+            } else if let Some(pos) = ((i + 1)..model.row_count())
+                .find(|&j| model.row_data(j).is_some_and(|c| c.id == card.id))
+            {
+                model.remove(pos);
+                model.insert(i, card);
+                changed = true;
+            } else {
+                model.insert(i, card);
+                changed = true;
+            }
+        } else {
+            model.push(card);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn leader_short(s: &Session) -> &'static str {
@@ -592,5 +669,75 @@ mod tests {
         let log = tool_output("- one\n- two");
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].kind, "code");
+    }
+
+    #[test]
+    fn sync_task_groups_updates_in_place_and_moves_finished_tasks() {
+        let chat = uuid::Uuid::new_v4();
+        let mk = |prompt: &str, status: sc_core::RunStatus| Task {
+            id: uuid::Uuid::new_v4(),
+            session_id: chat,
+            provider: Provider::Claude,
+            model: None,
+            prompt: prompt.into(),
+            workdir: "/a".into(),
+            worktree: None,
+            status,
+            result: String::new(),
+            log: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut t1 = mk("First", sc_core::RunStatus::Running);
+        let t2 = mk("Second", sc_core::RunStatus::Running);
+        let mut tasks = vec![t1.clone(), t2.clone()];
+        let groups = GroupOpenState::collapsed();
+        let model = VecModel::<TaskGroup>::default();
+
+        assert!(sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_count(), 1);
+        let inner_ptr = model.row_data(0).unwrap().tasks.clone();
+        // Identical poll does not mutate anything or replace inner model.
+        assert!(!sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_data(0).unwrap().tasks, inner_ptr);
+
+        // Updating a task log mutates only its card in place, keeping the group's inner model.
+        t1.log.push_str("Tool: Read a.rs\n");
+        tasks[0] = t1.clone();
+        assert!(sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_data(0).unwrap().tasks, inner_ptr);
+        assert_eq!(
+            model.row_data(0).unwrap().tasks.row_data(0).unwrap().log,
+            "Tool: Read a.rs\n"
+        );
+
+        // Moving t1 to Done keeps In progress (1) and creates Done (1).
+        t1.status = sc_core::RunStatus::Done;
+        tasks[0] = t1.clone();
+        assert!(sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_count(), 2);
+        assert_eq!(model.row_data(0).unwrap().title, "In progress (1)");
+        assert_eq!(model.row_data(0).unwrap().tasks.row_count(), 1);
+        assert_eq!(model.row_data(1).unwrap().title, "Done (1)");
+        assert_eq!(model.row_data(1).unwrap().tasks.row_count(), 1);
+        assert!(
+            model
+                .row_data(1)
+                .unwrap()
+                .tasks
+                .row_data(0)
+                .unwrap()
+                .expanded
+        );
+
+        // Moving t2 to Done removes In progress and keeps Done's inner model in place.
+        let done_ptr = model.row_data(1).unwrap().tasks.clone();
+        tasks[1].status = sc_core::RunStatus::Done;
+        assert!(sync_task_groups(&model, chat, &tasks, &groups, &[t1.id]));
+        assert_eq!(model.row_count(), 1);
+        assert_eq!(model.row_data(0).unwrap().id, "done");
+        assert_eq!(model.row_data(0).unwrap().title, "Done (2)");
+        assert_eq!(model.row_data(0).unwrap().tasks, done_ptr);
+        assert_eq!(model.row_data(0).unwrap().tasks.row_count(), 2);
     }
 }

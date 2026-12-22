@@ -77,14 +77,53 @@ pub(super) fn reset_groups(w: &Phone) {
     w.set_sheet_done_open(false);
 }
 
+fn sync_helpers_model(current: ModelRc<Helper>, next: Vec<Helper>) -> Option<ModelRc<Helper>> {
+    let Some(model) = current.as_any().downcast_ref::<VecModel<Helper>>() else {
+        return Some(ModelRc::new(VecModel::from(next)));
+    };
+    for i in (0..model.row_count()).rev() {
+        let id = model.row_data(i).unwrap().id;
+        if !next.iter().any(|h| h.id == id) {
+            model.remove(i);
+        }
+    }
+    for (i, row) in next.into_iter().enumerate() {
+        if i < model.row_count() {
+            let cur = model.row_data(i).unwrap();
+            if cur.id == row.id {
+                if cur != row {
+                    model.set_row_data(i, row);
+                }
+            } else if let Some(pos) = ((i + 1)..model.row_count())
+                .find(|&j| model.row_data(j).is_some_and(|h| h.id == row.id))
+            {
+                model.remove(pos);
+                model.insert(i, row);
+            } else {
+                model.insert(i, row);
+            }
+        } else {
+            model.push(row);
+        }
+    }
+    None
+}
+
 pub(super) fn cards(w: &Phone, tasks: &[Task]) {
     let now = sc_core::now_millis();
     let grouped = group_tasks(tasks);
     let in_progress: Vec<_> = grouped.in_progress.iter().map(|t| card(t, now)).collect();
     let done: Vec<_> = grouped.done.iter().map(|t| card(t, now)).collect();
-    w.set_running_helpers(in_progress.len() as i32);
-    w.set_helpers_in_progress(ModelRc::new(VecModel::from(in_progress)));
-    w.set_helpers_done(ModelRc::new(VecModel::from(done)));
+    let running_count = in_progress.len() as i32;
+    if w.get_running_helpers() != running_count {
+        w.set_running_helpers(running_count);
+    }
+    if let Some(model) = sync_helpers_model(w.get_helpers_in_progress(), in_progress) {
+        w.set_helpers_in_progress(model);
+    }
+    if let Some(model) = sync_helpers_model(w.get_helpers_done(), done) {
+        w.set_helpers_done(model);
+    }
 }
 
 pub(super) fn tick(w: &Phone, tasks: &[Task]) {
@@ -93,6 +132,7 @@ pub(super) fn tick(w: &Phone, tasks: &[Task]) {
     for (index, id, next_duration) in tick_updates(tasks, now) {
         if let Some(mut row) = rows.row_data(index)
             && row.id == id.as_str()
+            && row.duration != next_duration
         {
             row.duration = next_duration;
             if w.get_detail_open() && row.id == w.get_helper().id {
@@ -103,10 +143,37 @@ pub(super) fn tick(w: &Phone, tasks: &[Task]) {
     }
 }
 
+fn blocks_equal(existing: &ModelRc<MdBlock>, next: &[MdBlock]) -> bool {
+    existing.row_count() == next.len()
+        && next
+            .iter()
+            .enumerate()
+            .all(|(i, b)| existing.row_data(i).as_ref() == Some(b))
+}
+
+fn log_entry_equal(a: &Bubble, b: &Bubble) -> bool {
+    a.label == b.label && a.body == b.body && a.error == b.error && a.tool == b.tool
+}
+
 pub(super) fn detail(w: &Phone, task: &Task) {
-    w.set_helper(card(task, sc_core::now_millis()));
-    w.set_helper_prompt(render::blocks(&task.prompt).as_slice().into());
-    w.set_worktree(task.worktree.as_deref().unwrap_or_default().into());
+    let task_id = task.id.to_string();
+    let same_task = w.get_detail_open() && w.get_helper().id.as_str() == task_id;
+
+    let next_card = card(task, sc_core::now_millis());
+    if !same_task || w.get_helper() != next_card {
+        w.set_helper(next_card);
+    }
+
+    let next_prompt = render::blocks(&task.prompt);
+    if !same_task || !blocks_equal(&w.get_helper_prompt(), &next_prompt) {
+        w.set_helper_prompt(ModelRc::new(VecModel::from(next_prompt)));
+    }
+
+    let next_worktree: SharedString = task.worktree.as_deref().unwrap_or_default().into();
+    if !same_task || w.get_worktree() != next_worktree {
+        w.set_worktree(next_worktree);
+    }
+
     let entries: Vec<_> = sc_core::summary::log_entries(&task.log)
         .into_iter()
         .map(|(kind, text)| {
@@ -115,13 +182,42 @@ pub(super) fn detail(w: &Phone, task: &Task) {
             render::bubble(&kind, &text, error, tool, 0)
         })
         .collect();
-    w.set_helper_log(entries.as_slice().into());
-    w.set_helper_result(if task.status == RunStatus::Running {
-        Default::default()
+    let entries_len = entries.len();
+    let log_rc = w.get_helper_log();
+    if let Some(model) = log_rc.as_any().downcast_ref::<VecModel<Bubble>>() {
+        if !same_task {
+            model.set_vec(entries);
+        } else {
+            for (i, entry) in entries.into_iter().enumerate() {
+                if i < model.row_count() {
+                    if !log_entry_equal(&model.row_data(i).unwrap(), &entry) {
+                        model.set_row_data(i, entry);
+                    }
+                } else {
+                    model.push(entry);
+                }
+            }
+            while model.row_count() > entries_len {
+                model.remove(model.row_count() - 1);
+            }
+        }
     } else {
-        render::blocks(&task.result).as_slice().into()
-    });
-    w.set_detail_open(true);
+        w.set_helper_log(ModelRc::new(VecModel::from(entries)));
+    }
+
+    let next_result = if task.status == RunStatus::Running {
+        Vec::new()
+    } else {
+        render::blocks(&task.result)
+    };
+    if !same_task || !blocks_equal(&w.get_helper_result(), &next_result) {
+        w.set_helper_result(ModelRc::new(VecModel::from(next_result)));
+    }
+
+    if !same_task {
+        w.set_detail_open(true);
+        w.invoke_detail_scroll_to_top();
+    }
     #[cfg(debug_assertions)]
     println!("e2e: helper detail log {}", w.get_helper_log().row_count());
 }

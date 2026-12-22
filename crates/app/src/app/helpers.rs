@@ -147,6 +147,32 @@ impl ChatHelperExpansion {
     }
 }
 
+/// Cached state for the open agent view so polling skips unchanged renders and updates in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentViewCache {
+    task_id: Uuid,
+    provider: Provider,
+    model: Option<String>,
+    worktree: Option<String>,
+    status: RunStatus,
+    prompt: String,
+    log: String,
+    result: String,
+    entries: Vec<(String, String)>,
+}
+
+fn agent_entry(kind: &str, text: &str) -> AgentEntry {
+    AgentEntry {
+        kind: kind.to_lowercase().into(),
+        blocks: if kind == "Text" {
+            ui::blocks(text).as_slice().into()
+        } else {
+            Default::default()
+        },
+        text: text.into(),
+    }
+}
+
 fn activity(i: &chat::Item) -> summary::Activity<'_> {
     summary::Activity {
         role: i.msg.role,
@@ -214,7 +240,11 @@ impl App {
     }
 
     pub fn select_task(&mut self, id: Uuid) {
+        let newly_opened = !self.window.get_agent_open() || self.agent_view != Some(id);
         self.agent_view = Some(id);
+        if newly_opened {
+            self.agent_cache = None;
+        }
         self.window.set_agent_open(true);
         if let Ok(Some(t)) = self.store.task(id) {
             if self.current != Some(t.session_id) {
@@ -226,52 +256,144 @@ impl App {
         self.show_agent();
     }
 
-    pub(crate) fn show_agent(&self) {
-        let w = &self.window;
+    pub(crate) fn show_agent(&mut self) {
         let Some(t) = self
             .agent_view
             .and_then(|id| self.store.task(id).ok().flatten())
         else {
-            w.set_agent_open(false);
+            self.window.set_agent_open(false);
+            self.agent_cache = None;
             return;
         };
-        let model = t.model.clone().unwrap_or_else(|| "default model".into());
-        w.set_agent_title(format!("{} helper", t.provider.label()).into());
-        w.set_agent_status(t.status.id().into());
-        w.set_agent_subtitle(
-            format!(
-                "{} · {model}{}",
-                t.status.label(),
-                t.worktree
-                    .as_deref()
-                    .map(|wt| format!(" · worktree {wt}"))
-                    .unwrap_or_default()
-            )
-            .into(),
-        );
-        w.set_agent_prompt(ui::blocks(&t.prompt).as_slice().into());
-        let entries: Vec<AgentEntry> = log_entries(&t.log)
-            .into_iter()
-            .map(|(kind, text)| AgentEntry {
-                kind: kind.to_lowercase().into(),
-                blocks: if kind == "Text" {
-                    ui::blocks(&text).as_slice().into()
-                } else {
-                    Default::default()
-                },
-                text: text.into(),
+        if let Some(prev) = &self.agent_cache
+            && prev.task_id == t.id
+            && prev.provider == t.provider
+            && prev.model == t.model
+            && prev.worktree == t.worktree
+            && prev.status == t.status
+            && prev.prompt == t.prompt
+            && prev.log == t.log
+            && prev.result == t.result
+        {
+            return;
+        }
+
+        let w = &self.window;
+        let same_task = self
+            .agent_cache
+            .as_ref()
+            .is_some_and(|prev| prev.task_id == t.id);
+
+        if !same_task
+            || self
+                .agent_cache
+                .as_ref()
+                .is_some_and(|p| p.provider != t.provider)
+        {
+            w.set_agent_title(format!("{} helper", t.provider.label()).into());
+        }
+        if !same_task
+            || self
+                .agent_cache
+                .as_ref()
+                .is_some_and(|p| p.status != t.status)
+        {
+            w.set_agent_status(t.status.id().into());
+        }
+        if !same_task
+            || self.agent_cache.as_ref().is_some_and(|p| {
+                p.status != t.status || p.model != t.model || p.worktree != t.worktree
             })
-            .collect();
-        w.set_agent_entries(ModelRc::new(VecModel::from(entries)));
-        w.set_agent_result(
-            if t.status == RunStatus::Running {
-                Vec::new()
+        {
+            let model = t.model.clone().unwrap_or_else(|| "default model".into());
+            w.set_agent_subtitle(
+                format!(
+                    "{} · {model}{}",
+                    t.status.label(),
+                    t.worktree
+                        .as_deref()
+                        .map(|wt| format!(" · worktree {wt}"))
+                        .unwrap_or_default()
+                )
+                .into(),
+            );
+        }
+        if !same_task
+            || self
+                .agent_cache
+                .as_ref()
+                .is_some_and(|p| p.prompt != t.prompt)
+        {
+            w.set_agent_prompt(ui::blocks(&t.prompt).as_slice().into());
+        }
+
+        let raw_entries = if same_task && self.agent_cache.as_ref().is_some_and(|p| p.log == t.log)
+        {
+            self.agent_cache.as_ref().unwrap().entries.clone()
+        } else {
+            let next = log_entries(&t.log);
+            let model = &self.agent_entries_model;
+            if !same_task {
+                let entries: Vec<AgentEntry> = next
+                    .iter()
+                    .map(|(kind, text)| agent_entry(kind, text))
+                    .collect();
+                model.set_vec(entries);
             } else {
-                ui::blocks(&t.result)
+                let prev_entries = &self.agent_cache.as_ref().unwrap().entries;
+                for (i, (kind, text)) in next.iter().enumerate() {
+                    if prev_entries
+                        .get(i)
+                        .map(|(pk, pt)| (pk.as_str(), pt.as_str()))
+                        != Some((kind.as_str(), text.as_str()))
+                    {
+                        let row = agent_entry(kind, text);
+                        if i < model.row_count() {
+                            model.set_row_data(i, row);
+                        } else {
+                            model.push(row);
+                        }
+                    }
+                }
+                while model.row_count() > next.len() {
+                    model.remove(model.row_count() - 1);
+                }
             }
-            .as_slice()
-            .into(),
-        );
+            next
+        };
+
+        let result_changed = !same_task
+            || self.agent_cache.as_ref().is_some_and(|p| {
+                (p.status == RunStatus::Running) != (t.status == RunStatus::Running)
+                    || (t.status != RunStatus::Running && p.result != t.result)
+            });
+        if result_changed {
+            w.set_agent_result(
+                if t.status == RunStatus::Running {
+                    Vec::new()
+                } else {
+                    ui::blocks(&t.result)
+                }
+                .as_slice()
+                .into(),
+            );
+        }
+
+        if !same_task {
+            w.invoke_agent_scroll_to_top();
+        }
+
+        self.agent_cache = Some(AgentViewCache {
+            task_id: t.id,
+            provider: t.provider,
+            model: t.model,
+            worktree: t.worktree,
+            status: t.status,
+            prompt: t.prompt,
+            log: t.log,
+            result: t.result,
+            entries: raw_entries,
+        });
     }
 
     // ---- Sammanfattning ----
