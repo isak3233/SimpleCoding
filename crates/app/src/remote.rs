@@ -496,7 +496,7 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
         .unwrap_or_default())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
     handle(app, name, msg);
 }
@@ -530,6 +530,12 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
         }
         ServerMsg::Sessions { sessions } => {
             for info in sessions {
+                let was_archived = app
+                    .store
+                    .session(info.session_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.archived);
                 match import::discover(&app.store, name, &info, app.has_run(info.session_id)) {
                     Ok(Some(attach)) => {
                         let c = app.remote.connections.get_mut(name).unwrap();
@@ -545,7 +551,19 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                         app.remote.refresh = true;
                         let _ = app.remote.connections[name].tx.send(attach);
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if info.archived
+                            && !was_archived
+                            && app
+                                .store
+                                .session(info.session_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|s| s.archived)
+                        {
+                            app.remote.imported = true;
+                        }
+                    }
                     Err(e) => app.status(format!("Cannot import VM chat: {e}")),
                 }
             }
@@ -618,6 +636,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 // Äldre daemoner: knapparna för VM-chattar visas då inte.
                 "`folder_trust`",
                 "`allowed_tools`",
+                "`archive`",
             ]
             .iter()
             .any(|tag| message.contains(tag)) =>
@@ -865,7 +884,9 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         });
         return;
     }
-    c.relay.watch(id);
+    if !matches!(action, Action::Archive(_)) {
+        c.relay.watch(id);
+    }
     let Some(s) = stored else { return };
     if !app.sessions().contains(&s) {
         app.reload();
@@ -891,6 +912,7 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         Action::Remove(key) => app.queue_action(id, key, false),
         Action::SendNow(key) => app.send_now_from_phone(id, key),
         Action::Cancel => app.stop_chat(id),
+        Action::Archive(archived) => app.archive_chat(id, archived),
     }
 }
 

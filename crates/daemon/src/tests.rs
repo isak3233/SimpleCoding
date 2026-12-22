@@ -1112,3 +1112,148 @@ fn sigterm_is_a_stop_signal() {
             .unwrap();
     });
 }
+
+#[test]
+fn archived_column_migration_preserves_existing_sessions() {
+    let dir = tmp("archive-mig");
+    let db = dir.join("events.db");
+    let id = Uuid::new_v4();
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE events (session_id TEXT NOT NULL, seq INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (session_id, seq));
+             CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY, workdir TEXT NOT NULL, provider TEXT NOT NULL,
+                model TEXT, title TEXT NOT NULL, yolo INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, conversation_id TEXT
+             );",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO sessions (session_id, workdir, provider, model, title, yolo, updated_at, conversation_id)
+             VALUES (?1, '/repo', 'claude', NULL, 'legacy chat', 0, 100, NULL)",
+            [id.to_string()],
+        )
+        .unwrap();
+    }
+    let log = EventLog::open(&db).unwrap();
+    let sessions = log.sessions(&HashMap::new()).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, id);
+    assert!(!sessions[0].archived);
+
+    log.set_archived(id, true).unwrap();
+    let sessions = log.sessions(&HashMap::new()).unwrap();
+    assert!(sessions[0].archived);
+
+    log.set_archived(id, false).unwrap();
+    let sessions = log.sessions(&HashMap::new()).unwrap();
+    assert!(!sessions[0].archived);
+}
+
+#[test]
+fn archive_message_updates_and_broadcasts_sessions() {
+    let dir = tmp("archive-ws");
+    let daemon = Daemon::new(&dir, None).unwrap();
+    let run = spec("archive me");
+    let id = run.session_id;
+    daemon.log.lock().unwrap().record_start(&run).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, router(daemon, "hemlig"))
+                .await
+                .unwrap();
+        });
+    });
+
+    let mut phone1 = connect(&addr, "hemlig").unwrap();
+    let mut phone2 = connect(&addr, "hemlig").unwrap();
+    send(&mut phone1, &ClientMsg::Sessions);
+    let ServerMsg::Sessions { sessions } = recv(&mut phone1) else {
+        panic!()
+    };
+    assert_eq!(sessions.len(), 1);
+    assert!(!sessions[0].archived);
+
+    send(
+        &mut phone1,
+        &ClientMsg::Archive {
+            session_id: id,
+            archived: true,
+        },
+    );
+    for ws in [&mut phone1, &mut phone2] {
+        let ServerMsg::Sessions { sessions } = recv(ws) else {
+            panic!()
+        };
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, id);
+        assert!(sessions[0].archived);
+    }
+
+    send(
+        &mut phone2,
+        &ClientMsg::Archive {
+            session_id: id,
+            archived: false,
+        },
+    );
+    for ws in [&mut phone1, &mut phone2] {
+        let ServerMsg::Sessions { sessions } = recv(ws) else {
+            panic!()
+        };
+        assert!(!sessions[0].archived);
+    }
+}
+
+#[test]
+fn relay_routes_computer_archive_to_online_desktop() {
+    let addr = start_daemon();
+    let computer_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let mut desktop = connect(&addr, "hemlig").unwrap();
+    let mut phone = connect(&addr, "hemlig").unwrap();
+    send(&mut phone, &ClientMsg::ListComputers);
+    assert!(matches!(
+        recv(&mut phone),
+        ServerMsg::Computers { computers } if computers.is_empty()
+    ));
+    send(
+        &mut desktop,
+        &ClientMsg::RegisterComputer {
+            capabilities: Default::default(),
+            computer_id,
+            name: "Studio".into(),
+        },
+    );
+    let ServerMsg::Computers { computers } = recv(&mut phone) else {
+        panic!()
+    };
+    assert_eq!(computers.len(), 1);
+
+    send(
+        &mut phone,
+        &ClientMsg::ComputerArchive {
+            computer_id,
+            session_id,
+            archived: true,
+        },
+    );
+    match recv(&mut desktop) {
+        ServerMsg::ComputerArchive {
+            session_id: got_id,
+            archived,
+            ..
+        } => {
+            assert_eq!(got_id, session_id);
+            assert!(archived);
+        }
+        other => panic!("expected ComputerArchive, got {other:?}"),
+    }
+}

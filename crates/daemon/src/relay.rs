@@ -176,7 +176,8 @@ impl Hub {
             | C::ComputerQueueSendNow { computer_id, .. }
             | C::ComputerApprovalAnswer { computer_id, .. }
             | C::ComputerSend { computer_id, .. }
-            | C::ComputerCancel { computer_id, .. } => {
+            | C::ComputerCancel { computer_id, .. }
+            | C::ComputerArchive { computer_id, .. } => {
                 let Some(c) = self.computers.get(&computer_id).filter(|c| c.info.online) else {
                     self.send(
                         id,
@@ -236,6 +237,15 @@ impl Hub {
                     C::ComputerCancel { session_id, .. } => S::ComputerCancel {
                         request_id,
                         session_id,
+                    },
+                    C::ComputerArchive {
+                        session_id,
+                        archived,
+                        ..
+                    } => S::ComputerArchive {
+                        request_id,
+                        session_id,
+                        archived,
                     },
                     _ => {
                         let sessions = c.sessions.clone();
