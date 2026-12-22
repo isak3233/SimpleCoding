@@ -2,7 +2,7 @@
 
 - [x] Temaval i Settings: System / Ljust / Mörkt (System som standard). Sparas och slår igenom direkt.
 - [x] Usage på mobilen, även för en VM (v0.8.0: daemonen läser kvoten och svarar på `Usage`, så telefonen behöver inte köra kommandon).
-- [ ] Köra godtyckliga kommandon på VM:en från telefonen. Väntar på beslut: telefonens nyckel är i dag begränsad (`command="/bin/false"`, bara daemonporten), och en generell kommandokörning tar bort den spärren.
+- [x] ~~Köra godtyckliga kommandon på VM:en från telefonen.~~ Struket 2026-12-22: byggs inte. Telefonens nyckel förblir begränsad till SimpleCodings tjänst; be en agent köra kommandot och godkänn det på telefonen.
 - [x] Summarize-knappen ska finnas även i mobilappen (samma funktion som på datorn). (v0.9.0)
 - [x] Visa sändtid (klockslag) för varje meddelande i mobilappen, och på desktop om det inte redan finns. (v0.9.0, desktop saknade det och har fått det)
 - [x] Chatta från mobilen i en chatt som körs på datorn (datorn måste vara igång): mobilen ska kunna öppna en befintlig chatt, se historiken, skicka meddelanden och se svaren live. (v0.10.0, via daemonen på VM:en; datorn kör turen med chattens egna inställningar)
@@ -13,3 +13,5 @@
 - [x] Godkänn/neka verktygsbegäran från modellen (t.ex. köra gh) direkt i mobilappen: visa begäran med knappar för Godkänn/Neka och skicka svaret till agenten. (v0.14.0: Approve/Deny-kort på datorn och Android för Claude, *Always allow* per chatt, nekas efter 15 min utan svar)
 - [x] Kompakta verktygsrader i chatten: visa bara det agenten gör just nu plus agentens egna texter. Verktygsanropen (Bash, TaskStop osv.) mellan meddelandena fälls ihop till en lista som kan fällas ut för att se allt. (v0.16.0, desktop och mobil)
 - [x] Lägg till projekt på VM: i mappväljaren ska man kunna skapa en ny mapp i den mapp man står i (desktop och mobil). (v0.16.0: ny på desktop, fanns redan på mobilen)
+- [ ] Agentlistan under en chatt (desktop och mobil): två utfällbara grupper, "In progress" (agenter som jobbar nu, utfälld automatiskt) och "Done" (klara, hopfälld).
+- [ ] Sidoagentens textfält ska radbryta vid kanten och växa på höjden, som det vanliga textfältet (desktop och mobil).
