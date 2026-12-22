@@ -7,14 +7,22 @@ export { Mono }
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
 export struct Row {
+    kind: string,
     id: string,
+    chat-id: string,
     needs-approval: bool,
     title: string,
     detail: string,
     folder: string,
     path: string,
     active: bool,
-    running-helpers: int,
+    helper-total: int,
+    helper-running: int,
+    helper-summary: string,
+    helpers-expanded: bool,
+    group-id: string,
+    agent: string,
+    status: string,
     archived: bool,
     can-archive: bool,
 }
@@ -166,18 +174,17 @@ component ChatRowItem inherits Rectangle {
     in property <bool> dimmed;
     callback opened();
     callback long-pressed();
+    callback toggle-helpers();
     private property <bool> held;
     private property <bool> long-triggered;
-    height: 76px;
+    height: item.helper-total > 0 ? 119px : 76px;
     border-radius: 14px;
+    clip: true;
     background: touch.pressed ? Theme.accent-soft : dimmed ? Theme.surface : Theme.card;
     border-width: 1px;
     border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
     animate background, border-color { duration: 100ms; }
     opacity: dimmed ? 0.75 : 1;
-    accessible-role: button;
-    accessible-label: item.title + (item.archived ? ", Archived" : "");
-    accessible-action-default => { opened(); }
     Timer {
         interval: 480ms;
         running: root.held && root.item.can-archive;
@@ -187,78 +194,225 @@ component ChatRowItem inherits Rectangle {
             root.long-pressed();
         }
     }
-    HorizontalLayout {
-        padding: 14px;
-        spacing: 10px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            Label {
-                text: root.item.title;
-                font-weight: 600;
-                color: root.dimmed ? Theme.muted : Theme.ink;
+    VerticalLayout {
+        Rectangle {
+            height: root.item.helper-total > 0 ? 74px : 76px;
+            accessible-role: button;
+            accessible-label: item.title + (item.archived ? ", Archived" : "");
+            accessible-action-default => { opened(); }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Label {
+                        text: root.item.title;
+                        font-weight: 600;
+                        color: root.dimmed ? Theme.muted : Theme.ink;
+                    }
+                    Hint { text: root.item.detail; }
+                }
+                if root.item.archived: Rectangle {
+                    width: 76px;
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 9px;
+                    background: Theme.card;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    Text {
+                        text: "Archived";
+                        color: Theme.muted;
+                        font-weight: 600;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                if !root.item.archived && root.item.needs-approval: Rectangle {
+                    width: 124px;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 10px;
+                    background: Theme.accent-soft;
+                    Text {
+                        text: "Needs approval";
+                        color: Theme.accent;
+                        font-weight: 600;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                if !root.item.archived && root.item.active && !root.item.needs-approval: Hint {
+                    text: "● Running";
+                    color: Theme.accent;
+                }
             }
-            Hint { text: root.item.detail; }
-            if root.item.running-helpers > 0: Hint {
-                text: root.item.running-helpers + (root.item.running-helpers == 1 ? " helper running" : " helpers running");
-                font-size: 12px;
-                color: Theme.accent;
-            }
-        }
-        if root.item.archived: Rectangle {
-            width: 76px;
-            height: 26px;
-            y: (parent.height - self.height) / 2;
-            border-radius: 9px;
-            background: Theme.card;
-            border-width: 1px;
-            border-color: Theme.border;
-            Text {
-                text: "Archived";
-                color: Theme.muted;
-                font-weight: 600;
-                font-size: 12px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-        if !root.item.archived && root.item.needs-approval: Rectangle {
-            width: 124px;
-            height: 30px;
-            y: (parent.height - self.height) / 2;
-            border-radius: 10px;
-            background: Theme.accent-soft;
-            Text {
-                text: "Needs approval";
-                color: Theme.accent;
-                font-weight: 600;
-                font-size: 13px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-        if !root.item.archived && root.item.active && !root.item.needs-approval: Hint {
-            text: "● Running";
-            color: Theme.accent;
-        }
-    }
-    touch := TouchArea {
-        pointer-event(e) => {
-            if e.kind == PointerEventKind.down {
-                root.long-triggered = false;
-                root.held = true;
-            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
-                root.held = false;
-            } else if e.kind == PointerEventKind.move {
-                if abs(self.mouse-x - self.pressed-x) > 12px || abs(self.mouse-y - self.pressed-y) > 12px {
-                    root.held = false;
+            touch := TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        root.long-triggered = false;
+                        root.held = true;
+                    } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                        root.held = false;
+                    } else if e.kind == PointerEventKind.move {
+                        if abs(self.mouse-x - self.pressed-x) > 12px || abs(self.mouse-y - self.pressed-y) > 12px {
+                            root.held = false;
+                        }
+                    }
+                }
+                clicked => {
+                    if !root.long-triggered {
+                        root.opened();
+                    }
+                    root.long-triggered = false;
                 }
             }
         }
-        clicked => {
-            if !root.long-triggered {
-                root.opened();
+        if root.item.helper-total > 0: Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+        if root.item.helper-total > 0: Rectangle {
+            height: 44px;
+            background: fold-touch.pressed ? Theme.accent-soft
+                : root.item.helper-running > 0 ? Theme.accent.with-alpha(Theme.dark ? 0.08 : 0.06)
+                : Theme.surface;
+            animate background { duration: 100ms; }
+            accessible-role: button;
+            accessible-label: root.item.helper-summary + ", " + (root.item.helpers-expanded ? "hide" : "show") + " helpers for " + root.item.title;
+            accessible-action-default => { root.toggle-helpers(); }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                Image {
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                    source: root.item.helpers-expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    colorize: root.item.helper-running > 0 ? Theme.accent : Theme.muted;
+                }
+                Hint {
+                    text: root.item.helper-summary;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: root.item.helper-running > 0 ? Theme.accent : Theme.muted;
+                    horizontal-stretch: 1;
+                }
             }
-            root.long-triggered = false;
+            fold-touch := TouchArea {
+                clicked => { root.toggle-helpers(); }
+            }
+        }
+    }
+}
+
+component HelperListGroup inherits Rectangle {
+    in property <Row> item;
+    in property <bool> dimmed;
+    callback tapped();
+    height: 44px;
+    opacity: dimmed ? 0.8 : 1;
+    HorizontalLayout {
+        padding-left: 16px;
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+            background: touch.pressed ? Theme.accent-soft : Theme.surface;
+            animate background, border-color { duration: 100ms; }
+            accessible-role: button;
+            accessible-label: item.title + (item.helpers-expanded ? ", expanded" : ", collapsed");
+            accessible-action-default => { root.tapped(); }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Image {
+                    width: 15px;
+                    height: 15px;
+                    y: (parent.height - self.height) / 2;
+                    source: root.item.helpers-expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    colorize: root.item.group-id == "running" ? Theme.accent : Theme.muted;
+                }
+                Hint {
+                    text: root.item.title;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: root.item.group-id == "running" ? Theme.accent : Theme.muted;
+                    horizontal-stretch: 1;
+                }
+            }
+            touch := TouchArea { clicked => { root.tapped(); } }
+        }
+    }
+}
+
+component HelperListRow inherits Rectangle {
+    in property <Row> item;
+    in property <bool> dimmed;
+    callback tapped();
+    height: 58px;
+    opacity: dimmed ? 0.8 : 1;
+    HorizontalLayout {
+        padding-left: 28px;
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+            background: touch.pressed ? Theme.accent-soft : Theme.card;
+            animate background, border-color { duration: 100ms; }
+            accessible-role: button;
+            accessible-label: item.agent + " · " + item.title + " · " + item.detail;
+            accessible-action-default => { root.tapped(); }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 10px;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: root.item.status == "running" ? (Theme.dark ? #90baff : #235bb3)
+                        : root.item.status == "done" ? Theme.success
+                        : root.item.status == "error" ? Theme.danger
+                        : (Theme.dark ? #fbbf24 : #b45309);
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+                    Label {
+                        text: root.item.title;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: root.dimmed ? Theme.muted : Theme.ink;
+                    }
+                    Hint {
+                        text: root.item.agent + "  ·  " + root.item.detail;
+                        font-size: 12px;
+                    }
+                }
+                Label {
+                    text: "›";
+                    color: Theme.muted;
+                    width: 12px;
+                    horizontal-alignment: right;
+                }
+            }
+            touch := TouchArea { clicked => { root.tapped(); } }
         }
     }
 }
@@ -451,7 +605,7 @@ component MdBlockView inherits VerticalLayout {
     }
 }
 
-export struct Helper { id: string, agent: string, model: string, summary: string, preview: styled-text, started: string, status: string, duration: string }
+export struct Helper { id: string, agent: string, model: string, summary: string, started: string, status: string, duration: string }
 
 component StatusChip inherits Rectangle {
     in property <string> status;
@@ -460,118 +614,6 @@ component StatusChip inherits Rectangle {
     height: 26px; width: 86px; border-radius: 13px;
     background: tint.with-alpha(0.13);
     Label { text: root.status; color: root.tint; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-}
-
-component HelperCard inherits Rectangle {
-    in property <Helper> item;
-    callback tapped();
-    accessible-role: button;
-    accessible-label: item.agent + " · " + item.status + " · " + item.summary;
-    accessible-action-default => { tapped(); }
-    background: touch.pressed ? Theme.accent-soft : Theme.card;
-    border-width: 1px; border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border; border-radius: 15px;
-    animate background, border-color { duration: 100ms; }
-    VerticalLayout {
-        padding: 14px; spacing: 7px;
-        HorizontalLayout {
-            spacing: 8px;
-            Label { text: root.item.agent + " helper"; font-weight: 700; }
-            StatusChip { status: root.item.status; }
-        }
-        StyledText {
-            text: root.item.preview; default-font-size: 15px; max-lines: 1;
-            default-color: Theme.ink; link-color: Theme.accent;
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            Hint { text: root.item.model; font-size: 13px; horizontal-stretch: 1; }
-            Hint { text: root.item.started + "  ·  " + root.item.duration; font-size: 13px; horizontal-stretch: 0; }
-            Label { text: "›"; color: Theme.accent; width: 12px; horizontal-alignment: right; }
-        }
-    }
-    touch := TouchArea { clicked => { root.tapped(); } }
-}
-
-component HelperGroupHeader inherits Rectangle {
-    in property <string> label;
-    in property <int> count;
-    in property <bool> expanded;
-    in property <bool> accent;
-    callback tapped();
-    min-height: 44px;
-    border-radius: 12px;
-    border-width: 1px;
-    border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
-    background: touch.pressed ? Theme.accent-soft : Theme.surface;
-    animate background, border-color { duration: 100ms; }
-    accessible-role: button;
-    accessible-label: label + " (" + count + "), " + (expanded ? "expanded" : "collapsed");
-    accessible-action-default => { tapped(); }
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 8px;
-        Image {
-            width: 16px;
-            height: 16px;
-            y: (parent.height - self.height) / 2;
-            source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-            colorize: root.accent ? Theme.accent : Theme.muted;
-        }
-        Hint {
-            text: root.label + " (" + root.count + ")";
-            color: root.accent ? Theme.accent : Theme.muted;
-            font-weight: 700;
-            horizontal-stretch: 1;
-        }
-    }
-    touch := TouchArea { clicked => { root.tapped(); } }
-}
-
-component HelperGroups inherits VerticalLayout {
-    in property <[Helper]> in-progress;
-    in property <[Helper]> done;
-    in-out property <bool> in-progress-open: false;
-    in-out property <bool> done-open: false;
-    callback open-helper(string);
-    callback toggled();
-    spacing: 10px;
-    if in-progress.length > 0: VerticalLayout {
-        spacing: 8px;
-        HelperGroupHeader {
-            label: "In progress";
-            count: root.in-progress.length;
-            expanded: root.in-progress-open;
-            accent: true;
-            tapped => { root.toggled(); root.in-progress-open = !root.in-progress-open; }
-        }
-        if root.in-progress-open: VerticalLayout {
-            spacing: 10px;
-            for entry in root.in-progress: HelperCard {
-                item: entry;
-                tapped => { root.open-helper(entry.id); }
-            }
-        }
-    }
-    if done.length > 0: VerticalLayout {
-        spacing: 8px;
-        HelperGroupHeader {
-            label: "Done";
-            count: root.done.length;
-            expanded: root.done-open;
-            accent: false;
-            tapped => { root.toggled(); root.done-open = !root.done-open; }
-        }
-        if root.done-open: VerticalLayout {
-            spacing: 10px;
-            for entry in root.done: HelperCard {
-                item: entry;
-                tapped => { root.open-helper(entry.id); }
-            }
-        }
-    }
 }
 
 import { ApprovalView, ApprovalCard } from "../../core/ui/approval.slint";
@@ -621,23 +663,16 @@ export component Phone inherits Window {
     in property <[string]> empty-computers;
     in property <[Folder]> folders;
     in property <[Bubble]> bubbles;
-    in property <[Helper]> helpers-in-progress;
-    in property <[Helper]> helpers-done;
-    in-out property <bool> helpers-in-progress-open: false;
-    in-out property <bool> helpers-done-open: false;
-    in-out property <bool> sheet-in-progress-open: true;
-    in-out property <bool> sheet-done-open: false;
-    in property <int> running-helpers;
-    property <int> helper-count: helpers-in-progress.length + helpers-done.length;
-    property <bool> has-helpers: page == 3 && helper-count > 0;
-    out property <length> helpers-sheet-height;
+    out property <length> list-content-y;
     out property <length> note-field-height;
     out property <length> note-field-width;
     out property <length> note-card-height;
     property <string> usage-line: quota + (quota != "" && context-use != "" ? "  ·  " : "") + context-use;
-    in-out property <bool> helpers-open;
+    callback toggle-chat-helpers(string);
+    callback toggle-helper-group(string, string);
     callback open-helper(string);
     in-out property <bool> detail-open;
+    in property <bool> helper-live: true;
     in property <Helper> helper;
     in property <[MdBlock]> helper-prompt;
     in property <[Bubble]> helper-log;
@@ -839,7 +874,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.detail-open { root.detail-open = false; } else if root.helpers-open { root.helpers-open = false; } else if root.summary-open { root.summary-open = false; } else if root.chat-wf-sheet-open { root.chat-wf-sheet-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.detail-open { root.detail-open = false; } else if root.summary-open { root.summary-open = false; } else if root.chat-wf-sheet-open { root.chat-wf-sheet-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -851,7 +886,7 @@ export component Phone inherits Window {
             padding-bottom: 16px + max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
             spacing: 14px;
             if root.page != 0: HorizontalLayout {
-                height: root.page == 3 && !root.has-helpers && root.usage-line != "" ? 76px : 54px;
+                height: root.page == 3 && root.usage-line != "" ? 76px : 54px;
                 spacing: 8px;
                 if root.page > 1: Action { caption: "‹"; width: 54px; tapped => { root.confirming = false; root.back(); } }
                 VerticalLayout {
@@ -869,7 +904,6 @@ export component Phone inherits Window {
                         font-size: 21px; font-weight: 700;
                     }
                     Hint {
-                        font-size: root.has-helpers ? 12px : 14px;
                         text: root.page == 8 ? "Choose where the agent will run"
                             : (root.page == 9 || (root.page == 6 && root.host-id != "")) ? root.host-name
                             : root.page == 2 ? "Step 1 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
@@ -880,12 +914,12 @@ export component Phone inherits Window {
                             : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.chat-archived ? "Archived" : root.page == 3 && root.running ? "Running" : "Connected");
                         color: root.online ? Theme.accent : Theme.muted;
                     }
-                    if root.page == 3 && !root.has-helpers && root.usage-line != "": Hint {
+                    if root.page == 3 && root.usage-line != "": Hint {
                         text: root.usage-line;
                         font-size: 13px;
                     }
                 }
-                if root.page == 3 && root.chat-can-archive && (root.computer == "" || root.has-helpers): IconButton {
+                if root.page == 3 && root.chat-can-archive && root.computer == "": IconButton {
                     width: 48px; height: 48px;
                     icon: root.chat-archived ? @image-url("icons/archive-restore.svg") : @image-url("icons/archive.svg");
                     label: root.chat-archived ? "Unarchive" : "Archive";
@@ -893,7 +927,7 @@ export component Phone inherits Window {
                     enabled: root.online;
                     tapped => { root.archive-current(); }
                 }
-                if root.page == 3 && root.chat-can-archive && root.computer != "" && !root.has-helpers: Rectangle {
+                if root.page == 3 && root.chat-can-archive && root.computer != "": Rectangle {
                     width: root.chat-archived ? 116px : 102px; height: 48px;
                     border-radius: 15px;
                     background: archive-pill-touch.pressed && root.online ? (root.chat-archived ? Theme.accent.with-alpha(0.28) : Theme.accent-soft)
@@ -921,13 +955,8 @@ export component Phone inherits Window {
                     }
                     archive-pill-touch := TouchArea { enabled: root.online; clicked => { root.archive-current(); } }
                 }
-                if root.has-helpers: Action {
-                    width: 106px; height: 48px; background: Theme.accent-soft;
-                    caption: "Helpers (" + root.running-helpers + ")";
-                    tapped => { root.helpers-open = true; }
-                }
                 if root.page == 3 && root.computer == "" && root.readonly == "": Rectangle {
-                    width: root.helper-count > 0 ? 48px : root.summary-busy ? 148px : 134px; height: 48px;
+                    width: root.summary-busy ? 148px : 134px; height: 48px;
                     border-radius: 15px;
                     background: summarize-touch.pressed ? Theme.accent.with-alpha(0.28) : Theme.accent-soft;
                     animate background { duration: 100ms; }
@@ -949,7 +978,7 @@ export component Phone inherits Window {
                                 source: @image-url("icons/message-circle.svg"); colorize: Theme.accent;
                             }
                         }
-                        if root.helper-count == 0: Label {
+                        Label {
                             text: root.summary-busy ? "Summarizing…" : "Summarize";
                             font-size: 15px; font-weight: 600; color: Theme.accent;
                         }
@@ -974,9 +1003,6 @@ export component Phone inherits Window {
                     width: root.wf-loading ? 116px : 84px;
                     tapped => { root.wf-refresh(); }
                 }
-            }
-            if root.has-helpers && root.usage-line != "": Hint {
-                text: root.usage-line; font-size: 13px;
             }
             if root.page == 3 && root.computer == "" && root.readonly == "" && root.chat-workflow-name != "": Rectangle {
                 height: 38px;
@@ -1057,9 +1083,18 @@ export component Phone inherits Window {
             if root.page == 1 && root.sync-issue != "": Hint { text: root.sync-issue; wrap: word-wrap; }
             if root.page == 1: Rectangle {
                 if root.rows.length == 0 && root.empty-computers.length == 0 && root.archived-count == 0: Label { text: root.online ? "No chats yet" : "Loading chats…"; horizontal-alignment: center; }
-                Flickable {
+                list-flick := Flickable {
                     content-width: self.width;
                     content-height: groups.height;
+                    init => { root.list-content-y = self.content-y; }
+                    changed content-y => { root.list-content-y = self.content-y; }
+                    changed content-height => {
+                        let bottom = min(0px, self.height - self.content-height);
+                        if self.content-y < bottom {
+                            self.content-y = bottom;
+                        }
+                        root.list-content-y = self.content-y;
+                    }
                     groups := VerticalLayout {
                         width: parent.width;
                         height: self.preferred-height;
@@ -1070,21 +1105,43 @@ export component Phone inherits Window {
                         }
                         for row in root.rows: VerticalLayout {
                             spacing: 6px;
-                            if row.folder != "": VerticalLayout {
+                            if row.kind == "chat" && row.folder != "": VerticalLayout {
                                 padding-top: 18px; padding-bottom: 6px;
                                 Label { text: row.folder; font-size: 20px; font-weight: 700; }
                                 Hint { text: row.path; }
                             }
-                            ChatRowItem {
+                            if row.kind == "chat": ChatRowItem {
                                 item: row;
                                 dimmed: false;
                                 opened => { root.open-chat(row.id); }
+                                toggle-helpers => { root.toggle-chat-helpers(row.id); }
                                 long-pressed => {
                                     root.sheet-chat-id = row.id;
                                     root.sheet-title = row.title;
                                     root.sheet-archived = row.archived;
                                     root.sheet-open = true;
                                 }
+                            }
+                            if row.kind == "group": HelperListGroup {
+                                item: row;
+                                dimmed: false;
+                                tapped => { root.toggle-helper-group(row.chat-id, row.group-id); }
+                            }
+                            if row.kind == "helper": HelperListRow {
+                                item: row;
+                                dimmed: false;
+                                tapped => { root.open-helper(row.id); }
+                            }
+                            if row.kind == "loading": HorizontalLayout {
+                                padding-left: 20px;
+                                height: 36px;
+                                spacing: 8px;
+                                if root.online: Spinner {
+                                    y: (parent.height - self.height) / 2;
+                                    size: 15px;
+                                    tint: Theme.accent;
+                                }
+                                Hint { text: row.title; font-size: 13px; }
                             }
                         }
                         for heading in root.empty-computers: VerticalLayout {
@@ -1131,15 +1188,39 @@ export component Phone inherits Window {
                             }
                             if root.show-archived: VerticalLayout {
                                 spacing: 8px;
-                                for row in root.archived-rows: ChatRowItem {
-                                    item: row;
-                                    dimmed: true;
-                                    opened => { root.open-chat(row.id); }
-                                    long-pressed => {
-                                        root.sheet-chat-id = row.id;
-                                        root.sheet-title = row.title;
-                                        root.sheet-archived = row.archived;
-                                        root.sheet-open = true;
+                                for row in root.archived-rows: VerticalLayout {
+                                    if row.kind == "chat": ChatRowItem {
+                                        item: row;
+                                        dimmed: true;
+                                        opened => { root.open-chat(row.id); }
+                                        toggle-helpers => { root.toggle-chat-helpers(row.id); }
+                                        long-pressed => {
+                                            root.sheet-chat-id = row.id;
+                                            root.sheet-title = row.title;
+                                            root.sheet-archived = row.archived;
+                                            root.sheet-open = true;
+                                        }
+                                    }
+                                    if row.kind == "group": HelperListGroup {
+                                        item: row;
+                                        dimmed: true;
+                                        tapped => { root.toggle-helper-group(row.chat-id, row.group-id); }
+                                    }
+                                    if row.kind == "helper": HelperListRow {
+                                        item: row;
+                                        dimmed: true;
+                                        tapped => { root.open-helper(row.id); }
+                                    }
+                                    if row.kind == "loading": HorizontalLayout {
+                                        padding-left: 20px;
+                                        height: 36px;
+                                        spacing: 8px;
+                                        if root.online: Spinner {
+                                            y: (parent.height - self.height) / 2;
+                                            size: 15px;
+                                            tint: Theme.accent;
+                                        }
+                                        Hint { text: row.title; font-size: 13px; }
                                     }
                                 }
                             }
@@ -1532,7 +1613,7 @@ export component Phone inherits Window {
                                 }
                             }
                         }
-                        if root.bubbles.length == 0 && root.helper-count == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
+                        if root.bubbles.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
                         for msg in root.bubbles: VerticalLayout {
                             if msg.tool: Rectangle {
                                 background: Theme.surface;
@@ -1679,14 +1760,6 @@ export component Phone inherits Window {
                                     for b in msg.blocks: MdBlockView { block: b; }
                                 }
                             }
-                        }
-                        if root.helper-count > 0: HelperGroups {
-                            in-progress: root.helpers-in-progress;
-                            done: root.helpers-done;
-                            in-progress-open <=> root.helpers-in-progress-open;
-                            done-open <=> root.helpers-done-open;
-                            open-helper(id) => { root.open-helper(id); }
-                            toggled => { root.suppress-next-scroll(); }
                         }
                     }
                 }
@@ -2697,47 +2770,7 @@ export component Phone inherits Window {
                 }
             }
         }
-        if root.helpers-open && root.page == 3: Rectangle {
-            background: #0008;
-            TouchArea { clicked => { root.helpers-open = false; } }
-            Rectangle {
-                x: 12px + root.safe-area-insets.left;
-                width: parent.width - self.x - 12px - root.safe-area-insets.right;
-                height: min(helper-list.preferred-height + 100px, parent.height - 60px - root.safe-area-insets.top - root.safe-area-insets.bottom);
-                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
-                background: Theme.surface; border-radius: 22px;
-                init => { root.helpers-sheet-height = self.height; }
-                changed height => { root.helpers-sheet-height = self.height; }
-                TouchArea {}
-                VerticalLayout {
-                    padding: 16px; spacing: 12px;
-                    HorizontalLayout {
-                        height: 50px;
-                        Label { text: "Helpers"; font-size: 22px; font-weight: 700; }
-                        Hint { text: root.running-helpers + " running"; color: Theme.accent; }
-                        IconButton { icon: @image-url("icons/x.svg"); label: "Close"; tapped => { root.helpers-open = false; } }
-                    }
-                    Flickable {
-                        content-width: self.width;
-                        content-height: helper-list.height;
-                        changed content-height => {
-                            self.content-y = max(min(0px, self.height - self.content-height), min(0px, self.content-y));
-                        }
-                        helper-list := VerticalLayout {
-                            width: parent.width; height: self.preferred-height; spacing: 10px;
-                            HelperGroups {
-                                in-progress: root.helpers-in-progress;
-                                done: root.helpers-done;
-                                in-progress-open <=> root.sheet-in-progress-open;
-                                done-open <=> root.sheet-done-open;
-                                open-helper(id) => { root.open-helper(id); }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if root.detail-open && root.page == 3: Rectangle {
+        if root.detail-open: Rectangle {
             background: Theme.bg;
             TouchArea {}
             VerticalLayout {
@@ -2878,7 +2911,7 @@ export component Phone inherits Window {
                             }
                         }
                         if root.helper.status == "Running": Hint {
-                            text: root.online && root.readonly == "" ? "Updating live…" : "Waiting for connection…"; color: Theme.accent;
+                            text: root.online && root.helper-live ? "Updating live…" : "Waiting for connection…"; color: Theme.accent;
                         }
                         if root.helper-result.length > 0: Rectangle {
                             background: Theme.card; border-radius: 14px;

@@ -998,16 +998,10 @@ pub(crate) mod tests {
             store.upsert_task(t).unwrap();
         }
         // Clear dirty flags so we can verify only modified rows become dirty again.
-        store
-            .0
-            .execute("UPDATE tasks SET dirty = 0", [])
-            .unwrap();
+        store.0.execute("UPDATE tasks SET dirty = 0", []).unwrap();
 
         assert!(store.has_running_tasks(local_session.id).unwrap());
-        assert_eq!(
-            store.fail_local_running_tasks("App restarted").unwrap(),
-            1
-        );
+        assert_eq!(store.fail_local_running_tasks("App restarted").unwrap(), 1);
         assert!(!store.has_running_tasks(local_session.id).unwrap());
         assert!(store.has_running_tasks(remote_session.id).unwrap());
 
@@ -1056,7 +1050,10 @@ pub(crate) mod tests {
         peer.upsert_task(&remote_running).unwrap();
         struct Direct<'a>(&'a crate::sync::ServerStore);
         impl crate::sync::Transport for Direct<'_> {
-            fn push(&mut self, c: &[crate::sync::Change]) -> anyhow::Result<crate::sync::PushResult> {
+            fn push(
+                &mut self,
+                c: &[crate::sync::Change],
+            ) -> anyhow::Result<crate::sync::PushResult> {
                 Ok(self.0.push(c)?)
             }
             fn changes(&mut self, since: i64) -> anyhow::Result<crate::sync::ChangesPage> {

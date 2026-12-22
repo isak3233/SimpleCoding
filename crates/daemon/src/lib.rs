@@ -158,6 +158,8 @@ impl EventLog {
                     .and_then(|t| u64::try_from(t).ok()),
                 last_seq: row.get::<_, i64>(10)?.try_into()?,
                 running: runs.contains_key(&session_id),
+                helper_total: 0,
+                helper_running: 0,
             });
         }
         Ok(sessions)
@@ -548,6 +550,22 @@ impl Daemon {
             .unwrap_or_default()
     }
 
+    fn attach_helper_counts(&self, sessions: &mut [SessionInfo]) {
+        if !self.db_path.exists() {
+            return;
+        }
+        if let Ok(store) = sc_store::Store::open(&self.db_path)
+            && let Ok(counts) = store.task_counts()
+        {
+            for s in sessions {
+                if let Some(&(total, running)) = counts.get(&s.session_id) {
+                    s.helper_total = total as u32;
+                    s.helper_running = running as u32;
+                }
+            }
+        }
+    }
+
     pub fn stop_all(&self) {
         for run in self.runs.lock().unwrap().values_mut() {
             run.restart = None;
@@ -742,7 +760,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         let reply = {
                             let runs = daemon.runs.lock().unwrap();
                             match daemon.log.lock().unwrap().sessions(&runs) {
-                                Ok(sessions) => ServerMsg::Sessions { sessions },
+                                Ok(mut sessions) => {
+                                    daemon.attach_helper_counts(&mut sessions);
+                                    ServerMsg::Sessions { sessions }
+                                }
                                 Err(e) => ServerMsg::Error { message: e.to_string() },
                             }
                         };
@@ -754,7 +775,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             let log = daemon.log.lock().unwrap();
                             match log.set_archived(session_id, archived) {
                                 Ok(_) => match log.sessions(&runs) {
-                                    Ok(sessions) => Ok(ServerMsg::Sessions { sessions }),
+                                    Ok(mut sessions) => {
+                                        daemon.attach_helper_counts(&mut sessions);
+                                        Ok(ServerMsg::Sessions { sessions })
+                                    }
                                     Err(e) => Err(e.to_string()),
                                 },
                                 Err(e) => Err(e.to_string()),

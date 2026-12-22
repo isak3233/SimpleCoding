@@ -290,6 +290,10 @@ impl App {
         self.current.and_then(|id| self.session(id))
     }
 
+    pub(crate) fn task_counts_for(&self, id: Uuid) -> (usize, usize) {
+        self.task_counts.get(&id).copied().unwrap_or((0, 0))
+    }
+
     /// Sparar en ändring av sessionen och flyttar den överst.
     fn update_session(&mut self, id: Uuid, change: impl FnOnce(&mut Session)) -> Option<Session> {
         match self.store.update_session(id, change) {

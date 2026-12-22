@@ -547,6 +547,10 @@ pub struct DirEntry {
     pub hidden: bool,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
     #[serde(default)]
@@ -572,6 +576,10 @@ pub struct SessionInfo {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub helper_total: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub helper_running: u32,
 }
 
 #[cfg(test)]
@@ -668,6 +676,8 @@ mod tests {
                     yolo: true,
                     archived: false,
                     archived_at: None,
+                    helper_total: 3,
+                    helper_running: 1,
                 }],
             },
             ServerMsg::Event {
@@ -783,6 +793,8 @@ mod tests {
         let current: SessionInfo = serde_json::from_value(old_json).unwrap();
         assert!(!current.archived);
         assert_eq!(current.archived_at, None);
+        assert_eq!(current.helper_total, 0);
+        assert_eq!(current.helper_running, 0);
         assert_eq!(current.session_id, id);
         let wire_none = serde_json::to_value(&current).unwrap();
         assert!(wire_none.get("archived_at").is_none());

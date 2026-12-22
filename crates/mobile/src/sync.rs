@@ -16,6 +16,8 @@ pub struct Cache {
     projects: HashMap<String, Value>,
     sessions: HashMap<String, Value>,
     messages: HashMap<String, Change>,
+    #[serde(default)]
+    tasks: HashMap<String, Value>,
 }
 #[derive(Serialize, Deserialize)]
 struct Change {
@@ -71,6 +73,9 @@ impl Cache {
                 "messages" => {
                     self.messages.insert(row.id.clone(), row);
                 }
+                "tasks" => {
+                    self.tasks.insert(row.id, row.data);
+                }
                 _ => {}
             }
         }
@@ -105,6 +110,12 @@ impl Cache {
             s.title = row["title"].as_str().unwrap_or_default().into();
             s.provider = serde_json::from_value(row["leader"].clone()).unwrap_or(s.provider);
             s.updated_at = row["updated_at"].as_i64().unwrap_or_default();
+            let cached_tasks = self.tasks_for(id);
+            s.helper_total = cached_tasks.len() as u32;
+            s.helper_running = cached_tasks
+                .iter()
+                .filter(|t| t.status == sc_core::RunStatus::Running)
+                .count() as u32;
             extra.push(s);
         }
         extra.sort_by_key(|s| (std::cmp::Reverse(s.updated_at), s.session_id));
@@ -112,6 +123,22 @@ impl Cache {
         all.extend(extra);
         all
     }
+    pub fn tasks_for(&self, id: Uuid) -> Vec<sc_core::Task> {
+        let key = id.to_string();
+        let mut out: Vec<_> = self
+            .tasks
+            .values()
+            .filter(|v| v["session_id"].as_str() == Some(key.as_str()))
+            .filter_map(parse_task)
+            .collect();
+        out.sort_by_key(|t| t.created_at);
+        out
+    }
+
+    pub fn task_by_id(&self, task_id: &str) -> Option<sc_core::Task> {
+        self.tasks.get(task_id).and_then(parse_task)
+    }
+
     pub fn history_items(&self, id: Uuid) -> (String, Vec<crate::chat::Item>) {
         let key = id.to_string();
         let target = self
@@ -216,6 +243,29 @@ impl Cache {
             .collect();
         (note, bubbles)
     }
+}
+
+fn parse_task(v: &Value) -> Option<sc_core::Task> {
+    let id = Uuid::parse_str(v["id"].as_str()?).ok()?;
+    let session_id = Uuid::parse_str(v["session_id"].as_str()?).ok()?;
+    let provider = v["provider"]
+        .as_str()
+        .and_then(sc_core::Provider::from_id)
+        .unwrap_or(sc_core::Provider::Claude);
+    Some(sc_core::Task {
+        id,
+        session_id,
+        provider,
+        model: v["model"].as_str().map(str::to_string),
+        prompt: v["prompt"].as_str().unwrap_or_default().into(),
+        workdir: v["workdir"].as_str().unwrap_or_default().into(),
+        worktree: v["worktree"].as_str().map(str::to_string),
+        status: sc_core::RunStatus::from_id(v["status"].as_str().unwrap_or("done")),
+        result: v["result"].as_str().unwrap_or_default().into(),
+        log: v["log"].as_str().unwrap_or_default().into(),
+        created_at: v["created_at"].as_i64().unwrap_or_default(),
+        updated_at: v["updated_at"].as_i64().unwrap_or_default(),
+    })
 }
 
 #[test]

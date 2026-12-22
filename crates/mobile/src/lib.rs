@@ -29,7 +29,7 @@ use sc_core::{
 use slint::fontique_012::{fontique::GenericFamily, shared_collection};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -144,6 +144,8 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
         yolo,
         archived: false,
         archived_at: None,
+        helper_total: 0,
+        helper_running: 0,
     }
 }
 fn basename(folder: &str) -> &str {
@@ -188,13 +190,119 @@ fn age_label(updated_at: i64) -> String {
         _ => format!("{}d ago", age / 86400),
     }
 }
+fn row_key(r: &Row) -> (&str, &str, &str, &str) {
+    (
+        r.kind.as_str(),
+        r.id.as_str(),
+        r.chat_id.as_str(),
+        r.group_id.as_str(),
+    )
+}
+
+fn sync_rows_model(current: ModelRc<Row>, next: Vec<Row>) -> Option<ModelRc<Row>> {
+    let Some(model) = current.as_any().downcast_ref::<VecModel<Row>>() else {
+        return Some(ModelRc::new(VecModel::from(next)));
+    };
+    for i in (0..model.row_count()).rev() {
+        let cur = model.row_data(i).unwrap();
+        if !next.iter().any(|n| row_key(n) == row_key(&cur)) {
+            model.remove(i);
+        }
+    }
+    for (i, row) in next.into_iter().enumerate() {
+        if i < model.row_count() {
+            let cur = model.row_data(i).unwrap();
+            if row_key(&cur) == row_key(&row) {
+                if cur != row {
+                    model.set_row_data(i, row);
+                }
+            } else if let Some(pos) = ((i + 1)..model.row_count()).find(|&j| {
+                model
+                    .row_data(j)
+                    .is_some_and(|r| row_key(&r) == row_key(&row))
+            }) {
+                model.remove(pos);
+                model.insert(i, row);
+            } else {
+                model.insert(i, row);
+            }
+        } else {
+            model.push(row);
+        }
+    }
+    None
+}
+
+fn push_helper_rows(
+    out: &mut Vec<Row>,
+    session_id: Uuid,
+    archived: bool,
+    online: bool,
+    loaded: Option<&[sc_core::Task]>,
+    list_helpers: &helpers::ListHelpers,
+) {
+    let Some(tasks) = loaded else {
+        out.push(Row {
+            kind: "loading".into(),
+            id: session_id.to_string().into(),
+            chat_id: session_id.to_string().into(),
+            title: if online {
+                "Loading helpers…".into()
+            } else {
+                "Offline: helpers not loaded".into()
+            },
+            archived,
+            ..Default::default()
+        });
+        return;
+    };
+    let grouped = helpers::group_tasks(tasks);
+    for (group, items) in [
+        (helpers::Group::InProgress, grouped.in_progress),
+        (helpers::Group::Done, grouped.done),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        let open = list_helpers.is_group_open(session_id, group);
+        out.push(Row {
+            kind: "group".into(),
+            id: format!("{session_id}:{}", group.id()).into(),
+            chat_id: session_id.to_string().into(),
+            title: group.title(items.len()).into(),
+            helpers_expanded: open,
+            group_id: group.id().into(),
+            archived,
+            ..Default::default()
+        });
+        if open {
+            for task in items {
+                out.push(Row {
+                    kind: "helper".into(),
+                    id: task.id.to_string().into(),
+                    chat_id: session_id.to_string().into(),
+                    title: task.short_prompt().into(),
+                    detail: helpers::row_detail(task).into(),
+                    agent: task.provider.label().into(),
+                    status: task.status.id().into(),
+                    archived,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
 fn show_sessions(
     w: &Phone,
     sessions: Vec<SessionInfo>,
     daemon: &[SessionInfo],
     computers: &Computers,
     tasks: &HashMap<Uuid, Vec<sc_core::Task>>,
+    cache: &sync::Cache,
+    list_helpers: &helpers::ListHelpers,
 ) -> Vec<SessionInfo> {
+    let online = w.get_online();
     let (active, archived) = partition_sessions(sessions, computers);
     let mut last = "";
     let mut previous = None;
@@ -203,8 +311,23 @@ fn show_sessions(
         let time = age_label(s.updated_at);
         let host = computers.owner(s.session_id);
         let owner = host.map(|h| h.computer_id);
+        let loaded = tasks
+            .get(&s.session_id)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .or_else(|| {
+                let c = cache.tasks_for(s.session_id);
+                (!c.is_empty()).then_some(c)
+            });
+        let (helper_total, helper_running) = match &loaded {
+            Some(v) => (v.len(), helpers::running(v)),
+            None => (s.helper_total as usize, s.helper_running as usize),
+        };
+        let helpers_expanded = helper_total > 0 && list_helpers.is_chat_open(s.session_id);
         rows.push(Row {
+            kind: "chat".into(),
             id: s.session_id.to_string().into(),
+            chat_id: s.session_id.to_string().into(),
             needs_approval: s.needs_approval,
             title: if s.title.is_empty() {
                 "Untitled chat".into()
@@ -233,46 +356,84 @@ fn show_sessions(
                 s.workdir.as_str().into()
             },
             active: s.running,
-            running_helpers: tasks.get(&s.session_id).map_or(0, |v| helpers::running(v)),
+            helper_total: helper_total as i32,
+            helper_running: helper_running as i32,
+            helper_summary: helpers::summary(helper_total, helper_running).into(),
+            helpers_expanded,
             archived: false,
             can_archive: can_archive(s.session_id, daemon, computers),
+            ..Default::default()
         });
+        if helpers_expanded {
+            push_helper_rows(
+                &mut rows,
+                s.session_id,
+                false,
+                online,
+                loaded.as_deref(),
+                list_helpers,
+            );
+        }
         last = &s.workdir;
         previous = owner;
     }
-    let archived_rows: Vec<Row> = archived
-        .iter()
-        .map(|s| {
-            let time = age_label(s.updated_at);
-            let host = computers.owner(s.session_id);
-            Row {
-                id: s.session_id.to_string().into(),
-                needs_approval: false,
-                title: if s.title.is_empty() {
-                    "Untitled chat".into()
-                } else {
-                    s.title.as_str().into()
-                },
-                detail: if let Some(h) = host {
-                    format!(
-                        "{} · {} · {} · {time}",
-                        h.name,
-                        basename(&s.workdir),
-                        s.provider.label()
-                    )
-                    .into()
-                } else {
-                    format!("{} · {} · {time}", basename(&s.workdir), s.provider.label()).into()
-                },
-                folder: "".into(),
-                path: "".into(),
-                active: false,
-                running_helpers: 0,
-                archived: true,
-                can_archive: can_archive(s.session_id, daemon, computers),
-            }
-        })
-        .collect();
+    let mut archived_rows = Vec::new();
+    for s in &archived {
+        let time = age_label(s.updated_at);
+        let host = computers.owner(s.session_id);
+        let loaded = tasks
+            .get(&s.session_id)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .or_else(|| {
+                let c = cache.tasks_for(s.session_id);
+                (!c.is_empty()).then_some(c)
+            });
+        let (helper_total, helper_running) = match &loaded {
+            Some(v) => (v.len(), helpers::running(v)),
+            None => (s.helper_total as usize, s.helper_running as usize),
+        };
+        let helpers_expanded = helper_total > 0 && list_helpers.is_chat_open(s.session_id);
+        archived_rows.push(Row {
+            kind: "chat".into(),
+            id: s.session_id.to_string().into(),
+            chat_id: s.session_id.to_string().into(),
+            needs_approval: false,
+            title: if s.title.is_empty() {
+                "Untitled chat".into()
+            } else {
+                s.title.as_str().into()
+            },
+            detail: if let Some(h) = host {
+                format!(
+                    "{} · {} · {} · {time}",
+                    h.name,
+                    basename(&s.workdir),
+                    s.provider.label()
+                )
+                .into()
+            } else {
+                format!("{} · {} · {time}", basename(&s.workdir), s.provider.label()).into()
+            },
+            helper_total: helper_total as i32,
+            helper_running: helper_running as i32,
+            helper_summary: helpers::summary(helper_total, helper_running).into(),
+            helpers_expanded,
+            archived: true,
+            can_archive: can_archive(s.session_id, daemon, computers),
+            ..Default::default()
+        });
+        if helpers_expanded {
+            push_helper_rows(
+                &mut archived_rows,
+                s.session_id,
+                true,
+                online,
+                loaded.as_deref(),
+                list_helpers,
+            );
+        }
+    }
     let empty: Vec<SharedString> = computers
         .hosts
         .iter()
@@ -284,10 +445,14 @@ fn show_sessions(
         .map(|host| computers::heading(host).into())
         .collect();
     w.set_empty_computers(ModelRc::from(empty.as_slice()));
-    w.set_rows(ModelRc::from(rows.as_slice()));
-    w.set_archived_count(archived_rows.len() as i32);
-    w.set_archived_rows(ModelRc::from(archived_rows.as_slice()));
-    if archived_rows.is_empty() && w.get_show_archived() {
+    if let Some(model) = sync_rows_model(w.get_rows(), rows) {
+        w.set_rows(model);
+    }
+    w.set_archived_count(archived.len() as i32);
+    if let Some(model) = sync_rows_model(w.get_archived_rows(), archived_rows) {
+        w.set_archived_rows(model);
+    }
+    if archived.is_empty() && w.get_show_archived() {
         w.set_show_archived(false);
     }
 
@@ -519,6 +684,9 @@ struct App {
     readonly_chat: Option<Chat>,
     summary_runs: HashMap<Uuid, String>,
     tasks: HashMap<Uuid, Vec<sc_core::Task>>,
+    list_helpers: helpers::ListHelpers,
+    daemon_task_subs: HashSet<Uuid>,
+    computer_task_subs: HashMap<Uuid, Uuid>,
     computers: Computers,
     daemon: Vec<SessionInfo>,
     cache: sync::Cache,
@@ -563,7 +731,15 @@ impl App {
         let merged = self
             .computers
             .merged(self.cache.merged(&self.daemon), &self.daemon);
-        self.sessions = show_sessions(w, merged, &self.daemon, &self.computers, &self.tasks);
+        self.sessions = show_sessions(
+            w,
+            merged,
+            &self.daemon,
+            &self.computers,
+            &self.tasks,
+            &self.cache,
+            &self.list_helpers,
+        );
         let mut folders = vec![];
         for s in &self.daemon {
             let path = folders::folder(&s.workdir);
@@ -573,6 +749,88 @@ impl App {
         }
         w.set_folders(ModelRc::from(folders.as_slice()));
         show_rights(w, &self.computers);
+    }
+    fn subscribe_chat_tasks(&mut self, w: &Phone, id: Uuid) {
+        if !w.get_online() {
+            return;
+        }
+        if let Some(s) = self.daemon.iter().find(|s| s.session_id == id) {
+            let after_seq = s.last_seq;
+            if self.daemon_task_subs.insert(id) {
+                self.send(ClientMsg::Attach {
+                    session_id: id,
+                    after_seq,
+                });
+            }
+        } else if let Some(host) = self.computers.owner(id).filter(|h| h.online) {
+            let computer_id = host.computer_id;
+            if self.computer_task_subs.insert(id, computer_id) != Some(computer_id) {
+                self.send(ClientMsg::ComputerOpen {
+                    computer_id,
+                    session_id: id,
+                });
+            }
+        }
+    }
+    fn subscribe_expanded_daemon(&mut self, w: &Phone) {
+        if !w.get_online() {
+            return;
+        }
+        for id in self.list_helpers.expanded_chat_ids() {
+            if self.daemon.iter().any(|s| s.session_id == id) {
+                self.subscribe_chat_tasks(w, id);
+            }
+        }
+        // Refresh any daemon chat where we still hold a stale running helper.
+        let stale: Vec<(Uuid, u64)> = self
+            .daemon
+            .iter()
+            .filter(|s| {
+                !self.daemon_task_subs.contains(&s.session_id)
+                    && self
+                        .tasks
+                        .get(&s.session_id)
+                        .is_some_and(|v| helpers::running(v) > 0)
+            })
+            .map(|s| (s.session_id, s.last_seq))
+            .collect();
+        for (session_id, after_seq) in stale {
+            if self.daemon_task_subs.insert(session_id) {
+                self.send(ClientMsg::Attach {
+                    session_id,
+                    after_seq,
+                });
+            }
+        }
+    }
+    fn subscribe_expanded_computers(&mut self, w: &Phone) {
+        self.computer_task_subs.retain(|_, cid| {
+            self.computers
+                .hosts
+                .iter()
+                .any(|h| h.computer_id == *cid && h.online)
+        });
+        if !w.get_online() {
+            return;
+        }
+        for id in self.list_helpers.expanded_chat_ids() {
+            if self.computers.owner(id).is_some_and(|h| h.online) {
+                self.subscribe_chat_tasks(w, id);
+            }
+        }
+    }
+    fn toggle_chat_helpers(&mut self, w: &Phone, id: Uuid) {
+        if self.list_helpers.toggle_chat(id) {
+            self.subscribe_chat_tasks(w, id);
+        } else if let Some(computer_id) = self.computer_task_subs.remove(&id)
+            && self.chat.as_ref().is_none_or(|c| c.info.session_id != id)
+        {
+            self.send(ClientMsg::ComputerClose {
+                computer_id,
+                session_id: id,
+            });
+        }
+        self.render(w);
     }
     fn show_toast(
         &mut self,
@@ -768,6 +1026,7 @@ impl App {
     fn list(&mut self, w: &Phone) {
         if let Some(computer_id) = self.computers.current.take()
             && let Some(chat) = &self.chat
+            && !self.list_helpers.is_chat_open(chat.info.session_id)
         {
             self.send(ClientMsg::ComputerClose {
                 computer_id,
@@ -778,9 +1037,6 @@ impl App {
         self.readonly_chat = None;
         show_rights(w, &self.computers);
         w.set_detail_open(false);
-        w.set_helpers_open(false);
-        helpers::reset_groups(w);
-        helpers::cards(w, &[]);
         w.set_computer("".into());
         w.set_chat_archived(false);
         w.set_chat_can_archive(false);
@@ -818,7 +1074,6 @@ impl App {
         w.set_chat_can_archive(true);
         w.set_sending(false);
         self.sending_state = None;
-        self.show_helpers(w, c.info.session_id);
         show_queue(w, &c.queue);
         show_rights(w, &self.computers);
         show_chat(w, &mut c);
@@ -1014,8 +1269,11 @@ impl App {
                     {
                         self.send(c.attach());
                     }
+                    self.subscribe_expanded_daemon(w);
                 }
                 Update::Offline(reason) => {
+                    self.daemon_task_subs.clear();
+                    self.computer_task_subs.clear();
                     self.disconnect_computers(w);
                     self.summary_runs.clear();
                     w.set_summary_busy(false);
@@ -1031,10 +1289,11 @@ impl App {
                 Update::Data(ServerMsg::Task { task }) => self.update_task(w, task),
                 Update::Data(ServerMsg::ComputerTask { computer_id, task })
                     if self.computers.current == Some(computer_id)
-                        && self
-                            .chat
-                            .as_ref()
-                            .is_some_and(|c| c.info.session_id == task.session_id) =>
+                        || self
+                            .computers
+                            .owner(task.session_id)
+                            .is_some_and(|h| h.computer_id == computer_id)
+                        || self.computer_task_subs.get(&task.session_id) == Some(&computer_id) =>
                 {
                     self.update_task(w, task)
                 }
@@ -1113,6 +1372,7 @@ impl App {
                         changed = true;
                     }
                     self.computers.sessions.insert(computer_id, sessions);
+                    self.subscribe_expanded_computers(w);
                     self.render(w);
                 }
                 Update::Data(
@@ -1211,6 +1471,7 @@ impl App {
                         }
                     }
                     self.daemon = sessions;
+                    self.subscribe_expanded_daemon(w);
                     self.render(w);
                 }
                 Update::Data(ServerMsg::Running { sessions }) => {
@@ -1416,6 +1677,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
         readonly_chat: None,
         summary_runs: Default::default(),
         tasks: Default::default(),
+        list_helpers: Default::default(),
+        daemon_task_subs: Default::default(),
+        computer_task_subs: Default::default(),
         computers: Default::default(),
         daemon: vec![],
         cache: Default::default(),
@@ -1484,6 +1748,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
         let cache = a.cache_path();
         a.settings = Settings::default();
         a.tasks.clear();
+        a.list_helpers.clear();
+        a.daemon_task_subs.clear();
+        a.computer_task_subs.clear();
         a.summary_runs.clear();
         a.settings.save(&a.path)?;
         a.link = None;
@@ -1503,21 +1770,39 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.clear_toast(ui);
         ui.set_refresh_state(0);
         ui.set_sending(false);
+        ui.set_detail_open(false);
         ui.set_sheet_open(false);
         ui.set_show_archived(false);
-        a.sessions = show_sessions(ui, vec![], &a.daemon, &a.computers, &a.tasks);
+        a.sessions = show_sessions(
+            ui,
+            vec![],
+            &a.daemon,
+            &a.computers,
+            &a.tasks,
+            &a.cache,
+            &a.list_helpers,
+        );
         ui.set_online(false);
         ui.set_problem("".into());
         ui.set_vm("".into());
         ui.set_page(0);
     });
-    callback!(on_open_helper, |a, ui, id| {
-        if let Some(c) = &a.chat
-            && let Some(tasks) = a.tasks.get(&c.info.session_id)
-            && let Some(task) = tasks.iter().find(|t| id == t.id.to_string())
-        {
-            helpers::detail(ui, task);
+    callback!(on_toggle_chat_helpers, |a, ui, id| {
+        if let Ok(id) = Uuid::parse_str(&id) {
+            a.toggle_chat_helpers(ui, id);
         }
+    });
+    callback!(on_toggle_helper_group, |a, ui, chat_id, group_id| {
+        if let (Ok(chat_id), Some(group)) = (
+            Uuid::parse_str(&chat_id),
+            helpers::Group::from_id(&group_id),
+        ) {
+            a.list_helpers.toggle_group(chat_id, group);
+            a.render(ui);
+        }
+    });
+    callback!(on_open_helper, |a, ui, id| {
+        a.open_helper(ui, &id);
     });
     callback!(on_usage, |a, ui| {
         ui.set_page(7);
@@ -1628,8 +1913,6 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 ui.set_chat_wf_sheet_open(false);
                 ui.set_chat_wf_options(Default::default());
                 ui.set_readonly(note.into());
-                helpers::reset_groups(ui);
-                helpers::cards(ui, &[]);
                 ui.set_bubbles(ModelRc::new(VecModel::default()));
                 show_chat(ui, &mut ro);
                 a.readonly_chat = Some(ro);
@@ -1920,15 +2203,11 @@ pub fn run(dir: PathBuf) -> Result<()> {
                     last_list_refresh = std::time::Instant::now();
                     a.send(ClientMsg::Sessions);
                 }
-                if w.get_running_helpers() > 0
-                    && let Some(c) = &a.chat
-                {
+                if w.get_detail_open() && w.get_helper().status == "Running" {
                     let now = sc_core::now();
-                    if now != last_second
-                        && let Some(tasks) = a.tasks.get(&c.info.session_id)
-                    {
+                    if now != last_second {
                         last_second = now;
-                        helpers::tick(w, tasks);
+                        a.tick_open_detail(w);
                     }
                 }
                 Ok(())

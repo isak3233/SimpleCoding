@@ -71,10 +71,8 @@ adb exec-out screencap -p > "$OUT/usage.png"
 grep -F 'e2e: usage claude windows 2 input 1234' "$OUT/usage.log"
 adb shell input tap 150 220
 sleep 2
-# 3.5 pixels per logical pixel. Header, folder and top inset precede the 76dp row.
-adb shell input tap 720 780
-sleep 5
-adb exec-out screencap -p > "$OUT/e2e-2-chat.png"
+# 3.5 pixels per logical pixel. Expand helpers under the seeded chat in the list,
+# open the running helper detail view, watch it finish, then return to the list and open the chat.
 wait_helper() {
     for attempt in {1..20}; do
         adb logcat -d > "$OUT/helpers.log"
@@ -83,12 +81,13 @@ wait_helper() {
     done
     return 1
 }
+# Fold button strip at the bottom of the first chat row (74dp body + 44dp fold strip).
+adb shell input tap 720 990
 wait_helper 'card running'
-# Header chip, then the single helper in the bottom sheet.
-adb shell input tap 990 230
-sleep 2
+sleep 1
 adb exec-out screencap -p > "$OUT/helpers.png"
-adb shell input tap 720 2790
+# Single running helper row under the expanded "In progress (1)" group.
+adb shell input tap 720 1375
 wait_helper 'detail log 2'
 adb exec-out screencap -p > "$OUT/helper-running.png"
 sqlite3 "$E2E/data/daemon/simplecoding.db" <<SQL
@@ -101,11 +100,15 @@ wait_helper 'card done'
 wait_helper 'detail log 3'
 sleep 1
 adb exec-out screencap -p > "$OUT/helper-done.png"
+# Close helper detail back to the chat list, collapse the helper fold, then open the seeded chat.
 adb shell input tap 150 220
 sleep 1
-adb shell input tap 720 800
+adb shell input tap 720 990
 sleep 1
 adb exec-out screencap -p > "$OUT/helper-chat-done.png"
+adb shell input tap 720 780
+sleep 5
+adb exec-out screencap -p > "$OUT/e2e-2-chat.png"
 # Composer center is 16 + 38dp above the navigation inset. Send is 59dp from right.
 adb shell input tap 400 2810
 sleep 2
@@ -192,7 +195,7 @@ SQL
 
 adb shell input tap 150 220
 sleep 3
-adb shell input tap 720 1300
+adb shell input tap 720 1450
 sleep 4
 adb exec-out screencap -p > "$OUT/e2e-4-synced.png"
 adb logcat -d > "$OUT/before-update.log"
@@ -200,7 +203,7 @@ grep -F "e2e: opened synced chat $(cat "$E2E/synced") with 2 messages" "$OUT/bef
 adb shell input tap 150 220
 sleep 2
 # The desktop section follows the VM and read-only synced rows.
-adb shell input tap 720 1850
+adb shell input tap 720 2000
 sleep 3
 adb exec-out screencap -p > "$OUT/computer-history.png"
 adb logcat -d > "$OUT/computer-open.log"

@@ -370,6 +370,8 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
             yolo: false,
             archived: s.archived,
             archived_at: None,
+            helper_total: 0,
+            helper_running: 0,
         })
         .collect()
 }

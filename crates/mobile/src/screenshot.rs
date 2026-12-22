@@ -64,12 +64,16 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         s
     })
     .collect();
+    let empty_cache = sync::Cache::default();
+    let empty_helpers = helpers::ListHelpers::default();
     let sessions = show_sessions(
         &w,
         sessions.clone(),
         &sessions,
         &Computers::default(),
         &HashMap::new(),
+        &empty_cache,
+        &empty_helpers,
     );
     let recent = [
         folders::folder("/home/alex/code/SimpleCoding"),
@@ -93,7 +97,15 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         sessions: HashMap::from([(computer_id, sessions[2..].to_vec())]),
         current: None,
     };
-    show_sessions(&w, sessions.clone(), &sessions, &computers, &HashMap::new());
+    show_sessions(
+        &w,
+        sessions.clone(),
+        &sessions,
+        &computers,
+        &HashMap::new(),
+        &empty_cache,
+        &empty_helpers,
+    );
     save(1, "computers.png")?;
     show_sessions(
         &w,
@@ -101,6 +113,8 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         &sessions,
         &Computers::default(),
         &HashMap::new(),
+        &empty_cache,
+        &empty_helpers,
     );
     let providers = Provider::ALL
         .into_iter()
@@ -433,13 +447,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         ..done.clone()
     };
     let tasks = [done, failed, active];
-    show_sessions(
-        &w,
-        sessions.clone(),
-        &sessions,
-        &Computers::default(),
-        &HashMap::from([(c.info.session_id, tasks.to_vec())]),
-    );
+    let task_map = HashMap::from([(c.info.session_id, tasks.to_vec())]);
     w.set_bubbles(ModelRc::from(
         [
             render::bubble(
@@ -459,37 +467,56 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         ]
         .as_slice(),
     ));
-    helpers::reset_groups(&w);
-    helpers::cards(&w, &tasks);
+    let mut expanded_helpers = helpers::ListHelpers::default();
+    expanded_helpers.toggle_chat(c.info.session_id);
+    let mut done_open_helpers = expanded_helpers.clone();
+    done_open_helpers.toggle_group(c.info.session_id, helpers::Group::Done);
     for suffix in ["", "-light"] {
         if suffix.is_empty() {
             w.invoke_preview_dark();
         } else {
             w.invoke_preview_light();
         }
-        helpers::reset_groups(&w);
-        save(1, &format!("helper-list{suffix}.png"))?;
+        // Chat with helpers: no helper groups in chat, no Helpers button, full-size Summarize.
         w.invoke_stick_to_bottom();
         save(3, &format!("helper-chat{suffix}.png"))?;
-        save(3, &format!("helpers-grouped{suffix}.png"))?;
-        w.set_helpers_open(true);
-        save(3, &format!("helpers{suffix}.png"))?;
-        let collapsed_sheet_h = w.get_helpers_sheet_height();
-        w.set_sheet_done_open(true);
-        save(3, &format!("helpers-done-open{suffix}.png"))?;
-        let expanded_sheet_h = w.get_helpers_sheet_height();
-        assert!(
-            expanded_sheet_h > collapsed_sheet_h + 40.0,
-            "helpers sheet should grow when Done is opened: collapsed={collapsed_sheet_h}, expanded={expanded_sheet_h}"
+        // Chat list collapsed (fold button shows "1 running · 2 done").
+        show_sessions(
+            &w,
+            sessions.clone(),
+            &sessions,
+            &Computers::default(),
+            &task_map,
+            &empty_cache,
+            &empty_helpers,
         );
-        assert!(
-            expanded_sheet_h <= 915.0 - 60.0,
-            "helpers sheet must stay inside safe area: expanded={expanded_sheet_h}"
+        save(1, &format!("helper-list{suffix}.png"))?;
+        // Chat list expanded (In progress open, Done collapsed).
+        show_sessions(
+            &w,
+            sessions.clone(),
+            &sessions,
+            &Computers::default(),
+            &task_map,
+            &empty_cache,
+            &expanded_helpers,
         );
-        w.set_helpers_open(false);
-        helpers::reset_groups(&w);
+        save(1, &format!("helper-list-expanded{suffix}.png"))?;
+        // Chat list with Done also expanded.
+        show_sessions(
+            &w,
+            sessions.clone(),
+            &sessions,
+            &Computers::default(),
+            &task_map,
+            &empty_cache,
+            &done_open_helpers,
+        );
+        save(1, &format!("helper-list-done-open{suffix}.png"))?;
+        // Helper detail opened on top of the chat list (page 1).
+        w.set_helper_live(true);
         helpers::detail(&w, &tasks[0]);
-        save(3, &format!("helper-detail{suffix}.png"))?;
+        save(1, &format!("helper-detail{suffix}.png"))?;
         w.set_detail_open(false);
     }
 
@@ -503,6 +530,8 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         &with_archived,
         &Computers::default(),
         &HashMap::new(),
+        &empty_cache,
+        &empty_helpers,
     );
     w.invoke_preview_dark();
     w.set_show_archived(true);
@@ -533,13 +562,10 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     // Open chat with Archive button in top bar
     w.set_chat_can_archive(true);
     w.set_chat_archived(false);
-    w.set_helpers_in_progress(Default::default());
-    w.set_helpers_done(Default::default());
     save(3, "mobile-chat-archive.png")?;
     w.set_chat_can_archive(false);
 
     // Side agent note card with a long wrapping note (dark + light) and height assertions.
-    helpers::cards(&w, &[]);
     w.set_show_note(true);
     w.set_note("Short note".into());
     save(3, "side-note-long.png")?;
@@ -784,7 +810,6 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         );
         mc.info.running = false;
         w.set_bubbles(ModelRc::new(VecModel::default()));
-        helpers::cards(&w, &[]);
         show_chat(&w, &mut mc);
         w.invoke_stick_to_bottom();
         w.set_page(3);
@@ -1657,15 +1682,22 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
     w.show()?;
     w.window().set_size(slint::PhysicalSize::new(412, 915));
     w.set_online(true);
-    w.set_page(3);
+    w.set_page(1);
     w.set_bubbles(ModelRc::new(VecModel::default()));
 
-    // 1. Grouped helpers: defaults, sheet sizing, tick by grouped index, live finish, reset.
+    // 1. Chat list helper grouping, expand/collapse, archived chat helpers, detail from list & back.
     let now = sc_core::now_millis();
-    let session_id = Uuid::new_v4();
-    let make_task = |status, provider, prompt: &str, age_ms: i64| sc_core::Task {
+    let mut main_chat = session("/home/alex/code/SimpleCoding", 0, "", false);
+    main_chat.title = "Search refactor".into();
+    let mut plain_chat = session("/home/alex/code/SimpleCoding", 1, "", false);
+    plain_chat.title = "Plain chat".into();
+    let mut archived_chat = session("/home/alex/code/SimpleCoding", 2, "", false);
+    archived_chat.title = "Old feature".into();
+    archived_chat.archived = true;
+    let session_id = main_chat.session_id;
+    let make_task = |sid, status, provider, prompt: &str, age_ms: i64| sc_core::Task {
         id: Uuid::new_v4(),
-        session_id,
+        session_id: sid,
         provider,
         model: Some("Sonnet".into()),
         prompt: prompt.into(),
@@ -1678,154 +1710,207 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
         updated_at: now - (age_ms / 2),
     };
     let done = make_task(
+        session_id,
         sc_core::RunStatus::Done,
         Provider::Codex,
         "Done check",
         180_000,
     );
     let failed = make_task(
+        session_id,
         sc_core::RunStatus::Error,
         Provider::Antigravity,
         "Failed check",
         150_000,
     );
     let cancelled = make_task(
+        session_id,
         sc_core::RunStatus::Cancelled,
         Provider::Codex,
         "Cancelled check",
         120_000,
     );
     let mut active = make_task(
+        session_id,
         sc_core::RunStatus::Running,
         Provider::Claude,
         "Running check",
         30_000,
     );
+    let archived_task = make_task(
+        archived_chat.session_id,
+        sc_core::RunStatus::Done,
+        Provider::Claude,
+        "Archived helper",
+        240_000,
+    );
     let mut tasks = vec![done, failed, cancelled, active.clone()];
+    let mut task_map = HashMap::from([
+        (session_id, tasks.clone()),
+        (archived_chat.session_id, vec![archived_task]),
+    ]);
+    let all_sessions = vec![main_chat.clone(), plain_chat.clone(), archived_chat.clone()];
+    let cache = sync::Cache::default();
+    let mut list_helpers = helpers::ListHelpers::default();
+    let refresh_list =
+        |w: &Phone, map: &HashMap<Uuid, Vec<sc_core::Task>>, lh: &helpers::ListHelpers| {
+            show_sessions(
+                w,
+                all_sessions.clone(),
+                &all_sessions,
+                &Computers::default(),
+                map,
+                &cache,
+                lh,
+            );
+        };
+    let row_kinds = |model: ModelRc<Row>| -> Vec<(String, String, bool)> {
+        (0..model.row_count())
+            .map(|i| {
+                let r = model.row_data(i).unwrap();
+                (r.kind.to_string(), r.title.to_string(), r.helpers_expanded)
+            })
+            .collect()
+    };
 
-    helpers::reset_groups(&w);
-    helpers::cards(&w, &tasks);
+    // Collapsed by default; plain chat shows no fold button (helper_total == 0).
+    refresh_list(&w, &task_map, &list_helpers);
     pump(&w)?;
-
-    assert!(!w.get_helpers_in_progress_open());
-    assert!(!w.get_helpers_done_open());
-    assert!(w.get_sheet_in_progress_open());
-    assert!(!w.get_sheet_done_open());
-    assert_eq!(w.get_running_helpers(), 1);
-    assert_eq!(w.get_helpers_in_progress().row_count(), 1);
-    assert_eq!(w.get_helpers_done().row_count(), 3);
     assert_eq!(
-        w.get_helpers_done().row_data(0).unwrap().status.as_str(),
-        "Done"
+        row_kinds(w.get_rows()),
+        [
+            ("chat".into(), "Search refactor".into(), false),
+            ("chat".into(), "Plain chat".into(), false),
+        ]
+    );
+    let first = w.get_rows().row_data(0).unwrap();
+    assert_eq!(first.helper_total, 4);
+    assert_eq!(first.helper_running, 1);
+    assert_eq!(first.helper_summary.as_str(), "1 running · 3 done");
+    assert_eq!(w.get_rows().row_data(1).unwrap().helper_total, 0);
+
+    // Expanding main_chat shows In progress (1) open and Done (3) collapsed.
+    let rows_rc = w.get_rows();
+    list_helpers.toggle_chat(session_id);
+    refresh_list(&w, &task_map, &list_helpers);
+    pump(&w)?;
+    // ModelRc is updated in place rather than replaced.
+    assert_eq!(w.get_rows(), rows_rc);
+    assert_eq!(
+        row_kinds(w.get_rows()),
+        [
+            ("chat".into(), "Search refactor".into(), true),
+            ("group".into(), "In progress (1)".into(), true),
+            ("helper".into(), "Running check".into(), false),
+            ("group".into(), "Done (3)".into(), false),
+            ("chat".into(), "Plain chat".into(), false),
+        ]
+    );
+
+    // Expanding Done shows all finished helpers with their status/model labels.
+    list_helpers.toggle_group(session_id, helpers::Group::Done);
+    refresh_list(&w, &task_map, &list_helpers);
+    pump(&w)?;
+    assert_eq!(
+        row_kinds(w.get_rows()),
+        [
+            ("chat".into(), "Search refactor".into(), true),
+            ("group".into(), "In progress (1)".into(), true),
+            ("helper".into(), "Running check".into(), false),
+            ("group".into(), "Done (3)".into(), true),
+            ("helper".into(), "Done check".into(), false),
+            ("helper".into(), "Failed check".into(), false),
+            ("helper".into(), "Cancelled check".into(), false),
+            ("chat".into(), "Plain chat".into(), false),
+        ]
     );
     assert_eq!(
-        w.get_helpers_done().row_data(1).unwrap().status.as_str(),
-        "Failed"
+        w.get_rows().row_data(4).unwrap().detail.as_str(),
+        "Done · Sonnet"
     );
     assert_eq!(
-        w.get_helpers_done().row_data(2).unwrap().status.as_str(),
-        "Cancelled"
+        w.get_rows().row_data(5).unwrap().detail.as_str(),
+        "Failed · Sonnet"
+    );
+    assert_eq!(
+        w.get_rows().row_data(6).unwrap().detail.as_str(),
+        "Cancelled · Sonnet"
     );
 
-    // Chat height grows when In progress or Done is opened in chat, without affecting the sheet.
-    let chat_h_collapsed = w.get_chat_content_height();
-    w.set_helpers_in_progress_open(true);
-    pump(&w)?;
-    let chat_h_running = w.get_chat_content_height();
-    assert!(
-        chat_h_running > chat_h_collapsed + 50.0,
-        "opening In progress in chat should expand content: collapsed={chat_h_collapsed}, running={chat_h_running}"
-    );
-    w.set_helpers_done_open(true);
-    pump(&w)?;
-    let chat_h_expanded = w.get_chat_content_height();
-    assert!(
-        chat_h_expanded > chat_h_running + 100.0,
-        "opening Done in chat should expand content: running={chat_h_running}, expanded={chat_h_expanded}"
-    );
-    assert!(
-        !w.get_sheet_done_open(),
-        "chat toggle must not open sheet Done"
-    );
-    w.set_helpers_in_progress_open(false);
-    w.set_helpers_done_open(false);
-    pump(&w)?;
-
-    // Sheet height follows its own Done open/close and stays inside the safe area.
-    w.set_helpers_open(true);
-    pump(&w)?;
-    let sheet_collapsed = w.get_helpers_sheet_height();
-    assert!(sheet_collapsed > 100.0 && sheet_collapsed <= 915.0 - 60.0);
-    w.set_sheet_done_open(true);
-    pump(&w)?;
-    let sheet_expanded = w.get_helpers_sheet_height();
-    assert!(
-        sheet_expanded > sheet_collapsed + 100.0,
-        "sheet should grow when Done opens: collapsed={sheet_collapsed}, expanded={sheet_expanded}"
-    );
-    assert!(sheet_expanded <= 915.0 - 60.0);
-    assert!(
-        !w.get_helpers_done_open(),
-        "sheet toggle must not open chat Done"
-    );
-    w.set_sheet_done_open(false);
-    pump(&w)?;
-    assert!(
-        (w.get_helpers_sheet_height() - sheet_collapsed).abs() <= 2.0,
-        "sheet should shrink back when Done closes"
-    );
-
-    // tick updates the running helper by grouped index (0), even though it is index 3 in raw tasks.
-    tasks[3].created_at = sc_core::now_millis() - 125_000;
-    helpers::tick(&w, &tasks);
-    let updated_dur = w.get_helpers_in_progress().row_data(0).unwrap().duration;
-    assert!(
-        updated_dur.starts_with("2m "),
-        "tick should update grouped running helper duration, got {updated_dur}"
-    );
-
-    // Live finish moves helper from In progress to Done and updates running count.
+    // Expanded state survives list refreshes and live status transition to Done.
     active.status = sc_core::RunStatus::Done;
     active.updated_at = sc_core::now_millis();
-    tasks[3] = active;
-    helpers::cards(&w, &tasks);
+    tasks[3] = active.clone();
+    task_map.insert(session_id, tasks.clone());
+    refresh_list(&w, &task_map, &list_helpers);
     pump(&w)?;
-    assert_eq!(w.get_running_helpers(), 0);
-    assert_eq!(w.get_helpers_in_progress().row_count(), 0);
-    assert_eq!(w.get_helpers_done().row_count(), 4);
-
-    // Many helpers in sheet must still stay inside safe area.
-    for i in 0..8 {
-        tasks.push(make_task(
-            sc_core::RunStatus::Done,
-            Provider::Codex,
-            &format!("Extra helper {i}"),
-            200_000 + i * 1000,
-        ));
-    }
-    helpers::cards(&w, &tasks);
-    w.set_sheet_done_open(true);
-    pump(&w)?;
-    assert!(
-        w.get_helpers_sheet_height() <= 915.0 - 60.0,
-        "sheet must stay within safe area with many helpers: {}",
-        w.get_helpers_sheet_height()
+    assert_eq!(
+        w.get_rows().row_data(0).unwrap().helper_summary.as_str(),
+        "4 done"
     );
-    w.set_helpers_open(false);
+    assert_eq!(
+        row_kinds(w.get_rows()),
+        [
+            ("chat".into(), "Search refactor".into(), true),
+            ("group".into(), "Done (4)".into(), true),
+            ("helper".into(), "Done check".into(), false),
+            ("helper".into(), "Failed check".into(), false),
+            ("helper".into(), "Cancelled check".into(), false),
+            ("helper".into(), "Running check".into(), false),
+            ("chat".into(), "Plain chat".into(), false),
+        ]
+    );
 
-    // Opening another chat resets chat groups to collapsed and sheet to In progress open.
-    w.set_helpers_in_progress_open(true);
-    w.set_helpers_done_open(true);
-    w.set_sheet_in_progress_open(false);
-    w.set_sheet_done_open(true);
-    helpers::reset_groups(&w);
-    assert!(!w.get_helpers_in_progress_open());
-    assert!(!w.get_helpers_done_open());
-    assert!(w.get_sheet_in_progress_open());
-    assert!(!w.get_sheet_done_open());
+    // Archived chats also support helper expansion while archived_count stays 1.
+    w.set_show_archived(true);
+    list_helpers.toggle_chat(archived_chat.session_id);
+    list_helpers.toggle_group(archived_chat.session_id, helpers::Group::Done);
+    refresh_list(&w, &task_map, &list_helpers);
+    pump(&w)?;
+    assert_eq!(w.get_archived_count(), 1);
+    assert_eq!(
+        row_kinds(w.get_archived_rows()),
+        [
+            ("chat".into(), "Old feature".into(), true),
+            ("group".into(), "Done (1)".into(), true),
+            ("helper".into(), "Archived helper".into(), false),
+        ]
+    );
+
+    // Opening helper detail from the list (page 1) and pressing Back returns to page 1.
+    w.set_helper_live(true);
+    helpers::detail(&w, &tasks[3]);
+    pump(&w)?;
+    assert!(w.get_detail_open());
+    assert_eq!(w.get_page(), 1);
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+    pump(&w)?;
+    assert!(!w.get_detail_open());
+    assert_eq!(w.get_page(), 1);
+
+    // Ticking a running helper updates the open detail view's duration.
+    let mut ticking = make_task(
+        session_id,
+        sc_core::RunStatus::Running,
+        Provider::Claude,
+        "Ticking check",
+        125_000,
+    );
+    helpers::detail(&w, &ticking);
+    ticking.created_at = sc_core::now_millis() - 185_000;
+    helpers::tick_detail(&w, &ticking);
+    assert!(
+        w.get_helper().duration.starts_with("3m "),
+        "tick_detail should update open detail duration, got {}",
+        w.get_helper().duration
+    );
+    w.set_detail_open(false);
 
     // 2. Side agent note card: wrapping, growth, max height, shrink on empty, keyboard height.
-    helpers::cards(&w, &[]);
+    w.set_page(3);
     w.set_show_note(true);
     w.set_note("".into());
     pump(&w)?;
@@ -2042,101 +2127,74 @@ fn mobile_helper_scrolling() -> Result<()> {
     };
     let mut tasks = vec![t1.clone(), t2.clone(), t_done];
 
-    helpers::reset_groups(&w);
-    helpers::cards(&w, &tasks);
-    show_chat(&w, &mut c);
-    w.invoke_stick_to_bottom();
-    w.set_page(3);
+    // 1. Chat list: scroll down, refresh in place without jumping, open detail on top of list,
+    //    and press Back to return at the exact same scroll position.
+    let mut many_sessions: Vec<SessionInfo> = (0..12)
+        .map(|i| {
+            let mut s = session("/home/alex/code/SimpleCoding", (i % 3) as i32, "", false);
+            s.title = format!("List chat {i}");
+            s.updated_at -= i * 60;
+            s
+        })
+        .collect();
+    many_sessions[4].session_id = c.info.session_id;
+    let cache = sync::Cache::default();
+    let mut list_helpers = helpers::ListHelpers::default();
+    list_helpers.toggle_chat(c.info.session_id);
+    let mut task_map = HashMap::from([(c.info.session_id, tasks.clone())]);
+    w.set_page(1);
+    show_sessions(
+        &w,
+        many_sessions.clone(),
+        &many_sessions,
+        &Computers::default(),
+        &task_map,
+        &cache,
+        &list_helpers,
+    );
     pump(&w)?;
 
-    // 1. Groups start collapsed in chat, while sheet defaults to In progress open.
-    assert!(!w.get_helpers_in_progress_open());
-    assert!(!w.get_helpers_done_open());
-    assert!(w.get_sheet_in_progress_open());
-    assert!(!w.get_sheet_done_open());
-
-    // 2. Expand "In progress" in chat, jump to bottom, scroll up 20px -> stays put on cards/stream.
-    w.set_helpers_in_progress_open(true);
-    w.invoke_stick_to_bottom();
-    pump(&w)?;
-    assert_chat_at_bottom(&w, "mobile expanded helper group at bottom");
-    assert!(w.get_chat_follow());
-
-    let chat_pos = slint::LogicalPosition::new(200.0, 400.0);
-    let bottom_before = (w.get_chat_visible_height() - w.get_chat_content_height()).min(0.0);
+    let list_pos = slint::LogicalPosition::new(200.0, 450.0);
     w.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: chat_pos,
+        position: list_pos,
         delta_x: 0.0,
-        delta_y: 20.0,
+        delta_y: -260.0,
     });
     pump(&w)?;
-    let scrolled_y = w.get_chat_content_y();
+    let list_y = w.get_list_content_y();
     assert!(
-        !w.get_chat_follow(),
-        "20px upward scroll on mobile must turn follow off immediately"
+        list_y < -80.0,
+        "expected chat list to scroll down, got list_y={list_y}"
     );
+
+    // Refreshing the list while expanded must not jump list_content_y.
+    t1.log.push_str("Text: Live update while list scrolled.\n");
+    t1.updated_at += 1000;
+    tasks[0] = t1.clone();
+    task_map.insert(c.info.session_id, tasks.clone());
+    show_sessions(
+        &w,
+        many_sessions.clone(),
+        &many_sessions,
+        &Computers::default(),
+        &task_map,
+        &cache,
+        &list_helpers,
+    );
+    pump(&w)?;
     assert!(
-        scrolled_y > bottom_before + 5.0 && scrolled_y < bottom_before + 48.0,
-        "expected small upward scroll within 48px of bottom: y={scrolled_y}, bottom={bottom_before}"
+        (w.get_list_content_y() - list_y).abs() <= 2.0,
+        "list jumped on refresh: expected={list_y}, got={}",
+        w.get_list_content_y()
     );
 
-    for i in 0..4 {
-        t1.log.push_str(&format!("Text: Update {i}.\n"));
-        t1.updated_at += 1000;
-        tasks[0] = t1.clone();
-        helpers::cards(&w, &tasks);
-        helpers::tick(&w, &tasks);
-        push(
-            &mut c,
-            E::TextDelta {
-                text: format!("Mobile stream chunk {i}\n"),
-            },
-        );
-        show_chat(&w, &mut c);
-        pump(&w)?;
-        let y_now = w.get_chat_content_y();
-        assert!(
-            (y_now - scrolled_y).abs() <= 2.0,
-            "mobile chat jumped on round {i}: expected={scrolled_y}, got={y_now}"
-        );
-    }
-
-    // Moving t2 from In progress to Done updates in place and keeps scroll position.
-    t2.status = sc_core::RunStatus::Done;
-    t2.updated_at = sc_core::now_millis();
-    tasks[1] = t2.clone();
-    helpers::cards(&w, &tasks);
-    pump(&w)?;
-    assert_eq!(w.get_helpers_in_progress().row_count(), 1);
-    assert_eq!(w.get_helpers_done().row_count(), 2);
-    assert!(
-        (w.get_chat_content_y() - scrolled_y).abs() <= 2.0,
-        "moving task to Done jumped mobile chat scroll"
-    );
-
-    // 3. Scroll down to bottom -> follows again.
-    w.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: chat_pos,
-        delta_x: 0.0,
-        delta_y: -400.0,
-    });
-    pump(&w)?;
-    assert!(w.get_chat_follow());
-    assert_chat_at_bottom(&w, "mobile after scrolling back to bottom");
-    push(
-        &mut c,
-        E::TextDelta {
-            text: "Following at bottom again.\nLine 2\nLine 3\n".into(),
-        },
-    );
-    show_chat(&w, &mut c);
-    pump(&w)?;
-    assert_chat_at_bottom(&w, "mobile follows new stream at bottom");
-
-    // 4. Helper detail: starts at top, stays put on 20px upward scroll while log grows, follows at bottom.
+    // 2. Helper detail opened from the list (page 1): starts at top, stays put on 20px upward
+    //    scroll while log grows, follows at bottom, and Back returns to list at same scroll pos.
+    w.set_helper_live(true);
     helpers::detail(&w, &t1);
     pump(&w)?;
     assert!(w.get_detail_open());
+    assert_eq!(w.get_page(), 1);
     assert!(
         w.get_detail_content_y().abs() <= 1.0,
         "newly opened helper detail must start at top, got {}",
@@ -2208,6 +2266,87 @@ fn mobile_helper_scrolling() -> Result<()> {
     helpers::detail(&w, &t1);
     pump(&w)?;
     assert_detail_at_bottom(&w, "helper detail follows again at bottom");
+
+    // Back closes detail and returns to the chat list at the exact same scroll position.
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::Back.into(),
+    });
+    pump(&w)?;
+    assert!(!w.get_detail_open());
+    assert_eq!(w.get_page(), 1);
+    assert!(
+        (w.get_list_content_y() - list_y).abs() <= 2.0,
+        "closing helper detail changed list scroll: expected={list_y}, got={}",
+        w.get_list_content_y()
+    );
+
+    // 3. Chat scrolling still pins at bottom, stays put on 20px upward scroll during streaming,
+    //    and resumes following when scrolled back down.
+    show_chat(&w, &mut c);
+    w.invoke_stick_to_bottom();
+    w.set_page(3);
+    pump(&w)?;
+    assert_chat_at_bottom(&w, "mobile chat at bottom");
+    assert!(w.get_chat_follow());
+
+    let chat_pos = slint::LogicalPosition::new(200.0, 400.0);
+    let bottom_before = (w.get_chat_visible_height() - w.get_chat_content_height()).min(0.0);
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: chat_pos,
+        delta_x: 0.0,
+        delta_y: 20.0,
+    });
+    pump(&w)?;
+    let scrolled_y = w.get_chat_content_y();
+    assert!(
+        !w.get_chat_follow(),
+        "20px upward scroll on mobile must turn follow off immediately"
+    );
+    assert!(
+        scrolled_y > bottom_before + 5.0 && scrolled_y < bottom_before + 48.0,
+        "expected small upward scroll within 48px of bottom: y={scrolled_y}, bottom={bottom_before}"
+    );
+
+    for i in 0..4 {
+        t2.status = if i == 3 {
+            sc_core::RunStatus::Done
+        } else {
+            sc_core::RunStatus::Running
+        };
+        t2.updated_at += 1000;
+        tasks[1] = t2.clone();
+        push(
+            &mut c,
+            E::TextDelta {
+                text: format!("Mobile stream chunk {i}\n"),
+            },
+        );
+        show_chat(&w, &mut c);
+        pump(&w)?;
+        let y_now = w.get_chat_content_y();
+        assert!(
+            (y_now - scrolled_y).abs() <= 2.0,
+            "mobile chat jumped on round {i}: expected={scrolled_y}, got={y_now}"
+        );
+    }
+
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: chat_pos,
+        delta_x: 0.0,
+        delta_y: -400.0,
+    });
+    pump(&w)?;
+    assert!(w.get_chat_follow());
+    assert_chat_at_bottom(&w, "mobile after scrolling back to bottom");
+    push(
+        &mut c,
+        E::TextDelta {
+            text: "Following at bottom again.\nLine 2\nLine 3\n".into(),
+        },
+    );
+    show_chat(&w, &mut c);
+    pump(&w)?;
+    assert_chat_at_bottom(&w, "mobile follows new stream at bottom");
 
     w.hide()?;
     Ok(())

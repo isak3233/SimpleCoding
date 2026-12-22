@@ -1,5 +1,87 @@
 use super::*;
 use sc_core::{RunStatus, Task};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Group {
+    InProgress,
+    Done,
+}
+
+impl Group {
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::InProgress => "running",
+            Self::Done => "done",
+        }
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "running" => Some(Self::InProgress),
+            "done" => Some(Self::Done),
+            _ => None,
+        }
+    }
+
+    pub(super) fn default_open(self) -> bool {
+        match self {
+            Self::InProgress => true,
+            Self::Done => false,
+        }
+    }
+
+    pub(super) fn title(self, count: usize) -> String {
+        match self {
+            Self::InProgress => format!("In progress ({count})"),
+            Self::Done => format!("Done ({count})"),
+        }
+    }
+}
+
+/// Expansion state for helper rows inside the chat list (collapsed by default).
+#[derive(Default, Debug, Clone)]
+pub(super) struct ListHelpers {
+    expanded_chats: HashSet<Uuid>,
+    group_open: HashMap<(Uuid, Group), bool>,
+}
+
+impl ListHelpers {
+    pub(super) fn is_chat_open(&self, id: Uuid) -> bool {
+        self.expanded_chats.contains(&id)
+    }
+
+    pub(super) fn toggle_chat(&mut self, id: Uuid) -> bool {
+        if self.expanded_chats.remove(&id) {
+            false
+        } else {
+            self.expanded_chats.insert(id);
+            true
+        }
+    }
+
+    pub(super) fn is_group_open(&self, chat: Uuid, group: Group) -> bool {
+        self.group_open
+            .get(&(chat, group))
+            .copied()
+            .unwrap_or_else(|| group.default_open())
+    }
+
+    pub(super) fn toggle_group(&mut self, chat: Uuid, group: Group) -> bool {
+        let next = !self.is_group_open(chat, group);
+        self.group_open.insert((chat, group), next);
+        next
+    }
+
+    pub(super) fn expanded_chat_ids(&self) -> Vec<Uuid> {
+        self.expanded_chats.iter().copied().collect()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.expanded_chats.clear();
+        self.group_open.clear();
+    }
+}
 
 pub(super) struct GroupedTasks<'a> {
     pub in_progress: Vec<&'a Task>,
@@ -19,17 +101,37 @@ pub(super) fn group_tasks(tasks: &[Task]) -> GroupedTasks<'_> {
     GroupedTasks { in_progress, done }
 }
 
-pub(super) fn running(tasks: &[Task]) -> i32 {
-    group_tasks(tasks).in_progress.len() as i32
+pub(super) fn running(tasks: &[Task]) -> usize {
+    group_tasks(tasks).in_progress.len()
 }
 
-pub(super) fn tick_updates(tasks: &[Task], now: i64) -> Vec<(usize, String, SharedString)> {
-    group_tasks(tasks)
-        .in_progress
-        .into_iter()
-        .enumerate()
-        .map(|(index, task)| (index, task.id.to_string(), duration(task, now)))
-        .collect()
+pub(super) fn summary(total: usize, running_count: usize) -> String {
+    let done = total.saturating_sub(running_count);
+    match (running_count, done) {
+        (0, 0) => String::new(),
+        (r, 0) => format!("{r} running"),
+        (0, d) => format!("{d} done"),
+        (r, d) => format!("{r} running · {d} done"),
+    }
+}
+
+pub(super) fn status_label(status: RunStatus) -> String {
+    match status {
+        RunStatus::Error => "Failed".to_owned(),
+        status => {
+            let mut s = status.label().to_owned();
+            s[..1].make_ascii_uppercase();
+            s
+        }
+    }
+}
+
+pub(super) fn row_detail(task: &Task) -> String {
+    let status = status_label(task.status);
+    match &task.model {
+        Some(model) if !model.is_empty() => format!("{status} · {model}"),
+        _ => status,
+    }
 }
 
 fn duration(task: &Task, now: i64) -> SharedString {
@@ -48,98 +150,14 @@ fn duration(task: &Task, now: i64) -> SharedString {
 }
 
 fn card(task: &Task, now: i64) -> Helper {
-    let summary = task.short_prompt();
-    let status = match task.status {
-        RunStatus::Error => "Failed".to_owned(),
-        status => {
-            let mut s = status.label().to_owned();
-            s[..1].make_ascii_uppercase();
-            s
-        }
-    };
     Helper {
         id: task.id.to_string().into(),
         agent: task.provider.label().into(),
         model: task.model.as_deref().unwrap_or("default model").into(),
-        status: status.into(),
-        preview: slint::StyledText::from_markdown(&summary)
-            .unwrap_or_else(|_| slint::StyledText::from_plain_text(&summary)),
-        summary: summary.into(),
+        status: status_label(task.status).into(),
+        summary: task.short_prompt().into(),
         started: sc_core::message_time::label(task.created_at / 1000).into(),
         duration: duration(task, now),
-    }
-}
-
-pub(super) fn reset_groups(w: &Phone) {
-    w.set_helpers_in_progress_open(false);
-    w.set_helpers_done_open(false);
-    w.set_sheet_in_progress_open(true);
-    w.set_sheet_done_open(false);
-}
-
-fn sync_helpers_model(current: ModelRc<Helper>, next: Vec<Helper>) -> Option<ModelRc<Helper>> {
-    let Some(model) = current.as_any().downcast_ref::<VecModel<Helper>>() else {
-        return Some(ModelRc::new(VecModel::from(next)));
-    };
-    for i in (0..model.row_count()).rev() {
-        let id = model.row_data(i).unwrap().id;
-        if !next.iter().any(|h| h.id == id) {
-            model.remove(i);
-        }
-    }
-    for (i, row) in next.into_iter().enumerate() {
-        if i < model.row_count() {
-            let cur = model.row_data(i).unwrap();
-            if cur.id == row.id {
-                if cur != row {
-                    model.set_row_data(i, row);
-                }
-            } else if let Some(pos) = ((i + 1)..model.row_count())
-                .find(|&j| model.row_data(j).is_some_and(|h| h.id == row.id))
-            {
-                model.remove(pos);
-                model.insert(i, row);
-            } else {
-                model.insert(i, row);
-            }
-        } else {
-            model.push(row);
-        }
-    }
-    None
-}
-
-pub(super) fn cards(w: &Phone, tasks: &[Task]) {
-    let now = sc_core::now_millis();
-    let grouped = group_tasks(tasks);
-    let in_progress: Vec<_> = grouped.in_progress.iter().map(|t| card(t, now)).collect();
-    let done: Vec<_> = grouped.done.iter().map(|t| card(t, now)).collect();
-    let running_count = in_progress.len() as i32;
-    if w.get_running_helpers() != running_count {
-        w.set_running_helpers(running_count);
-    }
-    if let Some(model) = sync_helpers_model(w.get_helpers_in_progress(), in_progress) {
-        w.set_helpers_in_progress(model);
-    }
-    if let Some(model) = sync_helpers_model(w.get_helpers_done(), done) {
-        w.set_helpers_done(model);
-    }
-}
-
-pub(super) fn tick(w: &Phone, tasks: &[Task]) {
-    let rows = w.get_helpers_in_progress();
-    let now = sc_core::now_millis();
-    for (index, id, next_duration) in tick_updates(tasks, now) {
-        if let Some(mut row) = rows.row_data(index)
-            && row.id == id.as_str()
-            && row.duration != next_duration
-        {
-            row.duration = next_duration;
-            if w.get_detail_open() && row.id == w.get_helper().id {
-                w.set_helper(row.clone());
-            }
-            rows.set_row_data(index, row);
-        }
     }
 }
 
@@ -223,37 +241,74 @@ pub(super) fn detail(w: &Phone, task: &Task) {
     println!("e2e: helper detail log {}", w.get_helper_log().row_count());
 }
 
+pub(super) fn tick_detail(w: &Phone, task: &Task) {
+    let mut row = w.get_helper();
+    let next = duration(task, sc_core::now_millis());
+    if row.duration != next {
+        row.duration = next;
+        w.set_helper(row);
+    }
+}
+
 impl App {
-    pub(super) fn show_helpers(&self, w: &Phone, id: Uuid) {
-        reset_groups(w);
-        cards(w, self.tasks.get(&id).map_or(&[], Vec::as_slice));
+    pub(super) fn task_by_id(&self, id: &str) -> Option<Task> {
+        self.tasks
+            .values()
+            .flatten()
+            .find(|t| id == t.id.to_string())
+            .cloned()
+            .or_else(|| self.cache.task_by_id(id))
+    }
+
+    pub(super) fn is_session_live(&self, session_id: Uuid) -> bool {
+        self.daemon.iter().any(|s| s.session_id == session_id)
+            || self.computers.owner(session_id).is_some_and(|h| h.online)
+    }
+
+    pub(super) fn open_helper(&self, w: &Phone, id: &str) {
+        if let Some(task) = self.task_by_id(id) {
+            w.set_helper_live(self.is_session_live(task.session_id));
+            detail(w, &task);
+        }
+    }
+
+    pub(super) fn tick_open_detail(&self, w: &Phone) {
+        if !w.get_detail_open() {
+            return;
+        }
+        let id = w.get_helper().id;
+        if let Some(task) = self.task_by_id(id.as_str()) {
+            tick_detail(w, &task);
+        }
     }
 
     pub(super) fn update_task(&mut self, w: &Phone, task: Task) {
         let session = task.session_id;
         let id = task.id;
         let tasks = self.tasks.entry(session).or_default();
-        let before = running(tasks);
+        let before_counts = (tasks.len(), running(tasks));
+        let mut changed = false;
         if let Some(old) = tasks.iter_mut().find(|t| t.id == id) {
-            *old = task;
+            if *old != task {
+                *old = task;
+                changed = true;
+            }
         } else {
             tasks.push(task);
             tasks.sort_by_key(|t| t.created_at);
+            changed = true;
         }
-        if self
-            .chat
-            .as_ref()
-            .is_some_and(|c| c.info.session_id == session)
-        {
-            cards(w, tasks);
-            let task = tasks.iter().find(|t| t.id == id).unwrap();
-            #[cfg(debug_assertions)]
-            println!("e2e: helper card {}", task.status.id());
-            if w.get_detail_open() && w.get_helper().id == id.to_string() {
-                detail(w, task);
-            }
+        let after_counts = (tasks.len(), running(tasks));
+        let updated = tasks.iter().find(|t| t.id == id).unwrap().clone();
+        #[cfg(debug_assertions)]
+        if changed {
+            println!("e2e: helper card {}", updated.status.id());
         }
-        if before != running(tasks) {
+        if w.get_detail_open() && w.get_helper().id == id.to_string() {
+            w.set_helper_live(self.is_session_live(session));
+            detail(w, &updated);
+        }
+        if changed && (before_counts != after_counts || self.list_helpers.is_chat_open(session)) {
             self.render(w);
         }
     }
@@ -265,7 +320,7 @@ fn sample_task(status: RunStatus, created_at: i64, updated_at: i64) -> Task {
         id: Uuid::new_v4(),
         session_id: Uuid::new_v4(),
         provider: Provider::Codex,
-        model: None,
+        model: Some("GPT-5".into()),
         prompt: "\n  Test search  \nMore instructions".into(),
         workdir: ".".into(),
         worktree: None,
@@ -284,11 +339,39 @@ fn helper_cards_follow_live_time_then_freeze_at_completion() {
     assert_eq!(row.summary, "Test search");
     assert_eq!(row.duration, "1m 1s");
     assert_eq!(row.status, "Running");
+    assert_eq!(row_detail(&task), "Running · GPT-5");
     task.status = RunStatus::Error;
     let row = card(&task, 90000);
     assert_eq!(row.duration, "2s");
     assert_eq!(row.status, "Failed");
+    assert_eq!(row_detail(&task), "Failed · GPT-5");
     assert_eq!(running(&[task]), 0);
+}
+
+#[test]
+fn summary_and_list_expansion_defaults() {
+    assert_eq!(summary(0, 0), "");
+    assert_eq!(summary(1, 1), "1 running");
+    assert_eq!(summary(2, 0), "2 done");
+    assert_eq!(summary(3, 1), "1 running · 2 done");
+
+    let chat_a = Uuid::new_v4();
+    let chat_b = Uuid::new_v4();
+    let mut state = ListHelpers::default();
+    assert!(!state.is_chat_open(chat_a));
+    assert!(state.is_group_open(chat_a, Group::InProgress));
+    assert!(!state.is_group_open(chat_a, Group::Done));
+
+    assert!(state.toggle_chat(chat_a));
+    assert!(state.is_chat_open(chat_a));
+    assert!(!state.is_chat_open(chat_b));
+
+    assert!(state.toggle_group(chat_a, Group::Done));
+    assert!(state.is_group_open(chat_a, Group::Done));
+    assert!(!state.is_group_open(chat_b, Group::Done));
+
+    assert!(!state.toggle_chat(chat_a));
+    assert!(!state.is_chat_open(chat_a));
 }
 
 #[test]
@@ -327,18 +410,4 @@ fn group_tasks_handles_empty_and_single_group() {
     let g = group_tasks(&only_done);
     assert!(g.in_progress.is_empty());
     assert_eq!(g.done.len(), 2);
-}
-
-#[test]
-fn tick_updates_indexes_into_in_progress_group_not_raw_tasks() {
-    let done = sample_task(RunStatus::Done, 1000, 5000);
-    let run1 = sample_task(RunStatus::Running, 10_000, 10_000);
-    let failed = sample_task(RunStatus::Error, 15_000, 20_000);
-    let run2 = sample_task(RunStatus::Running, 25_000, 25_000);
-    let tasks = [done, run1, failed, run2];
-
-    let updates = tick_updates(&tasks, 75_000);
-    assert_eq!(updates.len(), 2);
-    assert_eq!(updates[0], (0, tasks[1].id.to_string(), "1m 5s".into()));
-    assert_eq!(updates[1], (1, tasks[3].id.to_string(), "50s".into()));
 }

@@ -119,6 +119,7 @@ impl App {
             }
         }
         self.computers.hosts = hosts;
+        self.subscribe_expanded_computers(w);
         self.wf_sync_sources(w);
         self.render(w);
     }
@@ -198,7 +199,6 @@ impl App {
         w.set_chat_wf_sheet_open(false);
         w.set_chat_wf_options(Default::default());
         w.set_bubbles(ModelRc::new(VecModel::default()));
-        self.show_helpers(w, c.info.session_id);
         show_queue(w, &c.queue);
         if host.online && w.get_online() {
             show_chat(w, &mut c);

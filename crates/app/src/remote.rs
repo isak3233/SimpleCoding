@@ -805,6 +805,9 @@ pub fn refresh_relay(app: &mut App) {
     let mut sessions = relay::sessions(app.sessions(), &owned);
     for s in &mut sessions {
         s.needs_approval = app.needs_approval(s.session_id);
+        let (total, running) = app.task_counts_for(s.session_id);
+        s.helper_total = total as u32;
+        s.helper_running = running as u32;
     }
     let c = app.remote.connections.get_mut(&t.name).unwrap();
     if c.relay
@@ -974,6 +977,9 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         Action::Open { helpers } => {
             if helpers && let Some(c) = app.remote.connections.get_mut(name) {
                 c.relay.watch_tasks(id);
+                for msg in c.relay.task_updates(&app.store) {
+                    let _ = c.tx.send(msg);
+                }
             }
             let _ = tx.send(relay::history(request_id, &s, app.transcript(id)));
             publish_queue(app, id);

@@ -465,6 +465,8 @@ mod tests {
             yolo: false,
             archived: false,
             archived_at: None,
+            helper_total: 0,
+            helper_running: 0,
         };
         discover(&store, "vm", &info, false).unwrap();
         for interrupted in [true, false] {
@@ -516,6 +518,8 @@ mod tests {
             yolo: false,
             archived,
             archived_at,
+            helper_total: 0,
+            helper_running: 0,
         };
         // Archived chat on daemon that desktop never saw is not created/resurrected.
         let unseen = Uuid::new_v4();
@@ -601,6 +605,8 @@ mod tests {
             yolo: false,
             archived,
             archived_at,
+            helper_total: 0,
+            helper_running: 0,
         };
 
         // Initial discovery creates the VM session locally.
