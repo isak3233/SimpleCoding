@@ -1,7 +1,7 @@
 //! The desktop supplies display paths. Only its project UUID crosses back.
 use super::*;
 use sc_core::models::{self, Catalog};
-use sc_core::protocol::{ComputerInfo, ComputerWorkflow, NewComputerChat};
+use sc_core::protocol::{ComputerInfo, ComputerWorkflow, NewComputerChat, WorkflowSummary};
 
 pub fn destinations(w: &Phone, hosts: &[ComputerInfo]) {
     let rows = hosts
@@ -135,6 +135,29 @@ pub fn agent(w: &Phone, hosts: &[ComputerInfo], index: i32) -> Result<()> {
     });
     show_models(w, names, 0);
     Ok(())
+}
+
+pub fn vm_workflows(w: &Phone, list: &[WorkflowSummary], preserve: bool) {
+    let current = preserve.then(|| w.get_workflow_index());
+    let mut labels = vec![SharedString::from("No workflow")];
+    labels.extend(list.iter().map(|f| SharedString::from(f.name.as_str())));
+    w.set_workflows(ModelRc::from(labels.as_slice()));
+    let next_index = match current {
+        Some(idx) if idx >= 0 && (idx as usize) < labels.len() => idx,
+        _ => list
+            .iter()
+            .position(|f| f.id == "leader")
+            .map_or(0, |i| i as i32 + 1),
+    };
+    w.set_workflow_index(next_index);
+}
+
+pub fn vm_selected_workflow(list: &[WorkflowSummary], index: i32) -> Option<String> {
+    if index <= 0 {
+        None
+    } else {
+        list.get(index as usize - 1).map(|w| w.id.clone())
+    }
 }
 
 pub fn vm_agent(w: &Phone, catalog: &Catalog, index: i32) {

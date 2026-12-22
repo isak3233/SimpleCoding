@@ -1009,6 +1009,7 @@ export component MainWindow inherits Window {
     in-out property <bool> computer-relay;
     in-out property <bool> phone-yolo;
     in-out property <bool> phone-approvals;
+    in-out property <bool> phone-workflows;
     in-out property <string> server-url;
     in-out property <string> token;
 
@@ -2589,6 +2590,8 @@ export component MainWindow inherits Window {
                             Help { text: "Lets paired phones start chats that can run commands and change files without approval. Off by default."; }
                             CheckBox { text: "Approve tools from the phone"; checked <=> root.phone-approvals; }
                             Help { text: "Lets the phone approve tool calls for chats on this computer. The phone can always deny."; }
+                            CheckBox { text: "Allow editing workflows from the phone"; checked <=> root.phone-workflows; }
+                            Help { text: "Lets paired phones create, edit and delete global workflows on this computer. Off by default."; }
                             Section { title: "Chat defaults"; }
                             Text { text: "Default agent for new chats"; font-weight: 600; }
                             Tooltip {

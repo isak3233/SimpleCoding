@@ -17,13 +17,14 @@ mod summary;
 mod sync;
 mod update;
 mod usage;
+mod workflows;
 use anyhow::{Context, Result};
 use chat::Chat;
 use network::{Link, Update};
 use sc_core::{
     Provider,
     pairing::Pairing,
-    protocol::{ClientMsg, ServerMsg, SessionInfo},
+    protocol::{ClientMsg, ServerMsg, SessionInfo, WorkflowOp, WorkflowSummary},
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
@@ -45,9 +46,49 @@ struct Settings {
     sides: HashMap<Uuid, side::Side>,
     #[serde(default)]
     summaries: HashMap<Uuid, summary::Saved>,
+    #[serde(default)]
     leaders: HashMap<Uuid, bool>,
+    #[serde(default)]
+    session_workflows: HashMap<Uuid, Option<String>>,
+    #[serde(default)]
+    vm_workflows: Vec<WorkflowSummary>,
+    #[serde(default)]
+    vm_workflow_texts: HashMap<String, String>,
 }
 impl Settings {
+    /// Migrates legacy `leaders[id]` entries into `session_workflows`.
+    fn migrate_leaders(&mut self) -> bool {
+        let mut changed = false;
+        for (&id, &leader) in &self.leaders {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.session_workflows.entry(id) {
+                e.insert(leader.then(|| "leader".to_string()));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn workflow_for(&self, session_id: Uuid) -> Option<String> {
+        if let Some(choice) = self.session_workflows.get(&session_id) {
+            return choice.clone();
+        }
+        if let Some(&leader) = self.leaders.get(&session_id) {
+            return leader.then(|| "leader".to_string());
+        }
+        Some("leader".to_string())
+    }
+
+    fn workflow_text(&self, id: Option<&str>) -> Option<String> {
+        let id = id?;
+        if let Some(text) = self.vm_workflow_texts.get(id) {
+            return Some(text.clone());
+        }
+        if id == "leader" {
+            return Some(sc_core::workflow_text::LEADER.to_string());
+        }
+        sc_core::workflows::default_content(id).map(str::to_string)
+    }
+
     fn save(&self, path: &Path) -> Result<()> {
         let tmp = path.with_extension("tmp");
         let mut options = fs::OpenOptions::new();
@@ -473,6 +514,7 @@ struct App {
     sending_state: Option<SendingState>,
     toast: Option<ToastState>,
     archive_pending: Option<PendingArchive>,
+    wf: workflows::WorkflowState,
 }
 impl App {
     fn cache_path(&self) -> PathBuf {
@@ -720,6 +762,9 @@ impl App {
         w.set_computer("".into());
         w.set_chat_archived(false);
         w.set_chat_can_archive(false);
+        w.set_chat_workflow_name("".into());
+        w.set_chat_wf_sheet_open(false);
+        w.set_chat_wf_options(Default::default());
         w.set_sending(false);
         self.sending_state = None;
         w.set_summary_open(false);
@@ -756,6 +801,7 @@ impl App {
         show_rights(w, &self.computers);
         show_chat(w, &mut c);
         self.chat = Some(c);
+        self.wf_sync_chat_picker(w);
         w.invoke_stick_to_bottom();
         w.set_page(3);
     }
@@ -780,6 +826,10 @@ impl App {
             } => (*session_id, *seq),
             _ => return Ok(()),
         };
+        if self.wf.is_ai_run(id) {
+            self.wf_ai_event(w, msg);
+            return Ok(());
+        }
         let main = sc_core::summary::summary_id(id);
         if self.summary_runs.contains_key(&main) {
             return self.summary_event(w, main, msg);
@@ -890,6 +940,7 @@ impl App {
                 w.set_usage_status(usage::UPDATE.into());
             }
         }
+        self.wf_poll(w);
         self.updater.poll(w);
         let mut changed = false;
         while let Some(update) = self.link.as_ref().and_then(|l| l.updates.try_recv().ok()) {
@@ -924,11 +975,17 @@ impl App {
                     }
                     self.send(ClientMsg::List);
                     self.refresh();
+                    self.send(ClientMsg::Workflow {
+                        op: WorkflowOp::List,
+                    });
                     if w.get_host_id().is_empty() && matches!(w.get_page(), 2 | 5 | 6) {
                         self.send(ClientMsg::ModelCatalog);
                     }
                     if w.get_page() == 7 {
                         self.request_usage(w, false);
+                    }
+                    if w.get_page() == 10 {
+                        self.wf_request_list(w, self.wf.source, true);
                     }
                     if self.computers.current.is_none()
                         && let Some(c) = &self.chat
@@ -945,6 +1002,7 @@ impl App {
                     self.sending_state = None;
                     w.set_sending(false);
                     self.archive_pending = None;
+                    self.wf_offline(w);
                     w.set_online(false);
                     w.set_problem(reason.into());
                 }
@@ -1049,6 +1107,19 @@ impl App {
                     }
                     self.computer_message(w, msg);
                 }
+                Update::Data(ServerMsg::Workflows {
+                    computer_id,
+                    workflows,
+                }) => {
+                    self.wf_on_list(w, computer_id, workflows);
+                }
+                Update::Data(ServerMsg::WorkflowText {
+                    computer_id,
+                    id,
+                    content,
+                }) => {
+                    self.wf_on_text(w, computer_id, id, content);
+                }
                 Update::Data(ServerMsg::ModelCatalog { catalog }) => {
                     if w.get_host_id().is_empty() && matches!(w.get_page(), 2 | 5 | 6) {
                         new_chat::refresh_vm(w, &self.vm_models, &catalog);
@@ -1104,14 +1175,10 @@ impl App {
                         changed = true;
                     }
                     for s in &sessions {
-                        let leader = self
-                            .settings
-                            .leaders
-                            .get(&s.session_id)
-                            .copied()
-                            .unwrap_or(true);
+                        let wf_id = self.settings.workflow_for(s.session_id);
+                        let wf_text = self.settings.workflow_text(wf_id.as_deref());
                         if let Some(side) = self.settings.sides.get_mut(&s.session_id)
-                            && let Some(msg) = side.next(s, leader)
+                            && let Some(msg) = side.next(s, wf_id, wf_text)
                         {
                             self.send(msg);
                             if let Some(c) = &mut self.chat
@@ -1199,6 +1266,9 @@ impl App {
                     w.set_running(false);
                 }
                 Update::Data(ServerMsg::Error { message }) => {
+                    if self.wf_on_error(w, &message) {
+                        continue;
+                    }
                     w.set_starting(false);
                     self.sending_state = None;
                     w.set_sending(false);
@@ -1297,13 +1367,16 @@ pub fn run(dir: PathBuf) -> Result<()> {
     fs::create_dir_all(&dir)?;
     let private = private_dir(&dir)?;
     let path = private.join("settings.json");
-    let settings = if path.exists() {
+    let mut settings: Settings = if path.exists() {
         serde_json::from_slice(&fs::read(&path)?)
             .ok()
             .context("Invalid settings")?
     } else {
         Settings::default()
     };
+    if settings.migrate_leaders() {
+        let _ = settings.save(&path);
+    }
     let w = Phone::new()?;
     #[cfg(target_os = "android")]
     let _scanner = camera::bind(&w);
@@ -1335,6 +1408,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         sending_state: None,
         toast: None,
         archive_pending: None,
+        wf: Default::default(),
     };
     if let Some(p) = app.settings.pairing.clone() {
         app.connect(&w, p);
@@ -1402,6 +1476,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.refresh_state = None;
         a.sending_state = None;
         a.archive_pending = None;
+        a.wf = Default::default();
         a.clear_toast(ui);
         ui.set_refresh_state(0);
         ui.set_sending(false);
@@ -1424,6 +1499,47 @@ pub fn run(dir: PathBuf) -> Result<()> {
     callback!(on_usage, |a, ui, check_claude| {
         ui.set_page(7);
         a.request_usage(ui, check_claude);
+    });
+    callback!(on_open_workflows, |a, ui| {
+        let return_page = ui.get_page();
+        ui.set_chat_wf_sheet_open(false);
+        a.wf_open_page(ui, return_page);
+    });
+    callback!(on_wf_select_source, |a, ui, source_id| {
+        a.wf_select_source(ui, &source_id);
+    });
+    callback!(on_wf_refresh, |a, ui| {
+        a.wf_request_list(ui, a.wf.source, true);
+    });
+    callback!(on_wf_open, |a, ui, id| {
+        a.wf_open_item(ui, &id);
+    });
+    callback!(on_wf_new, |a, ui| {
+        a.wf_start_new(ui);
+    });
+    callback!(on_wf_edit, |a, ui| {
+        a.wf_start_edit(ui);
+    });
+    callback!(on_wf_cancel_edit, |a, ui| {
+        a.wf_cancel_edit(ui);
+    });
+    callback!(on_wf_save, |a, ui| {
+        a.wf_save(ui);
+    });
+    callback!(on_wf_delete_confirm, |a, ui| {
+        a.wf_delete_confirm(ui);
+    });
+    callback!(on_wf_draft_changed, |a, ui, _text| {
+        a.wf_sync_size(ui);
+    });
+    callback!(on_wf_ai_generate, |a, ui| {
+        a.wf_ai_generate(ui);
+    });
+    callback!(on_wf_ai_stop, |a, ui| {
+        a.wf_ai_stop(ui);
+    });
+    callback!(on_select_chat_workflow, |a, ui, id| {
+        a.wf_select_chat_workflow(ui, &id);
     });
     callback!(on_refresh, |a, ui| {
         a.start_refresh(ui);
@@ -1479,12 +1595,15 @@ pub fn run(dir: PathBuf) -> Result<()> {
                     }
                 }
                 let archived = s.archived;
-                let mut ro = Chat::new(s, false);
+                let mut ro = Chat::new(s, None, None);
                 ro.info.running = false;
                 ro.items = items;
                 ro.dirty_from = 0;
                 ui.set_chat_archived(archived);
                 ui.set_chat_can_archive(false);
+                ui.set_chat_workflow_name("".into());
+                ui.set_chat_wf_sheet_open(false);
+                ui.set_chat_wf_options(Default::default());
                 ui.set_readonly(note.into());
                 helpers::reset_groups(ui);
                 helpers::cards(ui, &[]);
@@ -1495,13 +1614,16 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 ui.set_page(3);
                 return Ok(());
             }
-            let leader = a
-                .settings
-                .leaders
-                .get(&s.session_id)
-                .copied()
-                .unwrap_or(true);
-            a.open(ui, Chat::new(s, leader));
+            let wf_id = a.settings.workflow_for(s.session_id);
+            let wf_text = a.settings.workflow_text(wf_id.as_deref());
+            if let Some(ref id) = wf_id
+                && ui.get_online()
+            {
+                a.send(ClientMsg::Workflow {
+                    op: WorkflowOp::Read { id: id.clone() },
+                });
+            }
+            a.open(ui, Chat::new(s, wf_id, wf_text));
         }
     });
     callback!(on_browse, |a, ui, path| {
@@ -1531,7 +1653,11 @@ pub fn run(dir: PathBuf) -> Result<()> {
         if id.is_empty() {
             a.vm_models = Default::default();
             new_chat::vm_agent(ui, &a.vm_models, 0);
+            new_chat::vm_workflows(ui, &a.effective_vm_workflows(), false);
             a.send(ClientMsg::ModelCatalog);
+            a.send(ClientMsg::Workflow {
+                op: WorkflowOp::List,
+            });
             ui.set_page(2)
         } else {
             new_chat::projects(ui, &a.computers.hosts, "")?;
@@ -1598,7 +1724,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }
         }
     });
-    callback!(on_create, |a, ui, folder, agent, leader, full, first| {
+    callback!(on_create, |a,
+                          ui,
+                          folder,
+                          agent,
+                          workflow_index,
+                          full,
+                          first| {
         anyhow::ensure!(
             ui.get_online() && !first.trim().is_empty(),
             "Enter a message while connected"
@@ -1614,12 +1746,20 @@ pub fn run(dir: PathBuf) -> Result<()> {
         anyhow::ensure!(!folder.trim().is_empty(), "Enter a project folder");
         let model = new_chat::vm_model(ui, &a.vm_models)?;
         let s = session(&folder, agent, model.as_deref().unwrap_or_default(), full);
-        a.settings.leaders.insert(s.session_id, leader);
+        let wf_list = a.effective_vm_workflows();
+        let wf_id = new_chat::vm_selected_workflow(&wf_list, workflow_index);
+        let wf_text = a.settings.workflow_text(wf_id.as_deref());
+        a.settings
+            .session_workflows
+            .insert(s.session_id, wf_id.clone());
+        a.settings
+            .leaders
+            .insert(s.session_id, wf_id.as_deref() == Some("leader"));
         a.settings.save(&a.path)?;
         ui.set_new_prompt("".into());
         ui.set_new_model("".into());
         ui.set_problem("".into());
-        let mut chat = Chat::new(s, leader);
+        let mut chat = Chat::new(s, wf_id, wf_text);
         chat.info.running = true;
         let msg = chat.start(first.to_string());
         a.open(ui, chat);
@@ -1718,7 +1858,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
         if ui.get_starting() {
             return Ok(());
         }
-        if matches!(ui.get_page(), 2 | 9) {
+        if ui.get_page() == 10 {
+            a.wf_back(ui);
+        } else if matches!(ui.get_page(), 2 | 9) {
             ui.set_problem("".into());
             ui.set_page(8);
         } else if ui.get_page() == 6 && !ui.get_host_id().is_empty() {
@@ -1882,5 +2024,43 @@ mod archive_list_tests {
         assert!(can_archive(pc_archived.session_id, &daemon, &computers));
         assert!(!can_archive(offline_chat.session_id, &daemon, &computers));
         assert!(!can_archive(Uuid::new_v4(), &daemon, &computers));
+    }
+
+    #[test]
+    fn settings_migrate_leaders_to_workflows_and_fallback_leader_text() {
+        let on_id = Uuid::new_v4();
+        let off_id = Uuid::new_v4();
+        let unknown_id = Uuid::new_v4();
+        let raw = serde_json::json!({
+            "pairing": null,
+            "leaders": {
+                on_id.to_string(): true,
+                off_id.to_string(): false,
+            }
+        });
+        let mut settings: Settings = serde_json::from_value(raw).unwrap();
+        assert!(settings.session_workflows.is_empty());
+        assert!(settings.migrate_leaders());
+        assert_eq!(settings.workflow_for(on_id).as_deref(), Some("leader"));
+        assert_eq!(settings.workflow_for(off_id), None);
+        assert_eq!(settings.workflow_for(unknown_id).as_deref(), Some("leader"));
+        // Second migration is a no-op.
+        assert!(!settings.migrate_leaders());
+
+        // Fallback to built-in LEADER text when VM hasn't sent workflow text yet.
+        assert_eq!(
+            settings.workflow_text(Some("leader")).as_deref(),
+            Some(sc_core::workflow_text::LEADER)
+        );
+        assert_eq!(settings.workflow_text(None), None);
+
+        // Cached VM text overrides fallback.
+        settings
+            .vm_workflow_texts
+            .insert("leader".into(), "# Custom Leader\nPlan carefully.".into());
+        assert_eq!(
+            settings.workflow_text(Some("leader")).as_deref(),
+            Some("# Custom Leader\nPlan carefully.")
+        );
     }
 }

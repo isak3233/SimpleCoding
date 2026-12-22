@@ -522,6 +522,10 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             create_phone_chat(app, name, request_id, chat);
             Ok(())
         }
+        ServerMsg::ComputerWorkflow { request_id, op } => {
+            handle_phone_workflow(app, name, request_id, op);
+            Ok(())
+        }
         ServerMsg::ComputerClose { session_id } => {
             if let Some(c) = app.remote.connections.get_mut(name) {
                 c.relay.close(session_id);
@@ -627,7 +631,11 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             }
             Ok(())
         }
-        ServerMsg::Running { .. } | ServerMsg::Dir { .. } | ServerMsg::Usage { .. } => Ok(()),
+        ServerMsg::Running { .. }
+        | ServerMsg::Dir { .. }
+        | ServerMsg::Usage { .. }
+        | ServerMsg::Workflows { .. }
+        | ServerMsg::WorkflowText { .. } => Ok(()),
         ServerMsg::Error { ref message }
             if [
                 "register_computer",
@@ -780,6 +788,7 @@ pub fn refresh_relay(app: &mut App) {
         || c.relay.capabilities.as_ref().is_some_and(|caps| {
             caps.allow_yolo != app.config.allow_phone_yolo
                 || caps.allow_approvals != app.config.allow_phone_approvals
+                || caps.allow_workflows != app.config.allow_phone_workflows
         })
     {
         c.relay.checked = Some(Instant::now());
@@ -791,6 +800,7 @@ pub fn refresh_relay(app: &mut App) {
             &app.catalog,
             app.config.allow_phone_yolo,
             app.config.allow_phone_approvals,
+            app.config.allow_phone_workflows,
         );
         if c.relay.capabilities.as_ref() != Some(&caps) {
             match relay::registration(&app.store, caps.clone()) {
@@ -860,6 +870,43 @@ fn create_phone_chat(
         });
     }
     refresh_relay(app);
+}
+
+fn handle_phone_workflow(
+    app: &mut App,
+    name: &str,
+    request_id: Uuid,
+    op: sc_core::protocol::WorkflowOp,
+) {
+    let Some(c) = app.remote.connections.get(name) else {
+        return;
+    };
+    let tx = c.tx.clone();
+    if app.config.disable_computer_relay || c.relay.capabilities.is_none() {
+        let _ = tx.send(ClientMsg::ComputerError {
+            request_id,
+            message: "Phone access is disabled".into(),
+        });
+        return;
+    }
+    let Some(dir) = app.wf_global_dir() else {
+        let _ = tx.send(ClientMsg::ComputerError {
+            request_id,
+            message: "Could not locate the workflows folder.".into(),
+        });
+        return;
+    };
+    let (reply, mutated) =
+        relay::handle_workflow(&dir, app.config.allow_phone_workflows, request_id, op);
+    let _ = tx.send(reply);
+    if mutated {
+        if let Some(c) = app.remote.connections.get_mut(name) {
+            c.relay.checked = None;
+        }
+        app.refresh_workflows();
+        app.show_toolbar();
+        refresh_relay(app);
+    }
 }
 
 fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) {

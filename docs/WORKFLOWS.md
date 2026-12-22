@@ -20,6 +20,13 @@ läggs in som ett osparat utkast så att du kan granska innan du sparar. Inbyggd
 (`leader.md`, `solo.md`, `second-opinion.md`) kan redigeras och återställas med *Reset to default*.
 Sparade ändringar gäller från nästa meddelande.
 
+I mobilappen når du workflows via *Settings → Workflows* (eller via workflow-väljaren i en öppen
+VM-chatt). Där kan du växla mellan VM:en och anslutna datorer för att läsa, skapa, redigera, ta bort
+och AI-skriva globala workflows (AI-generering körs alltid på VM:en). För datorer är redigering
+avstängd som standard och slås på under *Settings → Allow editing workflows from the phone* på
+respektive dator. I ny och öppen VM-chatt väljer du vilket workflow som ska användas, och ändringen
+gäller från nästa meddelande.
+
 Första raden `# Namn` blir namnet i listan, annars filnamnet. Resten är fri text (max 64 KB).
 Exempel som skapas första gången appen startar: `leader.md`, `solo.md` och `second-opinion.md`.
 
