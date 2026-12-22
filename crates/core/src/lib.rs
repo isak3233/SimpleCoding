@@ -311,12 +311,24 @@ pub struct Task {
 }
 
 impl Task {
+    /// The first line as a title: plain text without Markdown markers.
     pub fn short_prompt(&self) -> String {
-        self.prompt
+        let line = self
+            .prompt
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let heading = line.trim_start_matches('#');
+        let line = match heading.strip_prefix(' ') {
+            Some(text) if heading.len() < line.len() => text,
+            _ => line,
+        };
+        let line = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .unwrap_or(line);
+        markdown::visible_text(line.trim())
             .chars()
             .take(60)
             .collect()
@@ -474,6 +486,32 @@ pub fn data_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn helper_titles_are_plain_text() {
+        let title = |prompt: &str| {
+            super::Task {
+                id: Default::default(),
+                session_id: Default::default(),
+                provider: super::Provider::Claude,
+                model: None,
+                prompt: prompt.into(),
+                workdir: String::new(),
+                worktree: None,
+                status: super::RunStatus::Done,
+                result: String::new(),
+                log: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            }
+            .short_prompt()
+        };
+        assert_eq!(
+            title("\n## Test **keyboard** `a**b` [docs](http://x)\nmore"),
+            "Test keyboard a**b docs"
+        );
+        assert_eq!(title("- #1 item"), "#1 item");
+    }
+
     use super::*;
 
     #[test]

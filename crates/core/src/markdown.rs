@@ -76,7 +76,7 @@ pub fn bold_markdown(text: &str) -> String {
 }
 
 /// The text as it is shown: without bold, strikethrough and code markers, links as their text.
-fn visible_text(s: &str) -> String {
+pub(crate) fn visible_text(s: &str) -> String {
     let mut out = String::new();
     let mut in_code = false;
     let mut rest = s;
