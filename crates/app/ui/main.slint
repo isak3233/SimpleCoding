@@ -3,13 +3,28 @@ import { CheckBox, ComboBox, LineEdit as NativeEdit, ListView, ScrollView, Palet
 // Ett block i ett inlägg. kind: p, h, li, quote, code, add, del, ctx
 export struct MdBlock { kind: string, text: string, styled: styled-text }
 
+export struct ToolStep {
+    item-index: int,
+    name: string,
+    summary: string,
+    open: bool,
+    failed: bool,
+    expanded: bool,
+    blocks: [MdBlock],
+    detail: [MdBlock],
+}
+
 // role: user, assistant, tool, error, info
 export struct ChatItem {
     sent: string,
     role: string,
     title: string,
+    step-label: string,
+    failed-label: string,
+    run-start: int,
     blocks: [MdBlock],
     detail: [MdBlock],
+    steps: [ToolStep],
     open: bool,
     expanded: bool,
 }
@@ -61,6 +76,7 @@ export struct TaskCard {
 }
 
 export struct CliRow { name: string, detail: string, ok: bool, missing: bool, login: bool }
+export struct PhoneRow { created: string, short: string, fingerprint: string, comment: string }
 
 global Type {
     out property <length> caption: 11px;
@@ -330,6 +346,7 @@ component Bubble inherits Rectangle {
     in property <string> agent;
     in property <ChatItem> item;
     callback toggle();
+    callback toggle-step(int);
     property <string> stamp: item.sent == "" ? "" : "  ·  " + item.sent;
     property <bool> is-tool: item.role == "tool";
     background: item.role == "user" ? Ui.info.with-alpha(Ui.dark ? 0.2 : 0.08)
@@ -338,23 +355,41 @@ component Bubble inherits Rectangle {
     : transparent;
     border-radius: Ui.round;
     border-width: is-tool || item.role == "user" || item.role == "error" ? 1px : 0px;
-    border-color: item.role == "user" ? Ui.info.with-alpha(0.4) : item.role == "error" ? Ui.danger.with-alpha(0.4) : Ui.line;
+    border-color: item.role == "user" ? Ui.info.with-alpha(0.4)
+    : item.role == "error" ? Ui.danger.with-alpha(0.4)
+    : is-tool && item.failed-label != "" ? Ui.danger.with-alpha(0.4)
+    : Ui.line;
 
     VerticalLayout {
-        padding: item.role == "info" ? 0px : Ui.md;
+        padding-left: item.role == "info" ? 0px : Ui.md;
+        padding-right: item.role == "info" ? 0px : Ui.md;
+        padding-top: item.role == "info" ? 0px : is-tool ? Ui.sm : Ui.md;
+        padding-bottom: item.role == "info" ? 0px : is-tool ? Ui.sm : Ui.md;
         spacing: Ui.xs;
 
-        if is-tool: HorizontalLayout {
-            spacing: Ui.sm;
-            Glyph { y: (parent.height - self.height) / 2; source: item.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); }
-            Text {
-                text: item.title; vertical-alignment: center;
-                font-weight: 600;
-                color: Ui.muted;
+        if is-tool: Tooltip {
+            hint: "Show or hide the tool calls.";
+            mouse-cursor: pointer;
+            clicked => { root.toggle(); }
+            HorizontalLayout {
+                spacing: Ui.sm;
+                Glyph {
+                    y: (parent.height - self.height) / 2;
+                    source: item.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                    colorize: Ui.muted;
+                }
+                Text {
+                    text: item.title;
+                    vertical-alignment: center;
+                    font-size: Type.help;
+                    font-weight: item.open ? 600 : 500;
+                    color: item.open ? Palette.foreground : Ui.muted;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if item.failed-label != "": Pill { label: item.failed-label; status: "error"; }
+                if item.open: Pill { label: item.step-label; status: "running"; }
             }
-
-            Rectangle { horizontal-stretch: 1; }
-            Pill { label: item.open ? "Running…" : "Finished"; status: item.open ? "running" : "done"; }
         }
         if item.role == "user" || item.role == "assistant": Text {
             text: (item.role == "user" ? (item.title == "" ? "You" : item.title) : root.agent) + root.stamp;
@@ -372,9 +407,70 @@ component Bubble inherits Rectangle {
         }
 
         if is-tool && item.expanded: VerticalLayout {
-            spacing: Ui.sm;
-            for b in item.blocks: Block { block: b; literal: true; }
-            for b in item.detail: Block { block: b; }
+            spacing: Ui.xs;
+            padding-top: Ui.xs;
+            Rule {}
+            for step in item.steps: VerticalLayout {
+                spacing: Ui.xs;
+                Rectangle {
+                    border-radius: Ui.radius;
+                    background: step-touch.has-hover ? Ui.hover : transparent;
+                    HorizontalLayout {
+                        padding-left: Ui.xs;
+                        padding-right: Ui.xs;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: Ui.sm;
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: step.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                            colorize: Ui.muted;
+                        }
+                        Text {
+                            text: step.name;
+                            font-size: Type.help;
+                            font-weight: 600;
+                            color: step.failed ? Ui.danger : Palette.foreground;
+                            vertical-alignment: center;
+                            horizontal-stretch: 0;
+                        }
+                        Text {
+                            text: step.summary;
+                            font-size: Type.help;
+                            font-family: "monospace";
+                            color: Ui.muted;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        if step.open: HorizontalLayout {
+                            spacing: Ui.xs;
+                            StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
+                            Text { text: "Running…"; font-size: Type.caption; color: Ui.info; vertical-alignment: center; }
+                        }
+                        if !step.open && step.failed: Text {
+                            text: "Failed";
+                            font-size: Type.caption;
+                            font-weight: 600;
+                            color: Ui.danger;
+                            vertical-alignment: center;
+                        }
+                    }
+                    step-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-step(step.item-index); }
+                    }
+                }
+                if step.expanded: VerticalLayout {
+                    padding-left: 22px;
+                    padding-bottom: Ui.xs;
+                    spacing: Ui.sm;
+                    for b in step.blocks: Block { block: b; literal: true; }
+                    for b in step.detail: Block { block: b; }
+                }
+            }
         }
         if item.role != "info" && !is-tool: VerticalLayout {
             spacing: Ui.xs;
@@ -402,12 +498,6 @@ component Bubble inherits Rectangle {
                 for b in item.blocks: Block { block: b; }
             }
         }
-    }
-    if is-tool: Tooltip { hint: "Show or hide the tool output.";
-        y: 0;
-        height: 40px;
-        mouse-cursor: pointer;
-        clicked => { root.toggle(); }
     }
 }
 
@@ -611,6 +701,7 @@ export component MainWindow inherits Window {
     changed agent-open => { Tip.message = ""; }
     changed summary-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
+    changed trusting-folder-id => { Tip.message = ""; }
     preferred-width: 1160px;
     preferred-height: 860px;
     min-width: 960px;
@@ -663,6 +754,7 @@ export component MainWindow inherits Window {
     in property <string> chat-title;
     in property <[ChatItem]> messages;
     in property <[TaskCard]> tasks;
+    callback toggle-run(int);
     callback toggle-item(int);
     callback toggle-task(int);
     in property <bool> running;
@@ -686,6 +778,15 @@ export component MainWindow inherits Window {
     callback question-dismiss();
     in property <string> presence-warning;
     callback recheck-presence();
+    in-out property <bool> folder-untrusted-notice;
+    in-out property <bool> folder-trusted-settings;
+    in-out property <string> trusting-folder-id;
+    in-out property <string> trusting-folder-path;
+    in-out property <string> allowed-tools;
+    callback request-trust-folder();
+    callback confirm-trust-folder(string);
+    callback untrust-folder();
+    callback reset-allowed-tools();
 
     // Usage (Ctrl+U)
     in-out property <bool> usage-open;
@@ -724,7 +825,8 @@ export component MainWindow inherits Window {
     // Settings
     in-out property <bool> settings-open;
     in-out property <bool> computer-relay;
- in-out property <bool> phone-yolo;
+    in-out property <bool> phone-yolo;
+    in-out property <bool> phone-approvals;
     in-out property <string> server-url;
     in-out property <string> token;
 
@@ -758,15 +860,42 @@ export component MainWindow inherits Window {
     in property <string> pair-code;
     in property <image> pair-qr;
     in property <string> copy-status;
+    in-out property <bool> phones-open;
+    in-out property <bool> phones-busy;
+    in property <string> phones-busy-text;
+    in-out property <bool> phones-success;
+    in-out property <string> phones-feedback;
+    in property <[PhoneRow]> phone-rows;
+    in-out property <string> removing-phone-fp;
+    in-out property <string> removing-phone-short;
+    in-out property <string> removing-phone-created;
+    in-out property <bool> confirming-token;
+    callback open-phones();
+    callback close-phones();
+    callback refresh-phones();
+    callback remove-phone(string, bool);
+    callback change-token();
     callback copy-pairing();
     callback close-pairing();
     callback edit-vm(int);
     callback remove-vm(int);
     callback vm-action(string);
     callback browse(int, string);
+    callback make-folder(string);
+    in-out property <bool> new-folder-open;
+    in-out property <string> new-folder-name;
+    function close-new-folder() {
+        if root.new-folder-open { keys.focus(); }
+        root.new-folder-open = false;
+        root.new-folder-name = "";
+    }
+    changed cwd => { root.close-new-folder(); }
     callback key-file();
     changed editing => { Tip.message = ""; }
-    changed picking => { Tip.message = ""; }
+    changed picking => { Tip.message = ""; root.close-new-folder(); }
+    changed phones-open => { Tip.message = ""; }
+    changed removing-phone-fp => { Tip.message = ""; }
+    changed confirming-token => { Tip.message = ""; }
 
     in-out property <string> hotkey;
     in property <[string]> shortcut-keys;
@@ -792,13 +921,115 @@ export component MainWindow inherits Window {
 
     callback hide-window();
 
+    in property <int> hidden-messages: 0;
+    callback show-earlier();
+
+    private property <bool> chat-follow: true;
+    private property <bool> chat-suppress-scroll: false;
+    private property <bool> chat-prepend-pending: false;
+    private property <length> chat-prepend-old-height: 0px;
+    private property <length> chat-prepend-old-y: 0px;
+    private property <length> chat-prev-y: 0px;
+    private property <bool> chat-need-snap: false;
+    out property <bool> chat-following: root.chat-follow;
+    out property <bool> show-scroll-down: root.has-chat
+        && (root.messages.length + root.tasks.length > 0)
+        && !root.chat-follow
+        && chat-list.content-height > chat-list.visible-height + 4px
+        && chat-list.content-y > chat-list.visible-height - chat-list.content-height + 48px;
+
     // Följer bara med när man redan är (nästan) längst ner.
     public function near-bottom() -> bool {
-        return chat-list.content-y <= chat-list.visible-height - chat-list.content-height + 64px;
+        return chat-list.content-y <= min(0px, chat-list.visible-height - chat-list.content-height) + 48px;
+    }
+
+    function snap-to-bottom() {
+        chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
+        root.chat-prev-y = chat-list.content-y;
+    }
+
+    function anchor-prepended() {
+        let delta = chat-list.content-height - root.chat-prepend-old-height;
+        if delta != 0px {
+            chat-list.content-y = max(
+                min(0px, chat-list.visible-height - chat-list.content-height),
+                min(0px, root.chat-prepend-old-y - delta),
+            );
+            root.chat-prev-y = chat-list.content-y;
+        }
+    }
+
+    public function prepare-prepend() {
+        root.chat-prepend-old-height = chat-list.content-height;
+        root.chat-prepend-old-y = chat-list.content-y;
+        root.chat-prepend-pending = true;
+        root.chat-suppress-scroll = true;
+        root.chat-follow = false;
+        root.chat-need-snap = false;
     }
 
     public function scroll-to-bottom() {
-        chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
+        root.chat-prepend-pending = false;
+        root.chat-suppress-scroll = false;
+        root.chat-follow = true;
+        root.snap-to-bottom();
+        root.chat-need-snap = true;
+    }
+
+    public function scroll-to-top() {
+        root.chat-prepend-pending = false;
+        root.chat-suppress-scroll = false;
+        root.chat-follow = false;
+        root.chat-need-snap = false;
+        chat-list.content-y = 0px;
+        root.chat-prev-y = 0px;
+    }
+
+    public function follow-if-pinned() {
+        root.chat-prepend-pending = false;
+        root.chat-suppress-scroll = false;
+        if root.chat-follow {
+            root.snap-to-bottom();
+            root.chat-need-snap = true;
+        }
+    }
+
+    public function suppress-next-scroll() {
+        root.chat-suppress-scroll = true;
+    }
+
+    public function chat-scroll-pos() -> length {
+        return chat-list.content-y;
+    }
+
+    public function chat-scroll-height() -> length {
+        return chat-list.content-height;
+    }
+
+    public function chat-scroll-bottom() -> length {
+        return min(0px, chat-list.visible-height - chat-list.content-height);
+    }
+
+    Timer {
+        interval: 0ms;
+        running: root.chat-need-snap;
+        triggered => {
+            root.chat-need-snap = false;
+            if root.chat-follow && !root.chat-suppress-scroll {
+                root.snap-to-bottom();
+            }
+        }
+    }
+
+    Timer {
+        interval: 0ms;
+        running: root.chat-prepend-pending;
+        triggered => {
+            root.anchor-prepended();
+            root.chat-prepend-pending = false;
+            root.chat-follow = false;
+            root.chat-suppress-scroll = false;
+        }
     }
 
     public function focus-input() {
@@ -818,6 +1049,33 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         capture-key-pressed(event) => {
+            if root.confirming-token {
+                if event.text == Key.Escape {
+                    root.confirming-token = false;
+                    return accept;
+                }
+                return reject;
+            }
+            if root.removing-phone-fp != "" {
+                if event.text == Key.Escape {
+                    root.removing-phone-fp = "";
+                    root.removing-phone-short = "";
+                    root.removing-phone-created = "";
+                    return accept;
+                }
+                return reject;
+            }
+            if root.phones-open {
+                if event.text == Key.Escape {
+                    root.close-phones();
+                    return accept;
+                }
+                return reject;
+            }
+            if root.picking && root.new-folder-open && event.text == Key.Escape {
+                if !root.busy { root.close-new-folder(); root.feedback = ""; }
+                return accept;
+            }
             if root.editing || root.picking {
                 if event.text == Key.Escape && !root.busy {
                     if root.pair-code != "" { root.close-pairing(); return accept; }
@@ -845,11 +1103,13 @@ export component MainWindow inherits Window {
                 }
                 return reject;
             }
-            if root.confirming || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.agent-open || root.summary-open {
+            if root.confirming || root.trusting-folder-id != "" || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.agent-open || root.summary-open {
                 if event.text == Key.Escape {
                     root.agent-open = false;
                     root.summary-open = false;
                     root.confirming = false;
+                    root.trusting-folder-id = "";
+                    root.trusting-folder-path = "";
                     root.adding-project = false;
                     root.settings-open = false;
                     root.usage-open = false;
@@ -1074,6 +1334,29 @@ export component MainWindow inherits Window {
                         edited(t) => { root.model-edited(t); }
                     }
                 }
+                if root.has-chat && (root.allowed-tools != "" || root.folder-trusted-settings): HorizontalLayout {
+                    spacing: Ui.sm;
+                    height: Ui.control;
+                    if root.allowed-tools != "": HorizontalLayout {
+                        spacing: Ui.sm;
+                        Text {
+                            text: "Always allowed: " + root.allowed-tools;
+                            font-size: Type.help;
+                            color: Ui.muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Tooltip {
+                            hint: "Clear saved Always allow approvals for this chat";
+                            Button { text: "Reset"; clicked => { root.reset-allowed-tools(); } }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.folder-trusted-settings: Tooltip {
+                        hint: "Skip this folder's hooks and MCP servers from the next message";
+                        Button { text: "Stop trusting this folder"; clicked => { root.untrust-folder(); } }
+                    }
+                }
 
                 if root.has-chat: Rectangle { height: 2px; background: root.running ? Ui.info : Ui.line; }
                 if root.has-chat: Rectangle {
@@ -1121,22 +1404,130 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                chat-list := ListView {
+                Rectangle {
                     visible: root.has-chat && root.messages.length + root.tasks.length > 0;
                     max-height: self.visible ? 100000px : 0px;
                     vertical-stretch: 1;
-                    for index in (root.messages.length + root.tasks.length): VerticalLayout {
-                        padding-left: max(0px, (chat-list.width - 768px) / 2);
-                        padding-right: self.padding-left + Ui.sm;
-                        padding-bottom: Ui.lg;
-                        if index < root.messages.length: Bubble {
-                            agent: root.agent;
-                            item: root.messages[index];
-                            toggle => { root.toggle-item(index); }
+                    chat-list := ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.visible-width;
+                        content-height: chat-history.preferred-height;
+                        scrolled => {
+                            root.chat-prepend-pending = false;
+                            root.chat-suppress-scroll = false;
+                            root.chat-follow = root.near-bottom();
+                            root.chat-prev-y = self.content-y;
                         }
-                        if index >= root.messages.length: TaskView {
-                            task: root.tasks[index - root.messages.length];
-                            toggle => { root.toggle-task(index - root.messages.length); }
+                        changed content-y => {
+                            if !root.near-bottom() && self.content-y > root.chat-prev-y {
+                                root.chat-follow = false;
+                            } else if !root.chat-follow && !root.chat-suppress-scroll && root.near-bottom() {
+                                root.chat-follow = true;
+                            }
+                            root.chat-prev-y = self.content-y;
+                        }
+                        changed content-height => {
+                            if root.chat-prepend-pending {
+                                root.anchor-prepended();
+                                root.chat-follow = false;
+                            } else if root.chat-suppress-scroll {
+                                root.chat-follow = root.near-bottom();
+                            } else if root.chat-follow {
+                                root.snap-to-bottom();
+                            }
+                        }
+                        changed visible-height => {
+                            if root.chat-follow {
+                                root.snap-to-bottom();
+                                root.chat-need-snap = true;
+                            }
+                        }
+                        chat-history := VerticalLayout {
+                            width: chat-list.visible-width;
+                            alignment: start;
+                            if root.hidden-messages > 0: VerticalLayout {
+                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
+                                padding-right: self.padding-left + Ui.sm;
+                                padding-top: Ui.xs;
+                                padding-bottom: Ui.md;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        border-width: 1px;
+                                        border-color: Ui.line;
+                                        background: earlier-touch.has-hover ? Ui.hover : transparent;
+                                        accessible-role: button;
+                                        accessible-label: "Show earlier messages (" + root.hidden-messages + ")";
+                                        accessible-action-default => { root.show-earlier(); }
+                                        HorizontalLayout {
+                                            padding-left: Ui.md;
+                                            padding-right: Ui.md;
+                                            alignment: center;
+                                            Text {
+                                                text: "Show earlier messages (" + root.hidden-messages + ")";
+                                                font-size: Type.help;
+                                                color: Ui.muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        earlier-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.show-earlier(); }
+                                        }
+                                    }
+                                }
+                            }
+                            for item in root.messages: VerticalLayout {
+                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
+                                padding-right: self.padding-left + Ui.sm;
+                                padding-bottom: Ui.lg;
+                                Bubble {
+                                    agent: root.agent;
+                                    item: item;
+                                    toggle => { root.toggle-run(item.run-start); }
+                                    toggle-step(item-index) => { root.toggle-item(item-index); }
+                                }
+                            }
+                            for task[ti] in root.tasks: VerticalLayout {
+                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
+                                padding-right: self.padding-left + Ui.sm;
+                                padding-bottom: Ui.lg;
+                                TaskView {
+                                    task: task;
+                                    toggle => { root.toggle-task(ti); }
+                                }
+                            }
+                        }
+                    }
+                    if root.show-scroll-down: Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        x: parent.width - self.width - 24px;
+                        y: parent.height - self.height - 12px;
+                        border-radius: 18px;
+                        background: scroll-down-tip.has-hover ? (Ui.dark ? #363636 : #f0f2f5) : Ui.card;
+                        border-width: 1px;
+                        border-color: Ui.line;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-color: Ui.veil;
+                        accessible-role: button;
+                        accessible-label: "Scroll to bottom";
+                        accessible-action-default => { root.scroll-to-bottom(); }
+                        Image {
+                            width: 16px;
+                            height: 16px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/down.svg");
+                            colorize: Palette.foreground;
+                        }
+                        scroll-down-tip := Tooltip {
+                            hint: "Jump to bottom";
+                            mouse-cursor: pointer;
+                            clicked => { root.scroll-to-bottom(); }
                         }
                     }
                 }
@@ -1269,6 +1660,28 @@ export component MainWindow inherits Window {
                     ink: Palette.foreground; accent: Ui.info; muted: Ui.muted;
                     act(key, now) => { root.queue-action(key, now); }
                 }
+                if root.has-chat && root.folder-untrusted-notice: Rectangle {
+                    background: Ui.card;
+                    border-radius: Ui.radius;
+                    border-width: 1px;
+                    border-color: Ui.line;
+                    HorizontalLayout {
+                        padding-left: Ui.md; padding-right: Ui.xs; padding-top: Ui.xs; padding-bottom: Ui.xs;
+                        spacing: Ui.sm;
+                        Text {
+                            text: "This folder has its own agent settings. They are skipped because they can run programs.";
+                            font-size: Type.help;
+                            color: Ui.muted;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Tooltip {
+                            hint: "Allow agents to run hooks and MCP servers from this folder";
+                            Button { text: "Trust this folder"; clicked => { root.request-trust-folder(); } }
+                        }
+                    }
+                }
                 Rectangle {
                     visible: root.has-chat;
                     height: root.has-chat ? compose.preferred-height : 0px;
@@ -1307,7 +1720,7 @@ export component MainWindow inherits Window {
                                             }
                                             return accept;
                                         }
-                                        if input.text != "" && root.has-chat && !root.settings-open && !root.adding-project && !root.confirming {
+                                        if input.text != "" && root.has-chat && !root.settings-open && !root.adding-project && !root.confirming && root.trusting-folder-id == "" {
                                             root.send(input.text);
                                             input.text = "";
                                             root.input-edited("");
@@ -1707,6 +2120,28 @@ export component MainWindow inherits Window {
                 }
             }
         }
+        if root.trusting-folder-id != "": Rectangle {
+            background: Ui.veil; TouchArea {}
+            Panel {
+                height: trust-form.preferred-height;
+                trust-form := VerticalLayout {
+                    padding: Ui.xl; spacing: Ui.md;
+                    Text { text: "Trust " + root.trusting-folder-path + "?"; font-size: Type.title; font-weight: 600; wrap: word-wrap; }
+                    Text { text: "Agents will run hooks and MCP servers from this folder without asking. Only do this for code you trust."; wrap: word-wrap; }
+                    Rule {}
+                    HorizontalLayout { alignment: end; spacing: Ui.sm;
+                        Tooltip { hint: "Keep skipping this folder's own settings"; Button { text: "Cancel"; clicked => { root.trusting-folder-id = ""; root.trusting-folder-path = ""; } } }
+                        Tooltip { hint: "Allow agents to run hooks and MCP servers from this folder"; Button { primary: true; danger: true; text: "Trust";
+                                clicked => {
+                                    root.confirm-trust-folder(root.trusting-folder-id);
+                                    root.trusting-folder-id = "";
+                                    root.trusting-folder-path = "";
+                                }
+                            } }
+                    }
+                }
+            }
+        }
         if root.settings-open && !root.editing: Rectangle {
             background: Ui.veil; TouchArea {}
             Panel {
@@ -1783,6 +2218,8 @@ export component MainWindow inherits Window {
                             Help { text: "Paired phones can read, start and continue local chats while this app is open. Each chat keeps its agent and permissions."; }
                             CheckBox { text: "Allow Full access from the phone"; checked <=> root.phone-yolo; }
                             Help { text: "Lets paired phones start chats that can run commands and change files without approval. Off by default."; }
+                            CheckBox { text: "Approve tools from the phone"; checked <=> root.phone-approvals; }
+                            Help { text: "Lets the phone approve tool calls for chats on this computer. The phone can always deny."; }
                             Section { title: "Chat defaults"; }
                             Text { text: "Default agent for new chats"; font-weight: 600; }
                             Tooltip {
@@ -1900,7 +2337,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    if (root.editing || root.picking) && root.pair-code == "": Rectangle {
+    if (root.editing || root.picking) && root.pair-code == "" && !root.phones-open: Rectangle {
         background: Ui.veil; TouchArea {}
         Panel {
             width: root.editing ? 640px : 560px;
@@ -1991,6 +2428,10 @@ export component MainWindow inherits Window {
                                     hint: root.can-pair ? "Create a separate SSH key for the SimpleCoding Android app." : "Save the VM with an SSH host before pairing.";
                                     Button { text: "Pair phone…"; enabled: root.can-pair && !root.busy; clicked => { root.vm-action("pair"); } }
                                 }
+                                if root.can-pair: Tooltip {
+                                    hint: "List or remove phones paired with this VM.";
+                                    Button { text: "Paired phones…"; enabled: !root.busy; clicked => { root.open-phones(); } }
+                                }
                             }
                             Help { text: "Install enables sync unless another VM already handles it. Save alone does not install anything."; }
                             Help { text: "Pair phone lets the SimpleCoding Android app reach this VM’s agent service. The phone gets its own SSH key with TCP connections limited to that service. To see chats on the phone, use Install or update on VM to get daemon v0.5.0 or newer."; }
@@ -2007,6 +2448,32 @@ export component MainWindow inherits Window {
                                 }
 
                                 Text { font-family: "monospace"; font-size: Type.help; text: root.cwd; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                Tooltip {
+                                    hint: "Create a folder here.";
+                                    Button { icon: @image-url("icons/plus.svg"); text: "New folder"; enabled: !root.busy && root.cwd != ""; clicked => { root.new-folder-open = true; } }
+                                }
+                            }
+                            if root.new-folder-open: HorizontalLayout {
+                                height: Ui.control;
+                                spacing: Ui.sm;
+                                Tooltip {
+                                    horizontal-stretch: 1;
+                                    hint: "Name of the new folder.";
+                                    LineEdit {
+                                        enabled: !root.busy; placeholder-text: "Folder name"; text <=> root.new-folder-name;
+                                        init => { self.focus(); }
+                                        edited => { root.feedback = ""; }
+                                        accepted => { root.make-folder(root.new-folder-name); }
+                                    }
+                                }
+                                Tooltip {
+                                    hint: "Create the folder and open it.";
+                                    Button { text: "Create"; primary: true; enabled: !root.busy && root.cwd != "" && root.new-folder-name != ""; clicked => { root.make-folder(root.new-folder-name); } }
+                                }
+                                Tooltip {
+                                    hint: "Do not create a folder.";
+                                    Button { text: "Cancel"; enabled: !root.busy; clicked => { root.close-new-folder(); root.feedback = ""; } }
+                                }
                             }
 
                             ListView {
@@ -2055,6 +2522,159 @@ export component MainWindow inherits Window {
                         max-width: 380px;
                         Button { text: "Choose " + root.cwd; primary: true; enabled: !root.busy && root.cwd != ""; clicked => { root.folder-path = root.cwd; root.picking = false; } }
                     }
+                }
+            }
+        }
+    }
+    if root.phones-open: Rectangle {
+        background: Ui.veil; TouchArea {}
+        Panel {
+            width: 560px;
+            height: min(root.height - 48px, phones-body.preferred-height + 124px);
+            VerticalLayout {
+                padding: Ui.lg; spacing: Ui.sm;
+                HorizontalLayout {
+                    spacing: Ui.sm;
+                    Text { text: "Paired phones"; font-size: Type.title; font-weight: 600; vertical-alignment: center; }
+                    Text { text: root.vm-name; color: Ui.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                    Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.close-phones(); } } }
+                }
+                ScrollView {
+                    phones-body := VerticalLayout {
+                        padding-right: Ui.sm; spacing: Ui.sm; alignment: start;
+                        if root.phones-busy: HorizontalLayout {
+                            spacing: Ui.sm;
+                            height: 24px;
+                            StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
+                            Text { text: root.phones-busy-text; color: Ui.info; vertical-alignment: center; horizontal-stretch: 1; }
+                        }
+                        if !root.phones-busy && root.phone-rows.length == 0 && root.phones-feedback == "": Help {
+                            text: "No paired phones found on this VM.";
+                        }
+                        for phone in root.phone-rows: Rectangle {
+                            height: 40px;
+                            background: Ui.card;
+                            border-radius: Ui.radius;
+                            border-width: 1px;
+                            border-color: Ui.line;
+                            HorizontalLayout {
+                                padding-left: Ui.md; padding-right: Ui.xs; padding-top: Ui.xs; padding-bottom: Ui.xs; spacing: Ui.sm;
+                                Tooltip {
+                                    horizontal-stretch: 1;
+                                    hint: phone.comment != "" ? phone.comment : phone.short;
+                                    HorizontalLayout {
+                                        spacing: Ui.md;
+                                        Text { text: phone.created; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                        Text { text: phone.short; font-family: "monospace"; color: Ui.muted; vertical-alignment: center; }
+                                    }
+                                }
+                                Tooltip {
+                                    hint: "Remove this phone's key from the VM";
+                                    Button {
+                                        text: "Remove";
+                                        danger: true;
+                                        enabled: !root.phones-busy;
+                                        clicked => {
+                                            root.removing-phone-fp = phone.fingerprint;
+                                            root.removing-phone-short = phone.short;
+                                            root.removing-phone-created = phone.created;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.phones-feedback != "": HorizontalLayout {
+                            spacing: Ui.sm;
+                            Glyph {
+                                y: (parent.height - self.height) / 2;
+                                source: root.phones-success ? @image-url("icons/check.svg") : @image-url("icons/triangle-alert.svg");
+                                colorize: root.phones-success ? Ui.success : Ui.danger;
+                            }
+                            Text {
+                                text: root.phones-feedback;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                                color: root.phones-success ? Ui.success : Ui.danger;
+                            }
+                        }
+                    }
+                }
+                Rule {}
+                HorizontalLayout {
+                    height: Ui.control; spacing: Ui.sm;
+                    Tooltip { hint: "Give the VM a new token; everything must be set up again"; Button { text: "Change token…"; enabled: !root.phones-busy; clicked => { root.confirming-token = true; } } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Tooltip { hint: "Reload paired phones from the VM"; Button { text: "Refresh"; enabled: !root.phones-busy; clicked => { root.refresh-phones(); } } }
+                    Tooltip { hint: "Return to Edit VM"; Button { text: "Close"; primary: true; clicked => { root.close-phones(); } } }
+                }
+            }
+        }
+    }
+    if root.removing-phone-fp != "": Rectangle {
+        background: Ui.veil; TouchArea {}
+        Panel {
+            width: 560px;
+            height: remove-phone-form.preferred-height;
+            remove-phone-form := VerticalLayout {
+                padding: Ui.xl; spacing: Ui.md;
+                Text { text: "Remove phone " + root.removing-phone-short + "?"; font-size: Type.title; font-weight: 600; }
+                Text {
+                    text: "Remove phone deletes its key and closes its connection. If the phone was lost or stolen, change the token too: this stops all running agents on the VM, and other phones and computers must be paired again.";
+                    wrap: word-wrap;
+                }
+                Rule {}
+                HorizontalLayout {
+                    alignment: end; spacing: Ui.sm;
+                    Tooltip { hint: "Keep this phone paired"; Button { text: "Cancel"; clicked => { root.removing-phone-fp = ""; root.removing-phone-short = ""; root.removing-phone-created = ""; } } }
+                    Tooltip { hint: "Delete this phone's SSH key and close its connection"; Button {
+                        text: "Remove phone";
+                        danger: true;
+                        clicked => {
+                            root.remove-phone(root.removing-phone-fp, false);
+                            root.removing-phone-fp = "";
+                            root.removing-phone-short = "";
+                            root.removing-phone-created = "";
+                        }
+                    } }
+                    Tooltip { hint: "Delete this phone's key and rotate the VM daemon and sync token"; Button {
+                        primary: true;
+                        danger: true;
+                        text: "Remove and change token";
+                        clicked => {
+                            root.remove-phone(root.removing-phone-fp, true);
+                            root.removing-phone-fp = "";
+                            root.removing-phone-short = "";
+                            root.removing-phone-created = "";
+                        }
+                    } }
+                }
+            }
+        }
+    }
+    if root.confirming-token: Rectangle {
+        background: Ui.veil; TouchArea {}
+        Panel {
+            width: 560px;
+            height: change-token-form.preferred-height;
+            change-token-form := VerticalLayout {
+                padding: Ui.xl; spacing: Ui.md;
+                Text { text: "Change the token?"; font-size: Type.title; font-weight: 600; }
+                Text {
+                    text: "This stops all running agents on the VM. All phones and other computers must be paired or set up again.";
+                    wrap: word-wrap;
+                }
+                Rule {}
+                HorizontalLayout {
+                    alignment: end; spacing: Ui.sm;
+                    Tooltip { hint: "Keep the current token"; Button { text: "Cancel"; clicked => { root.confirming-token = false; } } }
+                    Tooltip { hint: "Rotate the VM daemon and sync token"; Button {
+                        text: "Change token";
+                        danger: true;
+                        clicked => {
+                            root.change-token();
+                            root.confirming-token = false;
+                        }
+                    } }
                 }
             }
         }

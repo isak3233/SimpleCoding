@@ -73,6 +73,7 @@ name = "android.hardware.camera"
 required = false
 
 [dev-dependencies]
+tempfile = "3"
 qrcode = { version = "0.14", default-features = false }
 ssh-key = { version = "0.7", features = ["ed25519"] }
 rqrr = { version = "0.10", default-features = false }

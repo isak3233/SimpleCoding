@@ -30,12 +30,13 @@ case "$prompt" in
         *) exit 1;;
     esac;;
   *SOV*) sleep 30;;
+  *STUBBORN*) trap '' TERM; echo $$ > pid; n=0; while [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done;;
   *READ_NOTE*)
     IFS= read -r extra
     case "$extra" in *"check search"*) ;; *) exit 1;; esac;;
   *WAIT*) sleep 0.4;;
   *QUOTA*) sleep 0.4; echo '{"type":"result","is_error":true,"result":"quota exhausted"}'; exit 1;;
-  *FOLLOW*) case "$*" in *"--resume c1"*) ;; *) exit 1;; esac;;
+  *FOLLOW*) case "$*" in *"--resume=c1"*) ;; *) exit 1;; esac;;
 esac
 echo '{"type":"system","subtype":"init","session_id":"c1"}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hej"}},"parent_tool_use_id":null}'
@@ -985,11 +986,27 @@ fn approval_replay_first_answer_wins_and_rule_is_chat_scoped() {
             .collect();
         assert_eq!(answers, [true]);
     }
-    send(&mut owner, &ClientMsg::Start { run });
+    send(&mut owner, &ClientMsg::Start { run: run.clone() });
     let (events, status) = until_done(&mut owner);
     assert_eq!(status, RunStatus::Done);
     assert!(
         !events
+            .iter()
+            .any(|(_, e)| matches!(e, AgentEvent::ApprovalRequested { .. }))
+    );
+    for (clear, expected) in [(false, vec!["Bash".to_string()]), (true, vec![])] {
+        send(&mut owner, &ClientMsg::AllowedTools { session_id, clear });
+        loop {
+            if let ServerMsg::AllowedTools { tools, .. } = recv(&mut owner) {
+                assert_eq!(tools, expected);
+                break;
+            }
+        }
+    }
+    send(&mut owner, &ClientMsg::Start { run });
+    let (events, _) = until_done(&mut owner);
+    assert!(
+        events
             .iter()
             .any(|(_, e)| matches!(e, AgentEvent::ApprovalRequested { .. }))
     );
@@ -1002,4 +1019,96 @@ fn approval_replay_first_answer_wins_and_rule_is_chat_scoped() {
     let (events, status) = until_done(&mut owner);
     assert_eq!(status, RunStatus::Done);
     assert!(events.iter().any(|(_,e)|matches!(e,AgentEvent::ApprovalResolved{answer,..} if !answer.allow && answer.message.as_deref()==Some("No answer from the user"))));
+}
+
+#[test]
+fn folder_trust_is_read_and_changed_per_folder() {
+    let dir = tmp("trust").canonicalize().unwrap();
+    let path = dir.display().to_string();
+    let mut ws = connect(&start_daemon(), "hemlig").unwrap();
+    let mut ask = |path: &str, set| {
+        let path = path.to_string();
+        send(&mut ws, &ClientMsg::FolderTrust { path, set });
+        match recv(&mut ws) {
+            ServerMsg::FolderTrust {
+                has_settings,
+                trusted,
+                error,
+                ..
+            } => (has_settings, trusted, error.is_some()),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(ask(&path, None), (false, false, false));
+    std::fs::write(dir.join(".mcp.json"), "{}").unwrap();
+    assert_eq!(ask(&path, None), (true, false, false));
+    assert_eq!(ask(&path, Some(true)), (true, true, false));
+    assert_eq!(ask(&path, None), (true, true, false));
+    assert_eq!(ask(&path, Some(false)), (true, false, false));
+    let file = dir.join(".mcp.json").display().to_string();
+    for bad in ["", "relative", "/no/such/folder", &file] {
+        assert_eq!(ask(bad, Some(true)), (false, false, true));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_stops_agents_that_ignore_sigterm() {
+    fake_agents();
+    let d = Daemon::new(&tmp("shutdown"), None).unwrap();
+    let dir = tmp("stubborn");
+    let mut run = spec("STUBBORN");
+    run.workdir = dir.display().to_string();
+    let id = run.session_id;
+    d.start(run).unwrap();
+    let pid_file = dir.join("pid");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pid: i32 = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let alive = || {
+        // En zombie som ingen hunnit ta hand om räknas som död.
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with('Z'))
+    };
+    if cfg!(target_os = "linux") {
+        assert!(alive());
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let start = std::time::Instant::now();
+    rt.block_on(d.shutdown());
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!alive());
+    assert!(!d.running().contains(&id));
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_is_a_stop_signal() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut stop = std::pin::pin!(stop_signal());
+        // Efter första väntan är hanteraren på plats; annars skulle signalen döda testet.
+        tokio::select! {
+            () = &mut stop => panic!("no signal was sent"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        }
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(std::time::Duration::from_secs(5), stop)
+            .await
+            .unwrap();
+    });
 }

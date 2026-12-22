@@ -7,7 +7,7 @@ use sc_core::config::Config;
 use sc_core::protocol::RunSpec;
 use sc_core::{AgentEvent, Message, Project, Provider, Role, RunStatus, Session, Target};
 use sc_store::Store;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 mod features;
 mod helpers;
+#[cfg(all(test, unix))]
+mod phone_tests;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -53,6 +55,8 @@ impl RunCtl {
 
 struct Running {
     ctl: RunCtl,
+    /// Startad med Full access, även om det stängts av sedan dess.
+    yolo: bool,
     started: Instant,
 }
 
@@ -77,6 +81,9 @@ pub struct App {
     transcripts: HashMap<Uuid, Transcript>,
     runs: HashMap<Uuid, Running>,
     chat_model: Rc<VecModel<crate::ChatItem>>,
+    chat_rows: Vec<sc_core::tools::Row>,
+    chat_window_start: Option<usize>,
+    chat_item_count: usize,
     task_model: Rc<VecModel<crate::TaskCard>>,
     expanded_tasks: Vec<Uuid>,
     search_hits: Option<Vec<Uuid>>,
@@ -113,6 +120,8 @@ pub struct App {
     /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
     summaries: HashMap<Uuid, (String, String)>,
     summary_runs: HashMap<Uuid, SideRun>,
+    /// Räknare för pågående förfrågningar i "Paired phones…".
+    pub(crate) phones_gen: u64,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -164,6 +173,9 @@ impl App {
             transcripts: HashMap::new(),
             runs: HashMap::new(),
             chat_model,
+            chat_rows: Vec::new(),
+            chat_window_start: None,
+            chat_item_count: 0,
             task_model,
             expanded_tasks: Vec::new(),
             search_hits: None,
@@ -188,6 +200,7 @@ impl App {
             agent_view: None,
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
+            phones_gen: 0,
         };
         app.task_counts = app.store.task_counts().unwrap_or_default();
         if let Some(dir) = crate::workflow::global_dir() {
@@ -232,6 +245,7 @@ impl App {
             .is_some_and(|id| !self.sessions.iter().any(|s| s.id == id))
         {
             self.current = None;
+            self.refresh_permissions();
             self.show_chat();
         }
         self.refresh_sidebar();
@@ -388,6 +402,9 @@ impl App {
             self.status("Add a project first using the button at the bottom left.");
             return;
         };
+        if let Err(e) = self.store.adopt_project(project.id) {
+            self.status(e.to_string());
+        }
         // Återanvänd en tom chat i samma projekt i stället för att skapa många.
         let empty = self.sessions.iter().find(|s| {
             s.project_id == project.id
@@ -445,6 +462,7 @@ impl App {
                 self.select_chat(next);
                 return;
             }
+            self.refresh_permissions();
             self.show_chat();
         }
         self.refresh_sidebar();
@@ -484,13 +502,20 @@ impl App {
         }
         self.current = Some(id);
         crate::remote::follow_current(self);
+        self.ask_chat_permissions(id);
+        self.refresh_permissions();
         self.selected_project = self.session(id).map(|s| s.project_id);
         self.transcript(id).dirty_from = 0;
         self.chat_model.set_vec(Vec::new());
+        self.chat_rows.clear();
+        self.chat_window_start = None;
+        self.chat_item_count = 0;
+        self.window.set_hidden_messages(0);
         self.refresh_workflows();
         self.detect_questions(id);
         self.show_summary();
         self.show_chat();
+        self.window.invoke_scroll_to_bottom();
         self.refresh_sidebar();
         if let Some(s) = self.session(id).cloned() {
             crate::presence::check(self, &s);
@@ -526,14 +551,30 @@ impl App {
         }
     }
 
+    pub fn show_earlier(&mut self) {
+        if self.chat_window_start.unwrap_or(0) == 0 {
+            return;
+        }
+        self.window.invoke_prepare_prepend();
+        self.sync_chat(true);
+    }
+
     /// Synkar chattens Slint-modell med transkriptet (bara ändrade rader).
     pub fn show_chat(&mut self) {
+        self.sync_chat(false);
+    }
+
+    fn sync_chat(&mut self, reveal_earlier: bool) {
         self.show_toolbar();
         let Some(id) = self.current else {
             self.window.set_has_chat(false);
             self.window.set_running(false);
             self.window.set_chat_title("".into());
             self.chat_model.set_vec(Vec::new());
+            self.chat_rows.clear();
+            self.chat_window_start = None;
+            self.chat_item_count = 0;
+            self.window.set_hidden_messages(0);
             self.task_model.set_vec(Vec::new());
             return;
         };
@@ -549,70 +590,167 @@ impl App {
             .transcript(id)
             .approvals
             .card()
-            .map(|(r, status)| crate::ApprovalView {
-                key: r.id.as_str().into(),
-                tool: r.tool.as_str().into(),
-                summary: r.summary.as_str().into(),
-                input: r.input_json.as_str().into(),
-                status: status.into(),
+            .map(|(r, status)| {
+                let shown = r.shown();
+                crate::ApprovalView {
+                    key: r.id.as_str().into(),
+                    tool: shown.tool.into(),
+                    summary: shown.summary.into(),
+                    input: shown.input.into(),
+                    status: status.into(),
+                    cut: shown.cut,
+                }
             })
             .unwrap_or_default();
         self.window.set_approval(approval);
         let model = self.chat_model.clone();
-        // Följ bara med om man redan är längst ner, eller om man själv just skrev.
-        let follow = self.window.invoke_near_bottom();
+        if model.row_count() == 0 {
+            self.chat_rows.clear();
+            self.chat_window_start = None;
+            self.chat_item_count = 0;
+        }
+        let prev_item_count = self.chat_item_count;
+        let prev_window_start = self.chat_window_start;
+        let mut prev_rows = std::mem::take(&mut self.chat_rows);
+        let following = self.window.get_chat_following();
         let t = self.transcript(id);
-        let from = t.dirty_from.min(model.row_count());
-        let sent = t
-            .items
-            .iter()
-            .skip(model.row_count())
-            .any(|i| i.msg.role == Role::User);
-        let grew = (follow || sent)
-            && (t.items.len() > model.row_count() || t.items.last().is_some_and(|i| i.open));
-        for (i, item) in t.items.iter().enumerate().skip(from) {
-            let row = ui::chat_item(item);
-            if i < model.row_count() {
-                model.set_row_data(i, row);
-            } else {
-                model.push(row);
+        let dirty_item = t.dirty_from;
+        let user_sent = !reveal_earlier
+            && t.items
+                .iter()
+                .skip(prev_item_count)
+                .any(|i| i.msg.role == Role::User);
+        let grouped = sc_core::tools::group(&t.tool_entries(), running);
+        let window = sc_core::tools::visible_window(
+            prev_window_start,
+            grouped.len(),
+            following || user_sent,
+            reveal_earlier,
+        );
+        let new_start = window.start;
+        let visible = &grouped[window];
+        let prev_start = prev_window_start.unwrap_or(new_start);
+        let build_row = |row: &sc_core::tools::Row| match row {
+            sc_core::tools::Row::Single(i) => ui::chat_item(&t.items[*i]),
+            sc_core::tools::Row::ToolRun(run) => {
+                ui::tool_run_item(run, &t.items, t.expanded_runs.contains(&run.range.start))
+            }
+        };
+        let mut any_updated = false;
+        let mut skip_fresh = 0usize;
+        if model.row_count() == prev_rows.len() && !prev_rows.is_empty() && prev_start != new_start
+        {
+            if new_start < prev_start && prev_start <= grouped.len() {
+                let added = prev_start - new_start;
+                for (i, row) in visible.iter().take(added).enumerate() {
+                    model.insert(i, build_row(row));
+                }
+                let mut shifted = Vec::with_capacity(added + prev_rows.len());
+                shifted.extend_from_slice(&visible[..added]);
+                shifted.append(&mut prev_rows);
+                prev_rows = shifted;
+                skip_fresh = added;
+                any_updated = true;
+            } else if new_start > prev_start {
+                let removed = (new_start - prev_start).min(model.row_count());
+                for _ in 0..removed {
+                    model.remove(0);
+                }
+                prev_rows.drain(..removed);
+                any_updated = true;
             }
         }
-        while model.row_count() > t.items.len() {
-            model.remove(model.row_count() - 1);
+        for (row_idx, row) in visible.iter().enumerate().skip(skip_fresh) {
+            let row_end = match row {
+                sc_core::tools::Row::Single(i) => i + 1,
+                sc_core::tools::Row::ToolRun(r) => r.range.end,
+            };
+            let changed = row_idx >= model.row_count()
+                || prev_rows.get(row_idx) != Some(row)
+                || row_end > dirty_item;
+            if !changed {
+                continue;
+            }
+            any_updated = true;
+            let chat_row = build_row(row);
+            if row_idx < model.row_count() {
+                model.set_row_data(row_idx, chat_row);
+            } else {
+                model.push(chat_row);
+            }
         }
+        while model.row_count() > visible.len() {
+            model.remove(model.row_count() - 1);
+            any_updated = true;
+        }
+        let item_count = t.items.len();
         t.clean();
-        self.show_tasks();
+        self.chat_item_count = item_count;
+        self.chat_rows = visible.to_vec();
+        self.chat_window_start = (!grouped.is_empty()).then_some(new_start);
+        self.window.set_hidden_messages(new_start as i32);
+        let tasks_added = self.show_tasks();
         self.show_extras();
-        if grew {
-            let weak = self.window.as_weak();
-            slint::Timer::single_shot(std::time::Duration::from_millis(40), move || {
-                if let Some(w) = weak.upgrade() {
-                    w.invoke_scroll_to_bottom();
-                }
-            });
+        if reveal_earlier {
+            // Scroll position is anchored by prepare_prepend(); do not jump.
+        } else if user_sent {
+            self.window.invoke_scroll_to_bottom();
+        } else if any_updated || tasks_added {
+            self.window.invoke_follow_if_pinned();
         }
     }
 
-    pub fn show_tasks(&mut self) {
-        let Some(id) = self.current else { return };
+    pub fn show_tasks(&mut self) -> bool {
+        let Some(id) = self.current else {
+            return false;
+        };
+        let prev = self.task_model.row_count();
         let tasks = self.store.tasks(id).unwrap_or_default();
         let cards: Vec<_> = tasks
             .iter()
             .map(|t| ui::task_card(t, self.expanded_tasks.contains(&t.id)))
             .collect();
+        let added = cards.len() > prev;
         self.task_model.set_vec(cards);
+        added
+    }
+
+    pub fn toggle_run(&mut self, start: usize) {
+        let Some(id) = self.current else { return };
+        self.window.invoke_suppress_next_scroll();
+        self.transcript(id).toggle_run(start);
+        self.refresh_tool_row(id, start);
     }
 
     pub fn toggle_item(&mut self, index: usize) {
-        if let Some(id) = self.current {
-            self.transcript(id).toggle(index);
-            self.show_chat();
+        let Some(id) = self.current else { return };
+        self.window.invoke_suppress_next_scroll();
+        self.transcript(id).toggle(index);
+        self.refresh_tool_row(id, index);
+    }
+
+    fn refresh_tool_row(&mut self, id: Uuid, item_index: usize) {
+        if let Some(row_idx) = self.chat_rows.iter().position(|row| match row {
+            sc_core::tools::Row::ToolRun(run) => run.range.contains(&item_index),
+            sc_core::tools::Row::Single(_) => false,
+        }) {
+            let sc_core::tools::Row::ToolRun(run) = self.chat_rows[row_idx].clone() else {
+                return;
+            };
+            let model = self.chat_model.clone();
+            let t = self.transcript(id);
+            let expanded = t.expanded_runs.contains(&run.range.start);
+            let row = ui::tool_run_item(&run, &t.items, expanded);
+            if row_idx < model.row_count() {
+                model.set_row_data(row_idx, row);
+            }
+            t.clean();
         }
     }
 
     pub fn toggle_task(&mut self, index: usize) {
         let Some(id) = self.current else { return };
+        self.window.invoke_suppress_next_scroll();
         if let Some(t) = self.store.tasks(id).unwrap_or_default().get(index) {
             if let Some(pos) = self.expanded_tasks.iter().position(|x| *x == t.id) {
                 self.expanded_tasks.remove(pos);
@@ -664,6 +802,8 @@ impl App {
             );
         }
         self.show_toolbar();
+        self.ask_chat_permissions(id);
+        self.refresh_permissions();
         self.refresh_sidebar();
     }
 
@@ -723,6 +863,9 @@ impl App {
     pub(crate) fn send_text(&mut self, id: Uuid, text: String) {
         if self.runs.contains_key(&id) {
             self.queue(id, text);
+            if self.current == Some(id) {
+                self.window.invoke_scroll_to_bottom();
+            }
             return;
         }
         self.start_turn(id, &text, &text);
@@ -730,9 +873,18 @@ impl App {
 
     /// Startar en tur. `shown` visas i chatten, `text` skickas (oftast samma).
     pub(crate) fn start_turn(&mut self, id: Uuid, text: &str, shown: &str) {
+        self.start_turn_from(id, text, shown, false);
+    }
+
+    /// `phone`: turen kommer från telefonen och får inte ärva *Always allow* utan lov.
+    fn start_turn_from(&mut self, id: Uuid, text: &str, shown: &str, phone: bool) {
         let Some(session) = self.session(id).cloned() else {
             return;
         };
+        if !phone && let Err(e) = self.store.adopt_session(id) {
+            self.status(e.to_string());
+            return;
+        }
         self.flows.remove(&id);
         // Ny ledare, /clear eller /compact: skicka historiken (och sammanfattningen) som text.
         let prompt = if session.conversation_id.is_none() {
@@ -787,13 +939,14 @@ impl App {
         }
         self.status("");
         self.presence.remove(&id);
-        let started = self.start_spec(&session.target, spec);
+        let started = self.start_spec(&session.target, spec, phone);
         match started {
             Ok(ctl) => {
                 self.runs.insert(
                     id,
                     Running {
                         ctl,
+                        yolo: session.yolo,
                         started: Instant::now(),
                     },
                 );
@@ -815,9 +968,14 @@ impl App {
     }
 
     /// Startar en körning lokalt eller på VM:en.
-    pub(crate) fn start_spec(&mut self, target: &Target, spec: RunSpec) -> Result<RunCtl, String> {
+    pub(crate) fn start_spec(
+        &mut self,
+        target: &Target,
+        spec: RunSpec,
+        phone: bool,
+    ) -> Result<RunCtl, String> {
         match target {
-            Target::Local => self.start_local(spec),
+            Target::Local => self.start_local(spec, phone),
             Target::Remote { name } => {
                 let name = name.clone();
                 crate::remote::start(self, &name, spec).map(RunCtl::Remote)
@@ -825,21 +983,44 @@ impl App {
         }
     }
 
-    fn start_local(&mut self, spec: RunSpec) -> Result<RunCtl, String> {
+    fn start_local(&mut self, spec: RunSpec, phone: bool) -> Result<RunCtl, String> {
+        let trusted = self.store.folder_trusted(&spec.workdir);
         let mcp = if spec.delegation {
-            crate::delegation::mcp_server(&spec).ok()
+            crate::delegation::mcp_server(&spec, trusted).ok()
         } else {
             None
         };
         let id = spec.session_id;
         let permissions = sc_adapters::process::Permissions {
-            allowed: self.store.allowed_tools(id),
+            allowed: if phone && !self.config.allow_phone_approvals {
+                Vec::new()
+            } else {
+                self.store.allowed_tools(id)
+            },
+            trusted,
             ..Default::default()
         };
         let handle = sc_adapters::spawn_turn(permissions, &spec, mcp, move |out| {
             post(move |app| app.on_output(id, out))
         })?;
         Ok(RunCtl::Local(handle))
+    }
+
+    /// VM:en som chatten kör på. `None` för lokala chattar.
+    pub fn vm_of(&self, id: Uuid) -> Option<String> {
+        match &self.session(id)?.target {
+            Target::Remote { name } => Some(name.clone()),
+            Target::Local => None,
+        }
+    }
+
+    /// Glömmer *Always allow* i en pågående lokal tur.
+    pub(crate) fn reset_running_approvals(&self, id: Uuid) {
+        if let Some(run) = self.runs.get(&id)
+            && let RunCtl::Local(handle) = &run.ctl
+        {
+            handle.reset_allowed();
+        }
     }
 
     fn save_card(&self, id: Uuid) {
@@ -857,6 +1038,7 @@ impl App {
     }
     pub fn answer_approval(&mut self, id: Uuid, answer: sc_core::ApprovalAnswer, by: &'static str) {
         if let Some(Target::Remote { name }) = self.session(id).map(|s| s.target.clone()) {
+            let always = answer.always_for_chat;
             crate::remote::queue_request(
                 self,
                 &name,
@@ -865,6 +1047,9 @@ impl App {
                     answer,
                 },
             );
+            if always {
+                self.ask_chat_permissions(id);
+            }
         } else if let Some(run) = self.runs.get(&id)
             && let RunCtl::Local(handle) = &run.ctl
         {
@@ -913,10 +1098,24 @@ impl App {
                 if let AgentEvent::ApprovalRequested { request } = &e {
                     crate::desktop::notify_approval(request);
                 }
+                // En nollställning kan ha kommit medan händelsen var på väg hit.
+                let reset = matches!(&e, AgentEvent::ApprovalResolved { request, .. }
+                    if self.runs.get(&id).is_some_and(|r| matches!(&r.ctl,
+                        RunCtl::Local(h) if !h.allows(&request.tool))));
                 if seq.is_none()
+                    && !reset
                     && let Err(e) = self.store.remember_approval(&e)
                 {
                     self.status(e.to_string());
+                }
+                if let AgentEvent::ApprovalResolved { answer, .. } = &e {
+                    if seq.is_none() {
+                        if self.current == Some(id) {
+                            self.refresh_permissions();
+                        }
+                    } else if answer.always_for_chat {
+                        self.ask_chat_permissions(id);
+                    }
                 }
                 if let AgentEvent::Usage {
                     input_tokens,
@@ -965,6 +1164,10 @@ impl App {
                 }
                 self.refresh_sidebar();
                 self.after_run(id, status);
+                self.ask_chat_permissions(id);
+                if self.current == Some(id) {
+                    self.refresh_permissions();
+                }
                 crate::sync::start_with(self, true);
             }
         }
@@ -1016,6 +1219,7 @@ impl App {
         let c = &self.config;
         let w = &self.window;
         w.set_phone_yolo(c.allow_phone_yolo);
+        w.set_phone_approvals(c.allow_phone_approvals);
         w.set_computer_relay(!c.disable_computer_relay);
         w.set_server_url(c.server_url.clone().unwrap_or_default().into());
         w.set_token(c.token.clone().unwrap_or_default().into());
@@ -1050,6 +1254,7 @@ impl App {
         let w = &self.window;
         let mut c = self.config.clone();
         c.allow_phone_yolo = w.get_phone_yolo();
+        c.allow_phone_approvals = w.get_phone_approvals();
         c.disable_computer_relay = !w.get_computer_relay();
         c.server_url = Some(w.get_server_url().trim().to_string()).filter(|s| !s.is_empty());
         c.token = Some(w.get_token().trim().to_string()).filter(|s| !s.is_empty());
@@ -1110,12 +1315,27 @@ impl App {
             || self.summary_runs.contains_key(&helpers::summary_id(id))
     }
 
+    /// Kör chatten med Full access just nu, oavsett vad som gäller nästa tur?
+    pub fn runs_with_full_access(&self, id: Uuid) -> bool {
+        self.runs.get(&id).is_some_and(|r| r.yolo)
+    }
+
+    /// Chatten som en sidoagents eller sammanfattnings körning `id` hör till.
+    pub fn helper_run_owner(&self, id: Uuid) -> Option<Uuid> {
+        let (side, summary) = (crate::side::side_id(id), helpers::summary_id(id));
+        if self.side_runs.contains_key(&side) {
+            return Some(side);
+        }
+        self.summary_runs.contains_key(&summary).then_some(summary)
+    }
+
     pub fn attach_remote(&mut self, id: Uuid, run: crate::remote::RemoteRun) {
         self.update_session(id, |s| s.status = RunStatus::Running);
         self.runs.insert(
             id,
             Running {
                 ctl: RunCtl::Remote(run),
+                yolo: false,
                 started: Instant::now(),
             },
         );

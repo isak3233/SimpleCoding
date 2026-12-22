@@ -53,6 +53,16 @@ pub struct Remotes {
     connecting: HashSet<String>,
     imported: bool,
     refresh: bool,
+    /// Senaste svaren från VM:arna: (VM, mapp) och chat.
+    pub folder_trust: HashMap<(String, String), FolderTrust>,
+    pub allowed_tools: HashMap<Uuid, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FolderTrust {
+    /// Mappen har egna Claude-inställningar (hooks, MCP-servrar).
+    pub has_settings: bool,
+    pub trusted: bool,
 }
 
 impl Remotes {
@@ -292,6 +302,11 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
     );
     let _ = tx.send(ClientMsg::Sessions);
     follow_current(app);
+    if let Some(s) = app.current_session()
+        && matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
+    {
+        app.ask_chat_permissions(s.id);
+    }
     refresh_relay(app);
     tx
 }
@@ -411,6 +426,13 @@ pub fn queue_request(app: &mut App, name: &str, msg: ClientMsg) {
         app.status(e);
     }
 }
+/// Som `queue_request`, men bara om VM:en redan är ansluten. Får aldrig blockera UI-tråden.
+pub fn ask(app: &App, name: &str, msg: ClientMsg) -> bool {
+    app.remote
+        .connections
+        .get(name)
+        .is_some_and(|c| c.tx.send(msg).is_ok())
+}
 pub fn publish_queue(app: &App, session_id: Uuid) {
     for c in app
         .remote
@@ -472,6 +494,11 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
         .meta(&seq_key(id))?
         .and_then(|v| v.parse().ok())
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
+    handle(app, name, msg);
 }
 
 fn handle(app: &mut App, name: &str, msg: ServerMsg) {
@@ -536,9 +563,45 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             status,
             ..
         } => output(app, name, session_id, seq, RunOutput::Exit(status)),
-        ServerMsg::Task { task } => {
-            let _ = app.store.upsert_task(&task);
-            app.show_tasks();
+        ServerMsg::Task { task } => import::save_task(&app.store, name, &task).map(|saved| {
+            if saved && app.show_tasks() {
+                app.window.invoke_follow_if_pinned();
+            }
+        }),
+        ServerMsg::FolderTrust {
+            path,
+            has_settings,
+            trusted,
+            error,
+        } => {
+            let key = (name.to_string(), path.clone());
+            if let Some(e) = error {
+                app.remote.folder_trust.remove(&key);
+                app.status(format!("Cannot check the folder on {name}: {e}"));
+            } else {
+                app.remote.folder_trust.insert(
+                    key,
+                    FolderTrust {
+                        has_settings,
+                        trusted,
+                    },
+                );
+            }
+            if app.current_session().is_some_and(|s| {
+                matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
+                    && s.workdir == path
+            }) {
+                app.refresh_permissions();
+            }
+            Ok(())
+        }
+        ServerMsg::AllowedTools { session_id, tools } => {
+            if app.vm_of(session_id).as_deref() == Some(name) {
+                app.remote.allowed_tools.insert(session_id, tools);
+                if app.current_session().is_some_and(|s| s.id == session_id) {
+                    app.refresh_permissions();
+                }
+            }
             Ok(())
         }
         ServerMsg::Running { .. } | ServerMsg::Dir { .. } | ServerMsg::Usage { .. } => Ok(()),
@@ -547,6 +610,9 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 "register_computer",
                 "computer_sessions",
                 "unregister_computer",
+                // Äldre daemoner: knapparna för VM-chattar visas då inte.
+                "`folder_trust`",
+                "`allowed_tools`",
             ]
             .iter()
             .any(|tag| message.contains(tag)) =>
@@ -570,6 +636,9 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
 }
 
 fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_store::Result<()> {
+    if !import::belongs_to(&app.store, name, id, app.helper_run_owner(id))? {
+        return Ok(());
+    }
     // A user event following Done can start an unattended daemon turn. Give
     // it a live Stop handle, while keeping historical imports side-effect free.
     if !app.has_run(id)
@@ -634,7 +703,15 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
             }
             app.remote.refresh = true;
         }
+        let ask_perms = matches!(out, RunOutput::Exit(_))
+            || matches!(
+                &out,
+                RunOutput::Event(AgentEvent::ApprovalResolved { answer, .. }) if answer.always_for_chat
+            );
         app.remote.imported |= c.imports.accept(&app.store, name, id, seq, out)?;
+        if ask_perms && app.current_session().is_some_and(|s| s.id == id) {
+            app.ask_chat_permissions(id);
+        }
     }
     Ok(())
 }
@@ -667,7 +744,8 @@ pub fn refresh_relay(app: &mut App) {
         }
         return;
     }
-    let mut sessions = relay::sessions(app.sessions());
+    let owned = app.store.owned_sessions().unwrap_or_default();
+    let mut sessions = relay::sessions(app.sessions(), &owned);
     for s in &mut sessions {
         s.needs_approval = app.needs_approval(s.session_id);
     }
@@ -675,16 +753,21 @@ pub fn refresh_relay(app: &mut App) {
     if c.relay
         .checked
         .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-        || c.relay
-            .capabilities
-            .as_ref()
-            .is_some_and(|caps| caps.allow_yolo != app.config.allow_phone_yolo)
+        || c.relay.capabilities.as_ref().is_some_and(|caps| {
+            caps.allow_yolo != app.config.allow_phone_yolo
+                || caps.allow_approvals != app.config.allow_phone_approvals
+        })
     {
         c.relay.checked = Some(Instant::now());
-        let Ok(projects) = app.store.projects() else {
+        let Ok(projects) = relay::own_projects(&app.store) else {
             return;
         };
-        let caps = relay::capabilities(&projects, &app.catalog, app.config.allow_phone_yolo);
+        let caps = relay::capabilities(
+            &projects,
+            &app.catalog,
+            app.config.allow_phone_yolo,
+            app.config.allow_phone_approvals,
+        );
         if c.relay.capabilities.as_ref() != Some(&caps) {
             match relay::registration(&app.store, caps.clone()) {
                 Ok(msg) => {
@@ -742,8 +825,8 @@ fn create_phone_chat(
     if let Err(e) = app.insert_chat(session) {
         return reject(&format!("Could not create chat: {e}"));
     }
-    app.send_text(id, chat.text.trim().into());
-    if let Some(session) = relay::sessions(app.sessions())
+    app.send_from_phone(id, chat.text.trim().into());
+    if let Some(session) = relay::sessions(app.sessions(), &[id].into())
         .into_iter()
         .find(|s| s.session_id == id)
     {
@@ -756,6 +839,7 @@ fn create_phone_chat(
 }
 
 fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) {
+    let running_yolo = app.runs_with_full_access(id);
     let Some(c) = app
         .remote
         .connections
@@ -766,7 +850,10 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
     };
     let tx = c.tx.clone();
     let stored = app.store.session(id).ok().flatten();
-    if let Err(message) = relay::validate(stored.as_ref(), &action) {
+    let owned = app.store.owned_sessions().is_ok_and(|o| o.contains(&id));
+    if let Err(message) =
+        relay::validate(stored.as_ref(), owned, running_yolo, &action, &app.config)
+    {
         let _ = tx.send(ClientMsg::ComputerError {
             request_id,
             message: message.into(),
@@ -794,10 +881,10 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
             publish_queue(app, id);
         }
         Action::Answer(answer) => app.answer_approval(id, answer, "Phone"),
-        Action::Send(text) => app.send_text(id, text),
-        Action::Enqueue(text, source) => app.enqueue(id, text, source),
+        Action::Send(text) => app.send_from_phone(id, text),
+        Action::Enqueue(text, source) => app.enqueue_from(id, text, source, true),
         Action::Remove(key) => app.queue_action(id, key, false),
-        Action::SendNow(key) => app.queue_action(id, key, true),
+        Action::SendNow(key) => app.send_now_from_phone(id, key),
         Action::Cancel => app.stop_chat(id),
     }
 }

@@ -172,6 +172,12 @@ fn show_sessions(
 
     sessions
 }
+/// Which approval choices the card offers for the open chat.
+fn show_rights(w: &Phone, computers: &Computers) {
+    let (allow, always) = computers.approval_rights();
+    w.set_approval_can_allow(allow);
+    w.set_approval_can_always(always);
+}
 fn show_queue(w: &Phone, items: &[sc_core::queue::QueuedMessage]) {
     let rows: Vec<_> = items
         .iter()
@@ -184,16 +190,32 @@ fn show_queue(w: &Phone, items: &[sc_core::queue::QueuedMessage]) {
         .collect();
     w.set_queue_rows(ModelRc::from(rows.as_slice()));
 }
+fn show_earlier(w: &Phone, c: &mut Chat) {
+    if c.window_start.unwrap_or(0) == 0 {
+        return;
+    }
+    w.invoke_prepare_prepend();
+    sync_chat(w, c, true);
+}
+
 fn show_chat(w: &Phone, c: &mut Chat) {
+    sync_chat(w, c, false);
+}
+
+fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     w.set_approval(
         c.approvals
             .card()
-            .map(|(r, status)| ApprovalView {
-                key: r.id.as_str().into(),
-                tool: r.tool.as_str().into(),
-                summary: r.summary.as_str().into(),
-                input: r.input_json.as_str().into(),
-                status: status.into(),
+            .map(|(r, status)| {
+                let shown = r.shown();
+                ApprovalView {
+                    key: r.id.as_str().into(),
+                    tool: shown.tool.into(),
+                    summary: shown.summary.into(),
+                    input: shown.input.into(),
+                    status: status.into(),
+                    cut: shown.cut,
+                }
             })
             .unwrap_or_default(),
     );
@@ -201,29 +223,138 @@ fn show_chat(w: &Phone, c: &mut Chat) {
     w.set_agent(c.info.provider.label().into());
     w.set_quota(c.quota.as_str().into());
     w.set_context_use(usage::context(c.context.0, c.context.1).into());
-    w.set_running(c.info.running || c.seq < c.info.last_seq);
+    let running = c.info.running || c.seq < c.info.last_seq;
+    w.set_running(running);
     let model = w.get_bubbles();
     let rows = model
         .as_any()
         .downcast_ref::<VecModel<Bubble>>()
         .expect("mutable chat model");
-    for (index, i) in c.items.iter().enumerate().skip(c.dirty_from) {
-        let row = render::bubble(&i.label, &i.text, i.error, i.tool.is_some(), i.at);
-        #[cfg(debug_assertions)]
-        if !row.tool && !row.sent.is_empty() {
-            println!("e2e: daemon bubble time {}", row.sent);
+    if rows.row_count() == 0 {
+        c.rows.clear();
+        c.window_start = None;
+        c.rendered_items = 0;
+    }
+    let prev_items = c.rendered_items;
+    let prev_window_start = c.window_start;
+    let mut prev_rows = std::mem::take(&mut c.rows);
+    let following = w.get_chat_follow();
+    let user_sent = !reveal_earlier
+        && c.items
+            .iter()
+            .skip(prev_items)
+            .any(|i| i.role == sc_core::Role::User);
+    let grouped = sc_core::tools::group(&c.tool_entries(), running);
+    let window = sc_core::tools::visible_window(
+        prev_window_start,
+        grouped.len(),
+        following || user_sent,
+        reveal_earlier,
+    );
+    let new_start = window.start;
+    let visible = &grouped[window];
+    let prev_start = prev_window_start.unwrap_or(new_start);
+    let build_bubble = |row: &sc_core::tools::Row| match row {
+        sc_core::tools::Row::Single(i) => {
+            let item = &c.items[*i];
+            let b = render::bubble(
+                &item.label,
+                &item.text,
+                item.error,
+                item.tool.is_some(),
+                item.at,
+            );
+            #[cfg(debug_assertions)]
+            if !b.tool && !b.sent.is_empty() {
+                println!("e2e: daemon bubble time {}", b.sent);
+            }
+            #[cfg(debug_assertions)]
+            if item.label == "Side agent" {
+                println!("e2e: side reply");
+            }
+            b
         }
-        #[cfg(debug_assertions)]
-        if i.label == "Side agent" {
-            println!("e2e: side reply");
+        sc_core::tools::Row::ToolRun(run) => {
+            render::tool_run(run, &c.items, c.expanded_runs.contains(&run.range.start))
         }
-        if index < rows.row_count() {
-            rows.set_row_data(index, row)
-        } else {
-            rows.push(row)
+    };
+    let mut any_updated = false;
+    let mut skip_fresh = 0usize;
+    if rows.row_count() == prev_rows.len() && !prev_rows.is_empty() && prev_start != new_start {
+        if new_start < prev_start && prev_start <= grouped.len() {
+            let added = prev_start - new_start;
+            for (i, row) in visible.iter().take(added).enumerate() {
+                rows.insert(i, build_bubble(row));
+            }
+            let mut shifted = Vec::with_capacity(added + prev_rows.len());
+            shifted.extend_from_slice(&visible[..added]);
+            shifted.append(&mut prev_rows);
+            prev_rows = shifted;
+            skip_fresh = added;
+            any_updated = true;
+        } else if new_start > prev_start {
+            let removed = (new_start - prev_start).min(rows.row_count());
+            for _ in 0..removed {
+                rows.remove(0);
+            }
+            prev_rows.drain(..removed);
+            any_updated = true;
         }
     }
+    for (row_idx, row) in visible.iter().enumerate().skip(skip_fresh) {
+        let row_end = match row {
+            sc_core::tools::Row::Single(i) => i + 1,
+            sc_core::tools::Row::ToolRun(r) => r.range.end,
+        };
+        let changed = row_idx >= rows.row_count()
+            || prev_rows.get(row_idx) != Some(row)
+            || row_end > c.dirty_from;
+        if !changed {
+            continue;
+        }
+        any_updated = true;
+        let bubble = build_bubble(row);
+        if row_idx < rows.row_count() {
+            rows.set_row_data(row_idx, bubble);
+        } else {
+            rows.push(bubble);
+        }
+    }
+    while rows.row_count() > visible.len() {
+        rows.remove(rows.row_count() - 1);
+        any_updated = true;
+    }
+    c.rows = visible.to_vec();
+    c.window_start = (!grouped.is_empty()).then_some(new_start);
+    c.rendered_items = c.items.len();
     c.dirty_from = c.items.len();
+    w.set_hidden_messages(new_start as i32);
+    if reveal_earlier {
+        // Scroll position is anchored by prepare_prepend(); do not jump.
+    } else if user_sent {
+        w.invoke_stick_to_bottom();
+    } else if any_updated {
+        w.invoke_clear_scroll_suppress();
+    }
+}
+
+fn toggle_tool_run(w: &Phone, c: &mut Chat, start: usize) {
+    w.invoke_suppress_next_scroll();
+    c.toggle_run(start);
+    if let Some(row_idx) = c.rows.iter().position(|row| match row {
+        sc_core::tools::Row::ToolRun(run) => run.range.start == start,
+        sc_core::tools::Row::Single(_) => false,
+    }) && let sc_core::tools::Row::ToolRun(run) = &c.rows[row_idx]
+    {
+        let model = w.get_bubbles();
+        if let Some(rows) = model.as_any().downcast_ref::<VecModel<Bubble>>()
+            && row_idx < rows.row_count()
+        {
+            let expanded = c.expanded_runs.contains(&start);
+            rows.set_row_data(row_idx, render::tool_run(run, &c.items, expanded));
+        }
+        c.dirty_from = c.items.len();
+    }
 }
 
 struct App {
@@ -233,6 +364,7 @@ struct App {
     link: Option<Link>,
     sessions: Vec<SessionInfo>,
     chat: Option<Chat>,
+    readonly_chat: Option<Chat>,
     summary_runs: HashMap<Uuid, String>,
     tasks: HashMap<Uuid, Vec<sc_core::Task>>,
     computers: Computers,
@@ -283,6 +415,7 @@ impl App {
             }
         }
         w.set_folders(ModelRc::from(folders.as_slice()));
+        show_rights(w, &self.computers);
     }
     fn request_usage(&mut self, w: &Phone, check_claude: bool) {
         if self.usage_pending.is_none() && w.get_online() {
@@ -314,6 +447,8 @@ impl App {
             });
         }
         self.chat = None;
+        self.readonly_chat = None;
+        show_rights(w, &self.computers);
         w.set_detail_open(false);
         w.set_helpers_open(false);
         helpers::cards(w, &[]);
@@ -323,12 +458,17 @@ impl App {
         w.set_show_note(false);
         w.set_side_working(false);
         w.set_readonly("".into());
+        w.set_chat_follow(true);
+        w.set_chat_suppress_scroll(false);
+        w.set_chat_prepend_pending(false);
+        w.set_hidden_messages(0);
         w.set_page(1);
         w.set_draft("".into());
         w.set_bubbles(Default::default());
         self.send(ClientMsg::Sessions);
     }
     fn open(&mut self, w: &Phone, mut c: Chat) {
+        self.readonly_chat = None;
         if w.get_online() {
             self.send(c.attach())
         }
@@ -340,8 +480,10 @@ impl App {
         c.set_quota(self.quotas.get(&c.info.provider));
         self.show_helpers(w, c.info.session_id);
         show_queue(w, &c.queue);
+        show_rights(w, &self.computers);
         show_chat(w, &mut c);
         self.chat = Some(c);
+        w.invoke_stick_to_bottom();
         w.set_page(3);
     }
     fn browse(&mut self, w: &Phone, msg: ClientMsg) {
@@ -713,10 +855,53 @@ fn android_main(app: slint::android::AndroidApp) {
     run(dir).unwrap();
 }
 
+/// Nyckeln, token och chattarna får inte följa med i Androids säkerhetskopia.
+/// `no_backup` bredvid `files` är Androids egen mapp för det (`getNoBackupFilesDir`).
+fn private_dir(files: &Path) -> Result<PathBuf> {
+    if !cfg!(target_os = "android") {
+        return Ok(files.into());
+    }
+    let private = files
+        .parent()
+        .context("Private storage unavailable")?
+        .join("no_backup");
+    move_private(files, &private)?;
+    Ok(private)
+}
+
+/// Flyttar filer från äldre versioner. `settings.json` sist, så att ett avbrott görs om.
+fn move_private(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    let all: Vec<_> = fs::read_dir(from)?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    // Kan finnas kvar efter en avbruten sparning.
+    for name in &all {
+        if name == "settings.tmp" || (name.starts_with("sync-") && name.ends_with(".partial")) {
+            let _ = fs::remove_file(from.join(name));
+        }
+    }
+    let mut names: Vec<_> = all
+        .into_iter()
+        .filter(|n| n == "settings.json" || (n.starts_with("sync-") && n.ends_with(".json")))
+        .collect();
+    names.sort_by_key(|n| n == "settings.json");
+    for name in names {
+        let (old, new) = (from.join(&name), to.join(&name));
+        if new.exists() {
+            fs::remove_file(old)?;
+        } else {
+            fs::rename(old, new)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(dir: PathBuf) -> Result<()> {
     use std::{cell::RefCell, rc::Rc};
     fs::create_dir_all(&dir)?;
-    let path = dir.join("settings.json");
+    let private = private_dir(&dir)?;
+    let path = private.join("settings.json");
     let settings = if path.exists() {
         serde_json::from_slice(&fs::read(&path)?)
             .ok()
@@ -737,6 +922,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         link: None,
         sessions: vec![],
         chat: None,
+        readonly_chat: None,
         summary_runs: Default::default(),
         tasks: Default::default(),
         computers: Default::default(),
@@ -846,26 +1032,31 @@ pub fn run(dir: PathBuf) -> Result<()> {
                     a.open_computer(ui, s.clone(), host);
                     return Ok(());
                 }
-                let (note, bubbles) = a.cache.history(s.session_id);
+                let (note, items) = a.cache.history_items(s.session_id);
                 #[cfg(debug_assertions)]
                 println!(
                     "e2e: opened synced chat {} with {} messages",
                     s.session_id,
-                    bubbles.len()
+                    items.len()
                 );
-                ui.set_readonly(note.into());
-                ui.set_project(basename(&s.workdir).into());
-                ui.set_running(false);
-                ui.set_agent(s.provider.label().into());
-                ui.set_quota("".into());
-                ui.set_context_use("".into());
-                ui.set_bubbles(ModelRc::from(bubbles.as_slice()));
                 #[cfg(debug_assertions)]
-                for row in bubbles {
-                    if !row.tool && !row.sent.is_empty() {
-                        println!("e2e: synced bubble time {}", row.sent);
+                for item in &items {
+                    if item.tool.is_none() {
+                        let sent = sc_core::message_time::label(item.at);
+                        if !sent.is_empty() {
+                            println!("e2e: synced bubble time {sent}");
+                        }
                     }
                 }
+                let mut ro = Chat::new(s.clone(), false);
+                ro.info.running = false;
+                ro.items = items;
+                ro.dirty_from = 0;
+                ui.set_readonly(note.into());
+                ui.set_bubbles(ModelRc::new(VecModel::default()));
+                show_chat(ui, &mut ro);
+                a.readonly_chat = Some(ro);
+                ui.invoke_stick_to_bottom();
                 ui.set_page(3);
                 return Ok(());
             }
@@ -1005,7 +1196,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
             && let Some(c) = &a.chat
         {
             let session_id = c.info.session_id;
-            let answer = sc_core::ApprovalAnswer::new(key.to_string(), allow, always);
+            let Some(answer) = a.computers.approval_answer(key.to_string(), allow, always) else {
+                return Ok(());
+            };
             a.send(if let Some(computer_id) = a.computers.current {
                 ClientMsg::ComputerApprovalAnswer {
                     computer_id,
@@ -1040,6 +1233,16 @@ pub fn run(dir: PathBuf) -> Result<()> {
             });
         }
     });
+    callback!(on_toggle_tool_run, |a, ui, start| {
+        if let Some(c) = a.chat.as_mut().or(a.readonly_chat.as_mut()) {
+            toggle_tool_run(ui, c, start.max(0) as usize);
+        }
+    });
+    callback!(on_show_earlier, |a, ui| {
+        if let Some(c) = a.chat.as_mut().or(a.readonly_chat.as_mut()) {
+            show_earlier(ui, c);
+        }
+    });
     callback!(on_send, |a, ui| {
         let prompt = ui.get_draft();
         if let Some(c) = &a.chat
@@ -1052,6 +1255,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             a.send(c.submit(a.computers.current, ui.get_running(), prompt.to_string()));
             ui.set_running(true);
             ui.set_draft("".into());
+            ui.invoke_stick_to_bottom();
         }
     });
     callback!(on_stop, |a, ui| {
@@ -1133,3 +1337,34 @@ pub fn run(dir: PathBuf) -> Result<()> {
 mod screenshot;
 #[cfg(not(target_os = "android"))]
 pub use screenshot::screenshots;
+
+#[cfg(test)]
+mod private_files {
+    use super::*;
+
+    #[test]
+    fn older_files_leave_the_backed_up_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (files, private) = (tmp.path().join("files"), tmp.path().join("no_backup"));
+        fs::create_dir(&files).unwrap();
+        move_private(&files, &private).unwrap();
+        for name in [
+            "settings.json",
+            "settings.tmp",
+            "sync-1.json",
+            "sync-2.partial",
+            "e2e-pairing.txt",
+        ] {
+            fs::write(files.join(name), "old").unwrap();
+        }
+        fs::write(private.join("sync-1.json"), "new").unwrap();
+        move_private(&files, &private).unwrap();
+        let read = |name| fs::read_to_string(private.join(name)).unwrap();
+        assert_eq!([read("settings.json"), read("sync-1.json")], ["old", "new"]);
+        let left: Vec<_> = fs::read_dir(&files)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["e2e-pairing.txt"]);
+    }
+}

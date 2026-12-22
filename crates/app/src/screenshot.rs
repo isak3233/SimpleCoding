@@ -1,5 +1,7 @@
 //! Rendera demovyer utan fönstersystem eller externa agentprocesser.
-use crate::{App, CliRow, LimitBar, MainWindow, QuestionOption, QuestionView, TokenRow, UsageRow};
+use crate::{
+    App, CliRow, LimitBar, MainWindow, PhoneRow, QuestionOption, QuestionView, TokenRow, UsageRow,
+};
 use anyhow::{Result, ensure};
 use sc_core::{Message, Project, Provider, Role, RunStatus, Session, Target, Task};
 use sc_store::Store;
@@ -88,6 +90,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let w = MainWindow::new()?;
     let mut app = App::new(w.clone_strong(), store, Default::default());
     app.select_chat(id);
+    app.toggle_run(2);
     app.toggle_item(2);
     w.show()?;
     w.window().set_size(PhysicalSize::new(1160, 900));
@@ -177,6 +180,7 @@ pub fn run(dir: &Path) -> Result<()> {
     let messages = w.get_messages();
     let mut tool = messages.row_data(2).unwrap();
     tool.open = true;
+    tool.step_label = "1 step".into();
     messages.set_row_data(2, tool.clone());
     w.set_running(true);
     save("running.png")?;
@@ -396,6 +400,38 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_saved_host(w.get_host());
         w.set_saved_port(w.get_port());
         save(&format!("edit-vm-{theme}.png"))?;
+        w.set_phone_rows(
+            [
+                PhoneRow {
+                    created: "2026-12-22 14:05".into(),
+                    short: "0a1b2c3d".into(),
+                    fingerprint: "SHA256:fake-phone-1".into(),
+                    comment: "simplecoding-phone-2026-12-22T14-05-0a1b2c3d".into(),
+                },
+                PhoneRow {
+                    created: "Unknown date".into(),
+                    short: "9f8e7d6c".into(),
+                    fingerprint: "SHA256:fake-phone-2".into(),
+                    comment: "simplecoding-phone-legacy".into(),
+                },
+            ]
+            .as_slice()
+            .into(),
+        );
+        w.set_phones_open(true);
+        save(&format!("paired-phones-{theme}.png"))?;
+        w.set_removing_phone_fp("SHA256:fake-phone-1".into());
+        w.set_removing_phone_short("0a1b2c3d".into());
+        w.set_removing_phone_created("2026-12-22 14:05".into());
+        save(&format!("remove-phone-confirm-{theme}.png"))?;
+        w.set_removing_phone_fp("".into());
+        w.set_removing_phone_short("".into());
+        w.set_removing_phone_created("".into());
+        w.set_confirming_token(true);
+        save(&format!("change-token-confirm-{theme}.png"))?;
+        w.set_confirming_token(false);
+        w.set_phones_open(false);
+        w.set_phone_rows(Default::default());
         let fake = format!("SCPAIR2:{}:", "FAKE-PAIRING-EXAMPLE".repeat(10));
         w.set_pair_qr(slint::Image::from_rgb8(
             crate::pair_phone::qr(&fake).map_err(anyhow::Error::msg)?,
@@ -409,8 +445,224 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_settings_open(false);
         w.set_picking(true);
         save(&format!("remote-folder-{theme}.png"))?;
+        w.set_new_folder_open(true);
+        w.set_new_folder_name("my-project".into());
+        save(&format!("new-folder-{theme}.png"))?;
+        w.set_new_folder_open(false);
+        w.set_new_folder_name("".into());
         w.set_picking(false);
     }
+    // Security UI states: untrusted folder notice, trust confirmation, chat options with reset.
+    app.select_chat(id);
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        w.set_folder_untrusted_notice(true);
+        save(&format!("untrusted-folder-{theme}.png"))?;
+        w.set_trusting_folder_id(id.to_string().into());
+        w.set_trusting_folder_path("/demo/SimpleCoding".into());
+        save(&format!("trust-folder-confirm-{theme}.png"))?;
+        w.set_trusting_folder_id("".into());
+        w.set_trusting_folder_path("".into());
+        w.set_folder_untrusted_notice(false);
+        w.set_folder_trusted_settings(true);
+        w.set_allowed_tools("Bash, Edit".into());
+        save(&format!("chat-options-reset-{theme}.png"))?;
+        w.set_folder_trusted_settings(false);
+        w.set_allowed_tools("".into());
+    }
+    // Compact tool rows & auto-scroll button screenshots (light and dark).
+    {
+        let project = app.store.projects()?.into_iter().next().unwrap();
+        let mut compact = Session::new(&project, Provider::Claude);
+        compact.title = "Compact tool calls".into();
+        app.store.upsert_session(&compact)?;
+        let cid = compact.id;
+        for i in 1..=6 {
+            app.store.add_message(&Message::new(
+                cid,
+                Role::User,
+                "",
+                &format!("Check step {i} of the refactor."),
+            ))?;
+            app.store.add_message(&Message::new(
+                cid,
+                Role::Assistant,
+                "",
+                &format!("Reviewed step {i}.\n- Verified layout behavior\n- Checked edge cases"),
+            ))?;
+        }
+        app.store.add_message(&Message::new(
+            cid,
+            Role::User,
+            "",
+            "Run the test suite and fix the scrolling regression.",
+        ))?;
+        let run_start = 13usize;
+        let tool_specs = [
+            (
+                "Read",
+                "crates/app/src/app.rs",
+                "fn show_chat(&mut self) {}",
+            ),
+            (
+                "Read",
+                "crates/app/ui/main.slint",
+                "chat-list := ScrollView {}",
+            ),
+            ("Read", "crates/core/src/tools.rs", "pub fn group(...)"),
+            ("Bash", "```sh\ncargo check -p sc-core\n```", "Finished dev"),
+            (
+                "Bash (failed)",
+                "```sh\ncargo test -p simplecoding scroll\n```",
+                "1 failed: desktop_scroll_stays_pinned",
+            ),
+            ("Bash", "```sh\ngit diff --stat\n```", "3 files changed"),
+            (
+                "Edit",
+                "crates/app/ui/main.slint\n```diff\n-chat-list := ListView {\n+chat-list := ScrollView {\n```",
+                "Updated 2 lines",
+            ),
+            ("Bash", "```sh\ncargo test -p sc-core\n```", "41 passed"),
+            (
+                "Bash",
+                "```sh\ncargo test -p simplecoding\n```",
+                "62 passed",
+            ),
+            (
+                "Bash",
+                "```sh\ncargo test -p simplecoding-mobile\n```",
+                "25 passed",
+            ),
+            ("Bash", "```sh\ncargo fmt --all --check\n```", "ok"),
+            (
+                "Bash",
+                "```sh\ncargo clippy --all-targets\n```",
+                "0 warnings",
+            ),
+        ];
+        for (name, body, detail) in tool_specs {
+            let mut m = Message::new(cid, Role::Tool, name, body);
+            m.detail = detail.into();
+            app.store.add_message(&m)?;
+        }
+        app.store.add_message(&Message::new(
+            cid,
+            Role::Assistant,
+            "",
+            "Fixed the scrolling regression by replacing the virtualized list with `ScrollView` and grouping consecutive tool calls into one row.",
+        ))?;
+        app.reload();
+        app.select_chat(cid);
+        slint::platform::update_timers_and_animations();
+        let _ = w.window().take_snapshot()?;
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-compact-finished-{theme}.png"))?;
+        }
+
+        // Expanded run with Edit step opened to show diff/output.
+        app.toggle_run(run_start);
+        app.toggle_item(run_start + 6);
+        w.invoke_scroll_to_bottom();
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-compact-expanded-{theme}.png"))?;
+        }
+        app.toggle_item(run_start + 6);
+        app.toggle_run(run_start);
+
+        // Scrolled up with round down-arrow button above composer.
+        w.invoke_scroll_to_bottom();
+        let _ = w.window().take_snapshot()?;
+        let list_pos = slint::LogicalPosition::new(700.0, 420.0);
+        for _ in 0..6 {
+            w.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: list_pos,
+                delta_x: 0.0,
+                delta_y: 160.0,
+            });
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-scrolled-up-{theme}.png"))?;
+        }
+
+        // Collapsed while running: "Bash · cargo test" + "12 steps".
+        w.invoke_scroll_to_bottom();
+        app.transcript(cid)
+            .add(Role::User, "", "Run all checks again.");
+        for _ in 0..11 {
+            app.transcript(cid).apply(&sc_core::AgentEvent::ToolCall {
+                id: "done".into(),
+                name: "Read".into(),
+                input: r#"{"file_path":"src/main.rs"}"#.into(),
+            });
+            app.transcript(cid).apply(&sc_core::AgentEvent::ToolResult {
+                id: "done".into(),
+                output: "ok".into(),
+                is_error: false,
+            });
+        }
+        app.transcript(cid).apply(&sc_core::AgentEvent::ToolCall {
+            id: "live".into(),
+            name: "Bash".into(),
+            input: r#"{"command":"cargo test"}"#.into(),
+        });
+        app.show_chat();
+        let msgs = w.get_messages();
+        let last_idx = msgs.row_count() - 1;
+        let mut live_row = msgs.row_data(last_idx).unwrap();
+        live_row.open = true;
+        live_row.title = "Bash · cargo test".into();
+        live_row.step_label = "12 steps".into();
+        msgs.set_row_data(last_idx, live_row);
+        w.set_running(true);
+        w.invoke_scroll_to_bottom();
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-compact-running-{theme}.png"))?;
+        }
+        w.set_running(false);
+
+        // Long chat scrolled to top to show "Show earlier messages (N)" button.
+        let mut long_demo = Session::new(&project, Provider::Claude);
+        long_demo.title = "Long conversation".into();
+        app.store.upsert_session(&long_demo)?;
+        for i in 1..=55 {
+            app.store.add_message(&Message::new(
+                long_demo.id,
+                Role::User,
+                "",
+                &format!("Check item {i} in the migration checklist."),
+            ))?;
+            app.store.add_message(&Message::new(
+                long_demo.id,
+                Role::Assistant,
+                "",
+                &format!("Item {i} verified and passing."),
+            ))?;
+        }
+        app.reload();
+        app.select_chat(long_demo.id);
+        // The list must be laid out before it can be scrolled.
+        for top in [false, true] {
+            if top {
+                w.invoke_scroll_to_top();
+            }
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                let _ = w.window().take_snapshot()?;
+            }
+        }
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-show-earlier-{theme}.png"))?;
+        }
+        app.select_chat(id);
+    }
+
     w.invoke_set_dark(false);
     w.set_search_text("missing".into());
     app.search("missing");
@@ -485,5 +737,717 @@ echo '{"type":"result","is_error":false,"usage":{}}'
     assert_eq!(w.get_queue_rows().row_count(), 1);
     app.send("/queue clear");
     assert_eq!(w.get_queue_rows().row_count(), 0);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_chat_scrolling_and_tool_rows() -> Result<()> {
+    if std::env::var_os("SC_DESKTOP_SCROLL_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::desktop_chat_scrolling_and_tool_rows",
+            ])
+            .env("SC_DESKTOP_SCROLL_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    let pump = |w: &MainWindow| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+    let assert_at_bottom = |w: &MainWindow, label: &str| {
+        let pos = w.invoke_chat_scroll_pos();
+        let bottom = w.invoke_chat_scroll_bottom();
+        assert!(
+            bottom < -100.0,
+            "{label}: expected scrollable chat, got bottom={bottom}"
+        );
+        assert!(
+            (pos - bottom).abs() <= 4.0,
+            "{label}: expected at bottom ({bottom}), got pos={pos}"
+        );
+    };
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/scroll", Target::Local);
+    store.upsert_project(&project)?;
+
+    let mut long_chat = Session::new(&project, Provider::Claude);
+    long_chat.title = "Long chat".into();
+    store.upsert_session(&long_chat)?;
+    for i in 0..14 {
+        store.add_message(&Message::new(
+            long_chat.id,
+            Role::User,
+            "",
+            &format!("Question {i}: check scrolling behavior."),
+        ))?;
+        store.add_message(&Message::new(
+            long_chat.id,
+            Role::Assistant,
+            "",
+            &format!(
+                "### Reply {i}\n\nLine 1 of reply {i} with details.\n- Bullet A for {i}\n- Bullet B for {i}\n\n```rust\nfn step_{i}() -> usize {{ {i} }}\n```"
+            ),
+        ))?;
+    }
+    // Consecutive tool calls at the end to test collapsing and expanding without jump.
+    let tool_run_start = 28;
+    for (idx, (name, body, detail)) in [
+        ("Read", "src/app.rs", "fn show_chat() {}"),
+        ("Read", "ui/main.slint", "chat-list := ListView {}"),
+        ("Bash (failed)", "```sh\ncargo test\n```", "1 test failed"),
+        (
+            "Edit",
+            "src/app.rs\n```diff\n-old\n+new\n```",
+            "Updated src/app.rs",
+        ),
+        ("Bash", "```sh\ncargo test\n```", "all tests passed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = Message::new(long_chat.id, Role::Tool, name, body);
+        m.detail = format!("{detail}\nline 2 for tool {idx}\nline 3\nline 4");
+        store.add_message(&m)?;
+    }
+    store.add_message(&Message::new(
+        long_chat.id,
+        Role::Assistant,
+        "",
+        "All tool calls finished and tests are green.",
+    ))?;
+
+    let mut delayed_chat = Session::new(&project, Provider::Claude);
+    delayed_chat.title = "Delayed history".into();
+    store.upsert_session(&delayed_chat)?;
+
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+
+    // 1. Open long chat -> lands at very bottom.
+    app.select_chat(long_chat.id);
+    pump(&w)?;
+    assert_at_bottom(&w, "open long chat");
+    assert!(w.get_chat_following(), "should follow after open");
+    assert!(
+        !w.get_show_scroll_down(),
+        "scroll-down button should be hidden at bottom"
+    );
+    // Verify the 5 consecutive tool calls collapsed into 1 row.
+    let msgs = w.get_messages();
+    assert_eq!(msgs.row_count(), 30); // 28 text + 1 tool run + 1 final assistant
+    let run_row = msgs.row_data(28).unwrap();
+    assert_eq!(run_row.role.as_str(), "tool");
+    assert_eq!(run_row.title.as_str(), "5 steps · Read 2, Bash 2, Edit 1");
+    assert_eq!(run_row.failed_label.as_str(), "1 failed");
+    assert!(!run_row.expanded);
+
+    // 2. Append & stream while at bottom -> follows automatically.
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "Streaming reply part 1.\n\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "stream chunk 1 while at bottom");
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "Streaming reply part 2 with more lines:\n- one\n- two\n- three\n- four\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "stream chunk 2 while at bottom");
+
+    // 3. Scroll up -> button appears; appending/streaming while scrolled up stays put.
+    let list_pos = slint::LogicalPosition::new(700.0, 350.0);
+    for _ in 0..6 {
+        w.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: list_pos,
+            delta_x: 0.0,
+            delta_y: 180.0,
+        });
+        pump(&w)?;
+    }
+    let scrolled_pos = w.invoke_chat_scroll_pos();
+    let bottom_before_append = w.invoke_chat_scroll_bottom();
+    assert!(
+        scrolled_pos > bottom_before_append + 100.0,
+        "expected scrolled up, pos={scrolled_pos}, bottom={bottom_before_append}"
+    );
+    assert!(
+        !w.get_chat_following(),
+        "should stop following after scroll up"
+    );
+    assert!(
+        w.get_show_scroll_down(),
+        "scroll-down button should be visible when scrolled up"
+    );
+
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "\nMore streamed text while user reads older messages.\nExtra line 1\nExtra line 2\nExtra line 3\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    let pos_after_stream = w.invoke_chat_scroll_pos();
+    assert!(
+        (pos_after_stream - scrolled_pos).abs() <= 4.0,
+        "scrolled-up view jumped on stream: before={scrolled_pos}, after={pos_after_stream}"
+    );
+    assert!(w.get_show_scroll_down());
+
+    // 4. Scroll-down button jumps back to bottom.
+    // Button is 36x36 at x = parent.width - 60, y = parent.height - 48 inside the chat area.
+    w.invoke_scroll_to_bottom();
+    pump(&w)?;
+    assert_at_bottom(&w, "after scroll-down button");
+    assert!(w.get_chat_following());
+    assert!(!w.get_show_scroll_down());
+
+    // 5. Expanding a tool row must not make the view jump (and survives streaming).
+    let pos_before_expand = w.invoke_chat_scroll_pos();
+    app.toggle_run(tool_run_start);
+    pump(&w)?;
+    let pos_after_expand = w.invoke_chat_scroll_pos();
+    assert!(
+        (pos_after_expand - pos_before_expand).abs() <= 4.0,
+        "expanding tool run jumped view: before={pos_before_expand}, after={pos_after_expand}"
+    );
+    assert!(w.get_messages().row_data(28).unwrap().expanded);
+
+    // Expanding an individual tool call inside the run must also not jump.
+    let pos_before_step = w.invoke_chat_scroll_pos();
+    app.toggle_item(tool_run_start + 3);
+    pump(&w)?;
+    let pos_after_step = w.invoke_chat_scroll_pos();
+    assert!(
+        (pos_after_step - pos_before_step).abs() <= 4.0,
+        "expanding individual step jumped view: before={pos_before_step}, after={pos_after_step}"
+    );
+    assert!(
+        w.get_messages()
+            .row_data(28)
+            .unwrap()
+            .steps
+            .row_data(3)
+            .unwrap()
+            .expanded
+    );
+
+    // Expanded state survives streaming a new tool call into an active run.
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::ToolCall {
+            id: "t1".into(),
+            name: "Bash".into(),
+            input: r#"{"command":"cargo test"}"#.into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    let new_run_idx = w.get_messages().row_count() - 1;
+    let new_run_start = w.get_messages().row_data(new_run_idx).unwrap().run_start as usize;
+    app.toggle_run(new_run_start);
+    pump(&w)?;
+    assert!(w.get_messages().row_data(new_run_idx).unwrap().expanded);
+    app.transcript(long_chat.id)
+        .apply(&sc_core::AgentEvent::ToolCall {
+            id: "t2".into(),
+            name: "Read".into(),
+            input: r#"{"file_path":"src/lib.rs"}"#.into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    let expanded_after_stream = w.get_messages().row_data(new_run_idx).unwrap();
+    assert!(
+        expanded_after_stream.expanded,
+        "expanded state must survive streaming new tool calls"
+    );
+    assert_eq!(expanded_after_stream.steps.row_count(), 2);
+
+    // 6. Sending a message while scrolled up jumps to bottom.
+    for _ in 0..5 {
+        w.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: list_pos,
+            delta_x: 0.0,
+            delta_y: 200.0,
+        });
+        pump(&w)?;
+    }
+    assert!(!w.get_chat_following());
+    app.transcript(long_chat.id)
+        .add(Role::User, "", "New user message");
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "after user sends message");
+
+    // 7. Opening a chat whose history arrives later lands at bottom.
+    app.select_chat(delayed_chat.id);
+    pump(&w)?;
+    for i in 0..50 {
+        app.transcript(delayed_chat.id)
+            .add(Role::User, "", &format!("Delayed prompt {i}"));
+        app.transcript(delayed_chat.id).add(
+            Role::Assistant,
+            "",
+            &format!("Delayed reply {i}\n- item 1\n- item 2\n- item 3"),
+        );
+    }
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "delayed history arrival");
+    assert_eq!(w.get_messages().row_count(), sc_core::tools::WINDOW_SIZE);
+    assert_eq!(w.get_hidden_messages(), 20);
+
+    // 8. "Show earlier messages" keeps scroll position, reveals 80 more, and resumes following at bottom.
+    let mut very_long = Session::new(&project, Provider::Claude);
+    very_long.title = "Very long chat".into();
+    app.store.upsert_session(&very_long)?;
+    for i in 0..100 {
+        app.store.add_message(&Message::new(
+            very_long.id,
+            Role::User,
+            "",
+            &format!("Earlier prompt {i}"),
+        ))?;
+        app.store.add_message(&Message::new(
+            very_long.id,
+            Role::Assistant,
+            "",
+            &format!("Earlier reply {i}\n- detail a\n- detail b"),
+        ))?;
+    }
+    app.reload();
+    app.select_chat(very_long.id);
+    pump(&w)?;
+    assert_at_bottom(&w, "open very long chat");
+    assert_eq!(w.get_messages().row_count(), sc_core::tools::WINDOW_SIZE);
+    assert_eq!(w.get_hidden_messages(), 120);
+
+    w.invoke_scroll_to_top();
+    pump(&w)?;
+    assert!(!w.get_chat_following());
+    let old_h = w.invoke_chat_scroll_height();
+    let old_y = w.invoke_chat_scroll_pos();
+    app.show_earlier();
+    pump(&w)?;
+    assert_eq!(
+        w.get_messages().row_count(),
+        sc_core::tools::WINDOW_SIZE * 2
+    );
+    assert_eq!(w.get_hidden_messages(), 40);
+    assert!(!w.get_chat_following());
+    let new_h = w.invoke_chat_scroll_height();
+    let new_y = w.invoke_chat_scroll_pos();
+    assert!(
+        new_h > old_h + 100.0,
+        "expected content height to grow: old={old_h}, new={new_h}"
+    );
+    let expected_y = old_y - (new_h - old_h);
+    assert!(
+        (new_y - expected_y).abs() <= 4.0,
+        "show earlier did not keep scroll position: old_y={old_y}, old_h={old_h}, new_h={new_h}, expected_y={expected_y}, new_y={new_y}"
+    );
+
+    // While expanded and not at bottom, streaming never removes rows from the top or jumps.
+    app.transcript(very_long.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "Streaming while reading earlier messages.\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_eq!(w.get_hidden_messages(), 40);
+    assert_eq!(
+        w.get_messages().row_count(),
+        sc_core::tools::WINDOW_SIZE * 2 + 1
+    );
+    assert!((w.invoke_chat_scroll_pos() - new_y).abs() <= 4.0);
+
+    // Returning to bottom resumes following and trims on subsequent growth.
+    w.invoke_scroll_to_bottom();
+    pump(&w)?;
+    assert_at_bottom(&w, "return to bottom after show earlier");
+    assert!(w.get_chat_following());
+    app.transcript(very_long.id)
+        .apply(&sc_core::AgentEvent::TextDelta {
+            text: "More text at bottom.\n".into(),
+        });
+    app.show_chat();
+    pump(&w)?;
+    assert_at_bottom(&w, "stream after returning to bottom");
+    assert!(w.get_messages().row_count() <= sc_core::tools::WINDOW_TRIM_AT);
+
+    // Keep PointerEventButton used for real click check if needed
+    let _ = PointerEventButton::Left;
+    w.hide()?;
+    Ok(())
+}
+
+/// Alla rader i chatten skapas på en gång. Mäter att även en lång chat går att använda.
+#[cfg(all(test, unix))]
+#[test]
+fn long_chats_stay_responsive() -> Result<()> {
+    if std::env::var_os("SC_LONG_CHAT_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::long_chats_stay_responsive",
+                "--nocapture",
+            ])
+            .env("SC_LONG_CHAT_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/long", Target::Local);
+    store.upsert_project(&project)?;
+    let mut chats = vec![];
+    for turns in [20, 200, 1000] {
+        let chat = Session::new(&project, Provider::Claude);
+        store.upsert_session(&chat)?;
+        for i in 0..turns {
+            for (role, title, text) in [
+                (Role::User, "", format!("Question {i}")),
+                (
+                    Role::Assistant,
+                    "",
+                    format!(
+                        "### Reply {i}\n\nSome *text* here.\n- one\n- two\n\n```rust\nfn f{i}() {{}}\n```"
+                    ),
+                ),
+                (Role::Tool, "Bash", "```sh\nls\n```".into()),
+                (Role::Tool, "Read", "src/lib.rs".into()),
+            ] {
+                store.add_message(&Message::new(chat.id, role, title, &text))?;
+            }
+        }
+        chats.push((turns, chat.id));
+    }
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    let mut times = vec![];
+    for (turns, id) in chats {
+        let start = std::time::Instant::now();
+        app.select_chat(id);
+        slint::platform::update_timers_and_animations();
+        let _ = w.window().take_snapshot()?;
+        let open = start.elapsed();
+        assert!(
+            w.get_messages().row_count() <= sc_core::tools::WINDOW_TRIM_AT,
+            "{turns} turns: open model had {} rows",
+            w.get_messages().row_count()
+        );
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            app.transcript(id).apply(&sc_core::AgentEvent::TextDelta {
+                text: "More text.\n\n".into(),
+            });
+            app.show_chat();
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+            assert!(
+                w.get_messages().row_count() <= sc_core::tools::WINDOW_TRIM_AT,
+                "{turns} turns: streaming model had {} rows",
+                w.get_messages().row_count()
+            );
+        }
+        let frame = start.elapsed() / 5;
+        println!("{turns} turns: open {open:?}, frame while streaming {frame:?}");
+        times.push(frame);
+    }
+    assert!(
+        times[2] <= times[0] * 4,
+        "1000 turns ({:?}) exceeded 4x 20 turns ({:?})",
+        times[2],
+        times[0]
+    );
+    w.hide()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn security_controls_and_token_persistence() -> Result<()> {
+    if std::env::var_os("SC_SECURITY_UI_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::security_controls_and_token_persistence",
+            ])
+            .env("SC_SECURITY_UI_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
+    for d in [&dir_a, &dir_b] {
+        std::fs::create_dir(d.path().join(".claude"))?;
+        std::fs::write(d.path().join(".claude/settings.json"), "{}")?;
+    }
+    let path_a = dir_a.path().to_str().unwrap();
+    let path_b = dir_b.path().to_str().unwrap();
+
+    let store = Store::in_memory()?;
+    let proj_a = Project::new(path_a, Target::Local);
+    let proj_b = Project::new(path_b, Target::Local);
+    let proj_vm = Project::new("/vm/project", Target::Remote { name: "vm1".into() });
+    store.upsert_project(&proj_a)?;
+    store.upsert_project(&proj_b)?;
+    store.upsert_project(&proj_vm)?;
+
+    let chat_a = Session::new(&proj_a, Provider::Claude);
+    let chat_b = Session::new(&proj_b, Provider::Claude);
+    let chat_codex = Session::new(&proj_a, Provider::Codex);
+    let chat_vm = Session::new(&proj_vm, Provider::Claude);
+    for s in [&chat_a, &chat_b, &chat_codex, &chat_vm] {
+        store.upsert_session(s)?;
+    }
+
+    let vm_target = sc_core::config::RemoteTarget {
+        name: "vm1".into(),
+        ssh_host: "-".into(),
+        identity_file: None,
+        daemon_port: 7879,
+        sync: true,
+        sync_port: 7878,
+        local_port: 0,
+        token: Some("old-token".into()),
+    };
+    let config = sc_core::config::Config {
+        targets: vec![vm_target.clone()],
+        ..Default::default()
+    };
+    let w = MainWindow::new()?;
+    let mut app = App::new(w.clone_strong(), store, config);
+
+    // 1. Phone approvals setting round-trip.
+    app.open_settings();
+    assert!(!w.get_phone_approvals());
+    w.set_phone_approvals(true);
+    app.save_settings();
+    assert!(app.config.allow_phone_approvals);
+    let saved_cfg = sc_core::config::load()?;
+    assert!(saved_cfg.allow_phone_approvals);
+    w.set_settings_open(false);
+
+    // 2. Trusted folder notice only on Claude chats, and confirmation bound to opened session.
+    app.select_chat(chat_codex.id);
+    assert!(!w.get_folder_untrusted_notice());
+    assert!(!w.get_folder_trusted_settings());
+
+    app.select_chat(chat_a.id);
+    assert!(w.get_folder_untrusted_notice());
+    assert!(!w.get_folder_trusted_settings());
+    app.open_trust_confirmation();
+    let bound_id = Uuid::parse_str(&w.get_trusting_folder_id())?;
+    assert_eq!(bound_id, chat_a.id);
+    assert_eq!(w.get_trusting_folder_path().as_str(), path_a);
+
+    // Switch to chat_b before confirming: confirmation must still trust chat_a's folder, not chat_b's.
+    app.select_chat(chat_b.id);
+    assert!(w.get_folder_untrusted_notice());
+    app.trust_chat_folder(bound_id, true);
+    assert!(app.store.folder_trusted(path_a));
+    assert!(!app.store.folder_trusted(path_b));
+    assert!(w.get_folder_untrusted_notice());
+
+    // chat_a now shows "Stop trusting this folder" and no notice; untrusting restores notice.
+    app.select_chat(chat_a.id);
+    assert!(!w.get_folder_untrusted_notice());
+    assert!(w.get_folder_trusted_settings());
+    app.trust_chat_folder(chat_a.id, false);
+    assert!(w.get_folder_untrusted_notice());
+    assert!(!w.get_folder_trusted_settings());
+
+    // 3. Always allow updates on ApprovalResolved and clears on Reset.
+    let req = sc_core::ApprovalRequest {
+        id: "r1".into(),
+        session_id: chat_a.id,
+        tool: "Bash".into(),
+        summary: "ls".into(),
+        input_json: "{}".into(),
+        created_at: 1,
+    };
+    app.on_output(
+        chat_a.id,
+        sc_adapters::process::RunOutput::Event(sc_core::AgentEvent::ApprovalResolved {
+            request: Box::new(req),
+            answer: sc_core::ApprovalAnswer::new("r1".into(), true, true),
+            by: "Desktop".into(),
+            at: 2,
+        }),
+    );
+    assert_eq!(w.get_allowed_tools().as_str(), "Bash");
+    app.reset_allowed_tools(chat_a.id);
+    assert_eq!(w.get_allowed_tools().as_str(), "");
+
+    // 4. VM ServerMsg::FolderTrust and ServerMsg::AllowedTools refresh the current VM chat.
+    app.select_chat(chat_vm.id);
+    assert!(!w.get_folder_untrusted_notice());
+    assert_eq!(w.get_allowed_tools().as_str(), "");
+    crate::remote::handle_for_test(
+        &mut app,
+        "vm1",
+        sc_core::protocol::ServerMsg::FolderTrust {
+            path: "/vm/project".into(),
+            has_settings: true,
+            trusted: false,
+            error: None,
+        },
+    );
+    assert!(w.get_folder_untrusted_notice());
+    crate::remote::handle_for_test(
+        &mut app,
+        "vm1",
+        sc_core::protocol::ServerMsg::AllowedTools {
+            session_id: chat_vm.id,
+            tools: vec!["Bash".into(), "Edit".into()],
+        },
+    );
+    assert_eq!(w.get_allowed_tools().as_str(), "Bash, Edit");
+
+    // 5. Token rotation persists the new token even when restarted=false and panel is closed.
+    let new_tok_1 = "1".repeat(64);
+    w.set_phones_open(false);
+    let seq = app.phones_gen;
+    let still_open = crate::settings::apply_change_token(
+        &mut app,
+        seq,
+        0,
+        &vm_target,
+        &crate::phones::NewToken {
+            token: new_tok_1.clone(),
+            restarted: false,
+        },
+        true,
+    );
+    assert!(!still_open);
+    assert_eq!(
+        app.config.targets[0].token.as_deref(),
+        Some(new_tok_1.as_str())
+    );
+    assert_eq!(
+        sc_core::config::load()?.targets[0].token.as_deref(),
+        Some(new_tok_1.as_str())
+    );
+    assert!(matches!(
+        crate::sync::Destination::from_config(&app.config),
+        Some(crate::sync::Destination::Vm(_, t)) if t == new_tok_1
+    ));
+    let status = w.get_status_text().to_string();
+    assert_eq!(
+        status,
+        "Token changed, but the services did not restart. Restart them on the VM."
+    );
+    assert!(!status.contains(&new_tok_1));
+
+    // Also when panel is open and restarted=false: token saved and warning shown without leaking token.
+    let new_tok_2 = "2".repeat(64);
+    w.set_vm_index(0);
+    w.set_phones_open(true);
+    let seq = app.phones_gen;
+    let still_open = crate::settings::apply_change_token(
+        &mut app,
+        seq,
+        0,
+        &vm_target,
+        &crate::phones::NewToken {
+            token: new_tok_2.clone(),
+            restarted: false,
+        },
+        true,
+    );
+    assert!(still_open);
+    assert_eq!(
+        sc_core::config::load()?.targets[0].token.as_deref(),
+        Some(new_tok_2.as_str())
+    );
+    assert!(!w.get_phones_success());
+    let fb = w.get_phones_feedback().to_string();
+    assert_eq!(
+        fb,
+        "Token changed, but the services did not restart. Restart them on the VM."
+    );
+    assert!(!fb.contains(&new_tok_2));
+
+    // 6. Messages for a token change, with the dialog open and closed.
+    use crate::settings::{RemoveResult, finish_phone_action, show_phone_list};
+    let changed = |token: &str| {
+        Ok(RemoveResult::TokenChanged(crate::phones::NewToken {
+            token: token.repeat(64),
+            restarted: true,
+        }))
+    };
+    for (removing, token, message) in [
+        (false, "3", "Token changed."),
+        (true, "4", "Phone removed and token changed."),
+    ] {
+        w.set_phones_open(true);
+        let seq = app.phones_gen;
+        assert!(finish_phone_action(
+            &mut app,
+            seq,
+            0,
+            &vm_target,
+            removing,
+            changed(token)
+        ));
+        assert!(w.get_phones_success());
+        assert_eq!(w.get_phones_feedback(), message);
+        // A failed list refresh keeps the message.
+        show_phone_list(&w, Err("ssh failed".into()), true);
+        assert_eq!(w.get_phones_feedback(), message);
+    }
+    w.set_phones_open(false);
+    for (removing, result, message) in [
+        (
+            true,
+            Err("Phone removed, but could not change token: no".into()),
+            "Phone removed, but could not change token: no",
+        ),
+        (true, Err("no".into()), "Could not remove phone: no"),
+        (false, Err("no".into()), "Could not change token: no"),
+        (
+            true,
+            Ok(RemoveResult::Revoked(false)),
+            "The key is removed, but an open connection may still be active. Change the token to shut it out.",
+        ),
+    ] {
+        let seq = app.phones_gen;
+        app.status("");
+        assert!(!finish_phone_action(
+            &mut app, seq, 0, &vm_target, removing, result
+        ));
+        assert_eq!(w.get_status_text(), message);
+    }
+
     Ok(())
 }

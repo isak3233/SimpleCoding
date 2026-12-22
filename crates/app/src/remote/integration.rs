@@ -219,12 +219,12 @@ fn computer_host() {
     };
     let (mut ws, _tunnel) = dial(&vm, &std::env::var("SIMPLECODING_TOKEN").unwrap()).unwrap();
     let mut relay = relay::Relay::default();
-    let caps = relay::capabilities(std::slice::from_ref(&p), &Default::default(), false);
+    let caps = relay::capabilities(std::slice::from_ref(&p), &Default::default(), false, false);
     send(&mut ws, relay::registration(&store, caps.clone()).unwrap());
     send(
         &mut ws,
         ClientMsg::ComputerSessions {
-            sessions: relay::sessions(&store.sessions().unwrap()),
+            sessions: relay::sessions(&store.sessions().unwrap(), &store.owned_sessions().unwrap()),
         },
     );
     loop {
@@ -262,13 +262,16 @@ fn computer_host() {
                 &mut ws,
                 ClientMsg::ComputerChatCreated {
                     request_id,
-                    session: relay::sessions(std::slice::from_ref(&s)).remove(0),
+                    session: relay::sessions(std::slice::from_ref(&s), &[s.id].into()).remove(0),
                 },
             );
             send(
                 &mut ws,
                 ClientMsg::ComputerSessions {
-                    sessions: relay::sessions(&store.sessions().unwrap()),
+                    sessions: relay::sessions(
+                        &store.sessions().unwrap(),
+                        &store.owned_sessions().unwrap(),
+                    ),
                 },
             );
             (request_id, s.id, Action::Send(chat.text))
@@ -277,7 +280,13 @@ fn computer_host() {
         } else {
             continue;
         };
-        if let Err(message) = relay::validate(store.session(id).unwrap().as_ref(), &action) {
+        if let Err(message) = relay::validate(
+            store.session(id).unwrap().as_ref(),
+            store.owned_sessions().unwrap().contains(&id),
+            false,
+            &action,
+            &Default::default(),
+        ) {
             send(
                 &mut ws,
                 ClientMsg::ComputerError {

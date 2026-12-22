@@ -3,11 +3,16 @@ name: Android smoke test
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Enable KVM
         run: |
@@ -18,7 +23,7 @@ jobs:
       - name: Add Android x86_64 target
         run: rustup target add x86_64-linux-android
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: android-smoke
 
@@ -40,7 +45,7 @@ jobs:
           cp "$apk" "$GITHUB_WORKSPACE/app.apk"
 
       - name: Run smoke test in Android emulator
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 34
           arch: x86_64
@@ -60,7 +65,7 @@ jobs:
 
       - name: Upload smoke test artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-smoke
           if-no-files-found: warn

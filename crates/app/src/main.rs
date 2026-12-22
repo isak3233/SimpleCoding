@@ -9,6 +9,8 @@ mod delegation;
 mod desktop;
 use sc_core::markdown;
 mod pair_phone;
+mod permissions;
+mod phones;
 mod presence;
 mod questions;
 mod relay;
@@ -41,6 +43,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(dir) = std::env::var_os("SIMPLECODING_SCREENSHOT") {
         return screenshot::run(std::path::Path::new(&dir));
     }
+    sc_core::private::own_dir(&sc_core::data_dir())?;
     let store_path = delegation::db_path();
     let store = sc_store::Store::open(&store_path)
         .map_err(|e| anyhow::anyhow!("could not open {}: {e}", store_path.display()))?;
@@ -130,6 +133,12 @@ fn wire(w: &MainWindow) {
     w.on_add_project(|path, target| {
         with_app(|a| a.add_project(&path, target.max(0) as usize));
     });
+    w.on_toggle_run(|start| {
+        with_app(|a| a.toggle_run(start.max(0) as usize));
+    });
+    w.on_show_earlier(|| {
+        with_app(App::show_earlier);
+    });
     w.on_toggle_item(|i| {
         with_app(|a| a.toggle_item(i.max(0) as usize));
     });
@@ -189,6 +198,28 @@ fn wire(w: &MainWindow) {
     });
     w.on_yolo_toggled(|on| {
         with_app(|a| a.yolo_toggled(on));
+    });
+    w.on_request_trust_folder(|| {
+        with_app(|a| a.open_trust_confirmation());
+    });
+    w.on_confirm_trust_folder(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.trust_chat_folder(id, true));
+        }
+    });
+    w.on_untrust_folder(|| {
+        with_app(|a| {
+            if let Some(id) = a.current_session().map(|s| s.id) {
+                a.trust_chat_folder(id, false);
+            }
+        });
+    });
+    w.on_reset_allowed_tools(|| {
+        with_app(|a| {
+            if let Some(id) = a.current_session().map(|s| s.id) {
+                a.reset_allowed_tools(id);
+            }
+        });
     });
     w.on_remote_control_toggled(|on| {
         with_app(|a| a.remote_control_toggled(on));

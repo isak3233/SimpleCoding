@@ -3,8 +3,8 @@
 use crate::discover::Program;
 #[path = "permissions.rs"]
 mod permissions;
-use permissions::Pending;
 pub use permissions::Permissions;
+use permissions::{Allowed, Pending};
 use sc_core::{AgentEvent, CommandSpec, EventParser, RunStatus};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -28,6 +28,8 @@ pub struct RunHandle {
     cancelled: Arc<AtomicBool>,
     input: Arc<Mutex<Option<std::process::ChildStdin>>>,
     pending: Arc<Mutex<Vec<Pending>>>,
+    /// Verktyg med *Always allow* i chatten.
+    allowed: Arc<Mutex<Allowed>>,
     pid: u32,
 }
 
@@ -46,7 +48,23 @@ impl RunHandle {
             .unwrap()
             .iter_mut()
             .find(|p| p.request.id == answer.id)
-            .is_some_and(|p| p.decide(answer, by))
+            .is_some_and(|p| p.decide(answer, by, &self.allowed))
+    }
+
+    /// Glömmer *Always allow* även i den pågående turen. Ett svar som redan getts gäller
+    /// bara den här gången, även om det inte hunnit skickas än.
+    pub fn reset_allowed(&self) {
+        self.allowed.lock().unwrap().reset();
+    }
+
+    /// Gäller *Always allow* för verktyget fortfarande? Fråga innan svaret sparas.
+    pub fn allows(&self, tool: &str) -> bool {
+        self.allowed.lock().unwrap().tools.iter().any(|t| t == tool)
+    }
+
+    /// Kör turen något verktyg utan att fråga?
+    pub fn has_allowed(&self) -> bool {
+        !self.allowed.lock().unwrap().tools.is_empty()
     }
 
     fn write(&self, value: serde_json::Value) -> bool {
@@ -74,9 +92,35 @@ impl RunHandle {
         }
     }
 
+    /// Dödar hela gruppen direkt. För när vår egen process strax avslutas, så att tråden i
+    /// `kill_tree` inte hinner.
+    pub fn kill_now(&self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        self.cancel();
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
+}
+
+/// Tjänsternas egna variabler. Token ger full kontroll över daemonen, så ingen agent
+/// eller annat barnprogram får ärva den.
+const PRIVATE_ENV: [&str; 3] = [
+    "SIMPLECODING_TOKEN",
+    "SIMPLECODING_LISTEN",
+    "SIMPLECODING_DB",
+];
+
+pub fn clean_env(cmd: &mut Command) -> &mut Command {
+    for name in PRIVATE_ENV {
+        cmd.env_remove(name);
+    }
+    cmd
 }
 
 /// Inget konsolfönster för barnprocesser på Windows.
@@ -141,7 +185,9 @@ pub fn command(program: &Program, spec: &CommandSpec, workdir: &Path) -> Command
 /// hjälpagenter: när ledarens grupp dödas dör de också.
 pub fn command_in_parent_group(program: &Program, spec: &CommandSpec, workdir: &Path) -> Command {
     let mut cmd = Command::new(&program.path);
-    cmd.args(&program.prefix_args)
+    // Före `spec.env`: agy:s MCP-server får sin SIMPLECODING_DB den vägen.
+    clean_env(&mut cmd)
+        .args(&program.prefix_args)
         .args(&spec.args)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .current_dir(workdir)
@@ -166,7 +212,7 @@ pub fn spawn(
 pub(crate) fn spawn_input(
     mut cmd: Command,
     mut parser: Box<dyn EventParser>,
-    mut permissions: Permissions,
+    permissions: Permissions,
     prompt: Option<&str>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
@@ -181,6 +227,7 @@ pub(crate) fn spawn_input(
     let child = Arc::new(Mutex::new(Some(child)));
     let handle = RunHandle {
         pending: Default::default(),
+        allowed: Arc::new(Mutex::new(Allowed::new(permissions.allowed))),
         input,
         child: child.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -242,9 +289,7 @@ pub(crate) fn spawn_input(
                 .extract_if(.., |p| p.decision.is_some() || Instant::now() >= p.deadline)
                 .collect();
             for p in ready {
-                sink(RunOutput::Event(
-                    p.resolve(&mut permissions, |v| h.write(v)),
-                ));
+                sink(RunOutput::Event(p.resolve(&h.allowed, |v| h.write(v))));
             }
             let line = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
                 Ok(line) => line,
@@ -283,15 +328,15 @@ pub(crate) fn spawn_input(
                             request: request.clone(),
                             deadline: Instant::now() + permissions.timeout,
                             decision: None,
+                            resets: 0,
                         };
-                        if permissions.allowed.contains(&request.tool) {
+                        if h.allows(&request.tool) {
                             p.decide(
                                 sc_core::ApprovalAnswer::new(request.id.clone(), true, false),
                                 "Chat rule",
+                                &h.allowed,
                             );
-                            sink(RunOutput::Event(
-                                p.resolve(&mut permissions, |v| h.write(v)),
-                            ));
+                            sink(RunOutput::Event(p.resolve(&h.allowed, |v| h.write(v))));
                             continue;
                         }
                         h.pending.lock().unwrap().push(p);
@@ -308,7 +353,7 @@ pub(crate) fn spawn_input(
         }
         let abandoned = std::mem::take(&mut *h.pending.lock().unwrap());
         for p in abandoned {
-            sink(RunOutput::Event(p.resolve(&mut permissions, |_| false)));
+            sink(RunOutput::Event(p.resolve(&h.allowed, |_| false)));
         }
         drop(readers);
         let exit = child.lock().unwrap().take().map(|mut c| c.wait());
@@ -417,6 +462,54 @@ mod tests {
                 |text| serde_json::json!({"type":"user","message":{"role":"user","content":text}})
             )
         );
+    }
+
+    #[test]
+    fn reset_makes_a_running_turn_ask_again() {
+        let ask = |id: &str| {
+            serde_json::json!({"type":"control_request","request_id":id,
+                "request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}})
+        };
+        let script = format!(
+            "read -r a; echo '{}'; read -r b; read -r c; echo '{}'; read -r d; echo '{}'",
+            ask("one"),
+            ask("two"),
+            r#"{"type":"result","is_error":false,"usage":{}}"#
+        );
+        let (tx, rx) = mpsc::channel();
+        let permissions = Permissions {
+            allowed: vec!["Bash".into()],
+            ..Default::default()
+        };
+        let handle = spawn_input(
+            sh(&script),
+            Box::new(ClaudeParser::default()),
+            permissions,
+            Some("go"),
+            move |out| {
+                let _ = tx.send(out);
+            },
+        )
+        .unwrap();
+        let next = || loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                RunOutput::Event(AgentEvent::ApprovalResolved { by, .. }) => break by,
+                RunOutput::Event(AgentEvent::ApprovalRequested { .. }) => break "asked".into(),
+                RunOutput::Exit(s) => panic!("{s:?}"),
+                _ => {}
+            }
+        };
+        assert_eq!(next(), "Chat rule");
+        assert!(handle.has_allowed() && handle.allows("Bash"));
+        handle.reset_allowed();
+        assert!(!handle.has_allowed() && !handle.allows("Bash"));
+        assert!(handle.inject("continue"));
+        assert_eq!(next(), "asked");
+        assert!(handle.answer(
+            sc_core::ApprovalAnswer::new("two".into(), true, false),
+            "User"
+        ));
+        assert_eq!(next(), "User");
     }
 
     #[test]

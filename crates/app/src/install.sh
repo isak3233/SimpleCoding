@@ -33,6 +33,7 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fsSL --max-time 120 "$url" -o "$tmp/vm.tar.gz"
 tar -xzf "$tmp/vm.tar.gz" -C "$tmp" simplecoding-daemon simplecoding-server
 mkdir -p "$bindir" "$config" "$data"
+chmod 700 "$config" "$data"
 printf 'SIMPLECODING_TOKEN=%s\nSIMPLECODING_LISTEN=127.0.0.1:@PORT@\n' "$token" > "$tmp/daemon.env"
 printf 'SIMPLECODING_TOKEN=%s\nSIMPLECODING_LISTEN=127.0.0.1:@SYNC_PORT@\nSIMPLECODING_DB=%s/sync.db\n' "$token" "$data" > "$tmp/server.env"
 
@@ -62,6 +63,7 @@ for name in daemon server; do
 EnvironmentFile=%h/.config/simplecoding/$name.env
 ExecStart=%h/.local/bin/$service
 Restart=on-failure
+UMask=0077
 [Install]
 WantedBy=default.target
 UNIT

@@ -32,9 +32,12 @@ fn probe_claude() -> Result<Option<Vec<LimitWindow>>, String> {
     };
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(&claude.path);
-    cmd.args(&claude.prefix_args)
+    crate::process::clean_env(&mut cmd)
+        .args(&claude.prefix_args)
         .args([
             "-p",
+            // Mappen är tom, men Claude läser även `.mcp.json` i föräldrar som /tmp.
+            "--setting-sources=user",
             "--output-format",
             "stream-json",
             "--verbose",

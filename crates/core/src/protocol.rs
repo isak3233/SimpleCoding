@@ -4,13 +4,26 @@ use crate::{AgentEvent, LimitWindow, Provider, RunStatus, Task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComputerCapabilities {
     pub projects: Vec<ComputerProject>,
     pub providers: Vec<ComputerProvider>,
     pub workflows: Vec<ComputerWorkflow>,
     pub allow_yolo: bool,
+    /// May the phone approve tools? Older desktops do not send this and accept.
+    pub allow_approvals: bool,
+}
+impl Default for ComputerCapabilities {
+    fn default() -> Self {
+        Self {
+            projects: vec![],
+            providers: vec![],
+            workflows: vec![],
+            allow_yolo: false,
+            allow_approvals: true,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputerProject {
@@ -226,6 +239,19 @@ pub enum ClientMsg {
     MakeDir {
         path: String,
     },
+    /// Får Claude använda mappens egna inställningar på VM:en? `set` ändrar svaret.
+    /// Finns med flit inte för datorn (`Computer…`): där bestämmer bara dess användare.
+    FolderTrust {
+        path: String,
+        #[serde(default)]
+        set: Option<bool>,
+    },
+    /// Verktyg med *Always allow* i en chat på VM:en. `clear` glömmer dem.
+    AllowedTools {
+        session_id: Uuid,
+        #[serde(default)]
+        clear: bool,
+    },
     Start {
         run: RunSpec,
     },
@@ -362,6 +388,21 @@ pub enum ServerMsg {
         #[serde(default)]
         error: Option<String>,
     },
+    /// `path` är densamma som i frågan.
+    FolderTrust {
+        path: String,
+        #[serde(default)]
+        has_settings: bool,
+        #[serde(default)]
+        trusted: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    AllowedTools {
+        session_id: Uuid,
+        #[serde(default)]
+        tools: Vec<String>,
+    },
     Sessions {
         #[serde(default)]
         sessions: Vec<SessionInfo>,
@@ -463,6 +504,10 @@ mod tests {
             panic!()
         };
         assert_eq!(capabilities, ComputerCapabilities::default());
+        assert!(capabilities.allow_approvals && !capabilities.allow_yolo);
+        let older: ComputerCapabilities =
+            serde_json::from_value(serde_json::json!({"allow_yolo":true})).unwrap();
+        assert!(older.allow_approvals);
         let wire = serde_json::json!({"type":"computer_new_chat","computer_id":id,"project_id":id,"provider":"claude","text":"Hello","workdir":"/ignored"});
         let request: ClientMsg = serde_json::from_value(wire).unwrap();
         let encoded = serde_json::to_value(request).unwrap();
@@ -578,6 +623,25 @@ mod tests {
                 status: RunStatus::Cancelled,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn permission_messages_have_safe_defaults() {
+        let ask: ClientMsg =
+            serde_json::from_str(r#"{"type":"folder_trust","path":"/a"}"#).unwrap();
+        let path = "/a".to_string();
+        assert_eq!(ask, ClientMsg::FolderTrust { path, set: None });
+        let session_id = Uuid::nil();
+        let ask: ClientMsg = serde_json::from_str(&format!(
+            r#"{{"type":"allowed_tools","session_id":"{session_id}"}}"#
+        ))
+        .unwrap();
+        let clear = false;
+        assert_eq!(ask, ClientMsg::AllowedTools { session_id, clear });
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"folder_trust","path":"/a"}"#).unwrap(),
+            ServerMsg::FolderTrust { trusted: false, .. }
         ));
     }
 

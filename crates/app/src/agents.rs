@@ -1,5 +1,5 @@
 use crate::{App, CliRow, app::post, vm_setup};
-use sc_adapters::discover;
+use sc_adapters::{discover, process::clean_env};
 use sc_core::{Provider as P, config::RemoteTarget};
 use slint::{ModelRc, VecModel};
 use std::process::Command;
@@ -51,7 +51,7 @@ fn install(p: P, t: Option<&RemoteTarget>) -> Result<String, String> {
     {
         return Err(NODE.into());
     }
-    cmd.env(
+    clean_env(&mut cmd).env(
         "PATH",
         std::env::join_paths(dirs).map_err(|e| e.to_string())?,
     );
@@ -239,13 +239,13 @@ fn terminal(cmd: &str) -> Result<(), String> {
     #[cfg(windows)]
     let child = {
         use std::os::windows::process::CommandExt;
-        Command::new("cmd")
+        clean_env(&mut Command::new("cmd"))
             .raw_arg(format!(r#"/c start "" cmd /k {cmd}"#))
             .spawn()
     };
     #[cfg(not(windows))]
     let child = if cfg!(target_os = "macos") {
-        Command::new("osascript")
+        clean_env(&mut Command::new("osascript"))
             .args([
                 "-e",
                 &format!("tell application \"Terminal\" to do script {:?}", cmd),
@@ -255,7 +255,7 @@ fn terminal(cmd: &str) -> Result<(), String> {
         ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"]
             .into_iter()
             .find_map(|term| {
-                Command::new(term)
+                clean_env(&mut Command::new(term))
                     .args([
                         if term == "gnome-terminal" { "--" } else { "-e" },
                         "sh",

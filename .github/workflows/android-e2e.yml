@@ -9,17 +9,19 @@ permissions:
   contents: read
 
 jobs:
-  approvals:
-    if: github.ref == 'refs/heads/approvals'
+  checks:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      SIMPLECODING_SCREENSHOT: /tmp/sc5/aprshots
+      SIMPLECODING_SCREENSHOT: /tmp/shots
     steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          key: approvals
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: checks
           cache-on-failure: true
       - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev pkg-config
       - run: cargo fmt --all --check
@@ -27,13 +29,13 @@ jobs:
       - run: |
           target/debug/simplecoding
           target/debug/simplecoding-mobile
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: approvals
-          path: /tmp/sc5/aprshots/*-approval-*.png
+          name: screenshots
+          path: /tmp/shots/*.png
           if-no-files-found: error
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
 
   e2e:
     runs-on: ubuntu-latest
@@ -46,7 +48,9 @@ jobs:
           echo "E2E=$(mktemp -d)" >> "$GITHUB_ENV"
           echo "OUT=$RUNNER_TEMP/android-e2e" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Enable KVM
         run: |
@@ -57,7 +61,7 @@ jobs:
       - name: Add Android x86_64 target
         run: rustup target add x86_64-linux-android
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: android-e2e
           cache-on-failure: true
@@ -92,7 +96,7 @@ jobs:
           bash .github/android-e2e/start.sh
 
       - name: Send message in Android emulator
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           profile: pixel_7_pro
           enable-hw-keyboard: true
@@ -125,7 +129,7 @@ jobs:
           cat "$res/Toren1BD.posters"
 
       - name: Scan QR code and connect in Android emulator
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           profile: pixel_7_pro
           enable-hw-keyboard: true
@@ -147,7 +151,7 @@ jobs:
 
       - name: Upload diagnostics
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-e2e
           path: ${{ runner.temp }}/android-e2e/
@@ -155,9 +159,11 @@ jobs:
   release-check:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup target add aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: true
       - run: cargo install cargo-apk --locked

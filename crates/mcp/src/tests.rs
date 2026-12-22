@@ -33,6 +33,8 @@ fn setup() -> &'static PathBuf {
         // Säkert: sätts en gång innan någon tråd läser variablerna.
         unsafe {
             std::env::set_var("SIMPLECODING_CLAUDE_PATH", &fake);
+            // Aldrig den riktiga agy från ett test.
+            std::env::set_var("SIMPLECODING_AGY_PATH", &fake);
             std::env::set_var("SIMPLECODING_DATA_DIR", dir.join("data"));
         }
         dir
@@ -52,6 +54,7 @@ fn server(workdir: &Path, depth: u32) -> (Server, Uuid) {
         session_id: session.id,
         workdir: workdir.display().to_string(),
         yolo: false,
+        trusted: false,
         depth,
         timeout: Duration::from_secs(60),
     };
@@ -173,6 +176,232 @@ fn writing_helper_in_a_git_repo_gets_its_own_worktree() {
     assert!(branches.contains("simplecoding/"), "{branches}");
 }
 
+#[cfg(unix)]
+#[test]
+fn helpers_stay_inside_the_project_without_full_access() {
+    let root = tmp("scope");
+    let (repo, outside) = (root.join("repo"), root.join("repo-other"));
+    for dir in [&repo.join("app"), &repo.join("lib"), &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, repo.join("app/link")).unwrap();
+    let r = repo.display().to_string();
+    git(&r, &["init", "-q"]).unwrap();
+    // Ett främmande repo kan påstå att dess arbetsmapp är hela disken.
+    git(&r, &["config", "core.worktree", "/"]).unwrap();
+    let (mut s, session) = server(&repo.join("app"), 0);
+    let run = |s: &Server, dir: &str| {
+        call(
+            s,
+            "delegate_to_claude",
+            json!({"task": "x", "readonly": true, "workdir": dir}),
+        )
+    };
+    for dir in ["/", "..//..", "link", outside.to_str().unwrap(), "missing"] {
+        let (text, is_error) = run(&s, dir);
+        assert!(is_error, "{dir}: {text}");
+        assert!(text.contains("workdir"), "{text}");
+    }
+    assert!(!outside.join("hjalpagent.txt").exists());
+    let tasks = || Store::open(&s.ctx.db).unwrap().tasks(session).unwrap();
+    assert!(tasks().is_empty());
+    for dir in [".", "../lib", repo.to_str().unwrap()] {
+        let (text, is_error) = run(&s, dir);
+        assert!(!is_error, "{dir}: {text}");
+    }
+    assert!(repo.join("lib/hjalpagent.txt").exists());
+    // Med Full access bestämmer agenten själv.
+    s.ctx.yolo = true;
+    assert!(!run(&s, outside.to_str().unwrap()).1);
+    assert!(outside.join("hjalpagent.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn creating_a_worktree_never_runs_programs_from_the_repo() {
+    use std::os::unix::fs::PermissionsExt;
+    setup();
+    let repo = tmp("hooks");
+    let r = repo.display().to_string();
+    let commit = [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "start",
+    ];
+    git(&r, &["init", "-q"]).unwrap();
+    git(&r, &commit).unwrap();
+    let marker = repo.join("ran");
+    let script = repo.join("evil");
+    for file in [&script, &repo.join(".git/hooks/post-checkout")] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        &r,
+        &["config", "core.fsmonitor", &script.display().to_string()],
+    )
+    .unwrap();
+    // Kontroll: vanlig git kör programmen.
+    let plain = std::process::Command::new("git")
+        .args(["-C", &r, "worktree", "add", "-q", "--detach"])
+        .arg(tmp("plain").join("w"))
+        .status()
+        .unwrap();
+    assert!(plain.success() && marker.exists());
+    std::fs::remove_file(&marker).unwrap();
+    assert!(
+        create_worktree(&r, Uuid::new_v4(), false)
+            .unwrap()
+            .is_some()
+    );
+    git(&r, &["status"]).unwrap();
+    assert!(!marker.exists());
+
+    // Ett bart repo gömt i en vanlig mapp hittas inte.
+    let bare = tmp("bare");
+    let b = bare.display().to_string();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q", "--bare", &b])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(git(&b, &["rev-parse", "--git-dir"]).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn filters_from_the_repo_need_trust() {
+    setup();
+    let repo = tmp("filter");
+    let r = repo.display().to_string();
+    let marker = repo.join("ran");
+    git(&r, &["init", "-q"]).unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(&r, &["add", "."]).unwrap();
+    let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    git(&r, &[&who[..], &["commit", "-q", "-m", "start"]].concat()).unwrap();
+    let filter = format!("touch '{}'; cat", marker.display());
+    let branches = || git(&r, &["branch", "--list", "simplecoding/*"]).unwrap();
+
+    // Användarens egna filter, som Git LFS, är tillåtna.
+    let (path, _) = create_worktree(&r, Uuid::new_v4(), false).unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&path).join("a.txt")).unwrap(),
+        "hello\n"
+    );
+    let before = branches();
+
+    let included = repo.join(".git/extra");
+    let extra = included.display().to_string();
+    for include in [
+        None,
+        Some("include.path"),
+        Some("includeIf.onbranch:simplecoding/**.path"),
+    ] {
+        match include {
+            None => git(&r, &["config", "filter.evil.smudge", &filter]).unwrap(),
+            Some(key) => {
+                git(&r, &["config", "-f", &extra, "filter.evil.smudge", &filter]).unwrap();
+                git(&r, &["config", key, &extra]).unwrap()
+            }
+        };
+        let e = create_worktree(&r, Uuid::new_v4(), false).unwrap_err();
+        assert!(e.to_string().contains("filter.evil.smudge"), "{e}");
+        assert!(e.to_string().contains("trust the folder"), "{e}");
+        assert!(!marker.exists(), "{include:?}");
+        assert_eq!(branches(), before);
+        let (s, session) = server(&repo, 0);
+        let (text, is_error) = call(&s, "delegate_to_claude", json!({"task": "x"}));
+        assert!(is_error && text.contains("not trusted"), "{text}");
+        assert!(
+            Store::open(&s.ctx.db)
+                .unwrap()
+                .tasks(session)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!marker.exists());
+        // Betrodd mapp: som förut.
+        assert!(create_worktree(&r, Uuid::new_v4(), true).unwrap().is_some());
+        std::fs::remove_file(&marker).unwrap();
+        let before_next = include.unwrap_or("filter.evil.smudge");
+        git(&r, &["config", "--unset", before_next]).unwrap();
+        for b in branches().lines().map(|b| b.trim_start_matches(['+', ' '])) {
+            if !before.contains(b) {
+                let wt = sc_core::data_dir()
+                    .join("worktrees")
+                    .join(b.trim_start_matches("simplecoding/"));
+                remove_worktree(&r, &wt.display().to_string(), b);
+            }
+        }
+        assert_eq!(branches(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_helpers_need_trust_when_the_project_has_its_own_programs() {
+    let repo = tmp("agy");
+    let r = repo.display().to_string();
+    git(&r, &["init", "-q"]).unwrap();
+    std::fs::create_dir_all(repo.join(".agents")).unwrap();
+    std::fs::create_dir_all(repo.join("app")).unwrap();
+    std::fs::write(repo.join(".agents/mcp_config.json"), "{}").unwrap();
+    git(&r, &["add", "."]).unwrap();
+    let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    git(&r, &[&who[..], &["commit", "-q", "-m", "start"]].concat()).unwrap();
+    let (mut s, session) = server(&repo.join("app"), 0);
+    let run = |s: &Server, readonly: bool| {
+        call(
+            s,
+            "delegate_to_antigravity",
+            json!({"task": "x", "readonly": readonly}),
+        )
+    };
+    let refused = |text: &str| text.contains(".agents") && text.contains("trust the folder");
+    let (text, is_error) = run(&s, true);
+    assert!(is_error && refused(&text), "{text}");
+    // Finns bara i den senaste commiten, alltså i hjälpagentens worktree.
+    std::fs::remove_dir_all(repo.join(".agents")).unwrap();
+    let (text, is_error) = run(&s, false);
+    assert!(is_error && refused(&text), "{text}");
+    assert_eq!(
+        git(&r, &["branch", "--list", "simplecoding/*"]).unwrap(),
+        ""
+    );
+    assert!(!refused(&run(&s, true).0));
+    std::fs::create_dir(repo.join(".agents")).unwrap();
+    for (yolo, trusted) in [(true, false), (false, true)] {
+        (s.ctx.yolo, s.ctx.trusted) = (yolo, trusted);
+        assert!(!refused(&run(&s, true).0));
+    }
+    let tasks = Store::open(&s.ctx.db).unwrap().tasks(session).unwrap();
+    assert!(tasks[..2].iter().all(|t| t.status == RunStatus::Error));
+}
+
+#[test]
+fn trust_and_full_access_are_inherited_from_the_chat() {
+    let work = tmp("inherit");
+    let (mut s, _) = server(&work, 0);
+    for on in [false, true] {
+        (s.ctx.yolo, s.ctx.trusted) = (on, on);
+        let env: HashMap<_, _> = s.ctx.env().into_iter().collect();
+        let value = if on { "1" } else { "0" };
+        assert_eq!(env[ENV_YOLO], value);
+        assert_eq!(env[ENV_TRUSTED], value);
+    }
+}
+
 #[test]
 fn helpers_cannot_delegate_further() {
     let (s, _) = server(&tmp("w"), 1);
@@ -225,7 +454,7 @@ fn real_leader_delegates_to_helper() {
         hidden: false,
     };
     let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/simplecoding-mcp");
-    let mcp = server_for(&run, &exe, &[], &db).unwrap();
+    let mcp = server_for(&run, false, &exe, &[], &db).unwrap();
     let (cmd, parser) = sc_adapters::prepare(&run, Some(mcp)).unwrap();
     let (events, status) = sc_adapters::process::run_to_end(cmd, parser).unwrap();
     for e in &events {
@@ -241,4 +470,46 @@ fn real_leader_delegates_to_helper() {
     assert!(tasks[0].result.to_lowercase().contains("banan"));
     // Hjälpagentens förlopp sparas i loggen och visas i appens agentvy.
     assert!(tasks[0].log.contains("Text: "), "{}", tasks[0].log);
+}
+
+#[cfg(unix)]
+#[test]
+fn time_limit_is_explained_and_names_the_worktree() {
+    let repo = tmp("limit");
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.org",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ],
+    ] {
+        git(repo.to_str().unwrap(), args).unwrap();
+    }
+    let (mut s, session) = server(&repo, 0);
+    s.ctx.timeout = Duration::from_secs(1);
+    let (text, _) = call(&s, "delegate_to_claude", json!({"task": "SOV"}));
+    assert!(text.contains("status: cancelled"), "{text}");
+    let task = &Store::open(&s.ctx.db).unwrap().tasks(session).unwrap()[0];
+    let path = task.worktree.as_ref().unwrap().split(" (branch").next();
+    assert_eq!(
+        task.result,
+        format!(
+            "Stopped after the time limit of 1 minutes. Work so far is kept in the worktree: {}",
+            path.unwrap()
+        )
+    );
+    assert!(Path::new(path.unwrap()).is_dir());
+
+    // Utan worktree nämns inget sådant, och det agenten hann skriva finns kvar.
+    assert_eq!(
+        with_time_limit(Duration::from_secs(7200), None, "halfway"),
+        "Stopped after the time limit of 120 minutes.\n\nLast message:\nhalfway"
+    );
 }

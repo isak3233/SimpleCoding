@@ -26,6 +26,28 @@ impl Computers {
             })
             .max_by_key(|h| h.online)
     }
+    /// (may approve, may "always allow") in the open chat. A computer's chats
+    /// never take "always", and take approvals only if the computer says so.
+    pub fn approval_rights(&self) -> (bool, bool) {
+        let Some(current) = self.current else {
+            return (true, true);
+        };
+        let allow = self
+            .hosts
+            .iter()
+            .any(|h| h.computer_id == current && h.capabilities.allow_approvals);
+        (allow, false)
+    }
+    /// The answer to send, or None if the phone may not approve.
+    pub fn approval_answer(
+        &self,
+        id: String,
+        allow: bool,
+        always: bool,
+    ) -> Option<sc_core::ApprovalAnswer> {
+        let (can_allow, can_always) = self.approval_rights();
+        (!allow || can_allow).then(|| sc_core::ApprovalAnswer::new(id, allow, always && can_always))
+    }
     pub fn merged(&self, mut rows: Vec<SessionInfo>, daemon: &[SessionInfo]) -> Vec<SessionInfo> {
         for h in &self.hosts {
             let Some(list) = self.sessions.get(&h.computer_id) else {
@@ -119,6 +141,9 @@ impl App {
                 w.set_bubbles(ModelRc::new(VecModel::default()));
                 w.set_readonly("".into());
                 w.set_problem("".into());
+                show_chat(w, c);
+                w.invoke_stick_to_bottom();
+                return;
             }
             ServerMsg::ComputerEvent {
                 computer_id,
@@ -159,27 +184,33 @@ impl App {
         }
     }
     pub(super) fn open_computer(&mut self, w: &Phone, s: SessionInfo, host: ComputerInfo) {
+        self.readonly_chat = None;
         let computer_id = host.computer_id;
         self.computers.current = Some(computer_id);
+        show_rights(w, &self.computers);
         w.set_computer(host.name.into());
         let session_id = s.session_id;
         let mut c = Chat::new(s, false);
         w.set_bubbles(ModelRc::new(VecModel::default()));
         self.show_helpers(w, c.info.session_id);
         show_queue(w, &c.queue);
-        show_chat(w, &mut c);
         if host.online && w.get_online() {
+            show_chat(w, &mut c);
             w.set_readonly("Loading history…".into());
             self.send(ClientMsg::ComputerOpen {
                 computer_id,
                 session_id,
             });
         } else {
-            let (note, rows) = self.cache.history(session_id);
+            let (note, items) = self.cache.history_items(session_id);
             w.set_readonly(format!("Computer offline – reconnects automatically. {note}").into());
-            w.set_bubbles(ModelRc::from(rows.as_slice()));
+            c.items = items;
+            c.info.running = false;
+            c.dirty_from = 0;
+            show_chat(w, &mut c);
         }
         self.chat = Some(c);
+        w.invoke_stick_to_bottom();
         w.set_page(3);
     }
 }
@@ -212,4 +243,35 @@ fn live_chats_replace_synced_rows_only_while_online() {
         heading(computers.owner(cached.session_id).unwrap()),
         "Studio · Offline"
     );
+}
+
+#[test]
+fn computer_chats_limit_approvals() {
+    let computer_id = Uuid::new_v4();
+    let mut computers = Computers {
+        hosts: vec![ComputerInfo {
+            computer_id,
+            name: "Studio".into(),
+            capabilities: Default::default(),
+            online: true,
+            last_seen: 0,
+        }],
+        ..Default::default()
+    };
+    let answer = |c: &Computers, allow| {
+        c.approval_answer("r".into(), allow, true)
+            .map(|a| (a.allow, a.always_for_chat))
+    };
+    // A chat on the VM.
+    assert_eq!(computers.approval_rights(), (true, true));
+    assert_eq!(answer(&computers, true), Some((true, true)));
+    computers.current = Some(computer_id);
+    assert_eq!(computers.approval_rights(), (true, false));
+    assert_eq!(answer(&computers, true), Some((true, false)));
+    computers.hosts[0].capabilities.allow_approvals = false;
+    assert_eq!(computers.approval_rights(), (false, false));
+    assert_eq!(answer(&computers, true), None);
+    assert_eq!(answer(&computers, false), Some((false, false)));
+    computers.hosts.clear();
+    assert_eq!(answer(&computers, true), None);
 }
