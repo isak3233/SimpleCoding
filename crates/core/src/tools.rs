@@ -477,4 +477,27 @@ mod tests {
         assert_eq!(visible_window(Some(170), 50, true, false), 0..50);
         assert_eq!(visible_window(Some(170), 170, false, false), 90..170);
     }
+
+    #[test]
+    fn approvals_between_tool_calls_stay_in_one_run_and_summarize_counts() {
+        let items = vec![
+            text(),
+            tool("Approved · Bash", "gh --version", false, false),
+            tool("Bash", "```sh\ngh --version\n```", false, false),
+            tool("Denied · Bash", "rm -rf /tmp/x", false, false),
+            tool("Bash", "```sh\nls\n```", false, false),
+            text(),
+        ];
+        let rows = group(&items, false);
+        assert_eq!(rows.len(), 3);
+        let Row::ToolRun(run) = &rows[1] else {
+            panic!("expected single tool run");
+        };
+        assert_eq!(run.range, 1..5);
+        assert!(!run.running);
+        assert_eq!(run.count, 2);
+        assert_eq!(run.failed, 0);
+        assert_eq!(run.failed_label, "");
+        assert_eq!(run.summary, "2 steps · Bash 2 · 1 approved · 1 denied");
+    }
 }

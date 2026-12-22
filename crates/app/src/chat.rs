@@ -595,4 +595,71 @@ mod tests {
         t.toggle(0);
         assert_eq!(t.dirty_from, 0);
     }
+
+    #[test]
+    fn chat_rule_auto_approval_gives_no_card_and_groups_as_tool_item() {
+        let id = Uuid::new_v4();
+        let mut t = Transcript::new(id);
+        let request = sc_core::ApprovalRequest {
+            id: "auto".into(),
+            session_id: id,
+            tool: "Bash".into(),
+            summary: "cargo test".into(),
+            input_json: r#"{"command":"cargo test"}"#.into(),
+            created_at: 100,
+        };
+        let done = t.apply(&AgentEvent::ApprovalResolved {
+            request: Box::new(request),
+            answer: sc_core::ApprovalAnswer::new("auto".into(), true, false),
+            by: "Chat rule".into(),
+            at: 101,
+        });
+        assert!(t.approvals.card().is_none());
+        assert_eq!(done.len(), 1);
+        assert_eq!(t.items.len(), 1);
+        assert_eq!(t.items[0].msg.role, Role::Tool);
+        assert_eq!(t.items[0].msg.title, "Auto-approved · Bash");
+        assert_eq!(t.items[0].msg.body, "cargo test");
+        assert!(t.items[0].msg.detail.starts_with("Chat rule"));
+
+        let rows = sc_core::tools::group(&t.tool_entries(), false);
+        assert_eq!(rows.len(), 1);
+        let sc_core::tools::Row::ToolRun(run) = &rows[0] else {
+            panic!("expected grouped tool row");
+        };
+        assert_eq!(run.step_label, "1 approval");
+        assert_eq!(run.summary, "1 approved");
+    }
+
+    #[test]
+    fn streaming_assistant_text_continues_after_approval() {
+        let id = Uuid::new_v4();
+        let mut t = Transcript::new(id);
+        t.apply(&delta("Checking "));
+        let request = sc_core::ApprovalRequest {
+            id: "req".into(),
+            session_id: id,
+            tool: "Bash".into(),
+            summary: "git status".into(),
+            input_json: r#"{"command":"git status"}"#.into(),
+            created_at: 100,
+        };
+        t.apply(&AgentEvent::ApprovalResolved {
+            request: Box::new(request),
+            answer: sc_core::ApprovalAnswer::new("req".into(), true, false),
+            by: "Desktop".into(),
+            at: 101,
+        });
+        t.apply(&delta("status."));
+        let done = t.apply(&AgentEvent::Text {
+            text: "Checking status.".into(),
+        });
+        assert_eq!(t.items.len(), 2);
+        assert_eq!(done.len(), 1);
+        assert_eq!(t.items[0].msg.role, Role::Assistant);
+        assert_eq!(t.items[0].msg.body, "Checking status.");
+        assert!(!t.items[0].open);
+        assert_eq!(t.items[1].msg.role, Role::Tool);
+        assert_eq!(t.items[1].msg.title, "Approved · Bash");
+    }
 }

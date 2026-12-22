@@ -269,4 +269,41 @@ mod tests {
         let exact = "a".repeat(SHOWN_LIMIT);
         assert_eq!(request("x", &exact).shown().input, exact);
     }
+
+    #[test]
+    fn old_approvals_json_with_last_field_parses() {
+        let r = request("gh --version", "{}");
+        let json = serde_json::json!({
+            "pending": [&r],
+            "last": {
+                "request": &r,
+                "status": "Approved · Desktop · 12:00",
+            },
+        })
+        .to_string();
+        let parsed: Approvals = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.card(), Some(&r));
+    }
+
+    #[test]
+    fn chat_rule_auto_approval_leaves_no_card_and_formats_entry() {
+        let r = request("gh --version", r#"{"command":"gh --version"}"#);
+        let answer = ApprovalAnswer::new(r.id.clone(), true, false);
+        let mut approvals = Approvals::default();
+        approvals.apply(&AgentEvent::ApprovalResolved {
+            request: Box::new(r.clone()),
+            answer: answer.clone(),
+            by: "Chat rule".into(),
+            at: 124,
+        });
+        assert!(approvals.card().is_none());
+
+        let entry = format_resolved(&r, &answer, "Chat rule", 124);
+        assert_eq!(entry.kind, ApprovalKind::AutoApproved);
+        assert_eq!(entry.title, "Auto-approved · Bash");
+        assert_eq!(entry.body, "gh --version");
+        assert!(entry.detail.starts_with("Chat rule"));
+        assert_eq!(kind(&entry.title), Some(ApprovalKind::AutoApproved));
+        assert!(is_approval(&entry.title));
+    }
 }

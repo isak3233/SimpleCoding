@@ -845,6 +845,96 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             }
             save(3, &format!("mobile-show-earlier-{theme}.png"))?;
         }
+
+        // Chat with auto-approved, approved and denied tool calls (collapsed & expanded).
+        let mut ac = Chat::new(sessions[0].clone(), true);
+        let now = sc_core::now();
+        let req = |id: &str, cmd: &str| sc_core::ApprovalRequest {
+            id: id.into(),
+            session_id: ac.info.session_id,
+            tool: "Bash".into(),
+            summary: cmd.into(),
+            input_json: serde_json::json!({ "command": cmd }).to_string(),
+            created_at: now - 30,
+        };
+        let mut aseq = 0u64;
+        for event in [
+            E::User {
+                during_work: false,
+                text: "Check git status, gh version, and clean /tmp/demo.".into(),
+            },
+            E::ApprovalResolved {
+                request: Box::new(req("a1", "git status -sb")),
+                answer: sc_core::ApprovalAnswer::new("a1".into(), true, false),
+                by: "Chat rule".into(),
+                at: now - 25,
+            },
+            E::ToolCall {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: r#"{"command":"git status -sb"}"#.into(),
+            },
+            E::ToolResult {
+                id: "t1".into(),
+                output: "## main".into(),
+                is_error: false,
+            },
+            E::ApprovalResolved {
+                request: Box::new(req("a2", "gh --version")),
+                answer: sc_core::ApprovalAnswer::new("a2".into(), true, false),
+                by: "Desktop".into(),
+                at: now - 20,
+            },
+            E::ToolCall {
+                id: "t2".into(),
+                name: "Bash".into(),
+                input: r#"{"command":"gh --version"}"#.into(),
+            },
+            E::ToolResult {
+                id: "t2".into(),
+                output: "gh version 2.65.0".into(),
+                is_error: false,
+            },
+            E::ApprovalResolved {
+                request: Box::new(req("a3", "rm -rf /tmp/demo")),
+                answer: sc_core::ApprovalAnswer::new("a3".into(), false, false),
+                by: "Phone".into(),
+                at: now - 15,
+            },
+            E::Text {
+                text: "Checked git status and GitHub CLI version, and skipped removing `/tmp/demo` after you denied it.".into(),
+            },
+        ] {
+            aseq += 1;
+            ac.apply(ServerMsg::Event {
+                at: now - 30 + aseq as i64 * 2,
+                session_id: ac.info.session_id,
+                seq: aseq,
+                event,
+            });
+        }
+        ac.info.running = false;
+        w.set_bubbles(ModelRc::new(VecModel::default()));
+        show_chat(&w, &mut ac);
+        w.invoke_stick_to_bottom();
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-approvals-collapsed-{theme}.png"))?;
+        }
+        toggle_tool_run(&w, &mut ac, 1);
+        w.invoke_stick_to_bottom();
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(3, &format!("mobile-approvals-expanded-{theme}.png"))?;
+        }
     }
     Ok(())
 }

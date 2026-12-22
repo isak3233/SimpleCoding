@@ -660,6 +660,86 @@ pub fn run(dir: &Path) -> Result<()> {
             w.invoke_set_dark(theme == "dark");
             save(&format!("desktop-show-earlier-{theme}.png"))?;
         }
+
+        // Chat with auto-approved, approved and denied tool calls (collapsed & expanded).
+        let mut approvals_demo = Session::new(&project, Provider::Claude);
+        approvals_demo.title = "Tool approvals".into();
+        app.store.upsert_session(&approvals_demo)?;
+        app.reload();
+        let aid = approvals_demo.id;
+        app.select_chat(aid);
+        let now = sc_core::now();
+        app.transcript(aid).add(
+            Role::User,
+            "",
+            "Check git status, gh version, and clean /tmp/demo.",
+        );
+        let req = |id: &str, cmd: &str| sc_core::ApprovalRequest {
+            id: id.into(),
+            session_id: aid,
+            tool: "Bash".into(),
+            summary: cmd.into(),
+            input_json: serde_json::json!({ "command": cmd }).to_string(),
+            created_at: now - 30,
+        };
+        for event in [
+            sc_core::AgentEvent::ApprovalResolved {
+                request: Box::new(req("a1", "git status -sb")),
+                answer: sc_core::ApprovalAnswer::new("a1".into(), true, false),
+                by: "Chat rule".into(),
+                at: now - 25,
+            },
+            sc_core::AgentEvent::ToolCall {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: r#"{"command":"git status -sb"}"#.into(),
+            },
+            sc_core::AgentEvent::ToolResult {
+                id: "t1".into(),
+                output: "## main".into(),
+                is_error: false,
+            },
+            sc_core::AgentEvent::ApprovalResolved {
+                request: Box::new(req("a2", "gh --version")),
+                answer: sc_core::ApprovalAnswer::new("a2".into(), true, false),
+                by: "Desktop".into(),
+                at: now - 20,
+            },
+            sc_core::AgentEvent::ToolCall {
+                id: "t2".into(),
+                name: "Bash".into(),
+                input: r#"{"command":"gh --version"}"#.into(),
+            },
+            sc_core::AgentEvent::ToolResult {
+                id: "t2".into(),
+                output: "gh version 2.65.0".into(),
+                is_error: false,
+            },
+            sc_core::AgentEvent::ApprovalResolved {
+                request: Box::new(req("a3", "rm -rf /tmp/demo")),
+                answer: sc_core::ApprovalAnswer::new("a3".into(), false, false),
+                by: "Phone".into(),
+                at: now - 15,
+            },
+            sc_core::AgentEvent::Text {
+                text: "Checked git status and GitHub CLI version, and skipped removing `/tmp/demo` after you denied it.".into(),
+            },
+        ] {
+            app.transcript(aid).apply(&event);
+        }
+        app.show_chat();
+        w.invoke_scroll_to_bottom();
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-approvals-collapsed-{theme}.png"))?;
+        }
+        app.toggle_run(1);
+        app.toggle_item(5);
+        w.invoke_scroll_to_bottom();
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("desktop-approvals-expanded-{theme}.png"))?;
+        }
         app.select_chat(id);
     }
 
