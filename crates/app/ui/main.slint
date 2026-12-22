@@ -29,7 +29,7 @@ export struct ChatItem {
     expanded: bool,
 }
 
-// kind: project eller chat. status: idle, running, done, error, cancelled
+// kind: project, chat, group eller task. status: idle, running, done, error, cancelled
 export struct SideRow {
     kind: string,
     id: string,
@@ -65,6 +65,7 @@ export struct UsageRow { provider: string, source: string, bars: [LimitBar] }
 export struct TokenRow { label: string, value: string }
 
 export struct TaskCard {
+    id: string,
     provider: string,
     prompt: string,
     status-id: string,
@@ -73,6 +74,13 @@ export struct TaskCard {
     log: string,
     worktree: string,
     expanded: bool,
+}
+
+export struct TaskGroup {
+    id: string,
+    title: string,
+    expanded: bool,
+    tasks: [TaskCard],
 }
 
 export struct CliRow { name: string, detail: string, ok: bool, missing: bool, login: bool }
@@ -501,6 +509,45 @@ component Bubble inherits Rectangle {
     }
 }
 
+component HelperGroupHeader inherits Rectangle {
+    in property <string> title;
+    in property <bool> expanded;
+    in property <length> indent: 0px;
+    callback toggle();
+    height: 28px;
+    border-radius: Ui.radius;
+    background: area.has-hover ? Ui.hover : transparent;
+    accessible-role: button;
+    accessible-label: title + (expanded ? ", expanded" : ", collapsed");
+    accessible-action-default => { root.toggle(); }
+    area := Tooltip {
+        hint: root.expanded ? "Hide " + root.title + " helper agents" : "Show " + root.title + " helper agents";
+        mouse-cursor: pointer;
+        clicked => { root.toggle(); }
+    }
+    HorizontalLayout {
+        padding-left: root.indent;
+        padding-right: Ui.xs;
+        spacing: Ui.xs;
+        Image {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            source: root.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+            colorize: Ui.muted;
+        }
+        Text {
+            text: root.title;
+            font-size: Type.help;
+            font-weight: 600;
+            color: Ui.muted;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
 component TaskView inherits Rectangle {
     in property <TaskCard> task;
     callback toggle();
@@ -575,12 +622,45 @@ component SideItem inherits Rectangle {
     callback toggle-tasks();
 
     in property <bool> switching;
-    in property <bool> active: entry.selected;
-    height: switching ? 44px : entry.kind == "project" ? Ui.control : entry.kind == "task" ? 36px : 40px;
+    in property <bool> active: entry.kind != "group" && entry.selected;
+    height: switching ? 44px : entry.kind == "project" ? Ui.control : entry.kind == "group" ? 28px : entry.kind == "task" ? 36px : 40px;
     background: active ? Ui.info.with-alpha(0.14) : area.has-hover ? Ui.hover : transparent;
     border-radius: Ui.radius;
     if active: Rectangle { x: 0; width: 2px; background: Ui.info; }
-    area := Tooltip { hint: entry.kind == "project" ? entry.subtitle : entry.kind == "task" ? "Show what this " + entry.leader + " helper is doing" : "Open " + entry.title; clicked => { root.clicked(); } }
+    area := Tooltip {
+        hint: entry.kind == "project" ? entry.subtitle
+            : entry.kind == "group" ? (entry.expanded ? "Hide " + entry.title + " helper agents" : "Show " + entry.title + " helper agents")
+            : entry.kind == "task" ? "Show what this " + entry.leader + " helper is doing"
+            : "Open " + entry.title;
+        mouse-cursor: entry.kind == "group" ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    if entry.kind == "group": Rectangle {
+        accessible-role: button;
+        accessible-label: entry.title + (entry.expanded ? ", expanded" : ", collapsed");
+        accessible-action-default => { root.clicked(); }
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: Ui.xs;
+            spacing: Ui.xs;
+            Image {
+                width: 14px;
+                height: 14px;
+                y: (parent.height - self.height) / 2;
+                source: entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                colorize: Ui.muted;
+            }
+            Text {
+                text: entry.title;
+                font-size: Type.help;
+                font-weight: 600;
+                color: Ui.muted;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+    }
     if entry.kind == "task": HorizontalLayout {
         padding-left: 36px;
         padding-right: Ui.xs;
@@ -716,6 +796,7 @@ export component MainWindow inherits Window {
     callback archive-chat(string, bool);
     callback delete-project(string);
     callback toggle-chat-tasks(string);
+    callback toggle-sidebar-group(string, string);
     callback select-task(string);
     in-out property <bool> agent-open;
     in property <string> agent-title;
@@ -753,10 +834,11 @@ export component MainWindow inherits Window {
     in property <bool> has-chat;
     in property <string> chat-title;
     in property <[ChatItem]> messages;
-    in property <[TaskCard]> tasks;
+    in property <[TaskGroup]> tasks;
     callback toggle-run(int);
     callback toggle-item(int);
-    callback toggle-task(int);
+    callback toggle-task(string);
+    callback toggle-task-group(string);
     in property <bool> running;
     in property <string> status-text;
     callback send(string);
@@ -1199,6 +1281,7 @@ export component MainWindow inherits Window {
                             entry: row;
                             clicked => {
                                 if row.kind == "chat" { root.select-chat(row.id); input.focus(); }
+                                else if row.kind == "group" { root.toggle-sidebar-group(row.id, row.status); }
                                 else if row.kind == "task" { root.select-task(row.id); }
                                 else { root.select-project(row.id); }
                             }
@@ -1491,13 +1574,24 @@ export component MainWindow inherits Window {
                                     toggle-step(item-index) => { root.toggle-item(item-index); }
                                 }
                             }
-                            for task[ti] in root.tasks: VerticalLayout {
+                            for group in root.tasks: VerticalLayout {
                                 padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
                                 padding-right: self.padding-left + Ui.sm;
-                                padding-bottom: Ui.lg;
-                                TaskView {
-                                    task: task;
-                                    toggle => { root.toggle-task(ti); }
+                                padding-bottom: Ui.sm;
+                                spacing: Ui.sm;
+                                HelperGroupHeader {
+                                    title: group.title;
+                                    expanded: group.expanded;
+                                    indent: Ui.xs;
+                                    toggle => { root.toggle-task-group(group.id); }
+                                }
+                                if group.expanded: VerticalLayout {
+                                    spacing: Ui.md;
+                                    padding-bottom: Ui.sm;
+                                    for task in group.tasks: TaskView {
+                                        task: task;
+                                        toggle => { root.toggle-task(task.id); }
+                                    }
                                 }
                             }
                         }
@@ -1833,7 +1927,7 @@ export component MainWindow inherits Window {
                                 placeholder-text: "Switch chats…";
                                 edited(t) => { root.active = 0; results.content-y = 0px; root.switcher-query(t); }
                                 accepted => {
-                                    if root.switcher-rows.length > 0 {
+                                    if root.switcher-rows.length > 0 && root.switcher-rows[root.active].kind == "chat" {
                                         root.select-chat(root.switcher-rows[root.active].id);
                                     }
                                     root.switcher-open = false;

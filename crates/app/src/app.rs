@@ -15,7 +15,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 mod features;
-mod helpers;
+pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
 
@@ -84,7 +84,8 @@ pub struct App {
     chat_rows: Vec<sc_core::tools::Row>,
     chat_window_start: Option<usize>,
     chat_item_count: usize,
-    task_model: Rc<VecModel<crate::TaskCard>>,
+    task_model: Rc<VecModel<crate::TaskGroup>>,
+    task_count: usize,
     expanded_tasks: Vec<Uuid>,
     search_hits: Option<Vec<Uuid>>,
     pub remote: crate::remote::Remotes,
@@ -113,8 +114,10 @@ pub struct App {
     /// Uppgifter per chat: (antal, kör).
     task_counts: HashMap<Uuid, (usize, usize)>,
     /// Chattar som användaren fällt ut eller ihop i sidopanelen.
-    expanded_chats: HashSet<Uuid>,
-    collapsed_chats: HashSet<Uuid>,
+    chat_helpers: helpers::ChatHelperExpansion,
+    /// Grupptillstånd ("In progress" / "Done") per chat i sidopanelen och i chattvyn.
+    sidebar_groups: helpers::GroupOpenState,
+    task_card_groups: helpers::GroupOpenState,
     /// Hjälpagenten som visas i agentvyn.
     agent_view: Option<Uuid>,
     /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
@@ -177,6 +180,7 @@ impl App {
             chat_window_start: None,
             chat_item_count: 0,
             task_model,
+            task_count: 0,
             expanded_tasks: Vec::new(),
             search_hits: None,
             remote: Default::default(),
@@ -195,8 +199,9 @@ impl App {
             compacting: HashSet::new(),
             workflows: Vec::new(),
             task_counts: HashMap::new(),
-            expanded_chats: HashSet::new(),
-            collapsed_chats: HashSet::new(),
+            chat_helpers: Default::default(),
+            sidebar_groups: Default::default(),
+            task_card_groups: Default::default(),
             agent_view: None,
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
@@ -248,6 +253,7 @@ impl App {
             self.refresh_permissions();
             self.show_chat();
         }
+        self.sync_task_counts();
         self.refresh_sidebar();
     }
 
@@ -267,6 +273,7 @@ impl App {
             &ui::Helpers {
                 counts: &self.task_counts,
                 expanded: &self.expanded_tasks(),
+                groups: &self.sidebar_groups,
                 selected: self.agent_view.filter(|_| self.window.get_agent_open()),
             },
         );
@@ -455,6 +462,10 @@ impl App {
         }
         self.controls.stop(id);
         self.transcripts.remove(&id);
+        self.task_counts.remove(&id);
+        self.chat_helpers.remove_chat(id);
+        self.sidebar_groups.remove_chat(id);
+        self.task_card_groups.remove_chat(id);
         self.sessions.retain(|s| s.id != id);
         if self.current == Some(id) {
             self.current = None;
@@ -510,6 +521,7 @@ impl App {
         self.chat_rows.clear();
         self.chat_window_start = None;
         self.chat_item_count = 0;
+        self.task_count = 0;
         self.window.set_hidden_messages(0);
         self.refresh_workflows();
         self.detect_questions(id);
@@ -576,6 +588,7 @@ impl App {
             self.chat_item_count = 0;
             self.window.set_hidden_messages(0);
             self.task_model.set_vec(Vec::new());
+            self.task_count = 0;
             return;
         };
         let running = self.runs.contains_key(&id);
@@ -704,14 +717,12 @@ impl App {
         let Some(id) = self.current else {
             return false;
         };
-        let prev = self.task_model.row_count();
+        let prev = self.task_count;
         let tasks = self.store.tasks(id).unwrap_or_default();
-        let cards: Vec<_> = tasks
-            .iter()
-            .map(|t| ui::task_card(t, self.expanded_tasks.contains(&t.id)))
-            .collect();
-        let added = cards.len() > prev;
-        self.task_model.set_vec(cards);
+        let groups = ui::task_groups(id, &tasks, &self.task_card_groups, &self.expanded_tasks);
+        let added = tasks.len() > prev;
+        self.task_count = tasks.len();
+        self.task_model.set_vec(groups);
         added
     }
 
@@ -748,15 +759,15 @@ impl App {
         }
     }
 
-    pub fn toggle_task(&mut self, index: usize) {
-        let Some(id) = self.current else { return };
+    pub fn toggle_task(&mut self, task_id: Uuid) {
+        if self.current.is_none() {
+            return;
+        }
         self.window.invoke_suppress_next_scroll();
-        if let Some(t) = self.store.tasks(id).unwrap_or_default().get(index) {
-            if let Some(pos) = self.expanded_tasks.iter().position(|x| *x == t.id) {
-                self.expanded_tasks.remove(pos);
-            } else {
-                self.expanded_tasks.push(t.id);
-            }
+        if let Some(pos) = self.expanded_tasks.iter().position(|x| *x == task_id) {
+            self.expanded_tasks.remove(pos);
+        } else {
+            self.expanded_tasks.push(task_id);
         }
         self.show_tasks();
     }
@@ -1151,6 +1162,7 @@ impl App {
                 let msgs = self.transcript(id).finish_at(seq, status);
                 self.persist(&msgs);
                 let _ = self.store.fail_running_tasks(id, "Agent exited");
+                self.sync_task_counts();
                 let run = self.runs.remove(&id);
                 self.update_session(id, |s| s.status = status);
                 let long = run.is_some_and(|r| r.started.elapsed().as_secs() >= 30);

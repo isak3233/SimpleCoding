@@ -142,8 +142,13 @@ fn wire(w: &MainWindow) {
     w.on_toggle_item(|i| {
         with_app(|a| a.toggle_item(i.max(0) as usize));
     });
-    w.on_toggle_task(|i| {
-        with_app(|a| a.toggle_task(i.max(0) as usize));
+    w.on_toggle_task(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.toggle_task(id));
+        }
+    });
+    w.on_toggle_task_group(|group| {
+        with_app(|a| a.toggle_task_group(&group));
     });
     w.on_answer_approval(|key, allow, always| {
         with_app(|app| {
@@ -288,6 +293,11 @@ fn wire(w: &MainWindow) {
     w.on_toggle_chat_tasks(|id| {
         if let Some(id) = uuid(&id) {
             with_app(|a| a.toggle_chat_tasks(id));
+        }
+    });
+    w.on_toggle_sidebar_group(|chat_id, group| {
+        if let Some(chat_id) = uuid(&chat_id) {
+            with_app(|a| a.toggle_sidebar_group(chat_id, &group));
         }
     });
     w.on_select_task(|id| {
