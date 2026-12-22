@@ -11,6 +11,8 @@ pub struct Config {
     pub allow_phone_yolo: bool,
     /// Får telefonen godkänna verktyg i den här datorns chattar? Neka får den alltid.
     pub allow_phone_approvals: bool,
+    /// Får telefonen skapa, redigera och ta bort globala workflows på den här datorn?
+    pub allow_phone_workflows: bool,
     /// Delad hemlighet mellan app, daemon och server.
     pub token: Option<String>,
     /// Manuell synkserver när ingen VM är vald.
@@ -134,7 +136,7 @@ ssh_host = "opc@vm"
 "#,
         )
         .unwrap();
-        assert!(!c.allow_phone_yolo && !c.allow_phone_approvals);
+        assert!(!c.allow_phone_yolo && !c.allow_phone_approvals && !c.allow_phone_workflows);
         assert_eq!(c.targets[0].daemon_port, 7879);
         assert!(!c.targets[0].sync);
         assert_eq!(c.targets[0].sync_port, 7878);

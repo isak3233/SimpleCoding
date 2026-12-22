@@ -25,6 +25,7 @@ mod models;
 mod queue;
 mod relay;
 mod usage;
+mod workflows;
 
 /// Jämför utan att avbryta vid första avvikande byte.
 fn same(a: &[u8], b: &[u8]) -> bool {
@@ -78,6 +79,12 @@ impl EventLog {
         if !c.column_exists(None, "sessions", "paused")? {
             c.execute_batch("ALTER TABLE sessions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")?;
         }
+        if !c.column_exists(None, "sessions", "archived")? {
+            c.execute_batch("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !c.column_exists(None, "sessions", "archived_at")? {
+            c.execute_batch("ALTER TABLE sessions ADD COLUMN archived_at INTEGER")?;
+        }
         Ok(EventLog(c))
     }
 
@@ -97,7 +104,9 @@ impl EventLog {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(),?7,?8)
              ON CONFLICT(session_id) DO UPDATE SET workdir=excluded.workdir,
              provider=excluded.provider, model=excluded.model, yolo=excluded.yolo,
-             updated_at=excluded.updated_at,template=excluded.template,paused=0,conversation_id=excluded.conversation_id",
+             updated_at=excluded.updated_at,template=excluded.template,paused=0,
+             archived_at=CASE WHEN sessions.archived=1 THEN unixepoch() ELSE sessions.archived_at END,
+             archived=0,conversation_id=excluded.conversation_id",
             params![
                 run.session_id.to_string(),
                 run.workdir,
@@ -112,9 +121,16 @@ impl EventLog {
         Ok(())
     }
 
+    fn set_archived(&self, session_id: Uuid, archived: bool) -> rusqlite::Result<usize> {
+        self.0.execute(
+            "UPDATE sessions SET archived=?1, archived_at=unixepoch() WHERE session_id=?2",
+            params![archived, session_id.to_string()],
+        )
+    }
+
     fn sessions(&self, runs: &HashMap<Uuid, Run>) -> anyhow::Result<Vec<SessionInfo>> {
         let mut stmt = self.0.prepare(
-            "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id,
+            "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
              (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id)
              FROM sessions s ORDER BY updated_at DESC, rowid DESC",
         )?;
@@ -136,7 +152,11 @@ impl EventLog {
                 yolo: row.get(5)?,
                 updated_at: row.get(6)?,
                 conversation_id: row.get(7)?,
-                last_seq: row.get::<_, i64>(8)?.try_into()?,
+                archived: row.get(8)?,
+                archived_at: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|t| u64::try_from(t).ok()),
+                last_seq: row.get::<_, i64>(10)?.try_into()?,
                 running: runs.contains_key(&session_id),
             });
         }
@@ -641,6 +661,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         let Ok(reply) = tokio::task::spawn_blocking(move || folders::request(msg)).await else { break };
                         if !send(&mut socket, &reply).await { break; }
                     }
+                    ClientMsg::Workflow { op } => {
+                        let Ok(reply) = tokio::task::spawn_blocking(move || workflows::request(op)).await else { break };
+                        if !send(&mut socket, &reply).await { break; }
+                    }
                     ClientMsg::FolderTrust { path, set } => {
                         let d = daemon.clone();
                         let Ok(reply) = tokio::task::spawn_blocking(move || d.folder_trust(path, set)).await else { break };
@@ -688,6 +712,27 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         };
                         if !send(&mut socket, &reply).await { break; }
                     }
+                    ClientMsg::Archive { session_id, archived } => {
+                        let reply = {
+                            let runs = daemon.runs.lock().unwrap();
+                            let log = daemon.log.lock().unwrap();
+                            match log.set_archived(session_id, archived) {
+                                Ok(_) => match log.sessions(&runs) {
+                                    Ok(sessions) => Ok(ServerMsg::Sessions { sessions }),
+                                    Err(e) => Err(e.to_string()),
+                                },
+                                Err(e) => Err(e.to_string()),
+                            }
+                        };
+                        match reply {
+                            Ok(sessions) => {
+                                let _ = daemon.tx.send(sessions);
+                            }
+                            Err(message) => {
+                                if !send(&mut socket, &ServerMsg::Error { message }).await { break; }
+                            }
+                        }
+                    }
                     ClientMsg::List => {
                         let sessions = daemon.running();
                         if !send(&mut socket, &ServerMsg::Running { sessions }).await { break; }
@@ -715,6 +760,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                 };
                 if let ServerMsg::Queue { session_id, .. } = &msg {
                     if following.contains_key(session_id) && !send(&mut socket, &daemon.snapshot(*session_id)).await { break; }
+                    continue;
+                }
+                if let ServerMsg::Sessions { .. } = &msg {
+                    if !send(&mut socket, &msg).await { break; }
                     continue;
                 }
                 let Some((id, seq)) = session_of(&msg) else { continue };

@@ -18,6 +18,7 @@ mod features;
 pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
+mod workflows;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -125,6 +126,8 @@ pub struct App {
     summary_runs: HashMap<Uuid, SideRun>,
     /// Räknare för pågående förfrågningar i "Paired phones…".
     pub(crate) phones_gen: u64,
+    /// Tillstånd för Workflows-dialogen och AI-skrivaren.
+    pub(crate) wf: workflows::WorkflowUi,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -206,6 +209,7 @@ impl App {
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
             phones_gen: 0,
+            wf: Default::default(),
         };
         app.task_counts = app.store.task_counts().unwrap_or_default();
         if let Some(dir) = crate::workflow::global_dir() {
@@ -1072,6 +1076,10 @@ impl App {
     }
 
     pub fn output_at(&mut self, id: Uuid, seq: Option<u64>, out: RunOutput) {
+        if self.wf.ai_run.as_ref().is_some_and(|r| r.id == id) {
+            self.on_wf_ai_output(out);
+            return;
+        }
         let main = crate::side::side_id(id);
         if self.side_runs.contains_key(&main) && !self.runs.contains_key(&id) {
             self.on_side_output(main, out);
@@ -1211,6 +1219,9 @@ impl App {
         for run in self.side_runs.values().chain(self.summary_runs.values()) {
             run.ctl.cancel();
         }
+        if let Some(run) = self.wf.ai_run.take() {
+            run.ctl.cancel();
+        }
     }
 
     // ---- Inställningar ----
@@ -1232,6 +1243,7 @@ impl App {
         let w = &self.window;
         w.set_phone_yolo(c.allow_phone_yolo);
         w.set_phone_approvals(c.allow_phone_approvals);
+        w.set_phone_workflows(c.allow_phone_workflows);
         w.set_computer_relay(!c.disable_computer_relay);
         w.set_server_url(c.server_url.clone().unwrap_or_default().into());
         w.set_token(c.token.clone().unwrap_or_default().into());
@@ -1267,6 +1279,7 @@ impl App {
         let mut c = self.config.clone();
         c.allow_phone_yolo = w.get_phone_yolo();
         c.allow_phone_approvals = w.get_phone_approvals();
+        c.allow_phone_workflows = w.get_phone_workflows();
         c.disable_computer_relay = !w.get_computer_relay();
         c.server_url = Some(w.get_server_url().trim().to_string()).filter(|s| !s.is_empty());
         c.token = Some(w.get_token().trim().to_string()).filter(|s| !s.is_empty());
@@ -1325,6 +1338,7 @@ impl App {
         self.runs.contains_key(&id)
             || self.side_runs.contains_key(&crate::side::side_id(id))
             || self.summary_runs.contains_key(&helpers::summary_id(id))
+            || self.wf.ai_run.as_ref().is_some_and(|r| r.id == id)
     }
 
     /// Kör chatten med Full access just nu, oavsett vad som gäller nästa tur?
@@ -1363,6 +1377,7 @@ impl App {
             .map(|r| &r.ctl)
             .chain(self.side_runs.values().map(|r| &r.ctl))
             .chain(self.summary_runs.values().map(|r| &r.ctl))
+            .chain(self.wf.ai_run.iter().map(|r| &r.ctl))
             .any(|c| matches!(c, RunCtl::Local(_)))
     }
 

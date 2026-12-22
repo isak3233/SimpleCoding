@@ -85,6 +85,14 @@ export struct TaskGroup {
 
 export struct CliRow { name: string, detail: string, ok: bool, missing: bool, login: bool }
 export struct PhoneRow { created: string, short: string, fingerprint: string, comment: string }
+export struct WorkflowRow {
+    id: string,
+    name: string,
+    scope: string,
+    overrides-global: bool,
+    is-default: bool,
+    selected: bool,
+}
 
 global Type {
     out property <length> caption: 11px;
@@ -120,6 +128,24 @@ global Ui {
     out property <color> alert: #b91c1c;
     out property <color> veil: #00000066;
 }
+component Spinner inherits Rectangle {
+    in property <color> tint: Ui.info;
+    width: 14px;
+    height: 14px;
+    horizontal-stretch: 0;
+    property <angle> phase: animation-tick() / 3ms * 1deg;
+    for i in 6: Rectangle {
+        property <angle> a: i * 60deg;
+        width: 3px;
+        height: 3px;
+        border-radius: 1.5px;
+        x: 5.5px + 4.5px * Math.cos(self.a);
+        y: 5.5px + 4.5px * Math.sin(self.a);
+        background: root.tint;
+        opacity: 0.25 + 0.375 * (1.0 + Math.sin(root.phase - self.a));
+    }
+}
+
 component Button inherits Rectangle {
     in property <string> text;
     in property <image> icon;
@@ -127,37 +153,55 @@ component Button inherits Rectangle {
     in property <bool> danger;
     in property <bool> ghost;
     in property <bool> enabled: true;
+    in property <bool> busy: false;
     in property <string> shortcut;
     callback clicked();
+    property <bool> interactive: enabled && !busy;
     accessible-role: button;
     accessible-label: text;
-    accessible-enabled: enabled;
-    accessible-action-default => { if enabled { clicked(); } }
+    accessible-enabled: interactive;
+    accessible-action-default => { if interactive { clicked(); } }
     height: Ui.control;
     min-width: 32px;
     horizontal-stretch: 0;
     border-radius: Ui.radius;
     border-width: focus.has-focus ? 2px : 1px;
-    border-color: focus.has-focus ? Ui.info : danger ? Ui.danger : ghost || primary ? transparent : Ui.line;
-    property <color> fill: !enabled ? Palette.foreground.with-alpha(0.12) : primary ? (danger ? Ui.alert : Ui.accent) : ghost ? transparent : Ui.card;
-    background: mouse.has-hover && enabled ? (primary ? fill.darker(0.12) : Ui.hover) : fill;
-    property <color> ink: !enabled ? Palette.foreground.with-alpha(0.55) : primary ? white : danger ? Ui.danger : Palette.foreground;
+    border-color: focus.has-focus ? Ui.info
+        : mouse.pressed && interactive ? (danger ? Ui.danger : primary ? fill.darker(0.32) : Ui.edge)
+        : danger ? Ui.danger
+        : ghost || primary ? transparent : Ui.line;
+    property <color> fill: busy ? (primary ? (danger ? Ui.alert : Ui.accent).with-alpha(0.78) : Ui.hover)
+        : !enabled ? Palette.foreground.with-alpha(0.12)
+        : primary ? (danger ? Ui.alert : Ui.accent)
+        : ghost ? transparent : Ui.card;
+    background: !interactive ? fill
+        : mouse.pressed ? (primary ? fill.darker(0.24) : danger ? Ui.danger.with-alpha(0.20) : Palette.foreground.with-alpha(0.16))
+        : mouse.has-hover ? (primary ? fill.darker(0.12) : danger ? Ui.danger.with-alpha(0.10) : Ui.hover)
+        : fill;
+    property <color> ink: busy ? (primary ? white : Ui.muted)
+        : !enabled ? Palette.foreground.with-alpha(0.55)
+        : primary ? white : danger ? Ui.danger : Palette.foreground;
     HorizontalLayout {
         alignment: center;
         padding-left: root.text == "" ? 4px : 12px;
         padding-right: self.padding-left;
         spacing: 8px;
-        if root.icon.width > 0: Image { width: 16px; height: 16px; y: (parent.height - self.height) / 2; source: root.icon; colorize: root.ink; }
+        if root.busy: Spinner { y: (parent.height - self.height) / 2; tint: root.primary ? white : Ui.info; }
+        if !root.busy && root.icon.width > 0: Image { width: 16px; height: 16px; y: (parent.height - self.height) / 2; source: root.icon; colorize: root.ink; }
         if root.text != "": Text { text: root.text; color: root.ink; overflow: elide; vertical-alignment: center; horizontal-alignment: center; font-weight: root.primary ? 600 : 400; }
         if root.shortcut != "": Text { text: root.shortcut; color: root.ink; font-size: Type.caption; vertical-alignment: center; }
     }
     focus := FocusScope {
-        enabled: root.enabled;
+        enabled: root.interactive;
         key-pressed(e) => {
             if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
             reject
         }
-        mouse := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+        mouse := TouchArea {
+            enabled: root.interactive;
+            mouse-cursor: root.interactive ? pointer : default;
+            clicked => { root.clicked(); }
+        }
     }
 }
 component LineEdit inherits Rectangle {
@@ -782,6 +826,10 @@ export component MainWindow inherits Window {
     changed summary-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
     changed trusting-folder-id => { Tip.message = ""; }
+    changed wf-open => { Tip.message = ""; }
+    changed wf-new-open => { Tip.message = ""; }
+    changed wf-confirm-delete => { Tip.message = ""; }
+    changed wf-confirm-discard => { Tip.message = ""; }
     preferred-width: 1160px;
     preferred-height: 860px;
     min-width: 960px;
@@ -893,6 +941,58 @@ export component MainWindow inherits Window {
     in property <[string]> workflow-names;
     in-out property <int> workflow-index;
     callback pick-workflow(int);
+
+    // Workflows manager
+    in-out property <bool> wf-open;
+    in property <[WorkflowRow]> wf-rows;
+    in property <string> wf-project-name;
+    in property <bool> wf-has-project;
+    in property <string> wf-selected-id;
+    in property <string> wf-selected-name;
+    in property <string> wf-selected-scope;
+    in property <bool> wf-selected-overrides;
+    in property <bool> wf-selected-default;
+    in property <bool> wf-selected-modified-default;
+    in property <[MdBlock]> wf-preview-blocks;
+    in-out property <bool> wf-editing;
+    in-out property <bool> wf-is-new;
+    in-out property <bool> wf-dirty;
+    in property <bool> wf-has-draft-text;
+    in-out property <string> wf-draft;
+    in property <string> wf-size-label;
+    in property <string> wf-message;
+    in-out property <bool> wf-message-error;
+    in-out property <string> wf-ai-prompt;
+    in property <bool> wf-ai-busy;
+    in property <string> wf-ai-agent;
+    in property <string> wf-ai-status;
+    in property <string> wf-ai-error;
+    in-out property <bool> wf-new-open;
+    in-out property <string> wf-new-name;
+    in-out property <int> wf-new-scope;
+    in property <string> wf-new-preview-id;
+    in property <string> wf-new-error;
+    in-out property <bool> wf-confirm-delete;
+    in-out property <bool> wf-confirm-discard;
+    callback open-workflows();
+    callback wf-close-request();
+    callback wf-open-folder();
+    callback wf-select(string, string);
+    callback wf-start-edit();
+    callback wf-draft-edited(string);
+    callback wf-save();
+    callback wf-cancel-edit();
+    callback wf-reset-default();
+    callback wf-request-delete();
+    callback wf-delete-confirm();
+    callback wf-open-new();
+    callback wf-new-name-edited(string);
+    callback wf-new-scope-changed(int);
+    callback wf-create-new();
+    callback wf-discard-confirm(bool);
+    callback wf-discard-cancel();
+    callback wf-ai-generate();
+    callback wf-ai-stop();
     in property <string> target-label;
     in-out property <bool> remote-control;
     callback remote-control-toggled(bool);
@@ -909,6 +1009,7 @@ export component MainWindow inherits Window {
     in-out property <bool> computer-relay;
     in-out property <bool> phone-yolo;
     in-out property <bool> phone-approvals;
+    in-out property <bool> phone-workflows;
     in-out property <string> server-url;
     in-out property <string> token;
 
@@ -1159,6 +1260,34 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         capture-key-pressed(event) => {
+            if root.wf-confirm-discard {
+                if event.text == Key.Escape {
+                    root.wf-discard-cancel();
+                    return accept;
+                }
+                return reject;
+            }
+            if root.wf-confirm-delete {
+                if event.text == Key.Escape {
+                    root.wf-confirm-delete = false;
+                    return accept;
+                }
+                return reject;
+            }
+            if root.wf-new-open {
+                if event.text == Key.Escape {
+                    root.wf-new-open = false;
+                    return accept;
+                }
+                return reject;
+            }
+            if root.wf-open {
+                if event.text == Key.Escape {
+                    root.wf-close-request();
+                    return accept;
+                }
+                return reject;
+            }
             if root.confirming-token {
                 if event.text == Key.Escape {
                     root.confirming-token = false;
@@ -1842,7 +1971,7 @@ export component MainWindow inherits Window {
                                             }
                                             return accept;
                                         }
-                                        if input.text != "" && root.has-chat && !root.settings-open && !root.adding-project && !root.confirming && root.trusting-folder-id == "" {
+                                        if input.text != "" && root.has-chat && !root.settings-open && !root.wf-open && !root.adding-project && !root.confirming && root.trusting-folder-id == "" {
                                             root.send(input.text);
                                             input.text = "";
                                             root.input-edited("");
@@ -1944,7 +2073,7 @@ export component MainWindow inherits Window {
                                     capture-key-pressed(event) => {
                                         if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
                                             if side-input.text.replace-all(" ", "").replace-all("\n", "").replace-all("\u{d}", "").replace-all("\u{9}", "") != ""
-                                                && root.has-chat && !root.settings-open && !root.adding-project && !root.confirming && root.trusting-folder-id == ""
+                                                && root.has-chat && !root.settings-open && !root.wf-open && !root.adding-project && !root.confirming && root.trusting-folder-id == ""
                                             {
                                                 root.send-side(side-input.text);
                                                 side-input.text = "";
@@ -2461,6 +2590,8 @@ export component MainWindow inherits Window {
                             Help { text: "Lets paired phones start chats that can run commands and change files without approval. Off by default."; }
                             CheckBox { text: "Approve tools from the phone"; checked <=> root.phone-approvals; }
                             Help { text: "Lets the phone approve tool calls for chats on this computer. The phone can always deny."; }
+                            CheckBox { text: "Allow editing workflows from the phone"; checked <=> root.phone-workflows; }
+                            Help { text: "Lets paired phones create, edit and delete global workflows on this computer. Off by default."; }
                             Section { title: "Chat defaults"; }
                             Text { text: "Default agent for new chats"; font-weight: 600; }
                             Tooltip {
@@ -2468,6 +2599,16 @@ export component MainWindow inherits Window {
                                 ComboBox { model: root.providers; current-index <=> root.default-leader-index; }
                             }
                             Help { text: "Applies only to new chats."; }
+
+                            Section { title: "Workflows"; }
+                            HorizontalLayout {
+                                spacing: Ui.sm;
+                                Help { horizontal-stretch: 1; text: "Create, edit or write Markdown workflows with AI."; vertical-alignment: center; }
+                                Tooltip {
+                                    hint: "Create, edit, delete or write Markdown workflows with AI.";
+                                    Button { text: "Manage workflows…"; clicked => { root.open-workflows(); } }
+                                }
+                            }
 
                             if root.has-chat: Tooltip {
                                 hint: root.running ? root.locked : "Allow other devices to control this chat";
@@ -2957,6 +3098,619 @@ export component MainWindow inherits Window {
             }
         }
     }
+    if root.wf-open: Rectangle {
+        background: Ui.veil;
+        TouchArea { clicked => { root.wf-close-request(); } }
+        Panel {
+            width: min(root.width - 48px, 920px);
+            height: min(root.height - 48px, 680px);
+            VerticalLayout {
+                padding: Ui.lg;
+                spacing: Ui.sm;
+
+                // Header
+                HorizontalLayout {
+                    spacing: Ui.sm;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text { text: "Workflows"; font-size: Type.title; font-weight: 600; }
+                        Text {
+                            text: root.wf-has-project ? "Global workflows and project workflows for " + root.wf-project-name : "Global workflows";
+                            font-size: Type.help;
+                            color: Ui.muted;
+                            overflow: elide;
+                        }
+                    }
+                    Tooltip {
+                        hint: "Open the workflows folder on your computer";
+                        Button {
+                            text: "Open folder";
+                            icon: @image-url("icons/folder.svg");
+                            clicked => { root.wf-open-folder(); }
+                        }
+                    }
+                    Tooltip {
+                        hint: "Close Workflows";
+                        Button {
+                            ghost: true;
+                            icon: @image-url("icons/x.svg");
+                            accessible-label: "Close";
+                            clicked => { root.wf-close-request(); }
+                        }
+                    }
+                }
+                Rule {}
+
+                // Two-pane body
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: Ui.md;
+
+                    // Left pane: workflow list
+                    VerticalLayout {
+                        width: 248px;
+                        horizontal-stretch: 0;
+                        spacing: Ui.sm;
+                        Tooltip {
+                            hint: "Create a new global or project workflow";
+                            Button {
+                                horizontal-stretch: 1;
+                                text: "New workflow";
+                                icon: @image-url("icons/plus.svg");
+                                primary: !root.wf-editing;
+                                enabled: !root.wf-ai-busy;
+                                clicked => { root.wf-open-new(); }
+                            }
+                        }
+                        if root.wf-rows.length == 0: Help {
+                            text: "No workflows yet. Create one above.";
+                        }
+                        ListView {
+                            vertical-stretch: 1;
+                            for row in root.wf-rows: Rectangle {
+                                height: 52px;
+                                border-radius: Ui.radius;
+                                background: row.selected ? Ui.info.with-alpha(0.14)
+                                    : wf-row-area.pressed ? Palette.foreground.with-alpha(0.16)
+                                    : wf-row-area.has-hover ? Ui.hover
+                                    : transparent;
+                                if row.selected: Rectangle { x: 0; width: 3px; border-radius: 1.5px; background: Ui.info; }
+                                wf-row-area := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.wf-select(row.id, row.scope); }
+                                }
+                                VerticalLayout {
+                                    padding-left: Ui.md;
+                                    padding-right: Ui.sm;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: Ui.xs;
+                                        Text {
+                                            text: row.name;
+                                            font-weight: row.selected ? 600 : 500;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        if row.scope == "project": Pill {
+                                            label: "Project";
+                                            status: "info";
+                                        }
+                                    }
+                                    Text {
+                                        text: row.id + ".md" + (row.overrides-global ? " · overrides global" : "");
+                                        font-size: Type.caption;
+                                        color: Ui.muted;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Divider
+                    Rectangle { width: 1px; background: Ui.line; }
+
+                    // Right pane: Read view or Edit mode
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Ui.sm;
+
+                        if root.wf-selected-id == "": VerticalLayout {
+                            vertical-stretch: 1;
+                            alignment: center;
+                            Text {
+                                text: "Select a workflow from the list or create a new one.";
+                                color: Ui.muted;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if root.wf-selected-id != "": VerticalLayout {
+                            vertical-stretch: 1;
+                            spacing: Ui.sm;
+
+                            // Selected workflow header + actions
+                            HorizontalLayout {
+                                spacing: Ui.sm;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: Ui.sm;
+                                        Text {
+                                            text: root.wf-selected-name;
+                                            font-size: Type.section;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.wf-selected-scope == "project": Pill {
+                                            label: "Project";
+                                            status: "info";
+                                        }
+                                        if root.wf-editing && root.wf-dirty: Pill {
+                                            label: "Unsaved";
+                                            status: "error";
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    Text {
+                                        text: root.wf-selected-id + ".md · " + (root.wf-selected-scope == "project"
+                                            ? (root.wf-selected-overrides ? "Project (overrides global)" : "Project")
+                                            : "Global") + (root.wf-is-new ? " · New" : "");
+                                        font-size: Type.caption;
+                                        color: Ui.muted;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                if !root.wf-editing: HorizontalLayout {
+                                    spacing: Ui.xs;
+                                    alignment: end;
+                                    if root.wf-selected-default && root.wf-selected-modified-default: Tooltip {
+                                        hint: "Load the built-in default text for this workflow";
+                                        Button {
+                                            text: "Reset to default";
+                                            clicked => { root.wf-reset-default(); }
+                                        }
+                                    }
+                                    Tooltip {
+                                        hint: "Edit this workflow's Markdown or improve it with AI";
+                                        Button {
+                                            text: "Edit";
+                                            primary: true;
+                                            clicked => { root.wf-start-edit(); }
+                                        }
+                                    }
+                                    Tooltip {
+                                        hint: "Delete this workflow file";
+                                        Button {
+                                            text: "Delete";
+                                            danger: true;
+                                            icon: @image-url("icons/trash-2.svg");
+                                            clicked => { root.wf-request-delete(); }
+                                        }
+                                    }
+                                }
+
+                                if root.wf-editing: HorizontalLayout {
+                                    spacing: Ui.xs;
+                                    alignment: end;
+                                    if root.wf-selected-default: Tooltip {
+                                        hint: "Replace editor text with the built-in default for this workflow";
+                                        Button {
+                                            text: "Reset to default";
+                                            enabled: !root.wf-ai-busy && root.wf-selected-modified-default;
+                                            clicked => { root.wf-reset-default(); }
+                                        }
+                                    }
+                                    if !root.wf-is-new: Tooltip {
+                                        hint: "Delete this workflow file";
+                                        Button {
+                                            danger: true;
+                                            icon: @image-url("icons/trash-2.svg");
+                                            accessible-label: "Delete";
+                                            enabled: !root.wf-ai-busy;
+                                            clicked => { root.wf-request-delete(); }
+                                        }
+                                    }
+                                    Tooltip {
+                                        hint: "Discard changes and return to preview";
+                                        Button {
+                                            text: "Cancel";
+                                            clicked => { root.wf-cancel-edit(); }
+                                        }
+                                    }
+                                    Tooltip {
+                                        hint: "Save changes to disk (applies from the next message)";
+                                        Button {
+                                            text: "Save";
+                                            primary: true;
+                                            enabled: !root.wf-ai-busy && (root.wf-dirty || root.wf-is-new);
+                                            clicked => { root.wf-save(); }
+                                        }
+                                    }
+                                }
+                            }
+                            Rule {}
+
+                            // Read mode: rendered Markdown
+                            if !root.wf-editing: ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    padding-right: Ui.md;
+                                    padding-top: Ui.xs;
+                                    padding-bottom: Ui.md;
+                                    spacing: Ui.xs;
+                                    alignment: start;
+                                    for b in root.wf-preview-blocks: Block { block: b; }
+                                    if root.wf-preview-blocks.length == 0: Help {
+                                        text: "This workflow file is empty. Click Edit to write instructions.";
+                                    }
+                                }
+                            }
+
+                            // Edit mode: AI writer bar + multi-line Markdown editor
+                            if root.wf-editing: VerticalLayout {
+                                vertical-stretch: 1;
+                                spacing: Ui.sm;
+
+                                // Write / Improve with AI card
+                                Rectangle {
+                                    background: Ui.card;
+                                    border-radius: Ui.round;
+                                    border-width: 1px;
+                                    border-color: root.wf-ai-busy ? Ui.info : Ui.line;
+                                    VerticalLayout {
+                                        padding: Ui.sm;
+                                        spacing: Ui.xs;
+                                        HorizontalLayout {
+                                            spacing: Ui.sm;
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                enabled: !root.wf-ai-busy;
+                                                placeholder-text: "Describe what the workflow should do…";
+                                                text <=> root.wf-ai-prompt;
+                                                accepted => {
+                                                    if !root.wf-ai-busy && root.wf-ai-prompt != "" {
+                                                        root.wf-ai-generate();
+                                                    }
+                                                }
+                                            }
+                                            if !root.wf-ai-busy: Tooltip {
+                                                hint: root.wf-has-draft-text
+                                                    ? "Ask " + root.wf-ai-agent + " to improve the current workflow text based on your instruction"
+                                                    : "Ask " + root.wf-ai-agent + " to write a new workflow from your description";
+                                                Button {
+                                                    text: root.wf-has-draft-text ? "Improve with AI" : "Write with AI";
+                                                    primary: true;
+                                                    enabled: root.wf-ai-prompt != "";
+                                                    clicked => { root.wf-ai-generate(); }
+                                                }
+                                            }
+                                            if root.wf-ai-busy: Button {
+                                                text: "Writing…";
+                                                primary: true;
+                                                busy: true;
+                                            }
+                                            if root.wf-ai-busy: Tooltip {
+                                                hint: "Cancel the AI writing run";
+                                                Button {
+                                                    text: "Stop";
+                                                    danger: true;
+                                                    icon: @image-url("icons/square.svg");
+                                                    clicked => { root.wf-ai-stop(); }
+                                                }
+                                            }
+                                        }
+                                        if root.wf-ai-busy: HorizontalLayout {
+                                            spacing: Ui.sm;
+                                            Spinner { y: (parent.height - self.height) / 2; tint: Ui.info; }
+                                            Text {
+                                                text: "Writing with " + root.wf-ai-agent + "… The result will appear as an unsaved draft below.";
+                                                font-size: Type.help;
+                                                color: Ui.info;
+                                                wrap: word-wrap;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        if !root.wf-ai-busy && root.wf-ai-error != "": HorizontalLayout {
+                                            spacing: Ui.sm;
+                                            Glyph {
+                                                y: (parent.height - self.height) / 2;
+                                                source: @image-url("icons/triangle-alert.svg");
+                                                colorize: Ui.danger;
+                                            }
+                                            Text {
+                                                text: root.wf-ai-error;
+                                                font-size: Type.help;
+                                                color: Ui.danger;
+                                                wrap: word-wrap;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        if !root.wf-ai-busy && root.wf-ai-error == "" && root.wf-ai-status != "": HorizontalLayout {
+                                            spacing: Ui.sm;
+                                            Glyph {
+                                                y: (parent.height - self.height) / 2;
+                                                source: @image-url("icons/check.svg");
+                                                colorize: Ui.success;
+                                            }
+                                            Text {
+                                                text: root.wf-ai-status;
+                                                font-size: Type.help;
+                                                color: Ui.success;
+                                                wrap: word-wrap;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Multi-line Markdown editor
+                                wf-editor-box := Rectangle {
+                                    vertical-stretch: 1;
+                                    min-height: 160px;
+                                    border-radius: Ui.radius;
+                                    background: Ui.field;
+                                    TouchArea {
+                                        enabled: !root.wf-ai-busy;
+                                        clicked => { wf-editor.focus(); }
+                                    }
+                                    wf-editor-scroll := ScrollView {
+                                        x: 2px;
+                                        y: 6px;
+                                        width: max(0px, parent.width - 4px);
+                                        height: max(0px, parent.height - 12px);
+                                        horizontal-scrollbar-policy: always-off;
+                                        vertical-scrollbar-policy: as-needed;
+                                        content-width: self.visible-width;
+                                        content-height: wf-editor.height;
+                                        changed content-height => {
+                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                        }
+                                        changed visible-height => {
+                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                        }
+                                        wf-editor := TextInput {
+                                            x: Ui.md - 2px;
+                                            y: 0px;
+                                            width: max(1px, wf-editor-scroll.visible-width - 2 * (Ui.md - 2px));
+                                            height: max(wf-editor-scroll.visible-height, self.preferred-height + 16px);
+                                            text <=> root.wf-draft;
+                                            enabled: !root.wf-ai-busy;
+                                            single-line: false;
+                                            wrap: word-wrap;
+                                            font-family: "monospace";
+                                            font-size: Type.body;
+                                            color: Palette.foreground;
+                                            page-height: wf-editor-scroll.visible-height;
+                                            accessible-label: "Workflow Markdown editor";
+                                            edited => { root.wf-draft-edited(self.text); }
+                                            cursor-position-changed(cpos) => {
+                                                if (cpos.y + wf-editor-scroll.content-y < 0px) {
+                                                    wf-editor-scroll.content-y = min(
+                                                        0px,
+                                                        wf-editor-scroll.visible-height - cpos.y - 20px,
+                                                        max(wf-editor-scroll.visible-height - self.height, -cpos.y),
+                                                    );
+                                                } else if (cpos.y + wf-editor-scroll.content-y > wf-editor-scroll.visible-height - 20px) {
+                                                    wf-editor-scroll.content-y = min(
+                                                        0px,
+                                                        max(wf-editor-scroll.visible-height - self.height, wf-editor-scroll.visible-height - cpos.y - 20px),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.wf-draft == "": Text {
+                                        x: Ui.md;
+                                        y: Ui.sm;
+                                        width: parent.width - 2 * Ui.md;
+                                        text: "# " + (root.wf-selected-name != "" ? root.wf-selected-name : "Workflow Name") + "\n\nWrite instructions for the leader agent, or describe what you want above and click Write with AI…";
+                                        color: Palette.foreground.with-alpha(Ui.dark ? 0.48 : 0.62);
+                                        font-family: "monospace";
+                                        font-size: Type.body;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle {
+                                        border-radius: Ui.radius;
+                                        border-width: wf-editor.has-focus ? 2px : 1px;
+                                        border-color: wf-editor.has-focus ? Ui.info : Ui.edge;
+                                    }
+                                }
+                            }
+
+                            // Bottom status line
+                            HorizontalLayout {
+                                spacing: Ui.sm;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.wf-message != ""
+                                        ? root.wf-message
+                                        : (root.wf-editing
+                                            ? "First line `# Name` sets the display name. Saved changes take effect from the next message."
+                                            : "Saved changes take effect from the next message.");
+                                    font-size: Type.help;
+                                    color: root.wf-message-error ? Ui.danger : Ui.muted;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if root.wf-editing && root.wf-size-label != "": Text {
+                                    text: root.wf-size-label;
+                                    font-size: Type.caption;
+                                    color: Ui.muted;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.wf-new-open: Rectangle {
+        background: Ui.veil;
+        TouchArea {}
+        Panel {
+            width: 500px;
+            height: wf-new-form.preferred-height;
+            wf-new-form := VerticalLayout {
+                padding: Ui.xl;
+                spacing: Ui.md;
+                Text { text: "New workflow"; font-size: Type.title; font-weight: 600; }
+                VerticalLayout {
+                    spacing: Ui.xs;
+                    Text { text: "Name"; font-weight: 600; }
+                    LineEdit {
+                        placeholder-text: "e.g. Code Review";
+                        text <=> root.wf-new-name;
+                        init => { self.focus(); }
+                        edited(t) => { root.wf-new-name-edited(t); }
+                        accepted => {
+                            if root.wf-new-preview-id != "" && root.wf-new-error == "" {
+                                root.wf-create-new();
+                            }
+                        }
+                    }
+                    if root.wf-new-preview-id != "": Text {
+                        text: "File: " + root.wf-new-preview-id;
+                        font-size: Type.caption;
+                        font-family: "monospace";
+                        color: Ui.muted;
+                    }
+                    if root.wf-new-error != "": Text {
+                        text: root.wf-new-error;
+                        font-size: Type.caption;
+                        color: Ui.danger;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    spacing: Ui.xs;
+                    Text { text: "Scope"; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: Ui.sm;
+                        Tooltip {
+                            horizontal-stretch: 1;
+                            hint: "Available in all projects on this computer";
+                            Button {
+                                horizontal-stretch: 1;
+                                text: "Global";
+                                primary: root.wf-new-scope == 0;
+                                clicked => { root.wf-new-scope = 0; root.wf-new-scope-changed(0); }
+                            }
+                        }
+                        Tooltip {
+                            horizontal-stretch: 1;
+                            hint: root.wf-has-project ? "Saved in " + root.wf-project-name + "/.simplecoding/workflows/" : "Open a local project chat to create a project workflow";
+                            Button {
+                                horizontal-stretch: 1;
+                                text: root.wf-has-project ? "Project (" + root.wf-project-name + ")" : "Project";
+                                primary: root.wf-new-scope == 1;
+                                enabled: root.wf-has-project;
+                                clicked => { root.wf-new-scope = 1; root.wf-new-scope-changed(1); }
+                            }
+                        }
+                    }
+                    Help {
+                        text: root.wf-new-scope == 1
+                            ? "Project workflows apply only to this project and override global workflows with the same file name."
+                            : "Global workflows are available in every project.";
+                    }
+                }
+                Rule {}
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: Ui.sm;
+                    Button { text: "Cancel"; clicked => { root.wf-new-open = false; } }
+                    Button {
+                        text: "Create";
+                        primary: true;
+                        enabled: root.wf-new-preview-id != "" && root.wf-new-error == "";
+                        clicked => { root.wf-create-new(); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.wf-confirm-delete: Rectangle {
+        background: Ui.veil;
+        TouchArea {}
+        Panel {
+            width: 480px;
+            height: wf-del-form.preferred-height;
+            wf-del-form := VerticalLayout {
+                padding: Ui.xl;
+                spacing: Ui.md;
+                Text { text: "Delete “" + root.wf-selected-name + "”?"; font-size: Type.title; font-weight: 600; overflow: elide; }
+                Text {
+                    text: root.wf-selected-scope == "project" && root.wf-selected-overrides
+                        ? "Delete " + root.wf-selected-id + ".md from this project? The global workflow with the same id will become active again."
+                        : "Delete " + root.wf-selected-id + ".md? Chats using it will fall back to no workflow from the next message.";
+                    wrap: word-wrap;
+                }
+                Rule {}
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: Ui.sm;
+                    Button { text: "Cancel"; clicked => { root.wf-confirm-delete = false; } }
+                    Button {
+                        text: "Delete";
+                        primary: true;
+                        danger: true;
+                        clicked => { root.wf-delete-confirm(); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.wf-confirm-discard: Rectangle {
+        background: Ui.veil;
+        TouchArea {}
+        Panel {
+            width: 500px;
+            height: wf-discard-form.preferred-height;
+            wf-discard-form := VerticalLayout {
+                padding: Ui.xl;
+                spacing: Ui.md;
+                Text { text: "Unsaved changes"; font-size: Type.title; font-weight: 600; }
+                Text {
+                    text: "You have unsaved changes to “" + root.wf-selected-name + "”. Save them, discard them, or keep editing?";
+                    wrap: word-wrap;
+                }
+                Rule {}
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: Ui.sm;
+                    Button { text: "Keep editing"; clicked => { root.wf-discard-cancel(); } }
+                    Button {
+                        text: "Discard";
+                        danger: true;
+                        clicked => { root.wf-discard-confirm(false); }
+                    }
+                    Button {
+                        text: "Save & continue";
+                        primary: true;
+                        enabled: !root.wf-ai-busy && root.wf-has-draft-text;
+                        clicked => { root.wf-discard-confirm(true); }
+                    }
+                }
+            }
+        }
+    }
+
     if Tip.message != "": Rectangle {
         width: 260px;
         x: clamp(Tip.left, 6px, root.width - self.width - 6px);

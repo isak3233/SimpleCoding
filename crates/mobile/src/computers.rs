@@ -119,6 +119,7 @@ impl App {
             }
         }
         self.computers.hosts = hosts;
+        self.wf_sync_sources(w);
         self.render(w);
     }
     pub(super) fn computer_message(&mut self, w: &Phone, msg: ServerMsg) {
@@ -189,8 +190,13 @@ impl App {
         self.computers.current = Some(computer_id);
         show_rights(w, &self.computers);
         w.set_computer(host.name.into());
+        w.set_chat_archived(s.archived);
+        w.set_chat_can_archive(host.online);
         let session_id = s.session_id;
-        let mut c = Chat::new(s, false);
+        let mut c = Chat::new(s, None, None);
+        w.set_chat_workflow_name("".into());
+        w.set_chat_wf_sheet_open(false);
+        w.set_chat_wf_options(Default::default());
         w.set_bubbles(ModelRc::new(VecModel::default()));
         self.show_helpers(w, c.info.session_id);
         show_queue(w, &c.queue);

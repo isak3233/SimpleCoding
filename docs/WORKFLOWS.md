@@ -8,12 +8,27 @@ listan *Workflow: …* (eller `/workflow <namn>`), och det gäller från nästa 
 Filerna finns här:
 
 - `~/.config/simplecoding/workflows/*.md` (Windows: `%USERPROFILE%\.config\simplecoding\workflows`),
-  delas av alla projekt. *Edit workflows…* sist i listan öppnar mappen.
+  delas av alla projekt.
 - `<projekt>/.simplecoding/workflows/*.md`, bara för lokala projekt. En projektfil med samma namn
   ersätter den globala.
 
-Första raden `# Namn` blir namnet i listan, annars filnamnet. Resten är fri text. Exempel som skapas
-första gången appen startar: `leader.md`, `solo.md` och `second-opinion.md`.
+Du skapar, läser, redigerar, tar bort och återställer workflows direkt i desktopappen via
+*Edit workflows…* i chattens workflow-lista eller via *Settings → Workflows → Manage workflows…*
+(knappen *Open folder* i dialogen öppnar mappen på datorn). I redigeringsläget kan du även låta
+standardledaren skriva eller förbättra texten åt dig (*Write with AI* / *Improve with AI*); svaret
+läggs in som ett osparat utkast så att du kan granska innan du sparar. Inbyggda standardfiler
+(`leader.md`, `solo.md`, `second-opinion.md`) kan redigeras och återställas med *Reset to default*.
+Sparade ändringar gäller från nästa meddelande.
+
+I mobilappen når du workflows via *Settings → Workflows* (eller via workflow-väljaren i en öppen
+VM-chatt). Där kan du växla mellan VM:en och anslutna datorer för att läsa, skapa, redigera, ta bort
+och AI-skriva globala workflows (AI-generering körs alltid på VM:en). För datorer är redigering
+avstängd som standard och slås på under *Settings → Allow editing workflows from the phone* på
+respektive dator. I ny och öppen VM-chatt väljer du vilket workflow som ska användas, och ändringen
+gäller från nästa meddelande.
+
+Första raden `# Namn` blir namnet i listan, annars filnamnet. Resten är fri text (max 64 KB).
+Exempel som skapas första gången appen startar: `leader.md`, `solo.md` och `second-opinion.md`.
 
 ```markdown
 # Leader

@@ -99,13 +99,18 @@ impl Side {
         requests
     }
 
-    pub fn next(&mut self, info: &SessionInfo, leader: bool) -> Option<ClientMsg> {
+    pub fn next(
+        &mut self,
+        info: &SessionInfo,
+        workflow: Option<String>,
+        workflow_text: Option<String>,
+    ) -> Option<ClientMsg> {
         if self.sending || info.running || self.main_seq < info.last_seq {
             return None;
         }
         let prompt = self.pending.front()?.clone();
         self.sending = true;
-        Some(Chat::new(info.clone(), leader).start(prompt))
+        Some(Chat::new(info.clone(), workflow, workflow_text).start(prompt))
     }
 
     pub fn observe_main(&mut self, seq: u64, msg: &ServerMsg) -> bool {
@@ -207,7 +212,11 @@ mod tests {
     use super::*;
     #[test]
     fn queue_replay_and_resume() {
-        let mut c = Chat::new(crate::session("/repo", 0, "", true), true);
+        let mut c = Chat::new(
+            crate::session("/repo", 0, "", true),
+            Some("leader".into()),
+            Some(sc_core::workflow_text::LEADER.into()),
+        );
         let id = c.info.session_id;
         c.apply(ServerMsg::Event {
             at: 0,
@@ -264,11 +273,11 @@ mod tests {
         assert_eq!(side.replies[0].2, 123);
         let old: Reply = serde_json::from_str(r#"[1,"old"]"#).unwrap();
         assert_eq!(old.2, 0);
-        assert!(side.next(&c.info, true).is_none());
+        assert!(side.next(&c.info, Some("leader".into()), None).is_none());
         let mut side: Side = serde_json::from_slice(&serde_json::to_vec(&side).unwrap()).unwrap();
         assert!(side.reconnect(id).is_empty());
         c.info.running = false;
-        assert!(side.next(&c.info, true).is_none());
+        assert!(side.next(&c.info, Some("leader".into()), None).is_none());
         let ClientMsg::Start { run } = side.start(&c, "more") else {
             panic!()
         };
@@ -278,7 +287,7 @@ mod tests {
 
     #[test]
     fn daemon_forwards_when_idle_and_permission_denied_note() {
-        let mut c = Chat::new(crate::session("/repo", 1, "", false), false);
+        let mut c = Chat::new(crate::session("/repo", 1, "", false), None, None);
         c.info.running = false;
         c.info.last_seq = 0;
         let mut side = Side::default();
@@ -321,6 +330,6 @@ mod tests {
             },
         ));
         assert!(side.replies[0].1.contains(side::FILES));
-        assert!(side.next(&c.info, false).is_none());
+        assert!(side.next(&c.info, None, None).is_none());
     }
 }

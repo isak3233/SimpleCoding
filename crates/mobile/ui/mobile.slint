@@ -2,7 +2,18 @@ import { ComboBox, Palette, TextEdit, LineEdit, Switch } from "std-widgets.slint
 
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
-export struct Row { needs-approval: bool, title: string, detail: string, folder: string, path: string, active: bool, running-helpers: int }
+export struct Row {
+    id: string,
+    needs-approval: bool,
+    title: string,
+    detail: string,
+    folder: string,
+    path: string,
+    active: bool,
+    running-helpers: int,
+    archived: bool,
+    can-archive: bool,
+}
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text }
 export struct ToolStep { name: string, summary: string, detail: string, running: bool, failed: bool }
 export struct Bubble {
@@ -22,6 +33,9 @@ export struct Bubble {
 export struct Destination { id:string, title:string, online:bool }
 export struct LocalProject { id:string, name:string, path:string }
 export struct Folder { name: string, path: string, hidden: bool, git: bool }
+export struct WorkflowSource { id: string, label: string }
+export struct WorkflowRow { id: string, name: string, builtin: bool }
+export struct WorkflowChoice { id: string, name: string, selected: bool }
 
 global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark
@@ -34,8 +48,24 @@ global Theme {
     out property <color> muted: dark ? #a5b3ca : #586781;
     out property <color> accent: dark ? #73e5ce : #00695d;
     out property <color> accent-soft: dark ? #73e5ce.with-alpha(0.15) : #00695d.with-alpha(0.11);
+    out property <color> accent-pressed: dark ? #4bcab0 : #004f46;
     out property <color> danger: dark ? #ff9999 : #af263d;
+    out property <color> danger-soft: dark ? #ff9999.with-alpha(0.18) : #af263d.with-alpha(0.12);
     out property <color> success: dark ? #5ee29c : #15803d;
+}
+
+component Spinner inherits Rectangle {
+    in property <color> tint: Theme.accent;
+    in property <length> size: 17px;
+    width: size;
+    height: size;
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("icons/loader.svg");
+        colorize: root.tint;
+        transform-rotation: 360deg * mod(animation-tick() / 1ms, 900) / 900;
+    }
 }
 
 component Label inherits Text {
@@ -55,22 +85,39 @@ component Action inherits Rectangle {
     in property <bool> primary;
     in property <bool> danger;
     in property <bool> enabled: true;
+    in property <bool> busy: false;
+    property <bool> interactive: enabled && !busy;
     callback tapped();
     accessible-role: button;
     accessible-label: caption;
-    accessible-action-default => { if enabled { tapped(); } }
+    accessible-action-default => { if interactive { tapped(); } }
     height: 50px;
     min-width: 54px;
     border-radius: 15px;
-    background: primary ? Theme.accent : Theme.card;
-    opacity: !enabled ? 0.5 : touch.pressed ? 0.75 : 1;
-    Label {
-        text: root.caption;
-        horizontal-alignment: center;
-        font-weight: 600;
-        color: root.danger ? Theme.danger : root.primary ? Theme.bg : Theme.ink;
+    background: primary ? (touch.pressed && interactive ? Theme.accent-pressed : Theme.accent)
+        : danger ? (touch.pressed && interactive ? Theme.danger-soft : Theme.card)
+        : (touch.pressed && interactive ? Theme.accent-soft : Theme.card);
+    border-width: primary ? 0px : 1px;
+    border-color: touch.pressed && interactive ? (danger ? Theme.danger : Theme.accent) : Theme.border;
+    animate background, border-color { duration: 100ms; }
+    opacity: !enabled && !busy ? 0.5 : busy ? 0.85 : 1;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        padding-left: 10px;
+        padding-right: 10px;
+        if root.busy: Spinner {
+            y: (parent.height - self.height) / 2;
+            tint: root.danger ? Theme.danger : root.primary ? Theme.bg : Theme.accent;
+        }
+        Label {
+            text: root.caption;
+            horizontal-alignment: center;
+            font-weight: 600;
+            color: root.danger ? Theme.danger : root.primary ? Theme.bg : Theme.ink;
+        }
     }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.tapped(); } }
+    touch := TouchArea { enabled: root.interactive; clicked => { root.tapped(); } }
 }
 
 component IconButton inherits Rectangle {
@@ -78,18 +125,28 @@ component IconButton inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     in property <bool> enabled: true;
+    in property <bool> busy: false;
+    property <bool> interactive: enabled && !busy;
     callback tapped();
     accessible-role: button;
     accessible-label: label;
-    accessible-action-default => { if enabled { tapped(); } }
+    accessible-action-default => { if interactive { tapped(); } }
     height: 50px;
     width: 50px;
     border-radius: 15px;
-    background: active ? Theme.accent-soft : Theme.card;
-    border-width: active ? 1.5px : 1px;
-    border-color: active ? Theme.accent : Theme.border;
-    opacity: !enabled ? 0.5 : touch.pressed ? 0.75 : 1;
-    Image {
+    background: touch.pressed && interactive ? (active ? Theme.accent.with-alpha(0.28) : Theme.accent-soft)
+        : active ? Theme.accent-soft : Theme.card;
+    border-width: active || (touch.pressed && interactive) ? 1.5px : 1px;
+    border-color: active || (touch.pressed && interactive) ? Theme.accent : Theme.border;
+    animate background, border-color { duration: 100ms; }
+    opacity: !enabled && !busy ? 0.5 : 1;
+    if root.busy: Spinner {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        size: 20px;
+        tint: Theme.accent;
+    }
+    if !root.busy: Image {
         width: 22px;
         height: 22px;
         x: (parent.width - self.width) / 2;
@@ -97,7 +154,162 @@ component IconButton inherits Rectangle {
         source: root.icon;
         colorize: root.active ? Theme.accent : Theme.ink;
     }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.tapped(); } }
+    touch := TouchArea { enabled: root.interactive; clicked => { root.tapped(); } }
+}
+
+component ChatRowItem inherits Rectangle {
+    in property <Row> item;
+    in property <bool> dimmed;
+    callback opened();
+    callback long-pressed();
+    private property <bool> held;
+    private property <bool> long-triggered;
+    height: 76px;
+    border-radius: 14px;
+    background: touch.pressed ? Theme.accent-soft : dimmed ? Theme.surface : Theme.card;
+    border-width: 1px;
+    border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+    animate background, border-color { duration: 100ms; }
+    opacity: dimmed ? 0.75 : 1;
+    accessible-role: button;
+    accessible-label: item.title + (item.archived ? ", Archived" : "");
+    accessible-action-default => { opened(); }
+    Timer {
+        interval: 480ms;
+        running: root.held && root.item.can-archive;
+        triggered => {
+            root.held = false;
+            root.long-triggered = true;
+            root.long-pressed();
+        }
+    }
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Label {
+                text: root.item.title;
+                font-weight: 600;
+                color: root.dimmed ? Theme.muted : Theme.ink;
+            }
+            Hint { text: root.item.detail; }
+            if root.item.running-helpers > 0: Hint {
+                text: root.item.running-helpers + (root.item.running-helpers == 1 ? " helper running" : " helpers running");
+                font-size: 12px;
+                color: Theme.accent;
+            }
+        }
+        if root.item.archived: Rectangle {
+            width: 76px;
+            height: 26px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 9px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.border;
+            Text {
+                text: "Archived";
+                color: Theme.muted;
+                font-weight: 600;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if !root.item.archived && root.item.needs-approval: Rectangle {
+            width: 124px;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: Theme.accent-soft;
+            Text {
+                text: "Needs approval";
+                color: Theme.accent;
+                font-weight: 600;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        if !root.item.archived && root.item.active && !root.item.needs-approval: Hint {
+            text: "● Running";
+            color: Theme.accent;
+        }
+    }
+    touch := TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.long-triggered = false;
+                root.held = true;
+            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                root.held = false;
+            } else if e.kind == PointerEventKind.move {
+                if abs(self.mouse-x - self.pressed-x) > 12px || abs(self.mouse-y - self.pressed-y) > 12px {
+                    root.held = false;
+                }
+            }
+        }
+        clicked => {
+            if !root.long-triggered {
+                root.opened();
+            }
+            root.long-triggered = false;
+        }
+    }
+}
+
+component ToastBar inherits Rectangle {
+    in property <string> message;
+    in property <string> action-label;
+    in property <bool> danger;
+    callback act();
+    callback dismissed();
+    height: max(52px, toast-body.preferred-height);
+    border-radius: 14px;
+    background: Theme.card;
+    border-width: 1.5px;
+    border-color: danger ? Theme.danger : Theme.accent.with-alpha(0.65);
+    drop-shadow-blur: 14px;
+    drop-shadow-color: #00000044;
+    toast-body := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+        Label {
+            text: root.message;
+            color: root.danger ? Theme.danger : Theme.ink;
+            font-size: 15px;
+            font-weight: 500;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+        if root.action-label != "": Rectangle {
+            min-width: 64px;
+            height: 36px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: act-touch.pressed ? Theme.accent.with-alpha(0.28) : Theme.accent-soft;
+            animate background { duration: 100ms; }
+            accessible-role: button;
+            accessible-label: root.action-label;
+            accessible-action-default => { root.act(); }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: center;
+                Label {
+                    text: root.action-label;
+                    color: Theme.accent;
+                    font-size: 14px;
+                    font-weight: 700;
+                }
+            }
+            act-touch := TouchArea { clicked => { root.act(); } }
+        }
+    }
 }
 
 component MdBlockView inherits VerticalLayout {
@@ -207,7 +419,8 @@ component HelperCard inherits Rectangle {
     accessible-label: item.agent + " · " + item.status + " · " + item.summary;
     accessible-action-default => { tapped(); }
     background: touch.pressed ? Theme.accent-soft : Theme.card;
-    border-width: 1px; border-color: Theme.border; border-radius: 15px;
+    border-width: 1px; border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border; border-radius: 15px;
+    animate background, border-color { duration: 100ms; }
     VerticalLayout {
         padding: 14px; spacing: 7px;
         HorizontalLayout {
@@ -238,8 +451,9 @@ component HelperGroupHeader inherits Rectangle {
     min-height: 44px;
     border-radius: 12px;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
     background: touch.pressed ? Theme.accent-soft : Theme.surface;
+    animate background, border-color { duration: 100ms; }
     accessible-role: button;
     accessible-label: label + " (" + count + "), " + (expanded ? "expanded" : "collapsed");
     accessible-action-default => { tapped(); }
@@ -334,6 +548,25 @@ export component Phone inherits Window {
     in property <bool> online;
     in property <string> problem;
     in property <[Row]> rows;
+    in property <[Row]> archived-rows;
+    in property <int> archived-count;
+    in-out property <bool> show-archived;
+    in property <bool> chat-archived;
+    in property <bool> chat-can-archive;
+    in-out property <bool> sheet-open;
+    in-out property <string> sheet-chat-id;
+    in-out property <string> sheet-title;
+    in-out property <bool> sheet-archived;
+    in property <int> refresh-state; // 0 = idle, 1 = refreshing, 2 = connecting
+    in property <bool> sending;
+    in property <string> toast-text;
+    in property <string> toast-action;
+    in property <bool> toast-danger;
+    callback toggle-archived();
+    callback archive-chat(string, bool);
+    callback archive-current();
+    callback toast-act();
+    callback toast-dismiss();
     in property <[string]> empty-computers;
     in property <[Folder]> folders;
     in property <[Bubble]> bubbles;
@@ -413,9 +646,50 @@ export component Phone inherits Window {
     in-out property <string> selected-folder-name;
     in-out property <int> new-agent: 0;
     in-out property <string> new-model;
-    in-out property <bool> new-leader: true;
     in-out property <bool> new-full: false;
     in-out property <string> new-prompt;
+
+    // Open VM chat workflow picker
+    in property <string> chat-workflow-name;
+    in-out property <bool> chat-wf-sheet-open;
+    in property <[WorkflowChoice]> chat-wf-options;
+    callback select-chat-workflow(string);
+
+    // Workflows manager (Page 10)
+    in-out property <int> wf-mode; // 0 = list, 1 = read, 2 = edit
+    in property <[WorkflowSource]> wf-sources;
+    in-out property <string> wf-source-id;
+    in property <string> wf-source-label;
+    in property <bool> wf-can-edit: true;
+    in property <string> wf-edit-note;
+    in property <[WorkflowRow]> wf-rows;
+    in property <bool> wf-loading;
+    in property <bool> wf-saving;
+    in property <string> wf-selected-id;
+    in property <string> wf-selected-name;
+    in property <bool> wf-selected-builtin;
+    in property <[MdBlock]> wf-blocks;
+    in property <bool> wf-is-new;
+    in-out property <string> wf-new-name;
+    in-out property <string> wf-draft;
+    in property <string> wf-size-label;
+    in-out property <string> wf-ai-prompt;
+    in property <bool> wf-ai-busy;
+    in property <string> wf-ai-status;
+    in property <string> wf-ai-error;
+    in-out property <bool> wf-confirm-delete;
+    callback open-workflows();
+    callback wf-select-source(string);
+    callback wf-refresh();
+    callback wf-open(string);
+    callback wf-new();
+    callback wf-edit();
+    callback wf-cancel-edit();
+    callback wf-save();
+    callback wf-delete-confirm();
+    callback wf-draft-changed(string);
+    callback wf-ai-generate();
+    callback wf-ai-stop();
 
     in property <bool> camera-available;
     in property <bool> scanning;
@@ -434,13 +708,13 @@ export component Phone inherits Window {
     callback refresh();
     callback check-update();
     callback install();
-    callback open-chat(int);
+    callback open-chat(string);
     callback browse(string);
     callback select-folder(string);
     callback toggle-hidden();
     callback make-folder(string);
     callback side-note();
-    callback create(string, int, bool, bool, string);
+    callback create(string, int, int, bool, string);
     callback toggle-tool-run(int);
     callback show-earlier();
     callback send();
@@ -495,7 +769,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.detail-open { root.detail-open = false; } else if root.helpers-open { root.helpers-open = false; } else if root.summary-open { root.summary-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.detail-open { root.detail-open = false; } else if root.helpers-open { root.helpers-open = false; } else if root.summary-open { root.summary-open = false; } else if root.chat-wf-sheet-open { root.chat-wf-sheet-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -520,6 +794,7 @@ export component Phone inherits Window {
                             : root.page == 7 ? "Usage"
                             : root.page == 4 ? "Settings"
                             : root.page == 5 ? "Browse folders"
+                            : root.page == 10 ? (root.wf-mode == 0 ? "Workflows" : root.wf-mode == 1 ? root.wf-selected-name : (root.wf-is-new ? "New workflow" : root.wf-selected-name))
                             : "New chat";
                         font-size: 21px; font-weight: 700;
                     }
@@ -530,8 +805,9 @@ export component Phone inherits Window {
                             : root.page == 2 ? "Step 1 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
                             : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "Select a project folder")
                             : root.page == 6 ? "Step 2 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
-                            : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer
-                            : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.running ? "Running" : "Connected");
+                            : root.page == 10 ? (root.wf-mode == 0 ? root.wf-source-label + " · Global workflows" : (root.wf-is-new ? root.wf-source-label : root.wf-selected-id + ".md · " + root.wf-source-label))
+                            : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer + (root.chat-archived ? " · Archived" : "")
+                            : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.chat-archived ? "Archived" : root.page == 3 && root.running ? "Running" : "Connected");
                         color: root.online ? Theme.accent : Theme.muted;
                     }
                     if root.page == 3 && !root.has-helpers && root.usage-line != "": Hint {
@@ -539,22 +815,63 @@ export component Phone inherits Window {
                         font-size: 13px;
                     }
                 }
+                if root.page == 3 && root.chat-can-archive && (root.computer == "" || root.has-helpers): IconButton {
+                    width: 48px; height: 48px;
+                    icon: root.chat-archived ? @image-url("icons/archive-restore.svg") : @image-url("icons/archive.svg");
+                    label: root.chat-archived ? "Unarchive" : "Archive";
+                    active: root.chat-archived;
+                    enabled: root.online;
+                    tapped => { root.archive-current(); }
+                }
+                if root.page == 3 && root.chat-can-archive && root.computer != "" && !root.has-helpers: Rectangle {
+                    width: root.chat-archived ? 116px : 102px; height: 48px;
+                    border-radius: 15px;
+                    background: archive-pill-touch.pressed && root.online ? (root.chat-archived ? Theme.accent.with-alpha(0.28) : Theme.accent-soft)
+                        : root.chat-archived ? Theme.accent-soft : Theme.card;
+                    border-width: root.chat-archived || (archive-pill-touch.pressed && root.online) ? 1.5px : 1px;
+                    border-color: root.chat-archived || (archive-pill-touch.pressed && root.online) ? Theme.accent : Theme.border;
+                    animate background, border-color { duration: 100ms; }
+                    opacity: root.online ? 1 : 0.5;
+                    accessible-role: button;
+                    accessible-label: root.chat-archived ? "Unarchive" : "Archive";
+                    accessible-action-default => { if root.online { root.archive-current(); } }
+                    HorizontalLayout {
+                        alignment: center; spacing: 6px;
+                        Image {
+                            width: 18px; height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            source: root.chat-archived ? @image-url("icons/archive-restore.svg") : @image-url("icons/archive.svg");
+                            colorize: root.chat-archived ? Theme.accent : Theme.ink;
+                        }
+                        Label {
+                            text: root.chat-archived ? "Unarchive" : "Archive";
+                            font-size: 14px; font-weight: 600;
+                            color: root.chat-archived ? Theme.accent : Theme.ink;
+                        }
+                    }
+                    archive-pill-touch := TouchArea { enabled: root.online; clicked => { root.archive-current(); } }
+                }
                 if root.has-helpers: Action {
                     width: 106px; height: 48px; background: Theme.accent-soft;
                     caption: "Helpers (" + root.running-helpers + ")";
                     tapped => { root.helpers-open = true; }
                 }
                 if root.page == 3 && root.computer == "" && root.readonly == "": Rectangle {
-                    width: root.helper-count > 0 ? 48px : 134px; height: 48px;
+                    width: root.helper-count > 0 ? 48px : root.summary-busy ? 148px : 134px; height: 48px;
                     border-radius: 15px;
-                    background: Theme.accent-soft;
-                    opacity: summarize-touch.pressed ? 0.7 : 1;
+                    background: summarize-touch.pressed ? Theme.accent.with-alpha(0.28) : Theme.accent-soft;
+                    animate background { duration: 100ms; }
                     accessible-role: button;
-                    accessible-label: "Summarize";
+                    accessible-label: root.summary-busy ? "Summarizing" : "Summarize";
                     accessible-action-default => { root.summarize(); }
                     HorizontalLayout {
                         alignment: center; spacing: 7px;
-                        Rectangle {
+                        if root.summary-busy: Spinner {
+                            y: (parent.height - self.height) / 2;
+                            size: 18px;
+                            tint: Theme.accent;
+                        }
+                        if !root.summary-busy: Rectangle {
                             width: 19px;
                             Image {
                                 width: 19px; height: 19px;
@@ -562,16 +879,66 @@ export component Phone inherits Window {
                                 source: @image-url("icons/message-circle.svg"); colorize: Theme.accent;
                             }
                         }
-                        if root.helper-count == 0: Label { text: "Summarize"; font-size: 15px; font-weight: 600; color: Theme.accent; }
+                        if root.helper-count == 0: Label {
+                            text: root.summary-busy ? "Summarizing…" : "Summarize";
+                            font-size: 15px; font-weight: 600; color: Theme.accent;
+                        }
                     }
                     summarize-touch := TouchArea { clicked => { root.summarize(); } }
                 }
                 if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(false); } }
-                if root.page == 1: Action { caption: "Refresh"; width: 84px; tapped => { root.refresh(); } }
+                if root.page == 1: Action {
+                    // Fast bredd så att titeln inte trycks ihop; spinnern visar att något händer
+                    // och statusraden under titeln säger "Connecting…".
+                    caption: "Refresh";
+                    busy: root.refresh-state != 0;
+                    enabled: root.refresh-state == 0;
+                    width: 108px;
+                    tapped => { root.refresh(); }
+                }
                 if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
+                if root.page == 10 && root.wf-mode == 0: Action {
+                    caption: root.wf-loading ? "Loading…" : "Refresh";
+                    busy: root.wf-loading;
+                    enabled: root.online && !root.wf-loading;
+                    width: root.wf-loading ? 116px : 84px;
+                    tapped => { root.wf-refresh(); }
+                }
             }
             if root.has-helpers && root.usage-line != "": Hint {
                 text: root.usage-line; font-size: 13px;
+            }
+            if root.page == 3 && root.computer == "" && root.readonly == "" && root.chat-workflow-name != "": Rectangle {
+                height: 38px;
+                border-radius: 12px;
+                background: chat-wf-touch.pressed ? Theme.accent-soft : Theme.surface;
+                border-width: 1px;
+                border-color: chat-wf-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+                animate background, border-color { duration: 100ms; }
+                accessible-role: button;
+                accessible-label: "Workflow: " + root.chat-workflow-name;
+                accessible-action-default => { root.chat-wf-sheet-open = true; }
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 6px;
+                    Hint { text: "Workflow:"; font-size: 13px; horizontal-stretch: 0; }
+                    Label {
+                        text: root.chat-workflow-name;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        horizontal-stretch: 1;
+                    }
+                    Hint { text: "Change"; font-size: 12px; horizontal-stretch: 0; }
+                    Image {
+                        width: 14px; height: 14px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/chevron-down.svg");
+                        colorize: Theme.muted;
+                    }
+                }
+                chat-wf-touch := TouchArea {
+                    clicked => { root.chat-wf-sheet-open = true; }
+                }
             }
             if root.problem != "": Hint { text: root.problem; color: Theme.danger; wrap: word-wrap; max-height: 72px; }
             if root.scanning: VerticalLayout {
@@ -619,43 +986,35 @@ export component Phone inherits Window {
             }
             if root.page == 1 && root.sync-issue != "": Hint { text: root.sync-issue; wrap: word-wrap; }
             if root.page == 1: Rectangle {
-                if root.rows.length == 0 && root.empty-computers.length == 0: Label { text: root.online ? "No chats yet" : "Loading chats…"; horizontal-alignment: center; }
+                if root.rows.length == 0 && root.empty-computers.length == 0 && root.archived-count == 0: Label { text: root.online ? "No chats yet" : "Loading chats…"; horizontal-alignment: center; }
                 Flickable {
                     content-width: self.width;
                     content-height: groups.height;
                     groups := VerticalLayout {
                         width: parent.width;
                         height: self.preferred-height;
-                        spacing: 8px; padding-bottom: 80px;
-                        for row[i] in root.rows: VerticalLayout {
+                        spacing: 8px; padding-bottom: 84px;
+                        if root.rows.length == 0 && root.empty-computers.length == 0 && root.archived-count > 0: Hint {
+                            text: "No active chats";
+                            horizontal-alignment: center;
+                        }
+                        for row in root.rows: VerticalLayout {
                             spacing: 6px;
                             if row.folder != "": VerticalLayout {
                                 padding-top: 18px; padding-bottom: 6px;
                                 Label { text: row.folder; font-size: 20px; font-weight: 700; }
                                 Hint { text: row.path; }
                             }
-                            Rectangle {
-                                height: 76px; border-radius: 14px;
-                                background: Theme.card;
-                                HorizontalLayout {
-                                    padding: 14px; spacing: 10px;
-                                    VerticalLayout {
-                                        Label { text: row.title; font-weight: 600; }
-                                        Hint { text: row.detail; }
-                                        if row.running-helpers > 0: Hint {
-                                            text: row.running-helpers + (row.running-helpers == 1 ? " helper running" : " helpers running");
-                                            font-size: 12px; color: Theme.accent;
-                                        }
-                                    }
-                                    if row.needs-approval: Rectangle {
-                                        width: 124px; height: 30px; border-radius: 10px;
-                                        background: Theme.accent-soft;
-                                        Text { text: "Needs approval"; color: Theme.accent; font-weight: 600; font-size: 13px;
-                                            horizontal-alignment: center; vertical-alignment: center; }
-                                    }
-                                    if row.active && !row.needs-approval: Hint { text: "● Running"; color: Theme.accent; }
+                            ChatRowItem {
+                                item: row;
+                                dimmed: false;
+                                opened => { root.open-chat(row.id); }
+                                long-pressed => {
+                                    root.sheet-chat-id = row.id;
+                                    root.sheet-title = row.title;
+                                    root.sheet-archived = row.archived;
+                                    root.sheet-open = true;
                                 }
-                                TouchArea { clicked => { root.open-chat(i); } }
                             }
                         }
                         for heading in root.empty-computers: VerticalLayout {
@@ -663,11 +1022,63 @@ export component Phone inherits Window {
                             Label { text: heading; font-size: 20px; font-weight: 700; }
                             Hint { text: "No chats available"; }
                         }
+                        if root.archived-count > 0: VerticalLayout {
+                            padding-top: 14px;
+                            spacing: 8px;
+                            Rectangle {
+                                min-height: 46px;
+                                border-radius: 14px;
+                                border-width: 1px;
+                                border-color: arch-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+                                background: arch-touch.pressed ? Theme.accent-soft : Theme.surface;
+                                animate background, border-color { duration: 100ms; }
+                                accessible-role: button;
+                                accessible-label: "Archived (" + root.archived-count + "), " + (root.show-archived ? "expanded" : "collapsed");
+                                accessible-action-default => { root.toggle-archived(); }
+                                HorizontalLayout {
+                                    padding-left: 14px; padding-right: 14px;
+                                    padding-top: 10px; padding-bottom: 10px;
+                                    spacing: 8px;
+                                    Image {
+                                        width: 16px; height: 16px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: root.show-archived ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                                        colorize: Theme.muted;
+                                    }
+                                    Image {
+                                        width: 16px; height: 16px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("icons/archive.svg");
+                                        colorize: Theme.muted;
+                                    }
+                                    Hint {
+                                        text: "Archived (" + root.archived-count + ")";
+                                        font-weight: 700;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                arch-touch := TouchArea { clicked => { root.toggle-archived(); } }
+                            }
+                            if root.show-archived: VerticalLayout {
+                                spacing: 8px;
+                                for row in root.archived-rows: ChatRowItem {
+                                    item: row;
+                                    dimmed: true;
+                                    opened => { root.open-chat(row.id); }
+                                    long-pressed => {
+                                        root.sheet-chat-id = row.id;
+                                        root.sheet-title = row.title;
+                                        root.sheet-archived = row.archived;
+                                        root.sheet-open = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Action { x: parent.width - self.width; y: parent.height - self.height; width: 144px; caption: "+ New chat"; primary: true; tapped => { root.page = 8; } }
             }
-            if root.page == 1 && root.upgrade != "": Action { caption: root.upgrade; primary: true; enabled: !root.busy; tapped => { root.install(); } }
+            if root.page == 1 && root.upgrade != "": Action { caption: root.upgrade; primary: true; busy: root.busy; enabled: !root.busy; tapped => { root.install(); } }
             if root.page == 1 && root.upgrade != "" && root.notice != "": Hint { text: root.notice; wrap: char-wrap; }
 
             if root.page == 7: Flickable {
@@ -722,7 +1133,7 @@ export component Phone inherits Window {
             }
             if root.page == 7: HorizontalLayout {
                 spacing: 10px;
-                Action { caption: root.usage-busy ? "Checking…" : "Refresh"; primary: true; enabled: root.online && !root.usage-busy; tapped => { root.usage(false); } }
+                Action { caption: root.usage-busy ? "Checking…" : "Refresh"; primary: true; busy: root.usage-busy; enabled: root.online && !root.usage-busy; tapped => { root.usage(false); } }
                 Action { caption: "Check Claude"; enabled: root.online && !root.usage-busy; tapped => { root.usage(true); } }
             }
 
@@ -761,14 +1172,17 @@ export component Phone inherits Window {
                     }
                     for project in root.projects: Rectangle {
                         height: 76px;
-                        background: Theme.card;
+                        background: proj-touch.pressed ? Theme.accent-soft : Theme.card;
                         border-radius: 14px;
+                        border-width: 1px;
+                        border-color: proj-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+                        animate background, border-color { duration: 100ms; }
                         VerticalLayout {
                             padding: 14px;
                             Label { text: project.name; font-weight: 600; }
                             Hint { text: project.path; }
                         }
-                        TouchArea { clicked => { root.choose-project(project.id); } }
+                        proj-touch := TouchArea { clicked => { root.choose-project(project.id); } }
                     }
                 }
             }
@@ -790,10 +1204,10 @@ export component Phone inherits Window {
                         for folder in root.folders: Rectangle {
                             min-height: 64px;
                             border-radius: 14px;
-                            background: Theme.card;
+                            background: recent-touch.pressed ? Theme.accent-soft : Theme.card;
                             border-width: 1px;
-                            border-color: Theme.border;
-                            opacity: recent-touch.pressed ? 0.78 : 1;
+                            border-color: recent-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+                            animate background, border-color { duration: 100ms; }
                             HorizontalLayout {
                                 padding: 14px;
                                 spacing: 12px;
@@ -829,8 +1243,9 @@ export component Phone inherits Window {
                         Rectangle {
                             height: 60px;
                             border-radius: 15px;
-                            background: Theme.accent;
-                            opacity: !root.online ? 0.5 : browse-touch.pressed ? 0.78 : 1;
+                            background: browse-touch.pressed && root.online ? Theme.accent-pressed : Theme.accent;
+                            animate background { duration: 100ms; }
+                            opacity: !root.online ? 0.5 : 1;
                             accessible-role: button;
                             accessible-label: "Browse";
                             HorizontalLayout {
@@ -979,8 +1394,9 @@ export component Phone inherits Window {
                                 height: 36px;
                                 border-radius: 18px;
                                 border-width: 1px;
-                                border-color: Theme.border;
+                                border-color: earlier-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
                                 background: earlier-touch.pressed ? Theme.accent-soft : Theme.surface;
+                                animate background, border-color { duration: 100ms; }
                                 accessible-role: button;
                                 accessible-label: "Show earlier messages (" + root.hidden-messages + ")";
                                 accessible-action-default => { root.show-earlier(); }
@@ -1008,6 +1424,9 @@ export component Phone inherits Window {
                                 VerticalLayout {
                                     Rectangle {
                                         min-height: 42px;
+                                        border-radius: 12px;
+                                        background: tool-touch.pressed ? Theme.accent-soft : transparent;
+                                        animate background { duration: 100ms; }
                                         HorizontalLayout {
                                             padding-left: 12px; padding-right: 12px;
                                             padding-top: 9px; padding-bottom: 9px;
@@ -1052,7 +1471,7 @@ export component Phone inherits Window {
                                                 horizontal-stretch: 0;
                                             }
                                         }
-                                        TouchArea {
+                                        tool-touch := TouchArea {
                                             clicked => { root.toggle-tool-run(msg.run-start); }
                                         }
                                     }
@@ -1158,12 +1577,12 @@ export component Phone inherits Window {
                     x: parent.width - self.width - 8px;
                     y: parent.height - self.height - 8px;
                     border-radius: 22px;
-                    background: Theme.card;
+                    background: down-touch.pressed ? Theme.accent-soft : Theme.card;
                     border-width: 1px;
-                    border-color: Theme.border;
+                    border-color: down-touch.pressed ? Theme.accent : Theme.border;
+                    animate background, border-color { duration: 100ms; }
                     drop-shadow-blur: 10px;
                     drop-shadow-color: #00000044;
-                    opacity: down-touch.pressed ? 0.75 : 1;
                     accessible-role: button;
                     accessible-label: "Scroll to bottom";
                     accessible-action-default => { root.stick-to-bottom(); }
@@ -1193,11 +1612,10 @@ export component Phone inherits Window {
                 background: Theme.accent-soft;
                 HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; spacing: 8px;
-                    Image {
-                        width: 16px; height: 16px;
+                    Spinner {
                         y: (parent.height - self.height) / 2;
-                        source: @image-url("icons/message-circle.svg");
-                        colorize: Theme.accent;
+                        size: 16px;
+                        tint: Theme.accent;
                     }
                     Hint { text: "Side agent working…"; color: Theme.accent; font-weight: 600; }
                 }
@@ -1272,9 +1690,10 @@ export component Phone inherits Window {
                             vertical-stretch: 0;
                             alignment: end;
                             Action {
-                                width: 78px; height: 48px;
-                                caption: "Send";
+                                width: root.side-working ? 112px : 78px; height: 48px;
+                                caption: root.side-working ? "Working…" : "Send";
                                 primary: true;
+                                busy: root.side-working;
                                 enabled: root.online && !root.side-working && root.note != "";
                                 tapped => { root.side-note(); }
                             }
@@ -1312,18 +1731,49 @@ export component Phone inherits Window {
                     }
                 }
                 Action {
-                    width: 82px; height: 76px;
-                    caption: root.running ? (root.draft == "" ? "Stop" : "Queue") : "Send";
-                    primary: !root.running || root.draft != "";
-                    danger: root.running && root.draft == "";
-                    enabled: root.online && (root.running || root.draft != "");
+                    width: root.sending ? 118px : 82px; height: 76px;
+                    caption: root.sending ? "Sending…" : root.running ? (root.draft == "" ? "Stop" : "Queue") : "Send";
+                    primary: root.sending || !root.running || root.draft != "";
+                    danger: !root.sending && root.running && root.draft == "";
+                    busy: root.sending;
+                    enabled: !root.sending && root.online && (root.running || root.draft != "");
                     tapped => { if root.running && root.draft == "" { root.stop(); } else { root.send(); } }
                 }
             }
 
             // Page 4: Settings
             if root.page == 4: VerticalLayout {
-                spacing: 18px;
+                spacing: 16px;
+                Rectangle {
+                    height: 70px;
+                    border-radius: 15px;
+                    background: wf-nav-touch.pressed ? Theme.accent-soft : Theme.card;
+                    border-width: 1px;
+                    border-color: wf-nav-touch.pressed ? Theme.accent : Theme.border;
+                    animate background, border-color { duration: 100ms; }
+                    accessible-role: button;
+                    accessible-label: "Workflows";
+                    accessible-action-default => { root.open-workflows(); }
+                    HorizontalLayout {
+                        padding-left: 16px; padding-right: 14px; spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Label { text: "Workflows"; font-weight: 700; }
+                            Hint { text: "Read, edit and write workflows with AI"; }
+                        }
+                        Image {
+                            width: 18px; height: 18px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/chevron-right.svg");
+                            colorize: Theme.accent;
+                        }
+                    }
+                    wf-nav-touch := TouchArea {
+                        clicked => { root.open-workflows(); }
+                    }
+                }
                 Hint { text: "Paired VM"; }
                 Label { text: root.vm; }
                 Action { caption: root.confirming ? "Confirm forget pairing" : "Forget pairing"; danger: true; tapped => {
@@ -1331,8 +1781,8 @@ export component Phone inherits Window {
                 } }
                 if root.confirming: Action { caption: "Cancel"; tapped => { root.confirming = false; } }
                 Hint { text: "SimpleCoding " + root.version; }
-                Action { caption: "Check for updates"; enabled: !root.busy; tapped => { root.check-update(); } }
-                if root.upgrade != "": Action { caption: root.upgrade; primary: true; enabled: !root.busy; tapped => { root.install(); } }
+                Action { caption: root.busy ? "Checking…" : "Check for updates"; busy: root.busy; enabled: !root.busy; tapped => { root.check-update(); } }
+                if root.upgrade != "": Action { caption: root.upgrade; primary: true; busy: root.busy; enabled: !root.busy; tapped => { root.install(); } }
                 Hint { text: root.notice; wrap: char-wrap; }
                 Rectangle { vertical-stretch: 1; }
             }
@@ -1398,10 +1848,10 @@ export component Phone inherits Window {
                             Rectangle {
                                 min-height: 40px;
                                 border-radius: 10px;
-                                background: i == root.crumbs.length - 1 ? Theme.accent-soft : Theme.card;
+                                background: crumb-touch.pressed ? Theme.accent-soft : i == root.crumbs.length - 1 ? Theme.accent-soft : Theme.card;
                                 border-width: 1px;
-                                border-color: i == root.crumbs.length - 1 ? Theme.accent.with-alpha(0.5) : Theme.border;
-                                opacity: crumb-touch.pressed ? 0.75 : 1;
+                                border-color: crumb-touch.pressed || i == root.crumbs.length - 1 ? Theme.accent.with-alpha(0.6) : Theme.border;
+                                animate background, border-color { duration: 100ms; }
                                 HorizontalLayout {
                                     padding-left: 10px; padding-right: 10px;
                                     Label {
@@ -1424,10 +1874,10 @@ export component Phone inherits Window {
                     Rectangle {
                         height: 48px;
                         border-radius: 12px;
-                        background: root.creating-folder ? Theme.accent-soft : Theme.card;
+                        background: new-dir-touch.pressed || root.creating-folder ? Theme.accent-soft : Theme.card;
                         border-width: 1px;
-                        border-color: root.creating-folder ? Theme.accent : Theme.border;
-                        opacity: new-dir-touch.pressed ? 0.75 : 1;
+                        border-color: new-dir-touch.pressed || root.creating-folder ? Theme.accent : Theme.border;
+                        animate background, border-color { duration: 100ms; }
                         HorizontalLayout {
                             padding-left: 12px; padding-right: 14px; spacing: 8px;
                             Image {
@@ -1447,10 +1897,10 @@ export component Phone inherits Window {
                     Rectangle {
                         height: 48px;
                         border-radius: 12px;
-                        background: root.show-hidden ? Theme.accent-soft : Theme.card;
+                        background: hidden-touch.pressed || root.show-hidden ? Theme.accent-soft : Theme.card;
                         border-width: 1px;
-                        border-color: root.show-hidden ? Theme.accent : Theme.border;
-                        opacity: hidden-touch.pressed ? 0.75 : 1;
+                        border-color: hidden-touch.pressed || root.show-hidden ? Theme.accent : Theme.border;
+                        animate background, border-color { duration: 100ms; }
                         HorizontalLayout {
                             padding-left: 12px; padding-right: 12px; spacing: 6px;
                             if root.show-hidden: Image {
@@ -1486,9 +1936,10 @@ export component Phone inherits Window {
                             accepted => { root.make-folder(root.new-folder-name); }
                         }
                         Action {
-                            width: 82px; height: 48px;
-                            caption: "Create";
+                            width: root.loading ? 116px : 82px; height: 48px;
+                            caption: root.loading ? "Creating…" : "Create";
                             primary: true;
+                            busy: root.loading;
                             enabled: !root.loading && root.new-folder-name != "";
                             tapped => { root.make-folder(root.new-folder-name); }
                         }
@@ -1518,10 +1969,10 @@ export component Phone inherits Window {
                         if root.parent-path != "": Rectangle {
                             height: 56px;
                             border-radius: 14px;
-                            background: Theme.card;
+                            background: up-touch.pressed ? Theme.accent-soft : Theme.card;
                             border-width: 1px;
-                            border-color: Theme.border;
-                            opacity: up-touch.pressed ? 0.78 : 1;
+                            border-color: up-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+                            animate background, border-color { duration: 100ms; }
                             HorizontalLayout {
                                 padding-left: 14px; padding-right: 14px; spacing: 12px;
                                 Image {
@@ -1551,10 +2002,10 @@ export component Phone inherits Window {
                         for entry in root.entries: Rectangle {
                             height: 58px;
                             border-radius: 14px;
-                            background: Theme.card;
+                            background: entry-touch.pressed ? Theme.accent-soft : Theme.card;
                             border-width: 1px;
-                            border-color: Theme.border;
-                            opacity: entry-touch.pressed ? 0.78 : 1;
+                            border-color: entry-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+                            animate background, border-color { duration: 100ms; }
                             HorizontalLayout {
                                 padding-left: 14px; padding-right: 14px; spacing: 12px;
                                 Image {
@@ -1666,10 +2117,10 @@ export component Phone inherits Window {
                                 width: 84px; height: 44px;
                                 y: (parent.height - self.height) / 2;
                                 border-radius: 12px;
-                                background: Theme.surface;
+                                background: change-touch.pressed ? Theme.accent-soft : Theme.surface;
                                 border-width: 1px;
-                                border-color: Theme.border;
-                                opacity: change-touch.pressed ? 0.75 : 1;
+                                border-color: change-touch.pressed ? Theme.accent : Theme.border;
+                                animate background, border-color { duration: 100ms; }
                                 Label {
                                     text: "Change";
                                     font-size: 14px;
@@ -1697,7 +2148,8 @@ export component Phone inherits Window {
                                 for name[idx] in (root.host-id == "" ? ["Claude", "Codex", "Antigravity"] : root.agents): Rectangle {
                                     horizontal-stretch: 1;
                                     border-radius: 11px;
-                                    background: root.new-agent == idx ? Theme.accent : transparent;
+                                    background: root.new-agent == idx ? Theme.accent : seg-touch.pressed ? Theme.accent-soft : transparent;
+                                    animate background { duration: 100ms; }
                                     Label {
                                         text: name;
                                         font-size: 14px;
@@ -1705,7 +2157,7 @@ export component Phone inherits Window {
                                         color: root.new-agent == idx ? Theme.bg : Theme.ink;
                                         horizontal-alignment: center;
                                     }
-                                    TouchArea { clicked => { root.choose-agent(idx); } }
+                                    seg-touch := TouchArea { clicked => { root.choose-agent(idx); } }
                                 }
                             }
                         }
@@ -1731,13 +2183,18 @@ export component Phone inherits Window {
                         VerticalLayout {
                             padding: 12px;
                             spacing: 8px;
-                            if root.host-id != "": ComboBox {
+                            Label { text: "Workflow"; font-size: 14px; font-weight: 600; }
+                            ComboBox {
                                 height: 48px;
                                 model: root.workflows;
                                 current-index <=> root.workflow-index;
                             }
-                            if root.host-id == "": Switch { height: 48px; text: "Leader workflow"; checked <=> root.new-leader; }
-                            if root.host-id == "": Hint { text: "The leader plans, delegates work and reviews changes."; wrap: word-wrap; }
+                            Hint {
+                                text: root.workflow-index == 0
+                                    ? "No extra workflow instructions."
+                                    : "Applied to every message in this chat.";
+                                wrap: word-wrap;
+                            }
                             Rectangle { height: 1px; background: Theme.border; }
                             if root.host-id != "" && !root.allow-full: Hint { text: "Turn on 'Allow Full access from the phone' on the computer"; wrap: word-wrap; }
                             if root.host-id == "" || root.allow-full: Switch { height: 48px; text: "Full access"; checked <=> root.new-full; }
@@ -1760,16 +2217,363 @@ export component Phone inherits Window {
                         height: 54px;
                         caption: root.starting ? "Starting…" : "Start chat";
                         primary: true;
+                        busy: root.starting;
                         enabled: !root.starting && (root.host-id == "" || root.agents.length > 0) && root.online && root.selected-folder != "" && root.new-prompt != "";
                         tapped => {
                             root.create(
                                 root.selected-folder,
                                 root.new-agent,
-                                root.new-leader,
+                                root.workflow-index,
                                 root.new-full,
                                 root.new-prompt
                             );
                         }
+                    }
+                }
+            }
+
+            // Page 10: Workflows manager (list / read / edit + AI writer)
+            if root.page == 10 && root.wf-mode == 0: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+
+                // Source picker: VM + online computers
+                Flickable {
+                    height: 44px;
+                    content-height: 44px;
+                    content-width: wf-src-row.preferred-width;
+                    wf-src-row := HorizontalLayout {
+                        height: 44px;
+                        spacing: 8px;
+                        for src in root.wf-sources: Rectangle {
+                            min-width: 72px;
+                            height: 42px;
+                            border-radius: 13px;
+                            background: root.wf-source-id == src.id ? Theme.accent
+                                : src-touch.pressed ? Theme.accent-soft : Theme.card;
+                            border-width: root.wf-source-id == src.id ? 0px : 1px;
+                            border-color: src-touch.pressed ? Theme.accent : Theme.border;
+                            animate background, border-color { duration: 100ms; }
+                            accessible-role: button;
+                            accessible-label: src.label;
+                            accessible-action-default => { root.wf-select-source(src.id); }
+                            HorizontalLayout {
+                                padding-left: 14px; padding-right: 14px;
+                                alignment: center;
+                                Label {
+                                    text: src.label;
+                                    font-size: 14px;
+                                    font-weight: root.wf-source-id == src.id ? 700 : 600;
+                                    color: root.wf-source-id == src.id ? Theme.bg : Theme.ink;
+                                }
+                            }
+                            src-touch := TouchArea {
+                                clicked => { root.wf-select-source(src.id); }
+                            }
+                        }
+                    }
+                }
+
+                if root.wf-edit-note != "": Rectangle {
+                    background: Theme.surface;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 8px;
+                        Image {
+                            width: 18px; height: 18px;
+                            y: 2px;
+                            source: @image-url("icons/triangle-alert.svg");
+                            colorize: Theme.muted;
+                        }
+                        Hint {
+                            text: root.wf-edit-note;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+
+                Action {
+                    caption: "+ New workflow";
+                    primary: true;
+                    enabled: root.online && root.wf-can-edit && !root.wf-loading;
+                    tapped => { root.wf-new(); }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    if root.wf-loading && root.wf-rows.length == 0: HorizontalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        Spinner { y: (parent.height - self.height) / 2; size: 20px; }
+                        Hint { text: "Loading workflows…"; }
+                    }
+                    if !root.wf-loading && root.wf-rows.length == 0: Hint {
+                        text: root.online ? "No workflows found." : "Connect to view workflows.";
+                        horizontal-alignment: center;
+                    }
+                    Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: wf-list-col.height;
+                        wf-list-col := VerticalLayout {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            spacing: 8px;
+                            padding-bottom: 16px;
+                            for wf in root.wf-rows: Rectangle {
+                                height: 70px;
+                                border-radius: 14px;
+                                background: wf-row-touch.pressed ? Theme.accent-soft : Theme.card;
+                                border-width: 1px;
+                                border-color: wf-row-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+                                animate background, border-color { duration: 100ms; }
+                                accessible-role: button;
+                                accessible-label: wf.name;
+                                accessible-action-default => { root.wf-open(wf.id); }
+                                HorizontalLayout {
+                                    padding-left: 14px; padding-right: 14px; spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Label { text: wf.name; font-weight: 600; }
+                                        Hint { text: wf.id + ".md"; font-size: 13px; }
+                                    }
+                                    if wf.builtin: Rectangle {
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 8px;
+                                        background: Theme.accent-soft;
+                                        HorizontalLayout {
+                                            padding-left: 8px; padding-right: 8px;
+                                            Text {
+                                                text: "Built-in";
+                                                color: Theme.accent;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    Image {
+                                        width: 18px; height: 18px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("icons/chevron-right.svg");
+                                        colorize: Theme.muted;
+                                    }
+                                }
+                                wf-row-touch := TouchArea {
+                                    clicked => { root.wf-open(wf.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Page 10 Mode 1: Read workflow (rendered markdown)
+            if root.page == 10 && root.wf-mode == 1: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+
+                if root.wf-edit-note != "": Rectangle {
+                    background: Theme.surface;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 8px;
+                        Image {
+                            width: 18px; height: 18px;
+                            y: 2px;
+                            source: @image-url("icons/triangle-alert.svg");
+                            colorize: Theme.muted;
+                        }
+                        Hint {
+                            text: root.wf-edit-note;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.card;
+                    border-radius: 16px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    if root.wf-loading && root.wf-blocks.length == 0: HorizontalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        Spinner { y: (parent.height - self.height) / 2; size: 20px; }
+                        Hint { text: "Loading workflow…"; }
+                    }
+                    Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: wf-read-body.height;
+                        wf-read-body := VerticalLayout {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            padding: 16px;
+                            spacing: 10px;
+                            for b in root.wf-blocks: MdBlockView { block: b; }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Action {
+                        caption: "Delete";
+                        danger: true;
+                        width: 104px;
+                        enabled: root.online && root.wf-can-edit && !root.wf-loading && !root.wf-saving;
+                        tapped => { root.wf-confirm-delete = true; }
+                    }
+                    Action {
+                        horizontal-stretch: 1;
+                        caption: "Edit";
+                        primary: true;
+                        enabled: root.online && root.wf-can-edit && !root.wf-loading && !root.wf-saving;
+                        tapped => { root.wf-edit(); }
+                    }
+                }
+            }
+
+            // Page 10 Mode 2: Edit / Create workflow + AI writer
+            if root.page == 10 && root.wf-mode == 2: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+
+                Flickable {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: wf-edit-col.height;
+                    wf-edit-col := VerticalLayout {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        spacing: 10px;
+                        padding-bottom: 8px;
+
+                        if root.wf-is-new: VerticalLayout {
+                            spacing: 6px;
+                            Label { text: "Name"; font-size: 14px; font-weight: 600; }
+                            LineEdit {
+                                height: 48px;
+                                enabled: !root.wf-saving && !root.wf-ai-busy;
+                                text <=> root.wf-new-name;
+                                placeholder-text: "e.g. Code Review";
+                            }
+                        }
+
+                        // Write / Improve with AI card
+                        Rectangle {
+                            background: Theme.card;
+                            border-radius: 14px;
+                            border-width: 1.5px;
+                            border-color: root.wf-ai-busy ? Theme.accent : Theme.border;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                Hint {
+                                    text: "AI workflow writer (runs on VM)";
+                                    color: Theme.accent;
+                                    font-weight: 700;
+                                    font-size: 13px;
+                                }
+                                LineEdit {
+                                    height: 46px;
+                                    enabled: root.online && !root.wf-ai-busy && !root.wf-saving;
+                                    text <=> root.wf-ai-prompt;
+                                    placeholder-text: root.wf-draft == ""
+                                        ? "Describe what this workflow should do…"
+                                        : "How should AI improve this workflow?";
+                                    accepted => { root.wf-ai-generate(); }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Action {
+                                        horizontal-stretch: 1;
+                                        height: 44px;
+                                        caption: root.wf-ai-busy ? "Writing…"
+                                            : root.wf-draft == "" ? "Write with AI" : "Improve with AI";
+                                        primary: true;
+                                        busy: root.wf-ai-busy;
+                                        enabled: root.online && !root.wf-ai-busy && !root.wf-saving && root.wf-ai-prompt != "";
+                                        tapped => { root.wf-ai-generate(); }
+                                    }
+                                    if root.wf-ai-busy: Action {
+                                        width: 82px;
+                                        height: 44px;
+                                        caption: "Stop";
+                                        danger: true;
+                                        tapped => { root.wf-ai-stop(); }
+                                    }
+                                }
+                                if root.wf-ai-error != "": Hint {
+                                    text: root.wf-ai-error;
+                                    color: Theme.danger;
+                                    wrap: word-wrap;
+                                }
+                                if root.wf-ai-error == "" && root.wf-ai-status != "": Hint {
+                                    text: root.wf-ai-status;
+                                    color: Theme.accent;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label { text: "Instructions (Markdown)"; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
+                            Hint { text: root.wf-size-label; font-size: 13px; horizontal-stretch: 0; }
+                        }
+
+                        TextEdit {
+                            height: 290px;
+                            enabled: !root.wf-saving;
+                            text <=> root.wf-draft;
+                            placeholder-text: "# Workflow Name\n\nWrite clear instructions for the agent…";
+                            wrap: word-wrap;
+                            edited(val) => { root.wf-draft-changed(val); }
+                        }
+
+                        Hint {
+                            text: "First line # Name sets the display name. Saved changes apply from the next message.";
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    if !root.wf-is-new: Action {
+                        width: 86px;
+                        caption: "Delete";
+                        danger: true;
+                        enabled: root.online && !root.wf-saving && !root.wf-ai-busy;
+                        tapped => { root.wf-confirm-delete = true; }
+                    }
+                    Action {
+                        width: 90px;
+                        caption: "Cancel";
+                        enabled: !root.wf-saving;
+                        tapped => { root.wf-cancel-edit(); }
+                    }
+                    Action {
+                        horizontal-stretch: 1;
+                        caption: root.wf-saving ? "Saving…" : "Save";
+                        primary: true;
+                        busy: root.wf-saving;
+                        enabled: root.online && !root.wf-saving && !root.wf-ai-busy && root.wf-draft != "";
+                        tapped => { root.wf-save(); }
                     }
                 }
             }
@@ -1926,13 +2730,170 @@ export component Phone inherits Window {
                             color: root.summary-busy ? Theme.accent : Theme.muted;
                         }
                         Action {
-                            width: 102px; caption: "Refresh"; primary: true;
+                            width: root.summary-busy ? 148px : 102px;
+                            caption: root.summary-busy ? "Summarizing…" : "Refresh";
+                            primary: true;
+                            busy: root.summary-busy;
                             enabled: root.online && !root.summary-busy;
                             tapped => { root.summarize(); }
                         }
                     }
                 }
             }
+        }
+        if root.chat-wf-sheet-open && root.page == 3: Rectangle {
+            background: #0008;
+            TouchArea { clicked => { root.chat-wf-sheet-open = false; } }
+            Rectangle {
+                x: 12px + root.safe-area-insets.left;
+                width: parent.width - self.x - 12px - root.safe-area-insets.right;
+                height: min(chat-wf-sheet.preferred-height + 32px, parent.height - 80px - root.safe-area-insets.top - root.safe-area-insets.bottom);
+                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
+                background: Theme.surface;
+                border-radius: 22px;
+                border-width: 1px;
+                border-color: Theme.border;
+                TouchArea {}
+                chat-wf-sheet := VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    Label { text: "Chat workflow"; font-size: 18px; font-weight: 700; }
+                    Hint { text: "Applies from the next message."; }
+                    Flickable {
+                        height: min(chat-wf-list.preferred-height, 280px);
+                        content-width: self.width;
+                        content-height: chat-wf-list.height;
+                        chat-wf-list := VerticalLayout {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            spacing: 8px;
+                            for opt in root.chat-wf-options: Rectangle {
+                                height: 50px;
+                                border-radius: 13px;
+                                background: opt-touch.pressed || opt.selected ? Theme.accent-soft : Theme.card;
+                                border-width: opt.selected || opt-touch.pressed ? 1.5px : 1px;
+                                border-color: opt.selected || opt-touch.pressed ? Theme.accent : Theme.border;
+                                animate background, border-color { duration: 100ms; }
+                                accessible-role: button;
+                                accessible-label: opt.name;
+                                accessible-action-default => { root.select-chat-workflow(opt.id); }
+                                HorizontalLayout {
+                                    padding-left: 14px; padding-right: 14px; spacing: 8px;
+                                    Label {
+                                        text: opt.name;
+                                        font-weight: opt.selected ? 700 : 500;
+                                        color: opt.selected ? Theme.accent : Theme.ink;
+                                        horizontal-stretch: 1;
+                                    }
+                                    if opt.selected: Image {
+                                        width: 18px; height: 18px;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("icons/check.svg");
+                                        colorize: Theme.accent;
+                                    }
+                                }
+                                opt-touch := TouchArea {
+                                    clicked => { root.select-chat-workflow(opt.id); }
+                                }
+                            }
+                        }
+                    }
+                    Action {
+                        caption: "Manage workflows…";
+                        tapped => { root.open-workflows(); }
+                    }
+                    Action {
+                        caption: "Cancel";
+                        tapped => { root.chat-wf-sheet-open = false; }
+                    }
+                }
+            }
+        }
+        if root.wf-confirm-delete && root.page == 10: Rectangle {
+            background: #0008;
+            TouchArea { clicked => { root.wf-confirm-delete = false; } }
+            Rectangle {
+                x: 12px + root.safe-area-insets.left;
+                width: parent.width - self.x - 12px - root.safe-area-insets.right;
+                height: wf-del-body.preferred-height + 32px;
+                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
+                background: Theme.surface;
+                border-radius: 22px;
+                border-width: 1px;
+                border-color: Theme.border;
+                TouchArea {}
+                wf-del-body := VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    Label { text: "Delete workflow?"; font-size: 18px; font-weight: 700; }
+                    Hint {
+                        text: "Delete \"" + root.wf-selected-name + "\" (" + root.wf-selected-id + ".md) from " + root.wf-source-label + "?";
+                        wrap: word-wrap;
+                    }
+                    Action {
+                        caption: root.wf-saving ? "Deleting…" : "Delete";
+                        danger: true;
+                        busy: root.wf-saving;
+                        enabled: !root.wf-saving && root.online;
+                        tapped => { root.wf-delete-confirm(); }
+                    }
+                    Action {
+                        caption: "Cancel";
+                        enabled: !root.wf-saving;
+                        tapped => { root.wf-confirm-delete = false; }
+                    }
+                }
+            }
+        }
+        if root.sheet-open && root.page == 1: Rectangle {
+            background: #0008;
+            TouchArea { clicked => { root.sheet-open = false; } }
+            Rectangle {
+                x: 12px + root.safe-area-insets.left;
+                width: parent.width - self.x - 12px - root.safe-area-insets.right;
+                height: sheet-body.preferred-height + 32px;
+                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
+                background: Theme.surface;
+                border-radius: 22px;
+                border-width: 1px;
+                border-color: Theme.border;
+                TouchArea {}
+                sheet-body := VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    Label {
+                        text: root.sheet-title;
+                        font-size: 18px;
+                        font-weight: 700;
+                    }
+                    Hint {
+                        text: root.sheet-archived ? "Archived chat" : "Chat actions";
+                    }
+                    Action {
+                        caption: root.sheet-archived ? "Unarchive" : "Archive";
+                        primary: true;
+                        enabled: root.online;
+                        tapped => {
+                            root.sheet-open = false;
+                            root.archive-chat(root.sheet-chat-id, !root.sheet-archived);
+                        }
+                    }
+                    Action {
+                        caption: "Cancel";
+                        tapped => { root.sheet-open = false; }
+                    }
+                }
+            }
+        }
+        if root.toast-text != "": ToastBar {
+            x: 18px + root.safe-area-insets.left;
+            width: parent.width - self.x - 18px - root.safe-area-insets.right;
+            y: parent.height - self.height - (root.page == 1 ? 76px : 20px) - max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
+            message: root.toast-text;
+            action-label: root.toast-action;
+            danger: root.toast-danger;
+            act => { root.toast-act(); }
+            dismissed => { root.toast-dismiss(); }
         }
     }
 }

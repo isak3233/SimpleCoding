@@ -6,6 +6,7 @@ use sc_core::{
     protocol::{ClientMsg, HistoryItem, RunSpec, ServerMsg, SessionInfo},
     protocol::{
         ComputerCapabilities, ComputerProject, ComputerProvider, ComputerWorkflow, NewComputerChat,
+        WorkflowOp, WorkflowSummary,
     },
 };
 use sc_store::Store;
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 const YOLO_OFF: &str = "Turn on 'Allow Full access from the phone' on the computer";
 const APPROVALS_OFF: &str = "Turn on 'Approve tools from the phone' on the computer";
+pub const WORKFLOWS_OFF: &str = "Editing workflows from the phone is off on this computer";
 const NOT_OWNED: &str =
     "This chat was synced from another computer. Send a message in it on this computer first.";
 /// Visas på datorn när telefonens köade meddelanden inte får skickas.
@@ -38,6 +40,7 @@ pub fn capabilities(
     catalog: &sc_core::models::Catalog,
     allow_yolo: bool,
     allow_approvals: bool,
+    allow_workflows: bool,
 ) -> ComputerCapabilities {
     let workflows = |list: Vec<crate::workflow::Workflow>| {
         list.into_iter()
@@ -76,6 +79,145 @@ pub fn capabilities(
         )),
         allow_yolo,
         allow_approvals,
+        allow_workflows,
+    }
+}
+
+fn workflow_summaries(dir: &std::path::Path) -> Vec<WorkflowSummary> {
+    sc_core::workflows::list_dir(dir, sc_core::workflows::Scope::Global)
+        .into_iter()
+        .map(|w| WorkflowSummary {
+            builtin: sc_core::workflows::is_default(&w.id),
+            id: w.id,
+            name: w.name,
+        })
+        .collect()
+}
+
+/// Handles a relayed workflow operation against the desktop's global workflows directory.
+/// Returns `(reply, mutated)` so callers know when to re-advertise capabilities.
+pub fn handle_workflow(
+    dir: &std::path::Path,
+    allow_workflows: bool,
+    request_id: Uuid,
+    op: WorkflowOp,
+) -> (ClientMsg, bool) {
+    sc_core::workflows::ensure_defaults(dir);
+    match op {
+        WorkflowOp::List => (
+            ClientMsg::ComputerWorkflows {
+                request_id,
+                workflows: workflow_summaries(dir),
+            },
+            false,
+        ),
+        WorkflowOp::Read { id } => match sc_core::workflows::read(dir, &id) {
+            Ok(content) => (
+                ClientMsg::ComputerWorkflowText {
+                    request_id,
+                    id,
+                    content,
+                },
+                false,
+            ),
+            Err(message) => (
+                ClientMsg::ComputerError {
+                    request_id,
+                    message,
+                },
+                false,
+            ),
+        },
+        WorkflowOp::Save { id, name, content } => {
+            if !allow_workflows {
+                return (
+                    ClientMsg::ComputerError {
+                        request_id,
+                        message: WORKFLOWS_OFF.into(),
+                    },
+                    false,
+                );
+            }
+            if content.trim().is_empty() {
+                return (
+                    ClientMsg::ComputerError {
+                        request_id,
+                        message: "Write some instructions before saving.".into(),
+                    },
+                    false,
+                );
+            }
+            let target_id = match id {
+                Some(existing) => existing,
+                None => {
+                    let seed = if name.trim().is_empty() {
+                        sc_core::workflows::title(&content).unwrap_or_default()
+                    } else {
+                        name
+                    };
+                    match sc_core::workflows::unique_id(dir, &seed) {
+                        Ok(id) => id,
+                        Err(message) => {
+                            return (
+                                ClientMsg::ComputerError {
+                                    request_id,
+                                    message,
+                                },
+                                false,
+                            );
+                        }
+                    }
+                }
+            };
+            match sc_core::workflows::save(
+                dir,
+                &target_id,
+                &content,
+                sc_core::workflows::Scope::Global,
+            ) {
+                Ok(_) => (
+                    ClientMsg::ComputerWorkflows {
+                        request_id,
+                        workflows: workflow_summaries(dir),
+                    },
+                    true,
+                ),
+                Err(message) => (
+                    ClientMsg::ComputerError {
+                        request_id,
+                        message,
+                    },
+                    false,
+                ),
+            }
+        }
+        WorkflowOp::Delete { id } => {
+            if !allow_workflows {
+                return (
+                    ClientMsg::ComputerError {
+                        request_id,
+                        message: WORKFLOWS_OFF.into(),
+                    },
+                    false,
+                );
+            }
+            match sc_core::workflows::delete(dir, &id) {
+                Ok(()) => (
+                    ClientMsg::ComputerWorkflows {
+                        request_id,
+                        workflows: workflow_summaries(dir),
+                    },
+                    true,
+                ),
+                Err(message) => (
+                    ClientMsg::ComputerError {
+                        request_id,
+                        message,
+                    },
+                    false,
+                ),
+            }
+        }
     }
 }
 
@@ -98,6 +240,7 @@ pub fn prepare_session(
         catalog,
         allow_yolo,
         advertised.allow_approvals,
+        advertised.allow_workflows,
     );
     let session = new_session(Some(&project), &current, chat)?;
     if !advertised
@@ -205,13 +348,13 @@ pub fn registration(
     })
 }
 
-fn visible(s: &Session) -> bool {
-    s.target == Target::Local && !s.archived
+fn local(s: &Session) -> bool {
+    s.target == Target::Local
 }
 pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
     // Store and App both keep newest first.
     all.iter()
-        .filter(|s| visible(s) && owned.contains(&s.id))
+        .filter(|s| local(s) && owned.contains(&s.id))
         .take(200)
         .map(|s| SessionInfo {
             needs_approval: false,
@@ -225,6 +368,8 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
             last_seq: 0,
             conversation_id: None,
             yolo: false,
+            archived: s.archived,
+            archived_at: None,
         })
         .collect()
 }
@@ -238,6 +383,7 @@ pub enum Action {
     Answer(sc_core::ApprovalAnswer),
     Send(String),
     Cancel,
+    Archive(bool),
 }
 pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
     Some(match msg {
@@ -285,6 +431,11 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             request_id,
             session_id,
         } => (request_id, session_id, Action::Cancel),
+        ServerMsg::ComputerArchive {
+            request_id,
+            session_id,
+            archived,
+        } => (request_id, session_id, Action::Archive(archived)),
         _ => return None,
     })
 }
@@ -297,7 +448,7 @@ pub fn validate(
     action: &Action,
     config: &sc_core::config::Config,
 ) -> Result<(), &'static str> {
-    let session = session.filter(|s| visible(s)).ok_or("Unknown local chat")?;
+    let session = session.filter(|s| local(s)).ok_or("Unknown local chat")?;
     if !owned {
         return Err(NOT_OWNED);
     }
@@ -373,13 +524,7 @@ impl Relay {
     pub fn task_updates(&mut self, store: &Store) -> Vec<ClientMsg> {
         let mut updates = Vec::new();
         for (&id, sent) in &mut self.sent_tasks {
-            if !store
-                .session(id)
-                .ok()
-                .flatten()
-                .as_ref()
-                .is_some_and(visible)
-            {
+            if !store.session(id).ok().flatten().as_ref().is_some_and(local) {
                 continue;
             }
             for task in store.tasks(id).unwrap_or_default() {
@@ -552,16 +697,58 @@ mod tests {
         assert!(validate(None, &send).is_err());
         assert!(validate(Some(&s), &send).is_ok());
         assert!(validate(Some(&s), &Action::Send(" ".into())).is_err());
-        for action in [&send, &Action::Open { helpers: true }, &Action::Cancel] {
+        for action in [
+            &send,
+            &Action::Open { helpers: true },
+            &Action::Cancel,
+            &Action::Archive(true),
+            &Action::Archive(false),
+        ] {
             let result = super::validate(Some(&s), false, false, action, &config);
             assert_eq!(result, Err(NOT_OWNED));
         }
         s.archived = true;
-        assert!(validate(Some(&s), &Action::Open { helpers: true }).is_err());
+        assert!(validate(Some(&s), &Action::Open { helpers: true }).is_ok());
+        assert!(validate(Some(&s), &Action::Archive(false)).is_ok());
+        assert_eq!(
+            super::validate(Some(&s), false, false, &Action::Archive(false), &config),
+            Err(NOT_OWNED)
+        );
         s.archived = false;
+        assert!(validate(Some(&s), &Action::Archive(true)).is_ok());
         s.target = Target::Remote { name: "VM".into() };
         assert!(validate(Some(&s), &send).is_err());
         assert!(validate(Some(&s), &Action::Cancel).is_err());
+        assert!(validate(Some(&s), &Action::Archive(true)).is_err());
+    }
+
+    #[test]
+    fn relay_sessions_include_archived_owned_local_chats_only() {
+        let local_proj = Project::new("/local", Target::Local);
+        let vm_proj = Project::new("/vm", Target::Remote { name: "VM".into() });
+        let active = Session::new(&local_proj, Provider::Claude);
+        let mut archived = Session::new(&local_proj, Provider::Codex);
+        archived.archived = true;
+        let mut foreign = Session::new(&local_proj, Provider::Claude);
+        foreign.archived = true;
+        let remote = Session::new(&vm_proj, Provider::Claude);
+        let owned = HashSet::from([active.id, archived.id, remote.id]);
+        let list = sessions(&[active.clone(), archived.clone(), foreign, remote], &owned);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].session_id, active.id);
+        assert!(!list[0].archived);
+        assert_eq!(list[1].session_id, archived.id);
+        assert!(list[1].archived);
+
+        let req_id = Uuid::new_v4();
+        assert_eq!(
+            request(ServerMsg::ComputerArchive {
+                request_id: req_id,
+                session_id: archived.id,
+                archived: false,
+            }),
+            Some((req_id, archived.id, Action::Archive(false)))
+        );
     }
 
     #[test]
@@ -670,6 +857,7 @@ mod tests {
             &Default::default(),
             false,
             false,
+            false,
         );
         assert_eq!(
             prepare_session(&db, &caps, &Default::default(), false, &request),
@@ -754,5 +942,108 @@ mod tests {
         ));
         r.close(id);
         assert!(r.output(id, &out).is_none());
+    }
+
+    #[test]
+    fn phone_workflow_permission_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf_dir = dir.path().join("workflows");
+        let req = Uuid::new_v4();
+
+        // Read & List are always allowed even when allow_workflows is false.
+        let (reply, mutated) = handle_workflow(&wf_dir, false, req, WorkflowOp::List);
+        assert!(!mutated);
+        let ClientMsg::ComputerWorkflows {
+            request_id,
+            workflows,
+        } = reply
+        else {
+            panic!("expected workflows list");
+        };
+        assert_eq!(request_id, req);
+        assert!(workflows.iter().any(|w| w.id == "leader" && w.builtin));
+
+        let (reply, mutated) = handle_workflow(
+            &wf_dir,
+            false,
+            req,
+            WorkflowOp::Read {
+                id: "leader".into(),
+            },
+        );
+        assert!(!mutated);
+        assert!(matches!(
+            reply,
+            ClientMsg::ComputerWorkflowText { ref id, ref content, .. }
+                if id == "leader" && content.starts_with("# Leader")
+        ));
+
+        // Save & Delete rejected when allow_workflows is false.
+        let (reply, mutated) = handle_workflow(
+            &wf_dir,
+            false,
+            req,
+            WorkflowOp::Save {
+                id: None,
+                name: "Review".into(),
+                content: "# Review\nCheck.".into(),
+            },
+        );
+        assert!(!mutated);
+        assert_eq!(
+            reply,
+            ClientMsg::ComputerError {
+                request_id: req,
+                message: WORKFLOWS_OFF.into(),
+            }
+        );
+
+        let (reply, mutated) = handle_workflow(
+            &wf_dir,
+            false,
+            req,
+            WorkflowOp::Delete {
+                id: "leader".into(),
+            },
+        );
+        assert!(!mutated);
+        assert_eq!(
+            reply,
+            ClientMsg::ComputerError {
+                request_id: req,
+                message: WORKFLOWS_OFF.into(),
+            }
+        );
+
+        // Save & Delete succeed when allow_workflows is true and report mutated=true.
+        let (reply, mutated) = handle_workflow(
+            &wf_dir,
+            true,
+            req,
+            WorkflowOp::Save {
+                id: None,
+                name: "Review".into(),
+                content: "# Review\nCheck tests.".into(),
+            },
+        );
+        assert!(mutated);
+        let ClientMsg::ComputerWorkflows { workflows, .. } = reply else {
+            panic!("expected workflows list after save");
+        };
+        assert!(workflows.iter().any(|w| w.id == "review"));
+
+        let (reply, mutated) = handle_workflow(
+            &wf_dir,
+            true,
+            req,
+            WorkflowOp::Delete {
+                id: "review".into(),
+            },
+        );
+        assert!(mutated);
+        let ClientMsg::ComputerWorkflows { workflows, .. } = reply else {
+            panic!("expected workflows list after delete");
+        };
+        assert!(!workflows.iter().any(|w| w.id == "review"));
     }
 }

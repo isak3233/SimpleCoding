@@ -1,3 +1,23 @@
+# SimpleCoding v0.18.0: arkivera från mobilen, tydliga knappar och workflows i appen
+
+Senast uppdaterad 2026-12-22. Kod: Antigravity (arkivering, knappar, workflows på mobilen och datorn), Claude Sonnet
+(byggfixar). Codex hade slut på kvot. Planering, granskning och sammanslagning: Opus.
+- **Arkivera på mobilen:** daemonen sparar `archived` för VM-chattar (ny begäran `archive`), datorn skickar sina
+  arkiveringar till VM:en och reläet visar datorns arkiverade chattar med flagga. Telefonen döljer arkiverade chattar under
+  *Archived (N)*, arkiverar med en knapp i chatten eller långt tryck i listan, och har Undo. Att skicka i en arkiverad
+  VM-chatt plockar fram den igen. Arkivering och avarkivering synkas åt båda hållen; senaste ändringen vinner (`archived_at`).
+- **Knappar:** tydligt tryckläge på mobilens knappar; Refresh, Send, Summarize, Start chat m.fl. visar spinner tills svaret
+  kommer, och en toast talar om resultatet (*Updated*, *Refresh failed: no reply*).
+- **Workflows i appen:** datorn har en Workflows-dialog (Settings eller *Edit workflows…*): läs, skapa, redigera, ta bort,
+  *Reset to default*, *Write/Improve with AI* (dold engångskörning med standardledaren, resultatet blir ett osparat utkast).
+  Telefonen har samma sak för VM:ens workflows och datorns globala (ändring kräver *Allow editing workflows from the phone*
+  på datorn, av som standard). VM-chattar på telefonen väljer workflow i stället för Leader-reglaget. Gemensam logik i
+  `sc_core::workflows`.
+Verifierat lokalt på Windows: fmt, clippy, workspace-tester (utom 5 tester som bara faller på Windows), skärmdumpar.
+Ej verifierat: riktig telefon, riktig VM, Linux-tester (CI). Kräver daemon v0.18.0 för arkivering och workflows på VM:en.
+
+---
+
 # SimpleCoding v0.17.0: grupperade hjälpagenter och växande sidoagentfält
 
 - Hjälpagenterna under en chatt delas i *In progress* (utfälld) och *Done* (hopfälld, även misslyckade och avbrutna),

@@ -46,6 +46,7 @@ fn create(store: &Store, target: Target, info: &SessionInfo) -> Result<()> {
     s.title.clone_from(&info.title);
     s.model.clone_from(&info.model);
     s.yolo = info.yolo;
+    s.archived = info.archived;
     s.conversation_id.clone_from(&info.conversation_id);
     s.updated_at = info.updated_at.saturating_mul(1000);
     store.insert_session_if_missing(&s)
@@ -59,10 +60,23 @@ pub(super) fn discover(
 ) -> Result<Option<ClientMsg>> {
     let id = info.session_id;
     let target = Target::Remote { name: name.into() };
-    let local = store.session(id)?;
+    let mut local = store.session(id)?;
+    if let Some(s) = &local
+        && s.target == target
+    {
+        let should_sync = match info.archived_at {
+            Some(t) => {
+                i128::from(t) * 1000 > i128::from(s.updated_at) && info.archived != s.archived
+            }
+            None => info.archived && !s.archived,
+        };
+        if should_sync {
+            local = Some(store.update_session(id, |s| s.archived = info.archived)?);
+        }
+    }
     let hidden = match &local {
         Some(s) => s.archived || s.target != target,
-        None => store.session_deleted(id)?,
+        None => info.archived || store.session_deleted(id)?,
     };
     let after_seq = match plan(
         local.is_some(),
@@ -426,6 +440,8 @@ mod tests {
             last_seq: 5,
             conversation_id: None,
             yolo: false,
+            archived: false,
+            archived_at: None,
         };
         discover(&store, "vm", &info, false).unwrap();
         for interrupted in [true, false] {
@@ -458,5 +474,177 @@ mod tests {
         store.delete_session(id).unwrap();
         assert!(discover(&store, "vm", &info, false).unwrap().is_none());
         assert!(store.session(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn daemon_archived_sets_local_archived_and_does_not_resurrect() {
+        let store = Store::in_memory().unwrap();
+        let make_info = |id: Uuid, archived: bool, archived_at: Option<u64>| SessionInfo {
+            needs_approval: false,
+            session_id: id,
+            workdir: "/repo".into(),
+            provider: Provider::Claude,
+            model: None,
+            title: "chat".into(),
+            updated_at: 10,
+            running: false,
+            last_seq: 3,
+            conversation_id: None,
+            yolo: false,
+            archived,
+            archived_at,
+        };
+        // Archived chat on daemon that desktop never saw is not created/resurrected.
+        let unseen = Uuid::new_v4();
+        assert!(
+            discover(&store, "vm", &make_info(unseen, true, None), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.session(unseen).unwrap().is_none());
+
+        // Existing active VM chat gets archived locally when daemon says archived=true (None = older daemon).
+        let id = Uuid::new_v4();
+        assert!(
+            discover(&store, "vm", &make_info(id, false, None), false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!store.session(id).unwrap().unwrap().archived);
+        assert!(
+            discover(&store, "vm", &make_info(id, true, None), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.session(id).unwrap().unwrap().archived);
+
+        // An older daemon omitting archived_at (None) must not resurrect a locally archived chat.
+        assert!(
+            discover(&store, "vm", &make_info(id, false, None), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.session(id).unwrap().unwrap().archived);
+
+        // A VM cannot archive or unarchive a local chat with the same id, even with a newer archived_at.
+        let local_project = Project::new("/local", Target::Local);
+        store.upsert_project(&local_project).unwrap();
+        let local_session = Session::new(&local_project, Provider::Claude);
+        store.upsert_session(&local_session).unwrap();
+        let future_sec = (local_session.updated_at as u64 / 1000) + 1000;
+        assert!(
+            discover(
+                &store,
+                "vm",
+                &make_info(local_session.id, true, Some(future_sec)),
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!store.session(local_session.id).unwrap().unwrap().archived);
+        let local_archived = store
+            .update_session(local_session.id, |s| s.archived = true)
+            .unwrap();
+        let future_sec = (local_archived.updated_at as u64 / 1000) + 1000;
+        assert!(
+            discover(
+                &store,
+                "vm",
+                &make_info(local_session.id, false, Some(future_sec)),
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(store.session(local_session.id).unwrap().unwrap().archived);
+    }
+
+    #[test]
+    fn discover_syncs_archive_and_unarchive_using_latest_change_wins() {
+        let store = Store::in_memory().unwrap();
+        let id = Uuid::new_v4();
+        let make_info = |archived: bool, archived_at: Option<u64>, last_seq: u64| SessionInfo {
+            needs_approval: false,
+            session_id: id,
+            workdir: "/repo".into(),
+            provider: Provider::Claude,
+            model: None,
+            title: "chat".into(),
+            updated_at: 10,
+            running: false,
+            last_seq,
+            conversation_id: None,
+            yolo: false,
+            archived,
+            archived_at,
+        };
+
+        // Initial discovery creates the VM session locally.
+        assert!(
+            discover(&store, "vm", &make_info(false, None, 3), false)
+                .unwrap()
+                .is_some()
+        );
+
+        // Archive locally on desktop.
+        let archived_local = store.update_session(id, |s| s.archived = true).unwrap();
+        let local_sec = archived_local.updated_at as u64 / 1000;
+
+        // Older archived_at from daemon does NOT override the newer local archive.
+        assert!(
+            discover(
+                &store,
+                "vm",
+                &make_info(false, Some(local_sec.saturating_sub(10)), 5),
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(store.session(id).unwrap().unwrap().archived);
+
+        // Phone unarchives with a newer archived_at -> unarchives locally and resumes import (Attach).
+        let attach = discover(
+            &store,
+            "vm",
+            &make_info(false, Some(local_sec + 10), 5),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            attach,
+            Some(ClientMsg::Attach {
+                session_id: id,
+                after_seq: 0,
+            })
+        );
+        let unarchived_local = store.session(id).unwrap().unwrap();
+        assert!(!unarchived_local.archived);
+
+        // Stale daemon archive (older archived_at than local unarchive) does NOT hide or archive it.
+        let local_sec = unarchived_local.updated_at as u64 / 1000;
+        let attach = discover(
+            &store,
+            "vm",
+            &make_info(true, Some(local_sec.saturating_sub(10)), 5),
+            false,
+        )
+        .unwrap();
+        assert!(attach.is_some());
+        assert!(!store.session(id).unwrap().unwrap().archived);
+
+        // Newer daemon archive hides and archives it locally.
+        assert!(
+            discover(
+                &store,
+                "vm",
+                &make_info(true, Some(local_sec + 10), 5),
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(store.session(id).unwrap().unwrap().archived);
     }
 }

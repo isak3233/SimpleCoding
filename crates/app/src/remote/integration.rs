@@ -219,7 +219,13 @@ fn computer_host() {
     };
     let (mut ws, _tunnel) = dial(&vm, &std::env::var("SIMPLECODING_TOKEN").unwrap()).unwrap();
     let mut relay = relay::Relay::default();
-    let caps = relay::capabilities(std::slice::from_ref(&p), &Default::default(), false, false);
+    let caps = relay::capabilities(
+        std::slice::from_ref(&p),
+        &Default::default(),
+        false,
+        false,
+        false,
+    );
     send(&mut ws, relay::registration(&store, caps.clone()).unwrap());
     send(
         &mut ws,
@@ -334,6 +340,18 @@ fn computer_host() {
                         break;
                     }
                 }
+            }
+            Action::Archive(archived) => {
+                store.update_session(id, |s| s.archived = archived).unwrap();
+                send(
+                    &mut ws,
+                    ClientMsg::ComputerSessions {
+                        sessions: relay::sessions(
+                            &store.sessions().unwrap(),
+                            &store.owned_sessions().unwrap(),
+                        ),
+                    },
+                );
             }
             Action::Answer(_)
             | Action::Cancel

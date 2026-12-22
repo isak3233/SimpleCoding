@@ -204,7 +204,8 @@ async fn direct_daemon() -> Result<()> {
         tokio::spawn(async move { websocket(stream, port, &token, &mut messages, &tx).await });
     let mut chat = crate::chat::Chat::new(
         crate::session(&std::env::var("TEST_PROJECT")?, 0, "haiku", false),
-        false,
+        None,
+        None,
     );
     let mut started = false;
     let mut user = false;

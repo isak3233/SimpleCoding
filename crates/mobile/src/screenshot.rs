@@ -36,7 +36,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     save(0, "pair.png")?;
     w.set_vm("Studio VM".into());
     w.set_online(true);
-    let sessions = [
+    let sessions: Vec<_> = [
         "Review the new search flow",
         "Add keyboard shortcuts",
         "Fix offline sync",
@@ -63,7 +63,13 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         s
     })
     .collect();
-    let sessions = show_sessions(&w, sessions, &Computers::default(), &HashMap::new());
+    let sessions = show_sessions(
+        &w,
+        sessions.clone(),
+        &sessions,
+        &Computers::default(),
+        &HashMap::new(),
+    );
     let recent = [
         folders::folder("/home/alex/code/SimpleCoding"),
         folders::folder("/home/alex/code/Notebook"),
@@ -86,9 +92,15 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         sessions: HashMap::from([(computer_id, sessions[2..].to_vec())]),
         current: None,
     };
-    show_sessions(&w, sessions.clone(), &computers, &HashMap::new());
+    show_sessions(&w, sessions.clone(), &sessions, &computers, &HashMap::new());
     save(1, "computers.png")?;
-    show_sessions(&w, sessions.clone(), &Computers::default(), &HashMap::new());
+    show_sessions(
+        &w,
+        sessions.clone(),
+        &sessions,
+        &Computers::default(),
+        &HashMap::new(),
+    );
     let providers = Provider::ALL
         .into_iter()
         .enumerate()
@@ -152,14 +164,41 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     );
     save(5, "folder-browser.png")?;
 
-    // New chat step 2
+    // New chat step 2 (VM with workflow picker)
+    let vm_wf_list = vec![
+        WorkflowSummary {
+            id: "code-review".into(),
+            name: "Code Review".into(),
+            builtin: false,
+        },
+        WorkflowSummary {
+            id: "leader".into(),
+            name: "Leader".into(),
+            builtin: true,
+        },
+        WorkflowSummary {
+            id: "second-opinion".into(),
+            name: "Second opinion".into(),
+            builtin: true,
+        },
+        WorkflowSummary {
+            id: "solo".into(),
+            name: "Solo".into(),
+            builtin: true,
+        },
+    ];
+    w.set_host_id("".into());
     w.set_selected_folder("/home/alex/code/SimpleCoding".into());
     w.set_selected_folder_name("SimpleCoding".into());
     new_chat::vm_agent(&w, &Default::default(), 0);
-    w.set_new_leader(true);
+    new_chat::vm_workflows(&w, &vm_wf_list, false);
     w.set_new_full(false);
     w.set_new_prompt("Add markdown rendering and folder browser tests.".into());
     save(6, "new-chat-step2.png")?;
+    save(6, "mobile-new-chat-workflow-dark.png")?;
+    w.invoke_preview_light();
+    save(6, "mobile-new-chat-workflow-light.png")?;
+    w.invoke_preview_dark();
     w.set_model_index(8);
     save(6, "new-chat-version.png")?;
     use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -178,7 +217,11 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     save(6, "new-chat-custom.png")?;
 
     // Markdown-heavy chat + collapsed tool call + Side agent reply card
-    let mut c = Chat::new(sessions[0].clone(), true);
+    let mut c = Chat::new(
+        sessions[0].clone(),
+        Some("leader".into()),
+        Some(sc_core::workflow_text::LEADER.into()),
+    );
     let events = [
         E::Limits { windows: providers[0].windows.clone() },
         E::Context { used: 45000, window: 1000000 },
@@ -392,6 +435,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     show_sessions(
         &w,
         sessions.clone(),
+        &sessions,
         &Computers::default(),
         &HashMap::from([(c.info.session_id, tasks.to_vec())]),
     );
@@ -447,6 +491,51 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         save(3, &format!("helper-detail{suffix}.png"))?;
         w.set_detail_open(false);
     }
+
+    // Archive list ("Archived (2)"), long-press action sheet, refresh busy state & toast
+    let mut with_archived = sessions.clone();
+    with_archived[3].archived = true;
+    with_archived[4].archived = true;
+    show_sessions(
+        &w,
+        with_archived.clone(),
+        &with_archived,
+        &Computers::default(),
+        &HashMap::new(),
+    );
+    w.invoke_preview_dark();
+    w.set_show_archived(true);
+    save(1, "mobile-archived-list.png")?;
+    w.invoke_preview_light();
+    save(1, "mobile-archived-list-light.png")?;
+    w.invoke_preview_dark();
+    w.set_show_archived(false);
+
+    // Long-press action sheet on a chat row
+    w.set_sheet_chat_id(with_archived[0].session_id.to_string().into());
+    w.set_sheet_title(with_archived[0].title.as_str().into());
+    w.set_sheet_archived(false);
+    w.set_sheet_open(true);
+    save(1, "mobile-archive-sheet.png")?;
+    w.set_sheet_open(false);
+
+    // Refresh busy state + archive toast with Undo
+    w.set_refresh_state(1);
+    w.set_toast_text("Chat archived".into());
+    w.set_toast_action("Undo".into());
+    w.set_toast_danger(false);
+    save(1, "mobile-refresh-busy.png")?;
+    w.set_refresh_state(0);
+    w.set_toast_text("".into());
+    w.set_toast_action("".into());
+
+    // Open chat with Archive button in top bar
+    w.set_chat_can_archive(true);
+    w.set_chat_archived(false);
+    w.set_helpers_in_progress(Default::default());
+    w.set_helpers_done(Default::default());
+    save(3, "mobile-chat-archive.png")?;
+    w.set_chat_can_archive(false);
 
     // Side agent note card with a long wrapping note (dark + light) and height assertions.
     helpers::cards(&w, &[]);
@@ -521,6 +610,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         }],
         allow_yolo: false,
         allow_approvals: true,
+        allow_workflows: false,
     };
     let hosts = [
         studio,
@@ -559,7 +649,11 @@ pub fn screenshots(dir: &Path) -> Result<()> {
 
     // Compact tool rows & scrolled-up down-arrow button screenshots (light and dark).
     {
-        let mut mc = Chat::new(sessions[0].clone(), true);
+        let mut mc = Chat::new(
+            sessions[0].clone(),
+            Some("leader".into()),
+            Some(sc_core::workflow_text::LEADER.into()),
+        );
         let mut seq = 0u64;
         let mut push = |c: &mut Chat, event: E| {
             seq += 1;
@@ -801,7 +895,11 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         }
 
         // Long chat scrolled to top to show "Show earlier messages (N)" button.
-        let mut long_mc = Chat::new(sessions[0].clone(), true);
+        let mut long_mc = Chat::new(
+            sessions[0].clone(),
+            Some("leader".into()),
+            Some(sc_core::workflow_text::LEADER.into()),
+        );
         let mut lseq = 0u64;
         for i in 1..=55 {
             lseq += 1;
@@ -845,6 +943,80 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             }
             save(3, &format!("mobile-show-earlier-{theme}.png"))?;
         }
+    }
+
+    // Workflows manager screenshots: list, read view, and editor with AI writing (dark + light).
+    {
+        let sources = [
+            WorkflowSource {
+                id: "".into(),
+                label: "VM".into(),
+            },
+            WorkflowSource {
+                id: computer_id.to_string().into(),
+                label: "Studio".into(),
+            },
+        ];
+        w.set_wf_sources(ModelRc::from(sources.as_slice()));
+        w.set_wf_source_id("".into());
+        w.set_wf_source_label("Studio VM".into());
+        w.set_wf_can_edit(true);
+        w.set_wf_edit_note("".into());
+        w.set_wf_loading(false);
+        w.set_wf_saving(false);
+        w.set_wf_confirm_delete(false);
+        w.set_wf_rows(ModelRc::from(
+            workflows::build_list_rows(&vm_wf_list).as_slice(),
+        ));
+        w.set_wf_mode(0);
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(10, &format!("mobile-workflows-list-{theme}.png"))?;
+        }
+
+        // Read view (rendered markdown)
+        w.set_wf_selected_id("leader".into());
+        w.set_wf_selected_name("Leader".into());
+        w.set_wf_selected_builtin(true);
+        w.set_wf_blocks(ModelRc::from(
+            render::blocks(sc_core::workflow_text::LEADER).as_slice(),
+        ));
+        w.set_wf_mode(1);
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(10, &format!("mobile-workflows-read-{theme}.png"))?;
+        }
+
+        // Editor with AI writing in progress
+        w.set_wf_is_new(false);
+        w.set_wf_draft(sc_core::workflow_text::LEADER.into());
+        w.set_wf_size_label(
+            workflows::format_size_label(sc_core::workflow_text::LEADER.len()).into(),
+        );
+        w.set_wf_ai_prompt("Also require a security review step before merging".into());
+        w.set_wf_ai_busy(true);
+        w.set_wf_ai_error("".into());
+        w.set_wf_ai_status(
+            "Writing with Claude Code on VM… Result will appear as an unsaved draft.".into(),
+        );
+        w.set_wf_mode(2);
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            save(10, &format!("mobile-workflows-ai-{theme}.png"))?;
+        }
+        w.set_wf_ai_busy(false);
     }
     Ok(())
 }
@@ -893,7 +1065,11 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
 
     // 1. Open chat with preloaded history -> lands at bottom.
     let info = session("/home/alex/code/SimpleCoding", 0, "", false);
-    let mut c = Chat::new(info, true);
+    let mut c = Chat::new(
+        info,
+        Some("leader".into()),
+        Some(sc_core::workflow_text::LEADER.into()),
+    );
     let mut seq = 0u64;
     let mut push = |c: &mut Chat, event: E| {
         seq += 1;
@@ -1083,7 +1259,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
     assert_eq!(live_row.steps.row_count(), 2);
 
     // 7. History arriving later (like ComputerHistory) lands at bottom.
-    let mut delayed = Chat::new(session("/home/alex/code/Delayed", 0, "", false), false);
+    let mut delayed = Chat::new(session("/home/alex/code/Delayed", 0, "", false), None, None);
     w.set_bubbles(ModelRc::new(VecModel::default()));
     show_chat(&w, &mut delayed);
     w.invoke_stick_to_bottom();
@@ -1115,7 +1291,11 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
     assert_eq!(w.get_hidden_messages(), 20);
 
     // 8. "Show earlier messages" keeps position, reveals 80 more, and resumes following at bottom.
-    let mut very_long = Chat::new(session("/home/alex/code/VeryLong", 0, "", false), false);
+    let mut very_long = Chat::new(
+        session("/home/alex/code/VeryLong", 0, "", false),
+        None,
+        None,
+    );
     let mut lseq = 0u64;
     for i in 0..100 {
         lseq += 1;

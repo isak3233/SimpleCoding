@@ -266,6 +266,63 @@ fn wire(w: &MainWindow) {
     w.on_pick_workflow(|i| {
         with_app(|a| a.pick_workflow(i.max(0) as usize));
     });
+    w.on_open_workflows(|| {
+        with_app(App::open_workflows);
+    });
+    w.on_wf_close_request(|| {
+        with_app(App::wf_close_request);
+    });
+    w.on_wf_open_folder(|| {
+        with_app(|a| a.wf_open_folder());
+    });
+    w.on_wf_select(|id, scope| {
+        with_app(|a| a.wf_select(&id, &scope));
+    });
+    w.on_wf_start_edit(|| {
+        with_app(App::wf_start_edit);
+    });
+    w.on_wf_draft_edited(|t| {
+        with_app(|a| a.wf_draft_edited(&t));
+    });
+    w.on_wf_save(|| {
+        with_app(App::wf_save);
+    });
+    w.on_wf_cancel_edit(|| {
+        with_app(App::wf_cancel_edit);
+    });
+    w.on_wf_reset_default(|| {
+        with_app(App::wf_reset_default);
+    });
+    w.on_wf_request_delete(|| {
+        with_app(App::wf_request_delete);
+    });
+    w.on_wf_delete_confirm(|| {
+        with_app(App::wf_delete_confirm);
+    });
+    w.on_wf_open_new(|| {
+        with_app(App::wf_open_new);
+    });
+    w.on_wf_new_name_edited(|t| {
+        with_app(|a| a.wf_new_name_edited(&t));
+    });
+    w.on_wf_new_scope_changed(|i| {
+        with_app(|a| a.wf_new_scope_changed(i));
+    });
+    w.on_wf_create_new(|| {
+        with_app(App::wf_create_new);
+    });
+    w.on_wf_discard_confirm(|save_first| {
+        with_app(|a| a.wf_discard_confirm(save_first));
+    });
+    w.on_wf_discard_cancel(|| {
+        with_app(App::wf_discard_cancel);
+    });
+    w.on_wf_ai_generate(|| {
+        with_app(App::wf_ai_generate);
+    });
+    w.on_wf_ai_stop(|| {
+        with_app(App::wf_ai_stop);
+    });
     w.on_input_edited(|t| {
         with_app(|a| a.input_edited(&t));
     });

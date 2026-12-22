@@ -176,7 +176,9 @@ impl Hub {
             | C::ComputerQueueSendNow { computer_id, .. }
             | C::ComputerApprovalAnswer { computer_id, .. }
             | C::ComputerSend { computer_id, .. }
-            | C::ComputerCancel { computer_id, .. } => {
+            | C::ComputerCancel { computer_id, .. }
+            | C::ComputerArchive { computer_id, .. }
+            | C::ComputerWorkflow { computer_id, .. } => {
                 let Some(c) = self.computers.get(&computer_id).filter(|c| c.info.online) else {
                     self.send(
                         id,
@@ -237,6 +239,16 @@ impl Hub {
                         request_id,
                         session_id,
                     },
+                    C::ComputerArchive {
+                        session_id,
+                        archived,
+                        ..
+                    } => S::ComputerArchive {
+                        request_id,
+                        session_id,
+                        archived,
+                    },
+                    C::ComputerWorkflow { op, .. } => S::ComputerWorkflow { request_id, op },
                     _ => {
                         let sessions = c.sessions.clone();
                         self.send(
@@ -312,6 +324,34 @@ impl Hub {
                         message,
                     } => {
                         self.send(request_id, S::Error { message });
+                        return;
+                    }
+                    C::ComputerWorkflows {
+                        request_id,
+                        workflows,
+                    } => {
+                        self.send(
+                            request_id,
+                            S::Workflows {
+                                computer_id: Some(computer_id),
+                                workflows,
+                            },
+                        );
+                        return;
+                    }
+                    C::ComputerWorkflowText {
+                        request_id,
+                        id,
+                        content,
+                    } => {
+                        self.send(
+                            request_id,
+                            S::WorkflowText {
+                                computer_id: Some(computer_id),
+                                id,
+                                content,
+                            },
+                        );
                         return;
                     }
                     C::ComputerQueue { session_id, items } => (
