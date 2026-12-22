@@ -886,7 +886,7 @@ export component Phone inherits Window {
             padding-bottom: 16px + max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
             spacing: 14px;
             if root.page != 0: HorizontalLayout {
-                height: root.page == 3 && root.usage-line != "" ? 76px : 54px;
+                height: 54px;
                 spacing: 8px;
                 if root.page > 1: Action { caption: "‹"; width: 54px; tapped => { root.confirming = false; root.back(); } }
                 VerticalLayout {
@@ -913,10 +913,6 @@ export component Phone inherits Window {
                             : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer + (root.chat-archived ? " · Archived" : "")
                             : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.chat-archived ? "Archived" : root.page == 3 && root.running ? "Running" : "Connected");
                         color: root.online ? Theme.accent : Theme.muted;
-                    }
-                    if root.page == 3 && root.usage-line != "": Hint {
-                        text: root.usage-line;
-                        font-size: 13px;
                     }
                 }
                 if root.page == 3 && root.chat-can-archive && root.computer == "": IconButton {
@@ -1003,6 +999,9 @@ export component Phone inherits Window {
                     width: root.wf-loading ? 116px : 84px;
                     tapped => { root.wf-refresh(); }
                 }
+            }
+            if root.page == 3 && root.usage-line != "": Hint {
+                text: root.usage-line; font-size: 13px;
             }
             if root.page == 3 && root.computer == "" && root.readonly == "" && root.chat-workflow-name != "": Rectangle {
                 height: 38px;
