@@ -31,6 +31,7 @@ Binärerna är inte signerade:
 ### Android
 
 - **Hjälpagenter:** tryck på *Helpers* i chatten för att följa uppgifter, verktyg och resultat live.
+  De som arbetar ligger under *In progress*, de som är klara under *Done* (hopfälld tills du trycker).
 
 - **New chat → Where?** Välj VM:en eller en dator som är *Online*. På datorn väljer du
   ett befintligt lokalt projekt, en installerad agent, modell och arbetsflöde. Telefonen
@@ -149,7 +150,7 @@ Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml
 
 systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
 
-## Vad appen gör (v0.16.0)
+## Vad appen gör (v0.17.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,

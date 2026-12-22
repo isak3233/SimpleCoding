@@ -491,7 +491,10 @@ mod tests {
 
         assert_eq!(HelperGroup::InProgress.title(2), "In progress (2)");
         assert_eq!(HelperGroup::Done.title(3), "Done (3)");
-        assert_eq!(HelperGroup::from_id("running"), Some(HelperGroup::InProgress));
+        assert_eq!(
+            HelperGroup::from_id("running"),
+            Some(HelperGroup::InProgress)
+        );
         assert_eq!(HelperGroup::from_id("done"), Some(HelperGroup::Done));
         assert_eq!(HelperGroup::from_id("other"), None);
 

@@ -457,7 +457,13 @@ mod tests {
         let kinds_and_status: Vec<_> = rows2
             .iter()
             .skip(2)
-            .map(|r| (r.kind.to_string(), r.title.to_string(), r.status.to_string()))
+            .map(|r| {
+                (
+                    r.kind.to_string(),
+                    r.title.to_string(),
+                    r.status.to_string(),
+                )
+            })
             .collect();
         assert_eq!(
             kinds_and_status,

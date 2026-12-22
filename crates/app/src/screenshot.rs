@@ -733,7 +733,8 @@ pub fn run(dir: &Path) -> Result<()> {
             worktree: None,
             status: RunStatus::Error,
             result: "Build failed on missing SDK path.".into(),
-            log: "Tool: Bash cargo check -p simplecoding-mobile\nError: ANDROID_HOME not set\n".into(),
+            log: "Tool: Bash cargo check -p simplecoding-mobile\nError: ANDROID_HOME not set\n"
+                .into(),
             created_at: base_ts + 2,
             updated_at: base_ts + 2,
         };
@@ -789,10 +790,7 @@ pub fn run(dir: &Path) -> Result<()> {
                 && g0.tasks.row_count() == 1
         );
         ensure!(
-            g1.id == "done"
-                && g1.title == "Done (2)"
-                && !g1.expanded
-                && g1.tasks.row_count() == 2
+            g1.id == "done" && g1.title == "Done (2)" && !g1.expanded && g1.tasks.row_count() == 2
         );
 
         for theme in ["light", "dark"] {
