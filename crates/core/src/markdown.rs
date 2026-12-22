@@ -75,7 +75,65 @@ pub fn bold_markdown(text: &str) -> String {
         .join("\n")
 }
 
+/// The text as it is shown: without bold, strikethrough and code markers, links as their text.
+fn visible_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_code = false;
+    let mut rest = s;
+    while let Some(ch) = rest.chars().next() {
+        let mut len = ch.len_utf8();
+        if ch == '`' {
+            in_code = !in_code;
+        } else if !in_code && ["**", "__", "~~"].iter().any(|m| rest.starts_with(m)) {
+            len = 2;
+        } else if let Some((label, after)) = rest
+            .strip_prefix('[')
+            .filter(|_| !in_code)
+            .and_then(|r| r.split_once("]("))
+            && let Some(end) = after.find(')')
+        {
+            out.push_str(&visible_text(label));
+            len = rest.len() - after.len() + end + 1;
+        } else {
+            out.push(ch);
+        }
+        rest = &rest[len..];
+    }
+    out
+}
+
 impl Table {
+    /// Characters per column that must stay on one line: the longest word, or
+    /// the whole line when it is short ("12 ms"). Capped so that one long URL
+    /// cannot take over.
+    pub fn min_chars(&self) -> Vec<usize> {
+        let cols = self.align.len().max(self.rows.first().map_or(0, Vec::len));
+        (0..cols)
+            .map(|c| {
+                self.rows
+                    .iter()
+                    .filter_map(|row| row.get(c))
+                    .flat_map(|cell| cell.lines())
+                    .map(|line| {
+                        let line = visible_text(line);
+                        let line = line.trim();
+                        let len = line.chars().count();
+                        if len <= 10 {
+                            len
+                        } else {
+                            line.split_whitespace()
+                                .map(|w| w.chars().count())
+                                .max()
+                                .unwrap_or(0)
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .min(18)
+            })
+            .collect()
+    }
+
     /// Relativa kolumnbredder (summa 1.0) utifrån längsta cell och längsta enskilda ord,
     /// med golv så att en väldigt bred kolumn inte trycker ihop övriga till noll.
     pub fn weights(&self) -> Vec<f32> {
@@ -1491,6 +1549,29 @@ projekt/
             .weights(),
             Vec::<f32>::new()
         );
+    }
+
+    #[test]
+    fn min_chars_keeps_words_and_short_cells_whole() {
+        let table = |cells: &[&str]| Table {
+            header: true,
+            rows: vec![cells.iter().map(|c| c.to_string()).collect()],
+            align: vec![Align::Left; cells.len()],
+        };
+        let t = table(&[
+            "Åtgärder för gränssnittet",
+            "**12 ms**",
+            "`cargo test` körs alltid",
+            "[dokumentationen](https://example.com/a/very/long/path)",
+            "https://example.com/a/very/long/path",
+            "",
+        ]);
+        assert_eq!(t.min_chars(), [12, 5, 6, 15, 18, 0]);
+        // Markers inside code are text.
+        assert_eq!(table(&["`a**b`"]).min_chars(), [4]);
+        // The longest of all rows and lines counts.
+        let t = parse("| A |\n|---|\n| Tid<br>Gränssnitt |\n| x |");
+        assert_eq!(t[0].table.as_ref().unwrap().min_chars(), [10]);
     }
 
     #[test]

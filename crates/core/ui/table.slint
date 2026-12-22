@@ -2,6 +2,9 @@ export struct TableCell {
     text: string,
     styled: styled-text,
     share: float,
+    // Characters that must fit on one line in this column, and in all columns together.
+    min-chars: int,
+    min-total: int,
     // 0 = left, 1 = center, 2 = right
     align: int,
 }
@@ -79,7 +82,13 @@ export component TableView inherits VerticalLayout {
 
     private property <int> cols: rows.length > 0 ? rows[0].cells.length : 0;
     private property <length> inner-width: max(0px, frame.width - 2px);
-    private property <length> table-width: max(inner-width, cols * min-col-width);
+    private property <length> char-width: font-size * 0.62;
+    // Room for wide letters, which matters most in short bold headers.
+    private property <length> slack: 8px;
+    // Each column also has 17px of padding and divider, the first one 16px.
+    private property <length> sum-min: cols > 0 ? rows[0].cells[0].min-total * char-width + cols * (17px + slack) - 1px : 0px;
+    // A table that fits does not scroll. One that must scroll anyway gets roomier columns.
+    private property <length> table-width: sum-min > inner-width ? max(sum-min, cols * min-col-width) : inner-width;
     private property <bool> overflows: table-width > inner-width + 1px;
 
     spacing: 2px;
@@ -113,7 +122,9 @@ export component TableView inherits VerticalLayout {
                         }
                         HorizontalLayout {
                             for cell[ci] in row.cells: Rectangle {
-                                property <length> col-w: cell.share * root.table-width;
+                                property <length> padding-x: ci > 0 ? 17px : 16px;
+                                property <length> col-w: cell.min-chars * root.char-width + root.slack + padding-x
+                                    + cell.share * (root.table-width - root.sum-min);
                                 width: col-w;
                                 min-height: root.font-size * 1.4 + 12px;
                                 horizontal-stretch: 0;
@@ -131,7 +142,7 @@ export component TableView inherits VerticalLayout {
                                     padding-top: 6px;
                                     padding-bottom: 6px;
                                     StyledText {
-                                        width: max(0px, col-w - (ci > 0 ? 17px : 16px));
+                                        width: max(0px, col-w - padding-x);
                                         text: cell.styled;
                                         default-color: root.ink;
                                         default-font-size: root.font-size;

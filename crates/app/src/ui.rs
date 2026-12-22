@@ -45,6 +45,8 @@ fn header_styled(text: &str) -> StyledText {
 
 fn table_rows(table: &markdown::Table) -> ModelRc<TableRow> {
     let weights = table.weights();
+    let min_chars = table.min_chars();
+    let min_total: usize = min_chars.iter().sum();
     let rows: Vec<TableRow> = table
         .rows
         .iter()
@@ -62,6 +64,8 @@ fn table_rows(table: &markdown::Table) -> ModelRc<TableRow> {
                         styled(cell)
                     },
                     share: weights.get(ci).copied().unwrap_or(1.0),
+                    min_chars: min_chars.get(ci).copied().unwrap_or(0) as i32,
+                    min_total: min_total as i32,
                     align: table.align.get(ci).copied().unwrap_or(Align::Left).code(),
                 })
                 .collect();
@@ -99,7 +103,11 @@ pub fn blocks(text: &str) -> Vec<MdBlock> {
 }
 
 fn cell_eq(a: &TableCell, b: &TableCell) -> bool {
-    a.text == b.text && a.align == b.align && (a.share - b.share).abs() < 1e-5
+    a.text == b.text
+        && a.align == b.align
+        && a.min_chars == b.min_chars
+        && a.min_total == b.min_total
+        && (a.share - b.share).abs() < 1e-5
 }
 
 fn row_eq(a: &TableRow, b: &TableRow) -> bool {
