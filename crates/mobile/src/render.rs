@@ -244,7 +244,10 @@ pub fn tool_run(
                 };
                 let denied = approval == Some(sc_core::ApprovalKind::Denied);
                 let summary = sc_core::tools::one_line_summary(&item.text);
-                let detail = second_line_summary(&item.text);
+                let mut detail = second_line_summary(&item.text);
+                if approval.is_some() {
+                    detail = sc_core::approval::answered(&detail, item.at);
+                }
                 Some(ToolStep {
                     name: name.into(),
                     summary: summary.into(),

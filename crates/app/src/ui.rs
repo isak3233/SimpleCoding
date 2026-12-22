@@ -285,13 +285,17 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
                                 table_rows: empty_table_rows(),
                             }]
                         };
-                        let detail = if item.msg.detail.is_empty() {
+                        let who = sc_core::approval::answered(
+                            &item.msg.detail,
+                            item.msg.created_at / 1000,
+                        );
+                        let detail = if who.is_empty() {
                             Vec::new()
                         } else {
                             vec![MdBlock {
                                 kind: "p".into(),
-                                text: item.msg.detail.as_str().into(),
-                                styled: StyledText::from_plain_text(&item.msg.detail),
+                                text: who.as_str().into(),
+                                styled: StyledText::from_plain_text(&who),
                                 nowrap: false,
                                 table_rows: empty_table_rows(),
                             }]
@@ -996,7 +1000,8 @@ mod tests {
                 expanded: false,
             })
         };
-        let model = VecModel::<ChatItem>::from(vec![make("Intro\n\n| A | B |\n|---|---|\n| 1 | x")]);
+        let model =
+            VecModel::<ChatItem>::from(vec![make("Intro\n\n| A | B |\n|---|---|\n| 1 | x")]);
         let blocks_rc = model.row_data(0).unwrap().blocks.clone();
         let table_rc = blocks_rc.row_data(1).unwrap().table_rows.clone();
 

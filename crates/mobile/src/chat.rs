@@ -322,8 +322,7 @@ impl Chat {
                         by,
                         at: resolved_at,
                     } => {
-                        let entry =
-                            sc_core::approval::format_resolved(&request, &answer, &by, resolved_at);
+                        let entry = sc_core::approval::format_resolved(&request, &answer, &by);
                         let text = sc_core::approval::compact_text(&entry.body, &entry.detail);
                         let stream = self.stream;
                         self.push(Role::Tool, &entry.title, text, false, resolved_at);
@@ -439,7 +438,20 @@ mod tests {
         let lines: Vec<_> = chat.items[0].text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "gh --version");
-        assert!(lines[1].starts_with("Desktop"));
+        // The time is added when the row is drawn, not stored in the text.
+        assert_eq!(lines[1], "Desktop");
+        chat.toggle_run(0);
+        let rows = sc_core::tools::group(&chat.tool_entries(), false);
+        let sc_core::tools::Row::ToolRun(run) = &rows[0] else {
+            panic!("expected approval row");
+        };
+        let step =
+            slint::Model::row_data(&crate::render::tool_run(run, &chat.items, true).steps, 0)
+                .unwrap();
+        assert_eq!(
+            step.detail.as_str(),
+            format!("Desktop · {}", sc_core::message_time::label(124))
+        );
     }
 
     #[test]
@@ -508,7 +520,6 @@ mod tests {
             &req,
             &sc_core::ApprovalAnswer::new("auto".into(), false, false),
             "Phone",
-            101,
         );
         let compact = sc_core::approval::compact_text(&entry.body, &entry.detail);
         from_history.history(vec![sc_core::protocol::HistoryItem {
@@ -526,7 +537,11 @@ mod tests {
         let step = slint::Model::row_data(&bubble.steps, 0).unwrap();
         assert_eq!(step.name.as_str(), "Denied · Bash");
         assert_eq!(step.summary.as_str(), "cargo test");
-        assert_eq!(step.detail.as_str(), entry.detail.as_str());
+        assert_eq!(entry.detail, "Phone");
+        assert_eq!(
+            step.detail.as_str(),
+            format!("Phone · {}", sc_core::message_time::label(101))
+        );
         assert!(step.denied);
         assert!(!step.failed);
     }

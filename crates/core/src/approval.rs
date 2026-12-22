@@ -138,7 +138,6 @@ pub fn format_resolved(
     request: &ApprovalRequest,
     answer: &ApprovalAnswer,
     by: &str,
-    at: i64,
 ) -> ApprovalEntry {
     let shown = request.shown();
     let (kind, prefix) = if !answer.allow {
@@ -154,19 +153,23 @@ pub fn format_resolved(
         shown.tool.as_str()
     };
     let title = format!("{prefix}{tool}");
-    let time = message_time::label(at);
-    let who = shown_text(by.trim());
-    let detail = match (who.is_empty(), time.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => who,
-        (true, false) => time,
-        (false, false) => format!("{who} · {time}"),
-    };
+    let detail = shown_text(by.trim());
     ApprovalEntry {
         kind,
         title,
         body: shown.summary,
         detail,
+    }
+}
+
+/// The line shown for a resolved approval: who answered (the stored `detail`) and
+/// when (unix seconds). Built when drawn, as the time label depends on today's date.
+pub fn answered(who: &str, at: i64) -> String {
+    let time = message_time::label(at);
+    match (who.is_empty(), time.is_empty()) {
+        (false, false) => format!("{who} · {time}"),
+        (true, _) => time,
+        (false, true) => who.to_owned(),
     }
 }
 
@@ -298,11 +301,16 @@ mod tests {
         });
         assert!(approvals.card().is_none());
 
-        let entry = format_resolved(&r, &answer, "Chat rule", 124);
+        let entry = format_resolved(&r, &answer, "Chat rule");
         assert_eq!(entry.kind, ApprovalKind::AutoApproved);
         assert_eq!(entry.title, "Auto-approved · Bash");
         assert_eq!(entry.body, "gh --version");
-        assert!(entry.detail.starts_with("Chat rule"));
+        // No time in the stored text: it would be wrong on a later day.
+        assert_eq!(entry.detail, "Chat rule");
+        assert_eq!(
+            answered(&entry.detail, 124),
+            format!("Chat rule · {}", message_time::label(124))
+        );
         assert_eq!(kind(&entry.title), Some(ApprovalKind::AutoApproved));
         assert!(is_approval(&entry.title));
     }

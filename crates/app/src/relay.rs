@@ -748,7 +748,7 @@ mod tests {
             panic!()
         };
         assert!(approvals.card().is_none());
-        let entry = sc_core::approval::format_resolved(&r, &answer, "Phone", 124);
+        let entry = sc_core::approval::format_resolved(&r, &answer, "Phone");
         let expected_text = sc_core::approval::compact_text(&entry.body, &entry.detail);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].role, Role::Tool);

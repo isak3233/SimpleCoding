@@ -331,9 +331,16 @@ impl Transcript {
                 by,
                 at,
             } => {
-                let entry = sc_core::approval::format_resolved(request, answer, by, *at);
+                let entry = sc_core::approval::format_resolved(request, answer, by);
+                let before = self.last_created;
                 let mut m = self.new_message(Role::Tool, &entry.title, &entry.body);
                 m.detail = entry.detail;
+                // The row's time is when it was answered, but never before the
+                // item above it, as the store sorts on this.
+                if *at > 0 {
+                    m.created_at = (*at * 1000).max(before + 1);
+                    self.last_created = self.last_created.max(m.created_at);
+                }
                 self.push_item(m.clone(), false, None);
                 done.push(m);
             }
@@ -514,6 +521,44 @@ mod tests {
         assert_eq!(t.items[1].msg.title, sc_core::queue::DURING_WORK);
         assert_eq!(t.items[1].msg.body, "extra");
     }
+    #[test]
+    fn approval_time_comes_from_the_message_when_drawn() {
+        let mut t = Transcript::new(Uuid::new_v4());
+        let at = sc_core::now() - 3 * 86_400;
+        let request = sc_core::ApprovalRequest {
+            id: "r".into(),
+            session_id: t.session_id,
+            tool: "Bash".into(),
+            summary: "ls".into(),
+            input_json: "{}".into(),
+            created_at: at,
+        };
+        let done = t.apply(&AgentEvent::ApprovalResolved {
+            request: Box::new(request),
+            answer: sc_core::ApprovalAnswer::new("r".into(), true, false),
+            by: "Phone".into(),
+            at,
+        });
+        assert_eq!(done[0].detail, "Phone");
+        assert_eq!(done[0].created_at, at * 1000);
+
+        // Reopened from the stored message.
+        let mut again = Transcript::from_messages(t.session_id, done);
+        again.items[0].expanded = true;
+        let entries = again.tool_entries();
+        let rows = sc_core::tools::group(&entries, false);
+        let sc_core::tools::Row::ToolRun(run) = &rows[0] else {
+            panic!("expected approval row");
+        };
+        let row = crate::ui::tool_run_item(run, &again.items, true);
+        let step = slint::Model::row_data(&row.steps, 0).unwrap();
+        let detail = slint::Model::row_data(&step.detail, 0).unwrap();
+        assert_eq!(
+            detail.text.as_str(),
+            format!("Phone · {}", sc_core::message_time::label(at))
+        );
+    }
+
     #[test]
     fn tool_call_closes_text_and_waits_for_result() {
         let mut t = Transcript::new(Uuid::new_v4());
