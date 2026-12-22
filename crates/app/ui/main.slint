@@ -1118,6 +1118,34 @@ export component MainWindow inherits Window {
         input.focus();
     }
 
+    public function focus-side-input() {
+        side-input.focus();
+    }
+
+    public function side-input-text() -> string {
+        side-input.text
+    }
+
+    public function set-side-input-text(t: string) {
+        side-input.text = t;
+    }
+
+    public function side-input-height() -> length {
+        side-box.height
+    }
+
+    public function side-input-max-height() -> length {
+        side-box.max-h
+    }
+
+    public function side-input-content-height() -> length {
+        side-scroll.content-height
+    }
+
+    public function side-input-scroll-y() -> length {
+        side-scroll.content-y
+    }
+
     in-out property <bool> adding-project;
 
     public function open-switcher() {
@@ -1871,20 +1899,141 @@ export component MainWindow inherits Window {
 
                     }
                 }
-                if root.has-chat: HorizontalLayout {
-                    spacing: Ui.sm;
-                    height: Ui.control;
-                    Rectangle { width: 16px; Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/message-circle.svg"); colorize: Ui.muted; } }
-                    Tooltip {
-                        horizontal-stretch: 1;
-                        hint: "The side agent writes bugs to FIXES.md and ideas to ROADMAP.md, and tells the main agent if it needs to know. It works while the main agent runs.";
-                        side-input := LineEdit {
-                            placeholder-text: "Note for the side agent: a bug or a roadmap idea… (Enter)";
-                            accepted => { if self.text != "" { root.send-side(self.text); self.text = ""; } }
+                Rectangle {
+                    visible: root.has-chat;
+                    height: root.has-chat ? side-row.preferred-height : 0px;
+                    side-row := HorizontalLayout {
+                        spacing: Ui.sm;
+                        Rectangle {
+                            width: 16px;
+                            Glyph {
+                                y: (Ui.control - self.height) / 2;
+                                source: @image-url("icons/message-circle.svg");
+                                colorize: Ui.muted;
+                            }
+                        }
+                        Tooltip {
+                            horizontal-stretch: 1;
+                            hint: "The side agent writes bugs to FIXES.md and ideas to ROADMAP.md, and tells the main agent if it needs to know. It works while the main agent runs.";
+                            side-box := Rectangle {
+                                property <length> line-h: max(16px, side-line.preferred-height);
+                                property <length> pad-y: max(4px, (Ui.control - self.line-h) / 2);
+                                property <length> max-h: Ui.control + 4 * self.line-h;
+                                horizontal-stretch: 1;
+                                height: clamp(side-measure.preferred-height + 2 * self.pad-y, Ui.control, self.max-h);
+                                border-radius: Ui.radius;
+                                background: Ui.field;
+                                side-line := Text {
+                                    visible: false;
+                                    text: "Ag";
+                                }
+                                side-measure := Text {
+                                    visible: false;
+                                    width: max(1px, parent.width - 2 * Ui.md);
+                                    text: side-input.text + "\u{200b}";
+                                    wrap: word-wrap;
+                                }
+                                TouchArea {
+                                    enabled: root.has-chat;
+                                    clicked => { side-input.focus(); }
+                                }
+                                FocusScope {
+                                    enabled: root.has-chat;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    capture-key-pressed(event) => {
+                                        if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
+                                            if side-input.text.replace-all(" ", "").replace-all("\n", "").replace-all("\r", "").replace-all("\t", "") != ""
+                                                && root.has-chat && !root.settings-open && !root.adding-project && !root.confirming && root.trusting-folder-id == ""
+                                            {
+                                                root.send-side(side-input.text);
+                                                side-input.text = "";
+                                                side-scroll.content-y = 0px;
+                                            }
+                                            return accept;
+                                        }
+                                        reject
+                                    }
+                                    side-scroll := ScrollView {
+                                        x: 2px;
+                                        y: side-box.pad-y;
+                                        width: max(0px, parent.width - 4px);
+                                        height: max(0px, parent.height - 2 * side-box.pad-y);
+                                        min-width: 0px;
+                                        min-height: 0px;
+                                        horizontal-scrollbar-policy: always-off;
+                                        vertical-scrollbar-policy: as-needed;
+                                        content-width: self.visible-width;
+                                        content-height: side-input.height;
+                                        changed content-height => {
+                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                        }
+                                        changed visible-height => {
+                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                        }
+                                        side-input := TextInput {
+                                            x: Ui.md - 2px;
+                                            y: 0px;
+                                            width: max(1px, side-scroll.visible-width - 2 * (Ui.md - 2px));
+                                            height: max(side-scroll.visible-height, self.preferred-height);
+                                            enabled: root.has-chat;
+                                            single-line: false;
+                                            wrap: word-wrap;
+                                            color: Palette.foreground;
+                                            page-height: side-scroll.visible-height;
+                                            accessible-label: "Note for the side agent: a bug or a roadmap idea… (Enter)";
+                                            cursor-position-changed(cpos) => {
+                                                if (cpos.y + side-scroll.content-y < 0px) {
+                                                    side-scroll.content-y = min(
+                                                        0px,
+                                                        side-scroll.visible-height - cpos.y - side-box.line-h,
+                                                        max(side-scroll.visible-height - self.height, -cpos.y),
+                                                    );
+                                                } else if (cpos.y + side-scroll.content-y > side-scroll.visible-height - side-box.line-h) {
+                                                    side-scroll.content-y = min(
+                                                        0px,
+                                                        max(side-scroll.visible-height - self.height, side-scroll.visible-height - cpos.y - side-box.line-h),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if side-input.text == "" && side-input.preedit-text == "": Text {
+                                    x: Ui.md;
+                                    y: 0px;
+                                    width: parent.width - 2 * Ui.md;
+                                    height: Ui.control;
+                                    text: "Note for the side agent: a bug or a roadmap idea… (Enter)";
+                                    overflow: elide;
+                                    color: Palette.foreground.with-alpha(Ui.dark ? 0.48 : 0.62);
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    border-radius: Ui.radius;
+                                    border-width: side-input.has-focus ? 2px : 1px;
+                                    border-color: side-input.has-focus ? Ui.info : Ui.edge;
+                                }
+                            }
+                        }
+                        if root.side-running: Rectangle {
+                            width: side-status-row.preferred-width;
+                            side-status-row := HorizontalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: Ui.control;
+                                spacing: Ui.sm;
+                                StatusDot { status: "running"; y: (Ui.control - self.height) / 2; }
+                                Text {
+                                    text: root.side-waiting > 0 ? "Side agent working · " + root.side-waiting + " waiting" : "Side agent working…";
+                                    color: Ui.info;
+                                    font-size: Type.help;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
                     }
-                    if root.side-running: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
-                    if root.side-running: Text { text: root.side-waiting > 0 ? "Side agent working · " + root.side-waiting + " waiting" : "Side agent working…"; color: Ui.info; font-size: Type.help; vertical-alignment: center; }
                 }
                 if root.has-chat: HorizontalLayout {
                     spacing: Ui.sm;
