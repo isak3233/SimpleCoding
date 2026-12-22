@@ -149,22 +149,34 @@ impl Replay {
         };
         messages
             .into_iter()
-            .filter(|m| {
-                if self.previous.front().is_some_and(|p| {
-                    p.id == m.id
-                        || (p.role == m.role
-                            && p.body == m.body
-                            && p.title == m.title
-                            && p.detail == m.detail)
-                }) {
-                    self.previous.pop_front();
-                    false
-                } else {
-                    self.previous.clear();
-                    true
-                }
-            })
+            .filter(|m| !self.take_previous(m))
             .collect()
+    }
+
+    fn take_previous(&mut self, m: &Message) -> bool {
+        if self.previous.is_empty() {
+            return false;
+        }
+        // Open items (e.g. a ToolCall waiting for ToolResult while ApprovalResolved
+        // finishes first, or streaming text) appear earlier by created_at than `m`.
+        let open = self.transcript.items.iter().filter(|i| i.open).count();
+        let window = (open + 1).min(self.previous.len());
+        if let Some(pos) = self.previous.iter().take(window).position(|p| {
+            p.id == m.id
+                || (p.role == m.role
+                    && p.body == m.body
+                    && p.title == m.title
+                    && p.detail == m.detail)
+        }) {
+            self.previous.remove(pos);
+            return true;
+        }
+        if m.role == sc_core::Role::Tool && sc_core::approval::is_approval(&m.title) {
+            // Older clients did not persist approvals; skip while matching synced history.
+            return true;
+        }
+        self.previous.clear();
+        false
     }
 }
 

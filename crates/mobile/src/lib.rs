@@ -206,14 +206,13 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     w.set_approval(
         c.approvals
             .card()
-            .map(|(r, status)| {
+            .map(|r| {
                 let shown = r.shown();
                 ApprovalView {
                     key: r.id.as_str().into(),
                     tool: shown.tool.into(),
                     summary: shown.summary.into(),
                     input: shown.input.into(),
-                    status: status.into(),
                     cut: shown.cut,
                 }
             })

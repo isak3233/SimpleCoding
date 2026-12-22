@@ -9,6 +9,7 @@ export struct ToolStep {
     summary: string,
     open: bool,
     failed: bool,
+    denied: bool,
     expanded: bool,
     blocks: [MdBlock],
     detail: [MdBlock],
@@ -440,7 +441,7 @@ component Bubble inherits Rectangle {
                             text: step.name;
                             font-size: Type.help;
                             font-weight: 600;
-                            color: step.failed ? Ui.danger : Palette.foreground;
+                            color: step.failed || step.denied ? Ui.danger : Palette.foreground;
                             vertical-alignment: center;
                             horizontal-stretch: 0;
                         }

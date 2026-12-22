@@ -94,10 +94,98 @@ fn shown_text(text: &str) -> String {
     out
 }
 
+/// Classification of a resolved approval recorded in chat history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKind {
+    Approved,
+    AutoApproved,
+    Denied,
+}
+
+/// Formatted chat history entry for a resolved approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalEntry {
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub body: String,
+    pub detail: String,
+}
+
+const APPROVED_PREFIX: &str = "Approved · ";
+const AUTO_APPROVED_PREFIX: &str = "Auto-approved · ";
+const DENIED_PREFIX: &str = "Denied · ";
+
+/// Recognises the title of an approval item in chat history.
+pub fn kind(title: &str) -> Option<ApprovalKind> {
+    let title = title.trim();
+    if title.starts_with(APPROVED_PREFIX) {
+        Some(ApprovalKind::Approved)
+    } else if title.starts_with(AUTO_APPROVED_PREFIX) {
+        Some(ApprovalKind::AutoApproved)
+    } else if title.starts_with(DENIED_PREFIX) {
+        Some(ApprovalKind::Denied)
+    } else {
+        None
+    }
+}
+
+pub fn is_approval(title: &str) -> bool {
+    kind(title).is_some()
+}
+
+/// Formats a resolved approval as a compact chat history entry.
+pub fn format_resolved(
+    request: &ApprovalRequest,
+    answer: &ApprovalAnswer,
+    by: &str,
+    at: i64,
+) -> ApprovalEntry {
+    let shown = request.shown();
+    let (kind, prefix) = if !answer.allow {
+        (ApprovalKind::Denied, DENIED_PREFIX)
+    } else if by == "Chat rule" {
+        (ApprovalKind::AutoApproved, AUTO_APPROVED_PREFIX)
+    } else {
+        (ApprovalKind::Approved, APPROVED_PREFIX)
+    };
+    let tool = if shown.tool.trim().is_empty() {
+        "Tool"
+    } else {
+        shown.tool.as_str()
+    };
+    let title = format!("{prefix}{tool}");
+    let time = message_time::label(at);
+    let who = shown_text(by.trim());
+    let detail = match (who.is_empty(), time.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => who,
+        (true, false) => time,
+        (false, false) => format!("{who} · {time}"),
+    };
+    ApprovalEntry {
+        kind,
+        title,
+        body: shown.summary,
+        detail,
+    }
+}
+
+/// Formats an approval's command and who/when metadata for the phone's two-line
+/// `ToolStep` view: first line is a one-line summary, second line is who/when.
+pub fn compact_text(body: &str, detail: &str) -> String {
+    let first = crate::tools::one_line_summary(body);
+    let second = crate::tools::one_line_summary(detail);
+    match (first.is_empty(), second.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => first,
+        (true, false) => second,
+        (false, false) => format!("{first}\n{second}"),
+    }
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Approvals {
     pub pending: Vec<ApprovalRequest>,
-    pub last: Option<(ApprovalRequest, String)>,
 }
 
 impl Approvals {
@@ -108,18 +196,8 @@ impl Approvals {
                     self.pending.push(request.clone());
                 }
             }
-            AgentEvent::ApprovalResolved {
-                request,
-                answer,
-                by,
-                at,
-            } => {
+            AgentEvent::ApprovalResolved { request, .. } => {
                 self.pending.retain(|r| r.id != request.id);
-                let decision = if answer.allow { "Approved" } else { "Denied" };
-                self.last = Some((
-                    request.as_ref().clone(),
-                    format!("{decision} · {by} · {}", message_time::label(*at)),
-                ));
             }
             AgentEvent::User {
                 during_work: false, ..
@@ -128,11 +206,8 @@ impl Approvals {
         }
     }
 
-    pub fn card(&self) -> Option<(&ApprovalRequest, &str)> {
-        self.pending
-            .first()
-            .map(|r| (r, ""))
-            .or_else(|| self.last.as_ref().map(|(r, s)| (r, s.as_str())))
+    pub fn card(&self) -> Option<&ApprovalRequest> {
+        self.pending.first()
     }
 }
 

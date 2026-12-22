@@ -189,11 +189,11 @@ impl Transcript {
     }
 
     fn open_assistant(&mut self) -> Option<usize> {
-        // An injected user bubble may follow the still-streaming answer.
-        let i = self
-            .items
-            .iter()
-            .rposition(|i| i.msg.title != sc_core::queue::DURING_WORK)?;
+        // An injected user bubble or background approval may follow the still-streaming answer.
+        let i = self.items.iter().rposition(|i| {
+            i.msg.title != sc_core::queue::DURING_WORK
+                && !(i.msg.role == Role::Tool && sc_core::approval::is_approval(&i.msg.title))
+        })?;
         let item = &self.items[i];
         (item.open && item.msg.role == Role::Assistant).then_some(i)
     }
@@ -325,8 +325,19 @@ impl Transcript {
                 self.push_item(m.clone(), false, None);
                 done.push(m);
             }
+            AgentEvent::ApprovalResolved {
+                request,
+                answer,
+                by,
+                at,
+            } => {
+                let entry = sc_core::approval::format_resolved(request, answer, by, *at);
+                let mut m = self.new_message(Role::Tool, &entry.title, &entry.body);
+                m.detail = entry.detail;
+                self.push_item(m.clone(), false, None);
+                done.push(m);
+            }
             AgentEvent::ApprovalRequested { .. }
-            | AgentEvent::ApprovalResolved { .. }
             | AgentEvent::Started { .. }
             | AgentEvent::Finished { .. }
             | AgentEvent::Log { .. }
@@ -386,7 +397,9 @@ impl Transcript {
             .iter()
             .map(|i| {
                 let is_tool = i.msg.role == Role::Tool;
-                let failed = is_tool && sc_core::tools::parse_name(&i.msg.title).1;
+                let failed = is_tool
+                    && !sc_core::approval::is_approval(&i.msg.title)
+                    && sc_core::tools::parse_name(&i.msg.title).1;
                 sc_core::tools::Entry {
                     is_tool,
                     name: &i.msg.title,

@@ -97,10 +97,38 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
             .clone()
             .filter_map(|idx| {
                 let item = items.get(idx)?;
-                let (name, failed) = sc_core::tools::parse_name(&item.msg.title);
+                let approval = sc_core::approval::kind(&item.msg.title);
+                let (name, failed) = if approval.is_some() {
+                    (item.msg.title.as_str(), false)
+                } else {
+                    sc_core::tools::parse_name(&item.msg.title)
+                };
+                let denied = approval == Some(sc_core::ApprovalKind::Denied);
                 let summary = sc_core::tools::one_line_summary(&item.msg.body);
                 let (step_blocks, step_detail) = if item.expanded {
-                    (blocks(&item.msg.body), tool_output(&item.msg.detail))
+                    if approval.is_some() {
+                        let body = if item.msg.body.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![MdBlock {
+                                kind: "code".into(),
+                                text: item.msg.body.as_str().into(),
+                                styled: StyledText::default(),
+                            }]
+                        };
+                        let detail = if item.msg.detail.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![MdBlock {
+                                kind: "p".into(),
+                                text: item.msg.detail.as_str().into(),
+                                styled: StyledText::from_plain_text(&item.msg.detail),
+                            }]
+                        };
+                        (body, detail)
+                    } else {
+                        (blocks(&item.msg.body), tool_output(&item.msg.detail))
+                    }
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -110,6 +138,7 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
                     summary: summary.into(),
                     open: item.open,
                     failed,
+                    denied,
                     expanded: item.expanded,
                     blocks: ModelRc::new(VecModel::from(step_blocks)),
                     detail: ModelRc::new(VecModel::from(step_detail)),

@@ -330,7 +330,11 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
                 at: m.created_at / 1000,
                 streaming: i.open,
                 text: if m.role == Role::Tool {
-                    sc_core::tools::one_line_summary(&m.body)
+                    if sc_core::approval::is_approval(&m.title) {
+                        sc_core::approval::compact_text(&m.body, &m.detail)
+                    } else {
+                        sc_core::tools::one_line_summary(&m.body)
+                    }
                 } else {
                     m.body.clone()
                 },
