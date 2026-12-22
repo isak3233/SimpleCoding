@@ -37,3 +37,4 @@ en lyckad tur.
 - [x] Chatten hoppar när text strömmar in: autoscroll följer bara med när man är längst ner,
   pausar när man scrollat upp och återupptas när man scrollar ner igen.
 - [x] Sidoagentens text är för liten och visas inte i sin helhet (kapas).
+- [x] Chatten ska automatiskt hoppa längst ner (vid öppning av en chatt och när nya meddelanden kommer), på desktop och mobil. (v0.16.0)

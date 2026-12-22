@@ -1,3 +1,18 @@
+# SimpleCoding v0.16.0: säkerhet, kompakta verktygsrader och automatisk scroll
+
+Senast uppdaterad 2026-12-22. Kod: Opus 5.6 (säkerhet), Antigravity (chattvy, knappar), Sonnet 5.6 (godkännandekort, ny mapp).
+**Säkerhet:** den som tar över VM:en, synken eller telefonen ska inte kunna köra något på datorn som ägaren inte tillåtit. Synkade
+rader är inte datorns egna (`owned`) förrän användaren använder dem här; synk kan inte styra egna chattar; telefonen får inte
+godkänna verktyg i datorns chattar som standard; mappars egna inställningar hoppas över tills mappen är betrodd; telefoner kan
+listas och tas bort och token bytas; godkännandekortet visar hela kommandot och dolda tecken; telefonens nyckel säkerhetskopieras
+inte av Android; filer är 0600/0700. Se *Säkerhet* i README. Opus gjorde genomgången, Antigravity granskade Opus kod.
+**Chattvy:** verktygsanrop i rad fälls ihop, chatten öppnar och följer längst ner, bara de senaste raderna ritas i långa chattar.
+**Övrigt:** ny mapp i datorns VM-mappväljare, hjälpagenter får två timmar.
+Verifierat: workspace-tester, clippy, emulator-e2e, skärmdumpar. Ej verifierat: riktig Pixel, att ta bort en telefon eller byta
+token mot en riktig VM (bara med attrapper). Kräver daemon v0.16.0 på VM:en och ny app på datorn och telefonen.
+
+---
+
 # SimpleCoding v0.15.0: välj version av AI-modellerna
 
 Senast uppdaterad 2026-12-21. Kod: Codex. En gemensam modellista (`sc_core::models`) för desktop, daemon och Android. Claude:
