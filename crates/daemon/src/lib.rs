@@ -82,6 +82,9 @@ impl EventLog {
         if !c.column_exists(None, "sessions", "archived")? {
             c.execute_batch("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")?;
         }
+        if !c.column_exists(None, "sessions", "archived_at")? {
+            c.execute_batch("ALTER TABLE sessions ADD COLUMN archived_at INTEGER")?;
+        }
         Ok(EventLog(c))
     }
 
@@ -101,7 +104,9 @@ impl EventLog {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(),?7,?8)
              ON CONFLICT(session_id) DO UPDATE SET workdir=excluded.workdir,
              provider=excluded.provider, model=excluded.model, yolo=excluded.yolo,
-             updated_at=excluded.updated_at,template=excluded.template,paused=0,archived=0,conversation_id=excluded.conversation_id",
+             updated_at=excluded.updated_at,template=excluded.template,paused=0,
+             archived_at=CASE WHEN sessions.archived=1 THEN unixepoch() ELSE sessions.archived_at END,
+             archived=0,conversation_id=excluded.conversation_id",
             params![
                 run.session_id.to_string(),
                 run.workdir,
@@ -118,14 +123,14 @@ impl EventLog {
 
     fn set_archived(&self, session_id: Uuid, archived: bool) -> rusqlite::Result<usize> {
         self.0.execute(
-            "UPDATE sessions SET archived=?1 WHERE session_id=?2",
+            "UPDATE sessions SET archived=?1, archived_at=unixepoch() WHERE session_id=?2",
             params![archived, session_id.to_string()],
         )
     }
 
     fn sessions(&self, runs: &HashMap<Uuid, Run>) -> anyhow::Result<Vec<SessionInfo>> {
         let mut stmt = self.0.prepare(
-            "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived,
+            "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
              (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id)
              FROM sessions s ORDER BY updated_at DESC, rowid DESC",
         )?;
@@ -148,7 +153,10 @@ impl EventLog {
                 updated_at: row.get(6)?,
                 conversation_id: row.get(7)?,
                 archived: row.get(8)?,
-                last_seq: row.get::<_, i64>(9)?.try_into()?,
+                archived_at: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|t| u64::try_from(t).ok()),
+                last_seq: row.get::<_, i64>(10)?.try_into()?,
                 running: runs.contains_key(&session_id),
             });
         }

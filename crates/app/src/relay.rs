@@ -369,6 +369,7 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
             conversation_id: None,
             yolo: false,
             archived: s.archived,
+            archived_at: None,
         })
         .collect()
 }
