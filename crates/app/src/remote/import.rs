@@ -46,6 +46,7 @@ fn create(store: &Store, target: Target, info: &SessionInfo) -> Result<()> {
     s.title.clone_from(&info.title);
     s.model.clone_from(&info.model);
     s.yolo = info.yolo;
+    s.archived = info.archived;
     s.conversation_id.clone_from(&info.conversation_id);
     s.updated_at = info.updated_at.saturating_mul(1000);
     store.insert_session_if_missing(&s)
@@ -59,10 +60,17 @@ pub(super) fn discover(
 ) -> Result<Option<ClientMsg>> {
     let id = info.session_id;
     let target = Target::Remote { name: name.into() };
-    let local = store.session(id)?;
+    let mut local = store.session(id)?;
+    if let Some(s) = &local
+        && s.target == target
+        && info.archived
+        && !s.archived
+    {
+        local = Some(store.update_session(id, |s| s.archived = true)?);
+    }
     let hidden = match &local {
-        Some(s) => s.archived || s.target != target,
-        None => store.session_deleted(id)?,
+        Some(s) => s.archived || info.archived || s.target != target,
+        None => info.archived || store.session_deleted(id)?,
     };
     let after_seq = match plan(
         local.is_some(),
@@ -426,6 +434,7 @@ mod tests {
             last_seq: 5,
             conversation_id: None,
             yolo: false,
+            archived: false,
         };
         discover(&store, "vm", &info, false).unwrap();
         for interrupted in [true, false] {
@@ -458,5 +467,67 @@ mod tests {
         store.delete_session(id).unwrap();
         assert!(discover(&store, "vm", &info, false).unwrap().is_none());
         assert!(store.session(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn daemon_archived_sets_local_archived_and_does_not_resurrect() {
+        let store = Store::in_memory().unwrap();
+        let make_info = |id: Uuid, archived: bool| SessionInfo {
+            needs_approval: false,
+            session_id: id,
+            workdir: "/repo".into(),
+            provider: Provider::Claude,
+            model: None,
+            title: "chat".into(),
+            updated_at: 10,
+            running: false,
+            last_seq: 3,
+            conversation_id: None,
+            yolo: false,
+            archived,
+        };
+        // Archived chat on daemon that desktop never saw is not created/resurrected.
+        let unseen = Uuid::new_v4();
+        assert!(
+            discover(&store, "vm", &make_info(unseen, true), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.session(unseen).unwrap().is_none());
+
+        // Existing active VM chat gets archived locally when daemon says archived=true.
+        let id = Uuid::new_v4();
+        assert!(
+            discover(&store, "vm", &make_info(id, false), false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!store.session(id).unwrap().unwrap().archived);
+        assert!(
+            discover(&store, "vm", &make_info(id, true), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.session(id).unwrap().unwrap().archived);
+
+        // An older daemon omitting archived (default false) must not resurrect a locally archived chat.
+        assert!(
+            discover(&store, "vm", &make_info(id, false), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.session(id).unwrap().unwrap().archived);
+
+        // A VM cannot archive a local chat with the same id.
+        let local_project = Project::new("/local", Target::Local);
+        store.upsert_project(&local_project).unwrap();
+        let local_session = Session::new(&local_project, Provider::Claude);
+        store.upsert_session(&local_session).unwrap();
+        assert!(
+            discover(&store, "vm", &make_info(local_session.id, true), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.session(local_session.id).unwrap().unwrap().archived);
     }
 }

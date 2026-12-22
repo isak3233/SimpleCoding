@@ -189,6 +189,8 @@ impl App {
         self.computers.current = Some(computer_id);
         show_rights(w, &self.computers);
         w.set_computer(host.name.into());
+        w.set_chat_archived(s.archived);
+        w.set_chat_can_archive(host.online);
         let session_id = s.session_id;
         let mut c = Chat::new(s, false);
         w.set_bubbles(ModelRc::new(VecModel::default()));

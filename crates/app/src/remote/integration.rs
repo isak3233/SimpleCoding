@@ -335,6 +335,18 @@ fn computer_host() {
                     }
                 }
             }
+            Action::Archive(archived) => {
+                store.update_session(id, |s| s.archived = archived).unwrap();
+                send(
+                    &mut ws,
+                    ClientMsg::ComputerSessions {
+                        sessions: relay::sessions(
+                            &store.sessions().unwrap(),
+                            &store.owned_sessions().unwrap(),
+                        ),
+                    },
+                );
+            }
             Action::Answer(_)
             | Action::Cancel
             | Action::Enqueue(..)

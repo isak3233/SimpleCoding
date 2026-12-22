@@ -922,6 +922,7 @@ impl App {
 
     pub fn archive_chat(&mut self, id: Uuid, archived: bool) {
         let project = self.session(id).map(|s| s.project_id);
+        let vm = self.vm_of(id);
         self.update_session(id, |s| s.archived = archived);
         if archived && self.current == Some(id) && !self.show_archived {
             self.current = None;
@@ -935,6 +936,18 @@ impl App {
         } else {
             "Chat restored."
         });
+        if let Some(name) = vm {
+            crate::remote::queue_request(
+                self,
+                &name,
+                sc_core::protocol::ClientMsg::Archive {
+                    session_id: id,
+                    archived,
+                },
+            );
+        } else {
+            crate::remote::refresh_relay(self);
+        }
         self.refresh_sidebar();
     }
 

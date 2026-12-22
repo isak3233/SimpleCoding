@@ -205,13 +205,13 @@ pub fn registration(
     })
 }
 
-fn visible(s: &Session) -> bool {
-    s.target == Target::Local && !s.archived
+fn local(s: &Session) -> bool {
+    s.target == Target::Local
 }
 pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
     // Store and App both keep newest first.
     all.iter()
-        .filter(|s| visible(s) && owned.contains(&s.id))
+        .filter(|s| local(s) && owned.contains(&s.id))
         .take(200)
         .map(|s| SessionInfo {
             needs_approval: false,
@@ -225,6 +225,7 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
             last_seq: 0,
             conversation_id: None,
             yolo: false,
+            archived: s.archived,
         })
         .collect()
 }
@@ -238,6 +239,7 @@ pub enum Action {
     Answer(sc_core::ApprovalAnswer),
     Send(String),
     Cancel,
+    Archive(bool),
 }
 pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
     Some(match msg {
@@ -285,6 +287,11 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             request_id,
             session_id,
         } => (request_id, session_id, Action::Cancel),
+        ServerMsg::ComputerArchive {
+            request_id,
+            session_id,
+            archived,
+        } => (request_id, session_id, Action::Archive(archived)),
         _ => return None,
     })
 }
@@ -297,7 +304,7 @@ pub fn validate(
     action: &Action,
     config: &sc_core::config::Config,
 ) -> Result<(), &'static str> {
-    let session = session.filter(|s| visible(s)).ok_or("Unknown local chat")?;
+    let session = session.filter(|s| local(s)).ok_or("Unknown local chat")?;
     if !owned {
         return Err(NOT_OWNED);
     }
@@ -373,13 +380,7 @@ impl Relay {
     pub fn task_updates(&mut self, store: &Store) -> Vec<ClientMsg> {
         let mut updates = Vec::new();
         for (&id, sent) in &mut self.sent_tasks {
-            if !store
-                .session(id)
-                .ok()
-                .flatten()
-                .as_ref()
-                .is_some_and(visible)
-            {
+            if !store.session(id).ok().flatten().as_ref().is_some_and(local) {
                 continue;
             }
             for task in store.tasks(id).unwrap_or_default() {
@@ -552,16 +553,58 @@ mod tests {
         assert!(validate(None, &send).is_err());
         assert!(validate(Some(&s), &send).is_ok());
         assert!(validate(Some(&s), &Action::Send(" ".into())).is_err());
-        for action in [&send, &Action::Open { helpers: true }, &Action::Cancel] {
+        for action in [
+            &send,
+            &Action::Open { helpers: true },
+            &Action::Cancel,
+            &Action::Archive(true),
+            &Action::Archive(false),
+        ] {
             let result = super::validate(Some(&s), false, false, action, &config);
             assert_eq!(result, Err(NOT_OWNED));
         }
         s.archived = true;
-        assert!(validate(Some(&s), &Action::Open { helpers: true }).is_err());
+        assert!(validate(Some(&s), &Action::Open { helpers: true }).is_ok());
+        assert!(validate(Some(&s), &Action::Archive(false)).is_ok());
+        assert_eq!(
+            super::validate(Some(&s), false, false, &Action::Archive(false), &config),
+            Err(NOT_OWNED)
+        );
         s.archived = false;
+        assert!(validate(Some(&s), &Action::Archive(true)).is_ok());
         s.target = Target::Remote { name: "VM".into() };
         assert!(validate(Some(&s), &send).is_err());
         assert!(validate(Some(&s), &Action::Cancel).is_err());
+        assert!(validate(Some(&s), &Action::Archive(true)).is_err());
+    }
+
+    #[test]
+    fn relay_sessions_include_archived_owned_local_chats_only() {
+        let local_proj = Project::new("/local", Target::Local);
+        let vm_proj = Project::new("/vm", Target::Remote { name: "VM".into() });
+        let active = Session::new(&local_proj, Provider::Claude);
+        let mut archived = Session::new(&local_proj, Provider::Codex);
+        archived.archived = true;
+        let mut foreign = Session::new(&local_proj, Provider::Claude);
+        foreign.archived = true;
+        let remote = Session::new(&vm_proj, Provider::Claude);
+        let owned = HashSet::from([active.id, archived.id, remote.id]);
+        let list = sessions(&[active.clone(), archived.clone(), foreign, remote], &owned);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].session_id, active.id);
+        assert!(!list[0].archived);
+        assert_eq!(list[1].session_id, archived.id);
+        assert!(list[1].archived);
+
+        let req_id = Uuid::new_v4();
+        assert_eq!(
+            request(ServerMsg::ComputerArchive {
+                request_id: req_id,
+                session_id: archived.id,
+                archived: false,
+            }),
+            Some((req_id, archived.id, Action::Archive(false)))
+        );
     }
 
     #[test]

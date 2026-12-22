@@ -36,7 +36,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     save(0, "pair.png")?;
     w.set_vm("Studio VM".into());
     w.set_online(true);
-    let sessions = [
+    let sessions: Vec<_> = [
         "Review the new search flow",
         "Add keyboard shortcuts",
         "Fix offline sync",
@@ -63,7 +63,13 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         s
     })
     .collect();
-    let sessions = show_sessions(&w, sessions, &Computers::default(), &HashMap::new());
+    let sessions = show_sessions(
+        &w,
+        sessions.clone(),
+        &sessions,
+        &Computers::default(),
+        &HashMap::new(),
+    );
     let recent = [
         folders::folder("/home/alex/code/SimpleCoding"),
         folders::folder("/home/alex/code/Notebook"),
@@ -86,9 +92,15 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         sessions: HashMap::from([(computer_id, sessions[2..].to_vec())]),
         current: None,
     };
-    show_sessions(&w, sessions.clone(), &computers, &HashMap::new());
+    show_sessions(&w, sessions.clone(), &sessions, &computers, &HashMap::new());
     save(1, "computers.png")?;
-    show_sessions(&w, sessions.clone(), &Computers::default(), &HashMap::new());
+    show_sessions(
+        &w,
+        sessions.clone(),
+        &sessions,
+        &Computers::default(),
+        &HashMap::new(),
+    );
     let providers = Provider::ALL
         .into_iter()
         .enumerate()
@@ -392,6 +404,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     show_sessions(
         &w,
         sessions.clone(),
+        &sessions,
         &Computers::default(),
         &HashMap::from([(c.info.session_id, tasks.to_vec())]),
     );
@@ -447,6 +460,51 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         save(3, &format!("helper-detail{suffix}.png"))?;
         w.set_detail_open(false);
     }
+
+    // Archive list ("Archived (2)"), long-press action sheet, refresh busy state & toast
+    let mut with_archived = sessions.clone();
+    with_archived[3].archived = true;
+    with_archived[4].archived = true;
+    show_sessions(
+        &w,
+        with_archived.clone(),
+        &with_archived,
+        &Computers::default(),
+        &HashMap::new(),
+    );
+    w.invoke_preview_dark();
+    w.set_show_archived(true);
+    save(1, "mobile-archived-list.png")?;
+    w.invoke_preview_light();
+    save(1, "mobile-archived-list-light.png")?;
+    w.invoke_preview_dark();
+    w.set_show_archived(false);
+
+    // Long-press action sheet on a chat row
+    w.set_sheet_chat_id(with_archived[0].session_id.to_string().into());
+    w.set_sheet_title(with_archived[0].title.as_str().into());
+    w.set_sheet_archived(false);
+    w.set_sheet_open(true);
+    save(1, "mobile-archive-sheet.png")?;
+    w.set_sheet_open(false);
+
+    // Refresh busy state + archive toast with Undo
+    w.set_refresh_state(1);
+    w.set_toast_text("Chat archived".into());
+    w.set_toast_action("Undo".into());
+    w.set_toast_danger(false);
+    save(1, "mobile-refresh-busy.png")?;
+    w.set_refresh_state(0);
+    w.set_toast_text("".into());
+    w.set_toast_action("".into());
+
+    // Open chat with Archive button in top bar
+    w.set_chat_can_archive(true);
+    w.set_chat_archived(false);
+    w.set_helpers_in_progress(Default::default());
+    w.set_helpers_done(Default::default());
+    save(3, "mobile-chat-archive.png")?;
+    w.set_chat_can_archive(false);
 
     // Side agent note card with a long wrapping note (dark + light) and height assertions.
     helpers::cards(&w, &[]);

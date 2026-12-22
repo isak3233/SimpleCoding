@@ -203,6 +203,11 @@ pub enum ClientMsg {
         computer_id: Uuid,
         session_id: Uuid,
     },
+    ComputerArchive {
+        computer_id: Uuid,
+        session_id: Uuid,
+        archived: bool,
+    },
     ComputerHistory {
         #[serde(default)]
         approvals: Box<crate::Approvals>,
@@ -266,6 +271,10 @@ pub enum ClientMsg {
     /// Vilka sessioner kör just nu?
     List,
     Sessions,
+    Archive {
+        session_id: Uuid,
+        archived: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -342,6 +351,11 @@ pub enum ServerMsg {
     ComputerCancel {
         request_id: Uuid,
         session_id: Uuid,
+    },
+    ComputerArchive {
+        request_id: Uuid,
+        session_id: Uuid,
+        archived: bool,
     },
     ComputerHistory {
         #[serde(default)]
@@ -489,6 +503,8 @@ pub struct SessionInfo {
     pub conversation_id: Option<String>,
     #[serde(default)]
     pub yolo: bool,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[cfg(test)]
@@ -583,6 +599,7 @@ mod tests {
                     last_seq: 1,
                     conversation_id: Some("c1".into()),
                     yolo: true,
+                    archived: false,
                 }],
             },
             ServerMsg::Event {
@@ -673,5 +690,80 @@ mod tests {
                 error: None,
             }
         );
+    }
+
+    #[test]
+    fn session_info_archived_is_backward_compatible_both_ways() {
+        #[derive(Deserialize)]
+        struct LegacySessionInfo {
+            session_id: Uuid,
+            workdir: String,
+            provider: Provider,
+            title: String,
+        }
+        let id = Uuid::nil();
+        let old_json = serde_json::json!({
+            "session_id": id,
+            "workdir": "/repo",
+            "provider": "claude",
+            "title": "hello",
+            "updated_at": 100,
+            "running": false,
+            "last_seq": 2,
+            "yolo": false
+        });
+        let current: SessionInfo = serde_json::from_value(old_json).unwrap();
+        assert!(!current.archived);
+        assert_eq!(current.session_id, id);
+
+        let mut archived = current;
+        archived.archived = true;
+        let wire = serde_json::to_value(&archived).unwrap();
+        assert_eq!(wire["archived"], true);
+        let legacy: LegacySessionInfo = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(legacy.session_id, id);
+        assert_eq!(legacy.workdir, "/repo");
+        assert_eq!(legacy.provider, Provider::Claude);
+        assert_eq!(legacy.title, "hello");
+        assert_eq!(
+            serde_json::from_value::<SessionInfo>(wire).unwrap(),
+            archived
+        );
+    }
+
+    #[test]
+    fn archive_messages_roundtrip_with_snake_case_tags() {
+        let computer_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let request_id = Uuid::new_v4();
+        for (msg, tag) in [
+            (
+                ClientMsg::Archive {
+                    session_id,
+                    archived: true,
+                },
+                "archive",
+            ),
+            (
+                ClientMsg::ComputerArchive {
+                    computer_id,
+                    session_id,
+                    archived: false,
+                },
+                "computer_archive",
+            ),
+        ] {
+            let wire = serde_json::to_value(&msg).unwrap();
+            assert_eq!(wire["type"], tag);
+            assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), msg);
+        }
+        let server = ServerMsg::ComputerArchive {
+            request_id,
+            session_id,
+            archived: true,
+        };
+        let wire = serde_json::to_value(&server).unwrap();
+        assert_eq!(wire["type"], "computer_archive");
+        assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), server);
     }
 }
