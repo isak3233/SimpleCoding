@@ -346,6 +346,7 @@ export component Phone inherits Window {
     property <bool> has-helpers: page == 3 && helper-count > 0;
     out property <length> helpers-sheet-height;
     out property <length> note-field-height;
+    out property <length> note-field-width;
     out property <length> note-card-height;
     property <string> usage-line: quota + (quota != "" && context-use != "" ? "  ·  " : "") + context-use;
     in-out property <bool> helpers-open;
@@ -1231,10 +1232,14 @@ export component Phone inherits Window {
                         spacing: 8px;
                         note-box := Rectangle {
                             horizontal-stretch: 1;
+                            // A long word must wrap, not push the Send button off the screen.
+                            min-width: 0px;
+                            preferred-width: 0px;
                             vertical-stretch: 0;
                             height: clamp(note-measure.preferred-height + 26px, 48px, 140px);
-                            init => { root.note-field-height = self.height; }
+                            init => { root.note-field-height = self.height; root.note-field-width = self.width; }
                             changed height => { root.note-field-height = self.height; }
+                            changed width => { root.note-field-width = self.width; }
                             note-measure := Text {
                                 visible: false;
                                 width: max(1px, parent.width - 24px);

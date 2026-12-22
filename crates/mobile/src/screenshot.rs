@@ -1419,6 +1419,12 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
     w.set_note("x".repeat(120).into());
     pump(&w)?;
     let h_long_word = w.get_note_field_height();
+    // The card is the screen less 18 px on each side; padding, gap and Send take 106 px of it.
+    let long_word_w = w.get_note_field_width();
+    assert!(
+        (long_word_w - 270.0).abs() <= 2.0,
+        "a long word must not push Send off the screen: field width={long_word_w}"
+    );
     assert!(
         h_long_word > h_short + 15.0 && h_long_word <= 140.5,
         "long unspaced word must wrap and grow: short={h_short}, long_word={h_long_word}"
