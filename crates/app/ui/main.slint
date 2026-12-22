@@ -1943,7 +1943,7 @@ export component MainWindow inherits Window {
                                     height: parent.height;
                                     capture-key-pressed(event) => {
                                         if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
-                                            if side-input.text.replace-all(" ", "").replace-all("\n", "").replace-all("\r", "").replace-all("\t", "") != ""
+                                            if side-input.text.replace-all(" ", "").replace-all("\n", "").replace-all("\u{d}", "").replace-all("\u{9}", "") != ""
                                                 && root.has-chat && !root.settings-open && !root.adding-project && !root.confirming && root.trusting-folder-id == ""
                                             {
                                                 root.send-side(side-input.text);
