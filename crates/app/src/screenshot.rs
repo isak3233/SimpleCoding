@@ -427,6 +427,9 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_removing_phone_fp("".into());
         w.set_removing_phone_short("".into());
         w.set_removing_phone_created("".into());
+        w.set_confirming_token(true);
+        save(&format!("change-token-confirm-{theme}.png"))?;
+        w.set_confirming_token(false);
         w.set_phones_open(false);
         w.set_phone_rows(Default::default());
         let fake = format!("SCPAIR2:{}:", "FAKE-PAIRING-EXAMPLE".repeat(10));
@@ -1339,6 +1342,7 @@ fn security_controls_and_token_persistence() -> Result<()> {
             token: new_tok_1.clone(),
             restarted: false,
         },
+        true,
     );
     assert!(!still_open);
     assert_eq!(
@@ -1374,6 +1378,7 @@ fn security_controls_and_token_persistence() -> Result<()> {
             token: new_tok_2.clone(),
             restarted: false,
         },
+        true,
     );
     assert!(still_open);
     assert_eq!(
@@ -1387,6 +1392,57 @@ fn security_controls_and_token_persistence() -> Result<()> {
         "Token changed, but the services did not restart. Restart them on the VM."
     );
     assert!(!fb.contains(&new_tok_2));
+
+    // 6. Messages for a token change, with the dialog open and closed.
+    use crate::settings::{RemoveResult, finish_phone_action, show_phone_list};
+    let changed = |token: &str| {
+        Ok(RemoveResult::TokenChanged(crate::phones::NewToken {
+            token: token.repeat(64),
+            restarted: true,
+        }))
+    };
+    for (removing, token, message) in [
+        (false, "3", "Token changed."),
+        (true, "4", "Phone removed and token changed."),
+    ] {
+        w.set_phones_open(true);
+        let seq = app.phones_gen;
+        assert!(finish_phone_action(
+            &mut app,
+            seq,
+            0,
+            &vm_target,
+            removing,
+            changed(token)
+        ));
+        assert!(w.get_phones_success());
+        assert_eq!(w.get_phones_feedback(), message);
+        // A failed list refresh keeps the message.
+        show_phone_list(&w, Err("ssh failed".into()), true);
+        assert_eq!(w.get_phones_feedback(), message);
+    }
+    w.set_phones_open(false);
+    for (removing, result, message) in [
+        (
+            true,
+            Err("Phone removed, but could not change token: no".into()),
+            "Phone removed, but could not change token: no",
+        ),
+        (true, Err("no".into()), "Could not remove phone: no"),
+        (false, Err("no".into()), "Could not change token: no"),
+        (
+            true,
+            Ok(RemoveResult::Revoked(false)),
+            "The key is removed, but an open connection may still be active. Change the token to shut it out.",
+        ),
+    ] {
+        let seq = app.phones_gen;
+        app.status("");
+        assert!(!finish_phone_action(
+            &mut app, seq, 0, &vm_target, removing, result
+        ));
+        assert_eq!(w.get_status_text(), message);
+    }
 
     Ok(())
 }
