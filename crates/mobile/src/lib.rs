@@ -172,6 +172,12 @@ fn show_sessions(
 
     sessions
 }
+/// Which approval choices the card offers for the open chat.
+fn show_rights(w: &Phone, computers: &Computers) {
+    let (allow, always) = computers.approval_rights();
+    w.set_approval_can_allow(allow);
+    w.set_approval_can_always(always);
+}
 fn show_queue(w: &Phone, items: &[sc_core::queue::QueuedMessage]) {
     let rows: Vec<_> = items
         .iter()
@@ -188,12 +194,16 @@ fn show_chat(w: &Phone, c: &mut Chat) {
     w.set_approval(
         c.approvals
             .card()
-            .map(|(r, status)| ApprovalView {
-                key: r.id.as_str().into(),
-                tool: r.tool.as_str().into(),
-                summary: r.summary.as_str().into(),
-                input: r.input_json.as_str().into(),
-                status: status.into(),
+            .map(|(r, status)| {
+                let shown = r.shown();
+                ApprovalView {
+                    key: r.id.as_str().into(),
+                    tool: shown.tool.into(),
+                    summary: shown.summary.into(),
+                    input: shown.input.into(),
+                    status: status.into(),
+                    cut: shown.cut,
+                }
             })
             .unwrap_or_default(),
     );
@@ -353,6 +363,7 @@ impl App {
             }
         }
         w.set_folders(ModelRc::from(folders.as_slice()));
+        show_rights(w, &self.computers);
     }
     fn request_usage(&mut self, w: &Phone, check_claude: bool) {
         if self.usage_pending.is_none() && w.get_online() {
@@ -385,6 +396,7 @@ impl App {
         }
         self.chat = None;
         self.readonly_chat = None;
+        show_rights(w, &self.computers);
         w.set_detail_open(false);
         w.set_helpers_open(false);
         helpers::cards(w, &[]);
@@ -414,6 +426,7 @@ impl App {
         c.set_quota(self.quotas.get(&c.info.provider));
         self.show_helpers(w, c.info.session_id);
         show_queue(w, &c.queue);
+        show_rights(w, &self.computers);
         show_chat(w, &mut c);
         self.chat = Some(c);
         w.invoke_stick_to_bottom();
@@ -1129,7 +1142,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
             && let Some(c) = &a.chat
         {
             let session_id = c.info.session_id;
-            let answer = sc_core::ApprovalAnswer::new(key.to_string(), allow, always);
+            let Some(answer) = a.computers.approval_answer(key.to_string(), allow, always) else {
+                return Ok(());
+            };
             a.send(if let Some(computer_id) = a.computers.current {
                 ClientMsg::ComputerApprovalAnswer {
                     computer_id,

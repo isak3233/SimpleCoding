@@ -316,8 +316,7 @@ befintliga projekt, stoppa agenter och neka verktyg. Resten bestämmer du på da
 | *Allow Full access from the phone* (`allow_phone_yolo`) | av | starta eller skriva i chattar med *Full access* |
 | *Approve tools from the phone* (`allow_phone_approvals`) | **av (nytt)** | godkänna verktyg i lokala chattar |
 
-`allow_phone_approvals` saknar än så länge knapp. Skriv `allow_phone_approvals = true` överst i
-`~/.config/simplecoding/config.toml` och starta om appen. *Always allow* går bara att välja på
+Alla tre finns under **Settings → Phone access**. *Always allow* går bara att välja på
 datorn för lokala chattar.
 
 - **Sync** kan inte slå på *Full access*, byta mapp eller flytta en chat mellan dator och VM. På
@@ -333,7 +332,10 @@ datorn för lokala chattar.
   öppna anslutning stängs, liksom andra SSH-anslutningar utan terminal; datorn ansluter igen av
   sig själv. Telefonen har också sett token. Byts även den stoppas alla agenter på VM:en, och
   andra telefoner och datorer måste kopplas på nytt.
-- Knappar för betrodda mappar, nollställning och telefoner saknas än så länge i appen.
+- **I desktopappen:** betrodda mappar visas ovanför skrivfältet (**Trust this folder**) och kan
+  tas bort i chattens verktygsrad (**Stop trusting this folder**); *Always allow* nollställs med
+  **Reset** i samma rad; parkopplade telefoner hanteras under **Settings → Edit VM → Paired
+  phones…** (**Remove** / **Remove and change token**).
 - **Hjälpagenter** håller sig till chattens projekt när *Full access* är av. De stoppas efter två
   timmar (`SIMPLECODING_TASK_TIMEOUT` i sekunder); arbetet finns kvar i deras worktree.
 - **Filer:** datamappar och databaser kan bara läsas av din användare (Linux och macOS).

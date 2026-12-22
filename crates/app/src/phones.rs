@@ -1,7 +1,5 @@
 //! Parkopplade telefoner på VM:en: lista, ta bort och byt token. Nycklarna läggs dit av
 //! `pair_phone`.
-// Knapparna i Settings kommer i ett senare steg.
-#![allow(dead_code)]
 
 use crate::pair_phone::field;
 use crate::vm_setup;
