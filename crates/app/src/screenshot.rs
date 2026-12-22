@@ -937,6 +937,77 @@ pub fn run(dir: &Path) -> Result<()> {
         pump(&w)?;
     }
 
+    // Workflows page: list+read view, edit mode, and AI writing in progress (light and dark).
+    {
+        let wf_root = tempfile::tempdir()?;
+        let wf_global = wf_root.path().join("global");
+        let wf_project_root = wf_root.path().join("demo-project");
+        let wf_project_dir = crate::workflow::project_dir(&wf_project_root);
+        crate::workflow::ensure_defaults(&wf_global);
+        sc_core::workflows::save(
+            &wf_project_dir,
+            "solo",
+            "# Solo (Project)\n\nWork directly in this repository without delegating.\n\n- Run `cargo fmt --all --check` and `cargo test --workspace` before finishing.\n- Keep UI strings in English.\n",
+            sc_core::workflows::Scope::Project,
+        )
+        .map_err(anyhow::Error::msg)?;
+        sc_core::workflows::save(
+            &wf_project_dir,
+            "release-check",
+            "# Release Checklist\n\nBefore tagging a release:\n1. Verify `STATUS.md` is updated.\n2. Delegate a final diff review via `delegate_to_antigravity`.\n3. Run full workspace tests and clippy.\n",
+            sc_core::workflows::Scope::Project,
+        )
+        .map_err(anyhow::Error::msg)?;
+
+        let wf_project = Project::new(&wf_project_root.to_string_lossy(), Target::Local);
+        app.store.upsert_project(&wf_project)?;
+        let mut wf_chat = Session::new(&wf_project, Provider::Claude);
+        wf_chat.title = "Workflows demo".into();
+        wf_chat.workflow = Some("leader".into());
+        app.store.upsert_session(&wf_chat)?;
+        app.reload();
+        app.select_chat(wf_chat.id);
+        app.wf.global_dir_override = Some(wf_global);
+
+        app.open_workflows();
+        ensure!(w.get_wf_open(), "workflows dialog should be open");
+        ensure!(
+            w.get_wf_rows().row_count() == 4,
+            "expected 4 merged workflows (leader, second-opinion, solo override, release-check)"
+        );
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("workflows-read-{theme}.png"))?;
+        }
+
+        app.wf_start_edit();
+        let edited = format!(
+            "{}\n- Always run `cargo clippy --workspace --all-targets -- -D warnings`.\n",
+            app.wf.draft.trim_end()
+        );
+        app.wf_draft_edited(&edited);
+        w.set_wf_draft(app.wf.draft.as_str().into());
+        w.set_wf_ai_prompt("Also require a security review step before merging".into());
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("workflows-edit-{theme}.png"))?;
+        }
+
+        w.set_wf_ai_busy(true);
+        w.set_wf_ai_agent("Claude Code".into());
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            save(&format!("workflows-ai-writing-{theme}.png"))?;
+        }
+
+        w.set_wf_ai_busy(false);
+        app.wf_cancel_edit();
+        app.wf_close_request();
+        app.wf.global_dir_override = None;
+        app.delete_project(wf_project.id);
+        app.select_chat(id);
+    }
+
     w.invoke_set_dark(false);
     w.set_search_text("missing".into());
     app.search("missing");

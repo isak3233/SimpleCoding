@@ -15,6 +15,7 @@ pub mod side;
 pub mod summary;
 pub mod tools;
 pub mod workflow_text;
+pub mod workflows;
 
 pub use event::{AgentEvent, LimitWindow};
 
