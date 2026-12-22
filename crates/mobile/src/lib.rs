@@ -1052,7 +1052,9 @@ impl App {
     fn open(&mut self, w: &Phone, mut c: Chat) {
         self.readonly_chat = None;
         if w.get_online() {
-            self.send(c.attach())
+            self.send(c.attach());
+            // Attach also brings the helpers, so the list need not attach again.
+            self.daemon_task_subs.insert(c.info.session_id);
         }
         w.set_bubbles(ModelRc::new(VecModel::default()));
         if let Some(side) = self.settings.sides.get(&c.info.session_id) {
@@ -1114,6 +1116,9 @@ impl App {
             let live_limits = id == c.info.session_id
                 && seq > c.seq.max(c.info.last_seq)
                 && matches!(&msg, ServerMsg::Event {event: sc_core::AgentEvent::Limits { windows }, ..} if !windows.is_empty());
+            if c.full_replay(id, seq) {
+                w.set_bubbles(ModelRc::new(VecModel::default()));
+            }
             c.apply(msg);
             if live_limits {
                 self.quotas.insert(c.info.provider, c.quota.clone());
@@ -1262,6 +1267,7 @@ impl App {
                         && let Some(c) = &self.chat
                     {
                         self.send(c.attach());
+                        self.daemon_task_subs.insert(c.info.session_id);
                     }
                     self.subscribe_expanded_daemon(w);
                 }

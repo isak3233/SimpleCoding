@@ -221,6 +221,19 @@ impl Chat {
             }
         }
     }
+    /// The VM numbers a chat's events from 1, so a 1 after later ones starts a replay of the
+    /// whole chat. What got here first was live events sent before our Attach: start over,
+    /// or the replay would be dropped as already seen.
+    pub fn full_replay(&mut self, session_id: uuid::Uuid, seq: u64) -> bool {
+        let restart = session_id == self.info.session_id && seq == 1 && self.seq > 0;
+        if restart {
+            self.history(vec![]);
+            self.approvals = Default::default();
+            self.context = (0, 0);
+            self.replies = 0;
+        }
+        restart
+    }
     pub fn apply(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Done {
@@ -735,4 +748,26 @@ fn busy_composer_routes_to_queue_owner() {
         c.submit(None, false, "c".into()),
         ClientMsg::Start { .. }
     ));
+}
+
+#[test]
+fn a_full_replay_replaces_live_events_that_came_first() {
+    let mut c = Chat::new(crate::session("p", 0, "", false), None, None);
+    let id = c.info.session_id;
+    let event = |seq, text: &str| ServerMsg::Event {
+        session_id: id,
+        at: 0,
+        seq,
+        event: E::Text { text: text.into() },
+    };
+    // A live event overtakes the replay we asked for.
+    c.apply(event(3, "third"));
+    for (seq, text) in [(1, "first"), (2, "second"), (3, "third")] {
+        assert_eq!(c.full_replay(id, seq), seq == 1);
+        c.apply(event(seq, text));
+    }
+    let texts: Vec<_> = c.items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texts, ["first", "second", "third"]);
+    // Another chat's replay changes nothing.
+    assert!(!c.full_replay(uuid::Uuid::new_v4(), 1));
 }
