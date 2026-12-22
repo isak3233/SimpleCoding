@@ -706,7 +706,7 @@ fn parse_box_table(lines: &[&str]) -> Option<(Block, usize)> {
         return None;
     }
     Some((
-        build_drawn_table(cols, groups, &lines[..consumed]),
+        build_drawn_table(cols, groups, &lines[..consumed], true),
         consumed,
     ))
 }
@@ -791,7 +791,7 @@ fn parse_borderless_box_table(lines: &[&str]) -> Option<(Block, usize)> {
         return None;
     }
     Some((
-        build_drawn_table(cols, groups, &lines[..consumed]),
+        build_drawn_table(cols, groups, &lines[..consumed], true),
         consumed,
     ))
 }
@@ -870,12 +870,17 @@ fn parse_ascii_table(lines: &[&str]) -> Option<(Block, usize)> {
         return None;
     }
     Some((
-        build_drawn_table(cols, groups, &lines[..consumed]),
+        build_drawn_table(cols, groups, &lines[..consumed], false),
         consumed,
     ))
 }
 
-fn build_drawn_table(cols: usize, groups: Vec<Vec<Vec<String>>>, raw: &[&str]) -> Block {
+fn build_drawn_table(
+    cols: usize,
+    groups: Vec<Vec<Vec<String>>>,
+    raw: &[&str],
+    box_drawn: bool,
+) -> Block {
     // Never drop text: a row that does not fit leaves the whole table as code.
     if groups.iter().flatten().any(|row| row.len() > cols) {
         return block(Kind::Code, raw.join("\n"));
@@ -895,7 +900,21 @@ fn build_drawn_table(cols: usize, groups: Vec<Vec<Vec<String>>>, raw: &[&str]) -
             let body = it.next().unwrap();
             let mut rows = Vec::with_capacity(1 + body.len());
             rows.push(head);
-            rows.extend(body.into_iter().map(|r| normalize_row(r, cols)));
+            for line in body {
+                let row = normalize_row(line, cols);
+                // In box tables an empty first cell continues a wrapped row.
+                // In ASCII tables it is a real value.
+                let wrapped = box_drawn
+                    && rows.len() > 1
+                    && row[0].is_empty()
+                    && row.iter().any(|c| !c.is_empty());
+                match rows.last_mut() {
+                    Some(above) if wrapped => {
+                        *above = merge_group(vec![std::mem::take(above), row], cols);
+                    }
+                    _ => rows.push(row),
+                }
+            }
             rows
         }
         _ => groups.into_iter().map(|g| merge_group(g, cols)).collect(),
@@ -1298,6 +1317,29 @@ Inledning
             assert_eq!(blocks[0].text, md);
             assert_eq!(kinds(&parse(&format!("```\n{md}\n```"))), [Kind::Code]);
         }
+    }
+
+    #[test]
+    fn wrapped_box_cells_join_the_row_above() {
+        let boxed = "\
+┌──────┬───────────┐
+│ Name │ Note      │
+├──────┼───────────┤
+│ a    │ long text │
+│      │ continued │
+└──────┴───────────┘";
+        assert_eq!(
+            rows(boxed),
+            [["Name", "Note"], ["a", "long text continued"]]
+        );
+        let ascii = "\
++------+------+
+| Name | Note |
++------+------+
+| a    | one  |
+|      | two  |
++------+------+";
+        assert_eq!(rows(ascii), [["Name", "Note"], ["a", "one"], ["", "two"]]);
     }
 
     #[test]
