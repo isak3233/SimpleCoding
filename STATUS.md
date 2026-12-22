@@ -5,7 +5,7 @@ Senast uppdaterad 2026-12-22. Kod: Antigravity (arkivering, knappar, workflows p
 - **Arkivera på mobilen:** daemonen sparar `archived` för VM-chattar (ny begäran `archive`), datorn skickar sina
   arkiveringar till VM:en och reläet visar datorns arkiverade chattar med flagga. Telefonen döljer arkiverade chattar under
   *Archived (N)*, arkiverar med en knapp i chatten eller långt tryck i listan, och har Undo. Att skicka i en arkiverad
-  VM-chatt plockar fram den igen. Avarkivering på telefonen syns inte på datorn (datorn behåller sin arkivering).
+  VM-chatt plockar fram den igen. Arkivering och avarkivering synkas åt båda hållen; senaste ändringen vinner (`archived_at`).
 - **Knappar:** tydligt tryckläge på mobilens knappar; Refresh, Send, Summarize, Start chat m.fl. visar spinner tills svaret
   kommer, och en toast talar om resultatet (*Updated*, *Refresh failed: no reply*).
 - **Workflows i appen:** datorn har en Workflows-dialog (Settings eller *Edit workflows…*): läs, skapa, redigera, ta bort,
