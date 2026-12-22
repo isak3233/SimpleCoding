@@ -665,7 +665,12 @@ mod tests {
             yolo: false,
             text: "hello".into(),
         };
-        let caps = capabilities(&[other.clone()], &Default::default(), false, false);
+        let caps = capabilities(
+            std::slice::from_ref(&other),
+            &Default::default(),
+            false,
+            false,
+        );
         assert_eq!(
             prepare_session(&db, &caps, &Default::default(), false, &request),
             Err("Unknown local project")
