@@ -451,6 +451,7 @@ impl App {
         show_rights(w, &self.computers);
         w.set_detail_open(false);
         w.set_helpers_open(false);
+        helpers::reset_groups(w);
         helpers::cards(w, &[]);
         w.set_computer("".into());
         w.set_summary_open(false);
@@ -1053,6 +1054,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 ro.items = items;
                 ro.dirty_from = 0;
                 ui.set_readonly(note.into());
+                helpers::reset_groups(ui);
+                helpers::cards(ui, &[]);
                 ui.set_bubbles(ModelRc::new(VecModel::default()));
                 show_chat(ui, &mut ro);
                 a.readonly_chat = Some(ro);
