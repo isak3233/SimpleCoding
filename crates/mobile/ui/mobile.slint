@@ -888,10 +888,12 @@ export component Phone inherits Window {
                 }
                 if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(false); } }
                 if root.page == 1: Action {
-                    caption: root.refresh-state == 1 ? "Refreshing…" : root.refresh-state == 2 ? "Connecting…" : "Refresh";
+                    // Fast bredd så att titeln inte trycks ihop; spinnern visar att något händer
+                    // och statusraden under titeln säger "Connecting…".
+                    caption: "Refresh";
                     busy: root.refresh-state != 0;
                     enabled: root.refresh-state == 0;
-                    width: root.refresh-state != 0 ? 136px : 84px;
+                    width: 108px;
                     tapped => { root.refresh(); }
                 }
                 if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
