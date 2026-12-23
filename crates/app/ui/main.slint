@@ -1228,6 +1228,10 @@ export component MainWindow inherits Window {
         input-box.height
     }
 
+    public function input-width() -> length {
+        input-box.width
+    }
+
     public function input-visible-height() -> length {
         compose-scroll.visible-height
     }
@@ -2007,6 +2011,9 @@ export component MainWindow inherits Window {
                         input-box := Rectangle {
                             property <length> line-h: max(16px, input-line.preferred-height);
                             property <length> cursor-y;
+                            // Annars gör ett långt ord i `measure` rutan bredare än fönstret.
+                            min-width: 0px;
+                            preferred-width: 0px;
                             height: clamp(measure.preferred-height + 20px, 32px, 200px);
                             input-line := Text {
                                 visible: false;
@@ -2158,6 +2165,8 @@ export component MainWindow inherits Window {
                                 property <length> pad-y: max(4px, (Ui.control - self.line-h) / 2);
                                 property <length> max-h: Ui.control + 4 * self.line-h;
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
                                 height: clamp(side-measure.preferred-height + 2 * self.pad-y, Ui.control, self.max-h);
                                 border-radius: Ui.radius;
                                 background: Ui.field;

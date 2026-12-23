@@ -2890,6 +2890,7 @@ fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
     };
     draw()?;
     let one_line = w.invoke_input_height();
+    let width = w.invoke_input_width();
     let line = w.invoke_input_line_height();
     assert!((one_line - (line + 20.0)).abs() <= 1.0, "{one_line} {line}");
 
@@ -2932,7 +2933,9 @@ fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
         cursor_visible(&format!("arrow up {i}"));
     }
     assert!(w.invoke_input_scroll_y().abs() <= 0.5);
-    let inside = LogicalPosition::new(origin.x + 40.0, origin.y + 60.0);
+    // The box has grown upwards. Low in it, where the text fields could be covered.
+    let origin = w.invoke_input_origin();
+    let inside = LogicalPosition::new(origin.x + 40.0, origin.y + 150.0);
     w.window()
         .dispatch_event(WindowEvent::PointerMoved { position: inside });
     w.window().dispatch_event(WindowEvent::PointerScrolled {
@@ -2940,38 +2943,10 @@ fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
         delta_x: 0.0,
         delta_y: -120.0,
     });
-    for dy in [-120.0, 120.0, -40.0] {
-        for x in [5.0, 40.0, 300.0] {
-            for y in [5.0, 20.0, 60.0, 100.0, 150.0] {
-                let position = LogicalPosition::new(origin.x + x, origin.y + y);
-                w.window()
-                    .dispatch_event(WindowEvent::PointerMoved { position });
-                let r = w.window().try_dispatch_event(WindowEvent::PointerScrolled {
-                    position,
-                    delta_x: 0.0,
-                    delta_y: dy,
-                });
-                draw()?;
-                eprintln!(
-                    "dy {dy} at {x},{y}: {} {:?}",
-                    w.invoke_input_scroll_y(),
-                    r.map(|r| format!("{r:?}"))
-                );
-            }
-        }
-    }
     // Hjulet rullar mjukt, så flera bildrutor behövs.
     for _ in 0..12 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         draw()?;
-        eprintln!(
-            "scroll {} origin {:?} h {} content {} visible {}",
-            w.invoke_input_scroll_y(),
-            w.invoke_input_origin(),
-            w.invoke_input_height(),
-            w.invoke_input_content_height(),
-            w.invoke_input_visible_height()
-        );
     }
     assert!(w.invoke_input_scroll_y() < -line, "the wheel scrolls");
     press("c".into())?;
@@ -2997,7 +2972,13 @@ fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
     for text in [forty.clone(), "x".repeat(3000)] {
         w.invoke_set_input_text(text.into());
         draw()?;
-        assert!((w.invoke_input_height() - 200.0).abs() <= 0.5);
+        assert_eq!(w.invoke_input_width(), width, "a long word widens the box");
+        let height = w.invoke_input_height();
+        assert!(
+            (height - 200.0).abs() <= 0.5,
+            "{height}, content {}",
+            w.invoke_input_content_height()
+        );
         assert!(w.invoke_input_content_height() > w.invoke_input_visible_height());
         cursor_visible("set from code");
         // The end of the text is the end of the scroll range.
