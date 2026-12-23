@@ -81,6 +81,7 @@ pub fn capabilities(
         allow_yolo,
         allow_approvals,
         allow_workflows,
+        can_delete: true,
     }
 }
 
@@ -388,6 +389,7 @@ pub enum Action {
     Send(String),
     Cancel,
     Archive(bool),
+    Delete,
 }
 pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
     Some(match msg {
@@ -440,6 +442,10 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             session_id,
             archived,
         } => (request_id, session_id, Action::Archive(archived)),
+        ServerMsg::ComputerDelete {
+            request_id,
+            session_id,
+        } => (request_id, session_id, Action::Delete),
         _ => return None,
     })
 }
@@ -554,10 +560,15 @@ impl Relay {
         updates
     }
     pub fn output(&mut self, session_id: Uuid, out: &RunOutput) -> Option<ClientMsg> {
+        // Inte en händelse, och får inte ta ett löpnummer.
+        if matches!(out, RunOutput::Delivered(_)) {
+            return None;
+        }
         let n = self.seq.get_mut(&session_id)?;
         *n += 1;
         let seq = *n;
         Some(match out {
+            RunOutput::Delivered(_) => return None,
             RunOutput::Event(event) => ClientMsg::ComputerEvent {
                 session_id,
                 seq,
@@ -598,6 +609,25 @@ pub fn turn(session: &Session, prompt: String, instructions: String) -> RunSpec 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_delete_from_the_phone_needs_an_owned_local_chat() {
+        let project = Project::new(".", Target::Local);
+        let session = Session::new(&project, Provider::Claude);
+        let id = session.id;
+        let (request_id, got, action) = request(ServerMsg::ComputerDelete {
+            request_id: Uuid::nil(),
+            session_id: id,
+        })
+        .unwrap();
+        assert_eq!((request_id, got), (Uuid::nil(), id));
+        assert!(matches!(action, Action::Delete));
+        let config = Default::default();
+        let check = |session, owned| validate(session, owned, false, false, &action, &config);
+        assert_eq!(check(Some(&session), true), Ok(()));
+        assert_eq!(check(Some(&session), false), Err(NOT_OWNED));
+        assert!(check(None, true).is_err());
+    }
+
     #[test]
     fn phone_creation_policy() {
         let mut p = Project::new(".", Target::Local);

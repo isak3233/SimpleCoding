@@ -65,6 +65,26 @@ fn model_change(
 /// Id för `get_settings`-frågan som köraren skickar i en strömmad körning.
 pub(crate) const SETTINGS_REQUEST: &str = "sc-settings";
 
+/// Rader som styr stdin i en strömmad körning. De blir inga händelser.
+pub(crate) enum Mark {
+    /// `system/init`: en tur börjar.
+    Init,
+    /// Ekot av ett meddelande från stdin, när CLI:t läser det (`--replay-user-messages`).
+    Replay(uuid::Uuid),
+}
+
+pub(crate) fn claude_mark(line: &str) -> Option<Mark> {
+    if !line.contains("\"isReplay\"") && !line.contains("\"init\"") {
+        return None;
+    }
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    match v["type"].as_str()? {
+        "system" if v["subtype"] == "init" => Some(Mark::Init),
+        "user" if v["isReplay"] == true => v["uuid"].as_str()?.parse().ok().map(Mark::Replay),
+        _ => None,
+    }
+}
+
 /// `claude -p --output-format stream-json --verbose --include-partial-messages`
 #[derive(Default)]
 pub struct ClaudeParser {
@@ -81,6 +101,8 @@ pub struct ClaudeParser {
     answered: String,
     effort: Option<String>,
     reported: Option<ModelUse>,
+    /// Kostnaden hittills. `total_cost_usd` räknar hela processen, även tidigare turer.
+    cost: f64,
 }
 
 impl ClaudeParser {
@@ -382,12 +404,17 @@ impl EventParser for ClaudeParser {
             }
             "result" => {
                 let u = &v["usage"];
+                let cost_usd = v["total_cost_usd"].as_f64().map(|total| {
+                    let turn = (total - self.cost).max(0.0);
+                    self.cost = total;
+                    turn
+                });
                 out.push(AgentEvent::Usage {
                     input_tokens: u64_of(&u["input_tokens"])
                         + u64_of(&u["cache_creation_input_tokens"])
                         + u64_of(&u["cache_read_input_tokens"]),
                     output_tokens: u64_of(&u["output_tokens"]),
-                    cost_usd: v["total_cost_usd"].as_f64(),
+                    cost_usd,
                 });
                 let models = &v["modelUsage"];
                 let window = models[self.model.as_str()]["contextWindow"]
@@ -1056,6 +1083,23 @@ mod tests {
 {"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}
 {"type":"result","subtype":"success","is_error":false,"result":"Innehållet är hej","session_id":"aaa66c6e","total_cost_usd":0.003,"usage":{"input_tokens":4,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":254}}
 "#;
+
+    #[test]
+    fn claude_cost_is_counted_once_per_turn() {
+        let mut p = ClaudeParser::default();
+        let mut cost = |total: f64| {
+            let line = format!(r#"{{"type":"result","total_cost_usd":{total},"usage":{{}}}}"#);
+            p.parse_line(&line)
+                .into_iter()
+                .find_map(|e| match e {
+                    AgentEvent::Usage { cost_usd, .. } => cost_usd,
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(cost(0.5), 0.5);
+        assert_eq!(cost(0.75), 0.25);
+    }
 
     #[test]
     fn claude_stream_becomes_common_events() {

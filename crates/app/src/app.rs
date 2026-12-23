@@ -130,7 +130,7 @@ pub struct App {
     /// Tillstånd för Workflows-dialogen och AI-skrivaren.
     pub(crate) wf: workflows::WorkflowUi,
     /// Senaste borttagningen av en chat; strax efter frågar vi inte igen.
-    last_delete: Option<std::time::Instant>,
+    delete_guard: sc_core::DeleteGuard,
     /// Chattar med en färdig plan som inte har något eget godkännande (Antigravity).
     plan_done: HashSet<Uuid>,
     /// Godkännandet vars plan visas i plankortet.
@@ -216,7 +216,7 @@ impl App {
             summary_runs: HashMap::new(),
             phones_gen: 0,
             wf: Default::default(),
-            last_delete: None,
+            delete_guard: Default::default(),
             plan_done: HashSet::new(),
             shown_plan: String::new(),
         };
@@ -465,11 +465,29 @@ impl App {
     }
 
     pub fn delete_chat(&mut self, id: Uuid) {
+        let vm = self.vm_of(id);
+        self.remove_chat(id);
+        match vm {
+            Some(name) => crate::remote::delete_sessions(self, &name, &[id]),
+            None => crate::remote::refresh_relay(self),
+        }
+    }
+
+    /// Tar bort chatten på den här datorn, utan att säga något till VM:en.
+    pub(crate) fn remove_chat(&mut self, id: Uuid) {
         if let Some(run) = self.runs.remove(&id) {
             run.ctl.cancel();
         }
         if let Some(run) = self.side_runs.remove(&id) {
             run.ctl.cancel();
+        }
+        if let Some(run) = self.summary_runs.remove(&id) {
+            run.ctl.cancel();
+        }
+        self.restart.remove(&id);
+        self.side_notes.remove(&id);
+        if let Err(e) = crate::remote::outbox::clear(&self.store, id) {
+            self.status(e.to_string());
         }
         self.queued.remove(&id);
         self.save_queue(id);
@@ -841,6 +859,8 @@ impl App {
         }
         self.update_session(id, |s| s.mode = mode);
         self.send_mode(id);
+        // Ett meddelande som väntat på plan-läget kan nu få gå in i turen.
+        self.hand_over(id);
     }
 
     /// VM:en behöver läget för meddelanden som redan står i kö.
@@ -1000,6 +1020,7 @@ impl App {
                         learns,
                     },
                 );
+                self.hand_over(id);
             }
             Err(e) => {
                 let event = AgentEvent::Error {
@@ -1111,6 +1132,10 @@ impl App {
     }
 
     pub fn output_at(&mut self, id: Uuid, seq: Option<u64>, out: RunOutput) {
+        if let RunOutput::Delivered(key) = out {
+            self.delivered(id, key);
+            return;
+        }
         if self.wf.ai_run.as_ref().is_some_and(|r| r.id == id) {
             self.on_wf_ai_output(out);
             return;
@@ -1129,6 +1154,7 @@ impl App {
             crate::remote::publish(self, id, &out);
         }
         match out {
+            RunOutput::Delivered(_) => {}
             RunOutput::Event(AgentEvent::Started { conversation_id }) => {
                 if !conversation_id.is_empty() {
                     self.update_session(id, |s| s.conversation_id = Some(conversation_id));
@@ -1221,6 +1247,7 @@ impl App {
                 self.sync_task_counts();
                 self.note_plan_done(id, status);
                 self.runs.remove(&id);
+                self.unsend(id);
                 self.update_session(id, |s| s.status = status);
                 self.refresh_sidebar();
                 self.after_run(id, status);
@@ -1297,17 +1324,23 @@ impl App {
         }
     }
 
+    /// Stoppar det som körs på den här datorn innan appen avslutas. Körningar och köer på
+    /// VM:ar fortsätter i daemonen.
     pub fn stop_all(&mut self) {
         self.restart.clear();
         self.controls.stop_all();
-        for run in self.runs.values() {
-            run.ctl.cancel();
-        }
-        for run in self.side_runs.values().chain(self.summary_runs.values()) {
-            run.ctl.cancel();
-        }
-        if let Some(run) = self.wf.ai_run.take() {
-            run.ctl.cancel();
+        let ai = self.wf.ai_run.take();
+        for ctl in self
+            .runs
+            .values()
+            .map(|r| &r.ctl)
+            .chain(self.side_runs.values().map(|r| &r.ctl))
+            .chain(self.summary_runs.values().map(|r| &r.ctl))
+            .chain(ai.iter().map(|r| &r.ctl))
+        {
+            if let RunCtl::Local(handle) = ctl {
+                handle.cancel();
+            }
         }
     }
 

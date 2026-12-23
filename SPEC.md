@@ -150,6 +150,28 @@ tur börjar med `{"type":"user","text":"…"}` i fältet `event`.
 `updated_at` (Unixsekunder), `running`, `last_seq`, `conversation_id` och `yolo`.
 Sidoagenter listas inte och får inga `user`-händelser.
 
+### Kö
+
+```
+→ {"type":"queue_add","session_id":"…","text":"…","id":"…"}
+← {"type":"queue","session_id":"…","items":[{…,"sent":true}],"received":["…"]}
+```
+
+Medan Claude arbetar lämnas varje köat meddelande direkt till turen, som läser det
+mellan två steg (`--replay-user-messages` ekar det då). Det står kvar i kön med
+`sent` tills ekot kommer; först då blir det en `user`-händelse med `during_work`.
+Slutar turen före ekot går det med en senare. Codex och Antigravity får sina efter turen.
+
+Klienten väljer `id`, sparar meddelandet i en utkorg tills `received` eller kön visar
+att daemonen har det, och skickar igen efter återanslutning. Samma id läggs bara till en gång.
+
+### Ta bort chattar
+
+`{"type":"delete_session","session_id":"…"}` stoppar chatten och dess hjälpare och lämnar
+en gravsten: den listas, startas och återupplivas aldrig igen. `sessions` har
+`"deleted":[…]` (de 500 senaste), så att alla klienter tar bort den. Telefonen tar bort
+en chat på datorn med `computer_delete`.
+
 ## 10. Data och sync
 
 SQLite lokalt är alltid sanningen offline. Tabeller nu: `sessions`, `messages`

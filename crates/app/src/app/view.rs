@@ -3,11 +3,9 @@
 use super::*;
 use crate::Zoom;
 use slint::ComponentHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const ZOOM_STEPS: [u16; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
-/// Så länge efter en borttagning tas nästa chat bort utan fråga.
-const DELETE_GRACE: Duration = Duration::from_secs(5);
 const CARRY_OUT: &str = "Carry out the plan.";
 
 /// Nästa steg uppåt (`direction > 0`) eller nedåt. 0 återställer till 100 %.
@@ -19,10 +17,6 @@ fn next_zoom(current: u16, direction: i32) -> u16 {
     };
     step.unwrap_or(current)
         .clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1])
-}
-
-fn delete_needs_confirmation(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|last| now.duration_since(last) >= DELETE_GRACE)
 }
 
 /// Ett ID med versionsnummer pekar ut en modell; `opus` gör det inte.
@@ -246,7 +240,7 @@ impl App {
 
     /// Alla sätt att ta bort en chat går hit.
     pub fn request_delete_chat(&mut self, id: Uuid) {
-        if !delete_needs_confirmation(self.last_delete, Instant::now()) {
+        if !self.delete_guard.needs_confirmation(Instant::now()) {
             self.confirm_delete_chat(id);
             return;
         }
@@ -261,7 +255,7 @@ impl App {
 
     pub fn confirm_delete_chat(&mut self, id: Uuid) {
         self.window.set_deleting_chat("".into());
-        self.last_delete = Some(Instant::now());
+        self.delete_guard.deleted(Instant::now());
         self.delete_chat(id);
     }
 
@@ -309,17 +303,6 @@ mod tests {
         // Ett eget värde i config.toml hamnar på ett steg.
         assert_eq!(next_zoom(120, 1), 125);
         assert_eq!(next_zoom(500, -1), 200);
-    }
-
-    #[test]
-    fn delete_is_confirmed_again_after_a_while() {
-        let now = Instant::now();
-        assert!(delete_needs_confirmation(None, now));
-        assert!(!delete_needs_confirmation(
-            Some(now),
-            now + Duration::from_secs(4)
-        ));
-        assert!(delete_needs_confirmation(Some(now), now + DELETE_GRACE));
     }
 
     #[test]

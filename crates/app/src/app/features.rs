@@ -5,15 +5,12 @@ use super::*;
 use crate::commands::Command;
 use crate::questions::{self, Flow};
 use crate::{CommandHint, QuestionOption, QuestionView, side, usage, workflow};
+use sc_core::queue::COMPACT_PROMPT;
 
 /// Titeln på markören som `/clear` lägger in. Allt före den döljs och skickas inte.
 pub const CLEAR: &str = crate::chat::CLEAR_TITLE;
 /// Titeln på sammanfattningen som `/compact` lägger in efter markören.
 pub const SUMMARY: &str = crate::chat::SUMMARY_TITLE;
-
-const COMPACT_PROMPT: &str = "Summarize this conversation so a fresh agent can continue the \
-work: the goal, decisions made, what is done, what remains, and important files and commands. \
-Be concise (at most 300 words). Do not change any files.";
 
 impl App {
     // ---- Kö ----
@@ -45,15 +42,8 @@ impl App {
                 // Ett tidigare byte kan ha skett utan anslutning.
                 self.send_mode(id);
             }
-            crate::remote::queue_request(
-                self,
-                &name,
-                sc_core::protocol::ClientMsg::QueueAdd {
-                    session_id: id,
-                    text,
-                    source,
-                },
-            );
+            crate::remote::queue_add(self, &name, id, text, source);
+            self.show_extras();
             return;
         }
         let q = self.queued.entry(id).or_default();
@@ -70,14 +60,83 @@ impl App {
             {
                 self.advance(id)
             }
-        } else if source == sc_core::queue::Source::Side
-            && self
-                .session(id)
-                .is_some_and(|s| s.leader == Provider::Claude)
-        {
-            self.queue_action(id, key, true);
+        } else {
+            self.hand_over(id);
         }
         self.show_extras();
+    }
+    /// Lägger in köade meddelanden i Claudes pågående tur på den här datorn. De står kvar i
+    /// kön tills `RunOutput::Delivered`. VM-chattarnas kö sköter daemonen.
+    pub(crate) fn hand_over(&mut self, id: Uuid) {
+        // En /compact-tur sammanfattar bara; det som lades in där skulle försvinna med den.
+        if self.compacting.contains(&id) {
+            return;
+        }
+        let Some(s) = self.session(id).filter(|s| s.leader == Provider::Claude) else {
+            return;
+        };
+        let (plan_chosen, full_access) = (s.mode == RunMode::Plan, s.yolo);
+        let Some(run) = self.runs.get(&id) else {
+            return;
+        };
+        let RunCtl::Local(handle) = &run.ctl else {
+            return;
+        };
+        // Valdes plan-läge efter att turen startade får texten inte in i den, för
+        // turen får ändra filer. Den väntar och startar en plan-tur.
+        if plan_chosen && run.mode != RunMode::Plan {
+            return;
+        }
+        let phone = (!(full_access || run.yolo) || self.config.allow_phone_yolo)
+            && crate::relay::may_inject(
+                run.yolo,
+                handle.has_allowed() || run.mode == RunMode::Auto,
+                self.config.allow_phone_approvals,
+            );
+        let Some(q) = self.queued.get_mut(&id) else {
+            return;
+        };
+        let mut changed = false;
+        for m in &mut q.0 {
+            if m.sent || (m.from_phone && !phone) {
+                continue;
+            }
+            if !handle.inject_queued(m.id, &m.text) {
+                break;
+            }
+            m.sent = true;
+            changed = true;
+        }
+        if changed {
+            self.save_queue(id);
+            self.show_extras();
+        }
+    }
+    /// Turen har läst meddelandet: nu lämnar det kön och syns i chatten.
+    pub(crate) fn delivered(&mut self, id: Uuid, key: Uuid) {
+        let Some(m) = self.queued.get_mut(&id).and_then(|q| q.remove(key)) else {
+            return;
+        };
+        self.save_queue(id);
+        self.on_output(
+            id,
+            RunOutput::Event(AgentEvent::User {
+                text: m.text,
+                during_work: true,
+            }),
+        );
+        self.show_extras();
+    }
+    /// Turen är slut. Det den inte bekräftat går med nästa.
+    pub(crate) fn unsend(&mut self, id: Uuid) {
+        if self.vm_of(id).is_none()
+            && self
+                .queued
+                .get_mut(&id)
+                .is_some_and(sc_core::queue::Queue::reset_sent)
+        {
+            self.save_queue(id);
+        }
     }
     /// Telefonen startar en tur, eller ställer texten i kön om agenten arbetar.
     pub(crate) fn send_from_phone(&mut self, id: Uuid, text: String) {
@@ -113,6 +172,19 @@ impl App {
     pub(crate) fn queue_action(&mut self, session_id: Uuid, id: Uuid, now: bool) {
         use sc_core::protocol::ClientMsg;
         if let Some(Target::Remote { name }) = self.session(session_id).map(|s| s.target.clone()) {
+            if !now {
+                let sent = |q: &sc_core::queue::Queue| q.0.iter().any(|m| m.id == id && m.sent);
+                if self.queued.get(&session_id).is_some_and(sent) {
+                    return;
+                }
+                if let Err(e) = crate::remote::outbox::discard(&self.store, session_id, id) {
+                    self.status(e.to_string());
+                }
+                if let Some(q) = self.queued.get_mut(&session_id) {
+                    q.remove(id);
+                }
+                self.show_extras();
+            }
             crate::remote::queue_request(
                 self,
                 &name,
@@ -129,9 +201,6 @@ impl App {
             .is_some_and(|s| s.leader == Provider::Claude);
         let yolo = self.runs_with_full_access(session_id)
             || self.session(session_id).is_some_and(|s| s.yolo);
-        let plan_chosen = self
-            .session(session_id)
-            .is_some_and(|s| s.mode == RunMode::Plan);
         let Some(q) = self.queued.get_mut(&session_id) else {
             return;
         };
@@ -141,45 +210,26 @@ impl App {
             return;
         }
         if !now {
-            q.remove(id);
-            if self.restart.get(&session_id) == Some(&id) {
+            if q.recall(id) && self.restart.get(&session_id) == Some(&id) {
                 self.restart.remove(&session_id);
             }
-        } else if let Some(run) = self.runs.get(&session_id) {
-            if claude {
-                // Valdes plan-läge efter att turen startade får texten inte in i den, för
-                // turen får ändra filer. Den väntar och startar en plan-tur.
-                if (!plan_chosen || run.mode == RunMode::Plan)
-                    && let RunCtl::Local(handle) = &run.ctl
-                    && (!from_phone
-                        || crate::relay::may_inject(
-                            run.yolo,
-                            handle.has_allowed() || run.mode == RunMode::Auto,
-                            self.config.allow_phone_approvals,
-                        ))
-                    && let Some(m) = q.0.iter().find(|m| m.id == id)
-                    && handle.inject(&m.text)
-                {
-                    let text = m.text.clone();
-                    q.remove(id);
-                    self.on_output(
-                        session_id,
-                        RunOutput::Event(AgentEvent::User {
-                            text,
-                            during_work: true,
-                        }),
-                    );
-                } else if let Some(item) = q.0.iter().find(|m| m.id == id)
-                    && item.source == sc_core::queue::Source::User
-                {
-                    q.force(id);
-                }
-            } else if q.force(id) {
-                self.restart.insert(session_id, id);
-                run.ctl.cancel();
+        } else if !self.runs.contains_key(&session_id) {
+            if q.force(id) {
+                self.advance(session_id);
+            }
+        } else if claude {
+            self.hand_over(session_id);
+            // Kunde det inte läggas in står det först i kön.
+            if let Some(q) = self.queued.get_mut(&session_id)
+                && q.0
+                    .iter()
+                    .any(|m| m.id == id && !m.sent && m.source == sc_core::queue::Source::User)
+            {
+                q.force(id);
             }
         } else if q.force(id) {
-            self.advance(session_id);
+            self.restart.insert(session_id, id);
+            self.runs[&session_id].ctl.cancel();
         }
         self.save_queue(session_id);
         self.show_extras();
@@ -199,19 +249,26 @@ impl App {
 
     pub(crate) fn load_queues(&mut self) {
         for s in &self.sessions {
-            if s.target == Target::Local
-                && let Ok(Some(json)) = self.store.meta(&format!("queue:{}", s.id))
-                && let Ok(q) = serde_json::from_str::<sc_core::queue::Queue>(&json).or_else(|_| {
-                    serde_json::from_str::<Vec<String>>(&json).map(|old| {
-                        let mut q = sc_core::queue::Queue::default();
-                        for text in old {
-                            q.add(text, sc_core::queue::Source::User);
-                        }
-                        q
+            if s.target != Target::Local {
+                let outbox = crate::remote::outbox::load(&self.store, s.id);
+                if !outbox.is_empty() {
+                    self.queued.insert(s.id, outbox);
+                }
+            } else if let Ok(Some(json)) = self.store.meta(&format!("queue:{}", s.id))
+                && let Ok(mut q) =
+                    serde_json::from_str::<sc_core::queue::Queue>(&json).or_else(|_| {
+                        serde_json::from_str::<Vec<String>>(&json).map(|old| {
+                            let mut q = sc_core::queue::Queue::default();
+                            for text in old {
+                                q.add(text, sc_core::queue::Source::User);
+                            }
+                            q
+                        })
                     })
-                })
                 && !q.is_empty()
             {
+                // Turen som de lämnats till dog med appen.
+                q.reset_sent();
                 self.queued.insert(s.id, q);
             }
         }
@@ -313,7 +370,7 @@ impl App {
                         .to_string()
                 } else {
                     format!(
-                        "Queued messages (sent when the agent finishes, /queue clear to drop):\n{}",
+                        "Queued messages (/queue clear to drop):\n{}",
                         q.0.iter()
                             .map(|m| format!("- {}: {}", m.badge(), title_from(&m.text)))
                             .collect::<Vec<_>>()
@@ -684,6 +741,7 @@ impl App {
                 badge: m.badge().into(),
                 preview: m.preview().into(),
                 time: m.time().into(),
+                sent: m.sent,
             })
             .collect();
         if !w.get_queue_rows().iter().eq(rows.iter().cloned()) {
@@ -898,6 +956,7 @@ impl App {
                 }
             }
             RunOutput::Event(_) => {}
+            RunOutput::Delivered(_) => {}
             RunOutput::Exit(status) => {
                 let (text, denied) = self
                     .side_runs
@@ -997,7 +1056,12 @@ impl App {
             .filter(|s| s.project_id == id)
             .map(|s| s.id)
             .collect();
+        let on_vms: Vec<(String, Uuid)> = chats
+            .iter()
+            .filter_map(|id| Some((self.vm_of(*id)?, *id)))
+            .collect();
         for chat in &chats {
+            let _ = crate::remote::outbox::clear(&self.store, *chat);
             if let Some(run) = self.runs.remove(chat) {
                 run.ctl.cancel();
             }
@@ -1027,6 +1091,15 @@ impl App {
             }
         }
         self.status("Project removed from SimpleCoding. Files in the folder were not touched.");
+        let vms: HashSet<&String> = on_vms.iter().map(|(name, _)| name).collect();
+        for name in vms {
+            let ids: Vec<Uuid> = on_vms
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, id)| *id)
+                .collect();
+            crate::remote::delete_sessions(self, name, &ids);
+        }
         self.refresh_sidebar();
     }
 }

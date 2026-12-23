@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 
-export struct QueueRow { key:string, badge:string, preview:string, time:string }
+export struct QueueRow { key:string, badge:string, preview:string, time:string, sent:bool }
 
 component QueueButton inherits Rectangle {
     in property <string> caption;
@@ -42,11 +42,10 @@ export component QueueStrip inherits VerticalLayout {
                     }
                     Text { text: row.preview; color: root.ink; font-size: 15px; overflow: elide; vertical-alignment: center; }
                 }
-                QueueButton { caption: "Send now"; ink: root.accent; tapped => { root.act(row.key,true); } }
-                QueueButton { caption: "Remove"; ink: root.muted; tapped => { root.act(row.key,false); } }
+                if row.sent: Text { text: "Sending…"; color: root.muted; font-size: 14px; vertical-alignment: center; }
+                if !row.sent: QueueButton { caption: "Send now"; ink: root.accent; tapped => { root.act(row.key,true); } }
+                if !row.sent: QueueButton { caption: "Remove"; ink: root.muted; tapped => { root.act(row.key,false); } }
             }
         }
     }
-    Text { text: "Claude: adds it to the current work. Codex/Antigravity: stops the current work and sends it.";
-        color: root.muted; font-size: 13px; wrap: word-wrap; }
 }

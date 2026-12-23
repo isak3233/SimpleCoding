@@ -168,6 +168,7 @@ impl Replay {
                 Vec::new()
             }
             RunOutput::Event(event) => self.transcript.apply_at(Some(seq), &event),
+            RunOutput::Delivered(_) => Vec::new(),
             RunOutput::Exit(status) => self.transcript.finish_at(Some(seq), status),
         };
         messages

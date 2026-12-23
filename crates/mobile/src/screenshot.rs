@@ -638,6 +638,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         allow_yolo: false,
         allow_approvals: true,
         allow_workflows: false,
+        can_delete: true,
     };
     let hosts = [
         studio,

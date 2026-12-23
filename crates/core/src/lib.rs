@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod config;
+pub mod delete;
 pub use approval::{
     ApprovalAnswer, ApprovalEntry, ApprovalKind, ApprovalRequest, ApprovalText, Approvals,
 };
@@ -19,6 +20,7 @@ pub mod tools;
 pub mod workflow_text;
 pub mod workflows;
 
+pub use delete::DeleteGuard;
 pub use event::{AgentEvent, LimitWindow};
 
 use serde::{Deserialize, Serialize};

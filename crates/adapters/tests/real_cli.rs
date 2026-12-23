@@ -43,6 +43,7 @@ fn run(
             .unwrap()
         {
             RunOutput::Event(e) => events.push(e),
+            RunOutput::Delivered(_) => {}
             RunOutput::Exit(s) => return (events, s),
         }
     }
@@ -141,6 +142,7 @@ fn claude_plan_is_approved_and_carried_out() {
                 assert!(handle.answer(ApprovalAnswer::new(request.id, ok, false), "User"));
             }
             RunOutput::Event(e) => events.push(e),
+            RunOutput::Delivered(_) => {}
             RunOutput::Exit(s) => break s,
         }
     };
@@ -151,6 +153,78 @@ fn claude_plan_is_approved_and_carried_out() {
     assert!(events.iter().any(|e| matches!(e,
         AgentEvent::Model { model, effort }
             if model.contains("sonnet") && effort.as_deref() == Some("low"))));
+}
+
+#[test]
+#[ignore]
+fn claude_reads_queued_messages_between_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = RunSpec {
+        session_id: uuid::Uuid::new_v4(),
+        provider: Provider::Claude,
+        model: Some("haiku".into()),
+        workdir: dir.path().display().to_string(),
+        prompt: "Run these three commands with the Bash tool, one call at a time, waiting for \
+each: `sleep 8; echo one`, then `sleep 8; echo two`, then `sleep 8; echo three`. Then reply DONE. \
+If I send more instructions meanwhile, follow them as well."
+            .into(),
+        resume: None,
+        yolo: true,
+        delegation: false,
+        effort: None,
+        instructions: None,
+        edits_only: false,
+        hidden: false,
+        mode: RunMode::Manual,
+    };
+    let (tx, rx) = mpsc::channel();
+    let handle = sc_adapters::spawn_turn(Default::default(), &spec, None, move |o| {
+        let _ = tx.send(o);
+    })
+    .unwrap();
+    let ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+    let start = std::time::Instant::now();
+    // Vad som hände och i vilken ordning.
+    let mut log = Vec::new();
+    let status = loop {
+        let out = rx
+            .recv_timeout(std::time::Duration::from_secs(240))
+            .unwrap();
+        let line = match out {
+            RunOutput::Exit(s) => break s,
+            RunOutput::Delivered(id) => {
+                format!(
+                    "delivered {}",
+                    ids.iter().position(|i| *i == id).unwrap() + 1
+                )
+            }
+            RunOutput::Event(AgentEvent::ToolCall { input, .. }) => {
+                if !log.iter().any(|l: &String| l.starts_with("call")) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    assert!(handle.inject_queued(ids[0], "Also end your reply with BANANA."));
+                    assert!(handle.inject_queued(ids[1], "Also end your reply with KIWI."));
+                }
+                format!("call {input}")
+            }
+            RunOutput::Event(AgentEvent::Text { text }) => format!("text {text}"),
+            RunOutput::Event(AgentEvent::Finished { ok }) => format!("result {ok}"),
+            RunOutput::Event(e @ AgentEvent::User { .. }) => format!("{e:?}"),
+            RunOutput::Event(_) => continue,
+        };
+        println!("{:6.1}s {line}", start.elapsed().as_secs_f32());
+        log.push(line);
+    };
+    assert_eq!(status, RunStatus::Done);
+    let at = |what: &str| log.iter().position(|l| l.contains(what)).expect(what);
+    // Lästa i samma tur, före det andra steget.
+    assert!(at("delivered 1") < at("echo two"), "{log:?}");
+    assert!(at("delivered 2") < at("echo two"), "{log:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("result")).count(), 1);
+    let replies = log.join("\n");
+    assert!(
+        replies.contains("BANANA") && replies.contains("KIWI"),
+        "{log:?}"
+    );
 }
 
 #[test]

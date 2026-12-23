@@ -596,7 +596,7 @@ impl Server {
                     }
                     save = true;
                 }
-                RunOutput::Event(_) => {}
+                RunOutput::Event(_) | RunOutput::Delivered(_) => {}
                 RunOutput::Exit(status) => {
                     t.status = status;
                     let final_text = tx.lock().unwrap().trim().to_string();

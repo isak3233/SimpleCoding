@@ -10,6 +10,14 @@ if [ "$1" = models ]; then
     exit 0
 fi
 case "$*" in *--input-format*) IFS= read -r prompt;; esac
+# Nästa köade meddelande (det har ett uuid), dess eko och en grind som testet öppnar.
+queued() {
+  while IFS= read -r extra; do case "$extra" in *'"uuid"'*) break;; esac; done
+  u=${extra##*'"uuid":"'}; u=${u%%'"'*}
+}
+replay() { printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","content":"x"}}\n' "$u"; }
+gate() { n=0; while [ ! -f go ] && [ $n -lt 400 ]; do sleep 0.02; n=$((n+1)); done; }
+result='{"type":"result","is_error":false,"usage":{}}'
 case "$*" in
   *exec*)
     echo '{"type":"thread.started","thread_id":"thread1"}'
@@ -37,8 +45,17 @@ case "$prompt" in
   *SOV*) sleep 30;;
   *STUBBORN*) trap '' TERM; echo $$ > pid; n=0; while [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done;;
   *READ_NOTE*)
-    IFS= read -r extra
-    case "$extra" in *"check search"*) ;; *) exit 1;; esac;;
+    queued
+    case "$extra" in *"check search"*) ;; *) exit 1;; esac
+    replay;;
+  *HOLD*) queued; gate; replay;;
+  *DIES*) queued; gate; exit 1;;
+  *AROUND*)
+    queued; echo "$result"; gate
+    echo '{"type":"system","subtype":"init","session_id":"c1"}'
+    replay;;
+  *LATE*) echo "$result"; gate; exit 0;;
+  *NEVER*) queued; echo "$result"; cat > /dev/null; exit 0;;
   *WAIT*) sleep 0.4;;
   *QUOTA*) sleep 0.4; echo '{"type":"result","is_error":true,"result":"quota exhausted"}'; exit 1;;
   *FOLLOW*) case "$*" in *"--resume=c1"*) ;; *) exit 1;; esac;;
@@ -256,7 +273,7 @@ fn sessions_keep_first_title_and_replay_prompts() {
     let (more, _) = until_done(&mut ws);
     assert!(matches!(&more[0].1,AgentEvent::User{text,..} if text=="igen"));
     send(&mut ws, &ClientMsg::Sessions);
-    let ServerMsg::Sessions { sessions } = recv(&mut ws) else {
+    let ServerMsg::Sessions { sessions, .. } = recv(&mut ws) else {
         panic!()
     };
     assert_eq!(sessions.len(), 1);
@@ -305,7 +322,9 @@ fn internal_runs_have_no_chat_or_user_event() {
                 .any(|(_, e)| matches!(e, AgentEvent::User { .. }))
         );
         send(&mut ws, &ClientMsg::Sessions);
-        assert!(matches!(recv(&mut ws), ServerMsg::Sessions { sessions } if sessions.is_empty()));
+        assert!(
+            matches!(recv(&mut ws), ServerMsg::Sessions { sessions, .. } if sessions.is_empty())
+        );
     }
 }
 
@@ -848,12 +867,68 @@ mod queues {
         }
     }
     fn add(d: &Arc<Daemon>, session_id: Uuid, text: &str) {
+        add_as(d, session_id, text, None);
+    }
+    fn add_as(d: &Arc<Daemon>, session_id: Uuid, text: &str, id: Option<Uuid>) {
         d.change(ClientMsg::QueueAdd {
             session_id,
             text: text.into(),
             source: Source::User,
+            id,
         })
         .unwrap();
+    }
+    /// En tur som väntar i en egen mapp tills `open_gate`.
+    fn gated(d: &Arc<Daemon>, prompt: &str) -> (Uuid, PathBuf) {
+        let dir = tmp("gate");
+        let mut run = spec(prompt);
+        run.workdir = dir.display().to_string();
+        let id = run.session_id;
+        d.start(run).unwrap();
+        (id, dir)
+    }
+    fn open_gate(dir: &Path) {
+        std::fs::write(dir.join("go"), "").unwrap();
+    }
+    fn queue(d: &Daemon, id: Uuid) -> Vec<(String, bool)> {
+        let q = d.log.lock().unwrap().queue(id).unwrap();
+        q.0.into_iter().map(|m| (m.text, m.sent)).collect()
+    }
+    /// Prompter, inlägg under arbetet (`+`), svar och turernas slut, i ordning.
+    fn story(d: &Daemon, id: Uuid) -> Vec<String> {
+        events(d, id)
+            .into_iter()
+            .filter_map(|m| match m {
+                ServerMsg::Event {
+                    event: AgentEvent::User { text, during_work },
+                    ..
+                } => Some(if during_work {
+                    format!("+{text}")
+                } else {
+                    text
+                }),
+                ServerMsg::Event {
+                    event: AgentEvent::Text { .. },
+                    ..
+                } => Some("reply".into()),
+                ServerMsg::Done { status, .. } => Some(format!("{status:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+    fn result_seen(d: &Daemon, id: Uuid) -> bool {
+        events(d, id).iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::Event {
+                    event: AgentEvent::Finished { .. },
+                    ..
+                }
+            )
+        })
+    }
+    fn owned(q: &[(&str, bool)]) -> Vec<(String, bool)> {
+        q.iter().map(|(t, sent)| (t.to_string(), *sent)).collect()
     }
     fn events(d: &Daemon, id: Uuid) -> Vec<ServerMsg> {
         d.log.lock().unwrap().after(id, 0)
@@ -985,6 +1060,232 @@ mod queues {
             .collect::<Vec<_>>();
         assert_eq!(statuses, [RunStatus::Cancelled, RunStatus::Done]);
     }
+    #[test]
+    fn a_handed_over_message_leaves_the_queue_when_the_agent_reads_it() {
+        fake_agents();
+        let d = Daemon::new(&tmp("mid"), None).unwrap();
+        let (id, dir) = gated(&d, "HOLD");
+        add(&d, id, "next");
+        assert_eq!(queue(&d, id), owned(&[("next", true)]));
+        assert_eq!(story(&d, id), ["HOLD"]);
+        // Överlämnat: går inte att ta tillbaka.
+        let key = d.log.lock().unwrap().queue(id).unwrap().0[0].id;
+        d.change(ClientMsg::QueueRemove {
+            session_id: id,
+            id: key,
+        })
+        .unwrap();
+        assert_eq!(queue(&d, id), owned(&[("next", true)]));
+        open_gate(&dir);
+        wait_for(|| d.running().is_empty());
+        assert_eq!(story(&d, id), ["HOLD", "+next", "reply", "Done"]);
+        assert!(queue(&d, id).is_empty());
+    }
+    #[test]
+    fn a_run_that_dies_before_reading_delivers_in_the_next_turn() {
+        fake_agents();
+        let d = Daemon::new(&tmp("dies"), None).unwrap();
+        let (id, dir) = gated(&d, "DIES");
+        add(&d, id, "next");
+        assert_eq!(queue(&d, id), owned(&[("next", true)]));
+        open_gate(&dir);
+        wait_for(|| d.running().is_empty());
+        assert_eq!(story(&d, id), ["DIES", "Error", "next", "reply", "Done"]);
+        assert!(queue(&d, id).is_empty());
+    }
+    #[test]
+    fn a_message_written_just_before_the_result_gets_a_second_turn_in_the_same_run() {
+        fake_agents();
+        let d = Daemon::new(&tmp("around"), None).unwrap();
+        let (id, dir) = gated(&d, "AROUND");
+        add(&d, id, "next");
+        wait_for(|| result_seen(&d, id));
+        assert!(d.running().contains(&id));
+        assert_eq!(queue(&d, id), owned(&[("next", true)]));
+        open_gate(&dir);
+        wait_for(|| d.running().is_empty());
+        assert_eq!(story(&d, id), ["AROUND", "+next", "reply", "Done"]);
+        assert!(queue(&d, id).is_empty());
+    }
+    #[test]
+    fn a_message_written_just_after_the_result_waits_for_the_next_turn() {
+        fake_agents();
+        let d = Daemon::new(&tmp("late"), None).unwrap();
+        let (id, dir) = gated(&d, "LATE");
+        wait_for(|| result_seen(&d, id));
+        add(&d, id, "next");
+        assert_eq!(queue(&d, id), owned(&[("next", false)]));
+        open_gate(&dir);
+        wait_for(|| d.running().is_empty());
+        assert_eq!(story(&d, id), ["LATE", "Done", "next", "reply", "Done"]);
+    }
+    #[test]
+    fn a_cli_that_never_echoes_does_not_hang_the_run() {
+        fake_agents();
+        let d = Daemon::new(&tmp("never"), None).unwrap();
+        let (id, _dir) = gated(&d, "NEVER");
+        add(&d, id, "next");
+        wait_for(|| d.running().is_empty());
+        assert_eq!(story(&d, id), ["NEVER", "Done", "next", "reply", "Done"]);
+        assert!(queue(&d, id).is_empty());
+    }
+    #[test]
+    fn a_held_message_is_handed_over_when_the_mode_allows_it() {
+        fake_agents();
+        let d = Daemon::new(&tmp("held"), None).unwrap();
+        let (id, dir) = gated(&d, "HOLD");
+        d.set_mode(id, RunMode::Plan).unwrap();
+        add(&d, id, "next");
+        d.change(ClientMsg::QueueSendNow {
+            session_id: id,
+            id: d.log.lock().unwrap().queue(id).unwrap().0[0].id,
+        })
+        .unwrap();
+        assert_eq!(queue(&d, id), owned(&[("next", false)]));
+        d.set_mode(id, RunMode::Manual).unwrap();
+        assert_eq!(queue(&d, id), owned(&[("next", true)]));
+        open_gate(&dir);
+        wait_for(|| d.running().is_empty());
+        assert_eq!(story(&d, id), ["HOLD", "+next", "reply", "Done"]);
+    }
+    #[test]
+    fn the_same_queue_id_is_added_once_even_after_delivery() {
+        fake_agents();
+        let d = Daemon::new(&tmp("twice"), None).unwrap();
+        let (id, dir) = gated(&d, "HOLD");
+        let key = Uuid::new_v4();
+        add_as(&d, id, "next", Some(key));
+        add_as(&d, id, "next", Some(key));
+        assert_eq!(queue(&d, id).len(), 1);
+        open_gate(&dir);
+        wait_for(|| d.running().is_empty());
+        add_as(&d, id, "next", Some(key));
+        assert!(d.running().is_empty() && queue(&d, id).is_empty());
+        let ServerMsg::Queue { received, .. } = d.snapshot(id) else {
+            panic!("no queue")
+        };
+        assert_eq!(received, Some(vec![key]));
+        assert_eq!(story(&d, id), ["HOLD", "+next", "reply", "Done"]);
+    }
+    #[test]
+    fn a_restarted_service_delivers_what_the_dead_turn_had_not_read() {
+        fake_agents();
+        let dir = tmp("crash");
+        let d = Daemon::new(&dir, None).unwrap();
+        let run = spec("hej");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        wait_for(|| d.running().is_empty());
+        // Så ser databasen ut om tjänsten dör medan turen har meddelandet.
+        let mut q = sc_core::queue::Queue::default();
+        q.add("next".into(), Source::User);
+        q.0[0].sent = true;
+        d.save(id, q).unwrap();
+        drop(d);
+        let d = Daemon::new(&dir, None).unwrap();
+        d.resume();
+        wait_for(|| d.running().is_empty());
+        assert_eq!(
+            story(&d, id),
+            ["hej", "reply", "Done", "next", "reply", "Done"]
+        );
+        assert!(queue(&d, id).is_empty());
+    }
+    #[test]
+    fn a_stopped_service_keeps_the_queue_running_after_the_restart() {
+        fake_agents();
+        let dir = tmp("stopped");
+        let d = Daemon::new(&dir, None).unwrap();
+        let (id, gate) = gated(&d, "HOLD");
+        add_as(&d, id, "next", None);
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(d.shutdown());
+        wait_for(|| d.running().is_empty());
+        open_gate(&gate);
+        drop(d);
+        let d = Daemon::new(&dir, None).unwrap();
+        d.resume();
+        wait_for(|| d.running().is_empty() && queue(&d, id).is_empty());
+        let story = story(&d, id);
+        assert_eq!(
+            story.iter().filter(|s| *s == "next").count(),
+            1,
+            "{story:?}"
+        );
+    }
+    #[test]
+    fn a_deleted_chat_stays_gone() {
+        fake_agents();
+        let dir = tmp("delete");
+        let d = Daemon::new(&dir, None).unwrap();
+        let run = spec("SOV");
+        let id = run.session_id;
+        d.start(run.clone()).unwrap();
+        add(&d, id, "later");
+        d.delete_session(id).unwrap();
+        let logged = events(&d, id).len();
+        wait_for(|| d.running().is_empty());
+        // Körningens slut och kön får inte väcka den.
+        assert_eq!(events(&d, id).len(), logged);
+        add(&d, id, "again");
+        assert!(queue(&d, id).is_empty());
+        assert_eq!(d.start(run.clone()), Err(DELETED.into()));
+        drop(d);
+        let d = Daemon::new(&dir, None).unwrap();
+        d.resume();
+        assert!(d.running().is_empty());
+        assert_eq!(d.start(run), Err(DELETED.into()));
+        let ServerMsg::Sessions { sessions, deleted } = d.sessions_msg() else {
+            panic!("no sessions")
+        };
+        assert!(sessions.is_empty());
+        assert_eq!(deleted, [id]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_is_broadcast_and_refuses_a_new_start() {
+    let addr = start_daemon();
+    let mut phone = connect(&addr, "hemlig").unwrap();
+    let mut desktop = connect(&addr, "hemlig").unwrap();
+    // Ett svar visar att datorn är ansluten när borttagningen sänds ut.
+    send(&mut desktop, &ClientMsg::List);
+    assert!(matches!(recv(&mut desktop), ServerMsg::Running { .. }));
+    let run = spec("hej");
+    let id = run.session_id;
+    send(&mut phone, &ClientMsg::Start { run: run.clone() });
+    until_done(&mut phone);
+    send(&mut phone, &ClientMsg::DeleteSession { session_id: id });
+    for ws in [&mut phone, &mut desktop] {
+        let ServerMsg::Sessions { sessions, deleted } = recv(ws) else {
+            panic!("expected Sessions")
+        };
+        assert!(sessions.is_empty());
+        assert_eq!(deleted, [id]);
+    }
+    send(&mut desktop, &ClientMsg::Start { run });
+    let ServerMsg::Event { event, .. } = recv(&mut desktop) else {
+        panic!("expected the refusal")
+    };
+    assert!(matches!(event, AgentEvent::Error { .. }));
+    assert!(matches!(
+        recv(&mut desktop),
+        ServerMsg::Done {
+            status: RunStatus::Error,
+            ..
+        }
+    ));
+    assert!(matches!(recv(&mut desktop), ServerMsg::Sessions { .. }));
+    send(
+        &mut desktop,
+        &ClientMsg::Attach {
+            session_id: id,
+            after_seq: 0,
+        },
+    );
+    assert!(matches!(recv(&mut desktop), ServerMsg::Sessions { .. }));
 }
 
 #[cfg(unix)]
@@ -1004,7 +1305,9 @@ fn approval_replay_first_answer_wins_and_rule_is_chat_scoped() {
         }
     ) {}
     send(&mut phone, &ClientMsg::Sessions);
-    assert!(matches!(recv(&mut phone),ServerMsg::Sessions{sessions} if sessions[0].needs_approval));
+    assert!(
+        matches!(recv(&mut phone),ServerMsg::Sessions{sessions, ..} if sessions[0].needs_approval)
+    );
     send(
         &mut phone,
         &ClientMsg::Attach {
@@ -1313,7 +1616,7 @@ fn archive_message_updates_and_broadcasts_sessions() {
     let mut phone1 = connect(&addr, "hemlig").unwrap();
     let mut phone2 = connect(&addr, "hemlig").unwrap();
     send(&mut phone1, &ClientMsg::Sessions);
-    let ServerMsg::Sessions { sessions } = recv(&mut phone1) else {
+    let ServerMsg::Sessions { sessions, .. } = recv(&mut phone1) else {
         panic!()
     };
     assert_eq!(sessions.len(), 1);
@@ -1328,7 +1631,7 @@ fn archive_message_updates_and_broadcasts_sessions() {
         },
     );
     for ws in [&mut phone1, &mut phone2] {
-        let ServerMsg::Sessions { sessions } = recv(ws) else {
+        let ServerMsg::Sessions { sessions, .. } = recv(ws) else {
             panic!()
         };
         assert_eq!(sessions.len(), 1);
@@ -1345,7 +1648,7 @@ fn archive_message_updates_and_broadcasts_sessions() {
         },
     );
     for ws in [&mut phone1, &mut phone2] {
-        let ServerMsg::Sessions { sessions } = recv(ws) else {
+        let ServerMsg::Sessions { sessions, .. } = recv(ws) else {
             panic!()
         };
         assert!(!sessions[0].archived);
@@ -1397,6 +1700,17 @@ fn relay_routes_computer_archive_to_online_desktop() {
         }
         other => panic!("expected ComputerArchive, got {other:?}"),
     }
+    send(
+        &mut phone,
+        &ClientMsg::ComputerDelete {
+            computer_id,
+            session_id,
+        },
+    );
+    assert!(matches!(
+        recv(&mut desktop),
+        ServerMsg::ComputerDelete { session_id: got, .. } if got == session_id
+    ));
 }
 
 fn seed_task(
@@ -1579,7 +1893,7 @@ fn plan_mode_starts_is_changed_and_ends_when_the_plan_is_approved() {
     let mode = |ws: &mut Client<MaybeTlsStream<TcpStream>>, id: Uuid| {
         send(ws, &ClientMsg::Sessions);
         loop {
-            if let ServerMsg::Sessions { sessions } = recv(ws) {
+            if let ServerMsg::Sessions { sessions, .. } = recv(ws) {
                 return sessions.iter().find(|s| s.session_id == id).unwrap().mode;
             }
         }
@@ -1609,6 +1923,7 @@ fn plan_mode_starts_is_changed_and_ends_when_the_plan_is_approved() {
         session_id: id,
         text: text.into(),
         source: sc_core::queue::Source::User,
+        id: None,
     };
 
     // `StartPlan` is plan mode whatever the run says.
@@ -1673,6 +1988,7 @@ fn a_message_queued_for_plan_mode_does_not_enter_a_running_turn() {
             session_id,
             text: "EXITPLAN".into(),
             source: sc_core::queue::Source::User,
+            id: None,
         },
     );
     let (events, _) = until_done(&mut ws);

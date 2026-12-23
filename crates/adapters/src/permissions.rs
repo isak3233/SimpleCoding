@@ -10,6 +10,8 @@ pub struct Permissions {
     pub timeout: Duration,
     /// Hur länge en plan väntar på svar.
     pub plan_timeout: Duration,
+    /// Hur länge stdin hålls öppen efter `result` för ett obekräftat meddelande.
+    pub echo_timeout: Duration,
 }
 
 impl Default for Permissions {
@@ -19,6 +21,7 @@ impl Default for Permissions {
             trusted: false,
             timeout: Duration::from_secs(15 * 60),
             plan_timeout: Duration::from_secs(4 * 60 * 60),
+            echo_timeout: Duration::from_secs(15),
         }
     }
 }

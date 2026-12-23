@@ -22,11 +22,216 @@ impl App {
     }
     fn end_run(&mut self, id: Uuid) {
         self.runs.remove(&id).unwrap().ctl.cancel();
+        self.unsend(id);
+    }
+    /// De köade meddelanden som lämnats till den pågående turen.
+    fn handed_over(&self, id: Uuid) -> Vec<&str> {
+        let q = self.queued.get(&id);
+        q.map_or(vec![], |q| {
+            q.0.iter()
+                .filter(|m| m.sent)
+                .map(|m| m.text.as_str())
+                .collect()
+        })
     }
     fn texts(&self, id: Uuid) -> Vec<&str> {
         let q = self.queued.get(&id);
         q.map_or(vec![], |q| q.0.iter().map(|m| m.text.as_str()).collect())
     }
+}
+
+/// Kör testet `name` i en egen process med en falsk `claude`. `false` i den första.
+fn in_child(name: &str) -> bool {
+    if std::env::var_os("SC_TEST_APP_CHILD").is_some() {
+        slint::platform::set_platform(Box::new(Hidden)).unwrap();
+        return true;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("claude");
+    std::fs::write(&fake, "#!/bin/sh\nexec cat > /dev/null\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("app::phone_tests::{name}"),
+            "--nocapture",
+        ])
+        .env("SC_TEST_APP_CHILD", "1")
+        .env("SIMPLECODING_CLAUDE_PATH", fake)
+        .env("SIMPLECODING_NO_SHELL_PATH", "1")
+        .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+        .env("SIMPLECODING_DATA_DIR", dir.path().join("data"))
+        .env("HOME", dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
+#[test]
+fn vm_queue_outbox_and_deletes() {
+    use crate::remote::{self, outbox};
+    use sc_core::protocol::{ClientMsg, ServerMsg, SessionInfo};
+    if !in_child("vm_queue_outbox_and_deletes") {
+        return;
+    }
+    let store = Store::in_memory().unwrap();
+    let vm = Target::Remote { name: "vm".into() };
+    let project = Project::new("/srv/repo", vm.clone());
+    store.upsert_project(&project).unwrap();
+    let chat = |title: &str| {
+        let mut s = Session::new(&project, Provider::Claude);
+        s.title = title.into();
+        store.upsert_session(&s).unwrap();
+        s.id
+    };
+    let (id, old) = (chat("a"), chat("old"));
+    let local_project = Project::new("/tmp", Target::Local);
+    store.upsert_project(&local_project).unwrap();
+    let local = Session::new(&local_project, Provider::Claude);
+    store.upsert_session(&local).unwrap();
+    // Raderad av en tidigare version, som inte sade något till VM:en.
+    store.delete_session(old).unwrap();
+    // Utan token går det inte att ansluta, som när VM:en inte nås.
+    let config = Config {
+        targets: sc_core::config::targets_from_text("vm -").unwrap(),
+        ..Default::default()
+    };
+    let mut app = App::new(MainWindow::new().unwrap(), store, config);
+    let added = |rx: &std::sync::mpsc::Receiver<ClientMsg>| {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                ClientMsg::QueueAdd { id, text, .. } => Some((id.unwrap(), text)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let snapshot = |app: &mut App, items: &[(Uuid, bool)], received: &[Uuid]| {
+        let mut q = sc_core::queue::Queue::default();
+        for &(key, sent) in items {
+            q.add_with_id(key, "x".into(), Source::User);
+            q.0.last_mut().unwrap().sent = sent;
+        }
+        let msg = ServerMsg::Queue {
+            session_id: id,
+            items: q.0,
+            received: Some(received.to_vec()),
+        };
+        remote::handle_for_test(app, "vm", msg);
+    };
+
+    app.enqueue(id, "later".into(), Source::User);
+    assert_eq!(app.texts(id), ["later"]);
+    assert_eq!(outbox::load(&app.store, id).0.len(), 1);
+    // Appen startas om.
+    app.queued.clear();
+    app.load_queues();
+    assert_eq!(app.texts(id), ["later"]);
+
+    // Ansluten igen: skickas först när VM:ens kö visar att det inte redan kom fram.
+    let rx = remote::connect_for_test(&mut app, "vm");
+    assert!(added(&rx).is_empty());
+    snapshot(&mut app, &[], &[]);
+    let sent = added(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1, "later");
+    let key = sent[0].0;
+    snapshot(&mut app, &[], &[key]);
+    assert!(app.texts(id).is_empty() && outbox::load(&app.store, id).is_empty());
+
+    app.enqueue(id, "now".into(), Source::User);
+    let key = added(&rx)[0].0;
+    snapshot(&mut app, &[(key, true)], &[key]);
+    assert!(outbox::load(&app.store, id).is_empty());
+    app.queue_action(id, key, false);
+    assert!(
+        !rx.try_iter()
+            .any(|m| matches!(m, ClientMsg::QueueRemove { .. }))
+    );
+    assert_eq!(app.texts(id).len(), 1);
+
+    let info = |session_id| SessionInfo {
+        needs_approval: false,
+        session_id,
+        workdir: "/srv/repo".into(),
+        provider: Provider::Claude,
+        model: None,
+        title: "t".into(),
+        updated_at: 0,
+        running: false,
+        last_seq: 0,
+        conversation_id: None,
+        yolo: false,
+        mode: RunMode::Manual,
+        archived: false,
+        archived_at: None,
+        helper_total: 0,
+        helper_running: 0,
+    };
+    let deletes = |rx: &std::sync::mpsc::Receiver<ClientMsg>| {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                ClientMsg::DeleteSession { session_id } => Some(session_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for expected in [vec![old], vec![]] {
+        let msg = ServerMsg::Sessions {
+            sessions: vec![info(old)],
+            deleted: vec![],
+        };
+        remote::handle_for_test(&mut app, "vm", msg);
+        assert_eq!(deletes(&rx), expected);
+    }
+    let unknown = || ServerMsg::Error {
+        message: "invalid message: unknown variant `delete_session`, expected `archive`".into(),
+    };
+    remote::handle_for_test(&mut app, "vm", unknown());
+    assert!(
+        app.window
+            .get_status_text()
+            .contains("Update the agent service")
+    );
+    app.status("");
+    remote::handle_for_test(&mut app, "vm", unknown());
+    assert_eq!(app.window.get_status_text(), "");
+
+    // Stängd app: körningen på VM:en och dess kö får vara kvar.
+    app.select_chat(id);
+    app.send("work");
+    assert!(app.runs.contains_key(&id));
+    rx.try_iter().count();
+    app.stop_all();
+    assert!(!rx.try_iter().any(|m| matches!(m, ClientMsg::Cancel { .. })));
+
+    // Borttagen på telefonen: VM:en säger till, och chatten försvinner här.
+    let msg = ServerMsg::Sessions {
+        sessions: vec![],
+        deleted: vec![id],
+    };
+    remote::handle_for_test(&mut app, "vm", msg);
+    assert!(app.session(id).is_none() && app.store.session_deleted(id).unwrap());
+    assert!(!app.runs.contains_key(&id) && deletes(&rx).is_empty());
+
+    // En ny anslutning kan radera igen, och `delete_chat` säger till direkt.
+    app.remote.forget("vm");
+    let rx = remote::connect_for_test(&mut app, "vm");
+    let other = Session::new(&project, Provider::Claude);
+    let other_id = other.id;
+    app.insert_chat(other).unwrap();
+    app.delete_chat(other_id);
+    assert_eq!(deletes(&rx), [other_id]);
+
+    // Telefonen raderar en chat på datorn.
+    let msg = ServerMsg::ComputerDelete {
+        request_id: Uuid::new_v4(),
+        session_id: local.id,
+    };
+    assert!(app.session(local.id).is_some());
+    remote::handle_for_test(&mut app, "vm", msg);
+    assert!(app.session(local.id).is_none());
 }
 
 #[test]
@@ -85,20 +290,34 @@ fn phone_turns_are_stricter_than_the_users_own() {
 
     // Telefonen når inte en pågående tur som kör verktyg utan att fråga.
     app.send_from_phone(id, "phone".into());
+    assert!(app.handed_over(id).is_empty());
     app.enqueue(id, "queued by me".into(), Source::User);
+    assert_eq!(app.handed_over(id), ["queued by me"]);
+    app.queued.clear();
+    app.send_from_phone(id, "phone".into());
+    app.enqueue_from(id, "note".into(), Source::Side, true);
     let keys: Vec<_> = app.queued[&id].0.iter().map(|m| m.id).collect();
     for key in &keys {
         app.send_now_from_phone(id, *key);
     }
-    assert_eq!(app.texts(id).len(), 2);
-    app.enqueue_from(id, "note".into(), Source::Side, true);
-    assert_eq!(app.texts(id).len(), 3);
+    assert!(app.handed_over(id).is_empty());
     app.config.allow_phone_approvals = true;
-    for key in &keys {
-        app.send_now_from_phone(id, *key);
-    }
+    app.send_now_from_phone(id, keys[0]);
+    assert_eq!(app.handed_over(id), ["phone", "note"]);
+    // Överlämnat går inte att ta bort, och står kvar tills turen har läst det.
+    app.queue_action(id, keys[0], false);
+    assert_eq!(app.texts(id), ["phone", "note"]);
+    app.on_output(id, RunOutput::Delivered(keys[0]));
     assert_eq!(app.texts(id), ["note"]);
-    app.end_run(id);
+    let last = app.transcript(id).items.last().unwrap().msg.clone();
+    assert_eq!(
+        (last.title.as_str(), last.body.as_str()),
+        (sc_core::queue::DURING_WORK, "phone")
+    );
+    // Slutar turen utan att ha läst det går det med en senare.
+    app.on_output(id, RunOutput::Exit(RunStatus::Cancelled));
+    assert_eq!(app.texts(id), ["note"]);
+    assert!(app.handed_over(id).is_empty());
     app.queued.clear();
 
     // En tur från telefonen får inte chattens godkända verktyg utan lov.
@@ -109,11 +328,10 @@ fn phone_turns_are_stricter_than_the_users_own() {
         if !allowed {
             // Då går det bra att lägga in mer i turen.
             app.enqueue_from(id, "more".into(), Source::User, true);
-            let key = app.queued[&id].0[0].id;
-            app.send_now_from_phone(id, key);
-            assert!(app.texts(id).is_empty());
+            assert_eq!(app.handed_over(id), ["more"]);
         }
         app.end_run(id);
+        app.queued.clear();
     }
 
     // Full access slås på medan telefonens meddelande väntar.

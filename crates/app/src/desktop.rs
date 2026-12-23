@@ -33,7 +33,6 @@ fn show(app: &App) {
 }
 
 /// Verktyget vars godkännande är en färdig plan.
-const PLAN_TOOL: &str = "ExitPlanMode";
 
 /// Det som kan ge en notis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,7 +93,7 @@ pub fn notify_run(app: &App, chat: Uuid, status: RunStatus) {
 }
 
 pub fn notify_approval(app: &App, chat: Uuid, request: &ApprovalRequest) {
-    let notice = if request.tool == PLAN_TOOL {
+    let notice = if request.is_plan() {
         Notice::Plan
     } else {
         Notice::Permission

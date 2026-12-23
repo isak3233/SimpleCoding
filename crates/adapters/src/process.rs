@@ -1,25 +1,37 @@
 //! Kör en agent som barnprocess, strömmar händelser och kan döda hela processträdet.
 
 use crate::discover::Program;
+use crate::parse::Mark;
 #[path = "permissions.rs"]
 mod permissions;
 pub use permissions::Permissions;
 pub(crate) use permissions::PlanRun;
 use permissions::{Allowed, Pending};
 use sc_core::{AgentEvent, CommandSpec, EventParser, RunStatus};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use uuid::Uuid;
 
 /// Det köraren skickar: händelser och till sist en slutstatus.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunOutput {
     Event(AgentEvent),
+    /// CLI:t har läst meddelandet från [`RunHandle::inject_queued`].
+    Delivered(Uuid),
     Exit(RunStatus),
+}
+
+/// Stdin och det som väntar på bekräftelse, under samma lås: stängs aldrig mellan de två.
+#[derive(Default)]
+struct Input {
+    pipe: Option<ChildStdin>,
+    unconfirmed: HashSet<Uuid>,
 }
 
 /// Stoppar processen (och alla dess barn) när `cancel` anropas.
@@ -27,7 +39,7 @@ pub enum RunOutput {
 pub struct RunHandle {
     child: Arc<Mutex<Option<Child>>>,
     cancelled: Arc<AtomicBool>,
-    input: Arc<Mutex<Option<std::process::ChildStdin>>>,
+    input: Arc<Mutex<Input>>,
     pending: Arc<Mutex<Vec<Pending>>>,
     /// Verktyg med *Always allow* i chatten.
     allowed: Arc<Mutex<Allowed>>,
@@ -37,6 +49,21 @@ pub struct RunHandle {
 impl RunHandle {
     pub fn inject(&self, text: &str) -> bool {
         self.write(serde_json::json!({"type":"user","message":{"role":"user","content":text}}))
+    }
+
+    /// Lägger in ett köat meddelande i turen, som läser det mellan två steg.
+    /// `RunOutput::Delivered(id)` kommer när det är läst. Kommer det inte före
+    /// `RunOutput::Exit` har turen aldrig sett meddelandet.
+    pub fn inject_queued(&self, id: Uuid, text: &str) -> bool {
+        let mut input = self.input.lock().unwrap();
+        let sent = self.write_to(
+            &mut input,
+            serde_json::json!({"type":"user","uuid":id,"message":{"role":"user","content":text}}),
+        );
+        if sent {
+            input.unconfirmed.insert(id);
+        }
+        sent
     }
 
     pub fn needs_approval(&self) -> bool {
@@ -79,9 +106,12 @@ impl RunHandle {
     }
 
     fn write(&self, value: serde_json::Value) -> bool {
+        self.write_to(&mut self.input.lock().unwrap(), value)
+    }
+
+    fn write_to(&self, input: &mut Input, value: serde_json::Value) -> bool {
         use std::io::Write;
-        let mut input = self.input.lock().unwrap();
-        let Some(pipe) = input.as_mut() else {
+        let Some(pipe) = input.pipe.as_mut() else {
             return false;
         };
         if self.is_cancelled() {
@@ -234,7 +264,10 @@ pub(crate) fn spawn_input(
         cmd.stdin(Stdio::piped());
     }
     let mut child = cmd.spawn()?;
-    let input = Arc::new(Mutex::new(child.stdin.take()));
+    let input = Arc::new(Mutex::new(Input {
+        pipe: child.stdin.take(),
+        unconfirmed: Default::default(),
+    }));
     let pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -293,6 +326,8 @@ pub(crate) fn spawn_input(
     let mut sink = sink;
     std::thread::spawn(move || {
         let mut finished: Option<bool> = None;
+        // Satt efter `result` medan ett överlämnat meddelande är obekräftat.
+        let mut close_at: Option<Instant> = None;
         let mut had_error = false;
         let mut stderr_tail: Vec<String> = Vec::new();
         // Barnbarn (t.ex. en dev-server som agenten startat) kan hålla stdout öppen efter
@@ -309,6 +344,11 @@ pub(crate) fn spawn_input(
                 sink(RunOutput::Event(
                     p.resolve(&h.allowed, plan, |v| h.write(v)),
                 ));
+            }
+            if close_at.is_some_and(|at| Instant::now() >= at) {
+                // En äldre CLI bekräftar aldrig. Meddelandet går då med nästa tur.
+                close_at = None;
+                h.input.lock().unwrap().pipe = None;
             }
             let line = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
                 Ok(line) => line,
@@ -331,7 +371,20 @@ pub(crate) fn spawn_input(
             };
             let events = match line {
                 Line::Out(l) if l.trim().is_empty() => continue,
-                Line::Out(l) => parser.parse_line(&l),
+                Line::Out(l) => {
+                    match stream.then(|| crate::parse::claude_mark(&l)).flatten() {
+                        // En ny tur har börjat i samma process.
+                        Some(Mark::Init) => close_at = None,
+                        Some(Mark::Replay(id))
+                            if h.input.lock().unwrap().unconfirmed.remove(&id) =>
+                        {
+                            close_at = None;
+                            sink(RunOutput::Delivered(id));
+                        }
+                        _ => {}
+                    }
+                    parser.parse_line(&l)
+                }
                 Line::Err(l) => {
                     stderr_tail.push(l.clone());
                     if stderr_tail.len() > 20 {
@@ -368,7 +421,12 @@ pub(crate) fn spawn_input(
                         h.pending.lock().unwrap().push(p);
                     }
                     AgentEvent::Finished { ok } => {
-                        h.input.lock().unwrap().take();
+                        let mut input = h.input.lock().unwrap();
+                        if input.unconfirmed.is_empty() {
+                            input.pipe = None;
+                        } else {
+                            close_at = Some(Instant::now() + permissions.echo_timeout);
+                        }
                         finished = Some(*ok)
                     }
                     AgentEvent::Error { .. } => had_error = true,
@@ -432,6 +490,7 @@ pub fn run_to_end(
     for o in rx {
         match o {
             RunOutput::Event(e) => events.push(e),
+            RunOutput::Delivered(_) => {}
             RunOutput::Exit(s) => return Ok((events, s)),
         }
     }
@@ -495,6 +554,74 @@ mod tests {
                 |text| serde_json::json!({"type":"user","message":{"role":"user","content":text}})
             )
         );
+    }
+
+    /// Kör `script` med ett inlagt meddelande och samlar det köraren rapporterar.
+    fn queued_run(script: &str) -> (Vec<String>, Uuid) {
+        let (tx, rx) = mpsc::channel();
+        let permissions = Permissions {
+            echo_timeout: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let id = Uuid::new_v4();
+        let handle = spawn_input(
+            sh(&script.replace("ID", &id.to_string())),
+            Box::new(ClaudeParser::default()),
+            permissions,
+            Some("go"),
+            None,
+            move |out| {
+                let _ = tx.send(out);
+            },
+        )
+        .unwrap();
+        assert!(handle.inject_queued(id, "more"));
+        let mut seen = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                RunOutput::Delivered(got) => {
+                    assert_eq!(got, id);
+                    seen.push("delivered".into());
+                }
+                RunOutput::Event(AgentEvent::Finished { .. }) => seen.push("result".into()),
+                RunOutput::Exit(status) => {
+                    seen.push(format!("{status:?}"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(!handle.inject_queued(Uuid::new_v4(), "too late"));
+        (seen, id)
+    }
+
+    const RESULT: &str = r#"echo '{"type":"result","is_error":false,"usage":{}}'"#;
+    const ECHO: &str = r#"echo '{"type":"user","isReplay":true,"uuid":"ID","message":{"role":"user","content":"more"}}'"#;
+
+    #[test]
+    fn stdin_stays_open_until_the_queued_message_is_read() {
+        // Skrivet precis före `result`: CLI:t börjar en ny tur i samma process. Tystnaden
+        // efter `init` är längre än väntan på ekot.
+        let script = format!(
+            r#"read -r prompt; read -r more
+            case "$more" in *'"uuid":"ID"'*) ;; *) exit 1;; esac
+            {RESULT}
+            echo '{{"type":"system","subtype":"init","session_id":"s"}}'
+            read -r settings
+            sleep 1
+            {ECHO}
+            {RESULT}
+            if read -r extra; then exit 1; fi"#
+        );
+        let (seen, _) = queued_run(&script);
+        assert_eq!(seen, ["result", "delivered", "result", "Done"]);
+    }
+
+    #[test]
+    fn a_cli_that_never_echoes_gets_stdin_closed() {
+        let script = format!("read -r a; read -r b; {RESULT}; cat > /dev/null");
+        let (seen, _) = queued_run(&script);
+        assert_eq!(seen, ["result", "Done"]);
     }
 
     #[test]

@@ -33,7 +33,7 @@ impl EventLog {
             .0
             .query_row(
                 "SELECT template, conversation_id, workdir, provider, model, yolo
-             FROM sessions WHERE session_id=?",
+             FROM sessions WHERE session_id=? AND deleted_at IS NULL",
                 [id.to_string()],
                 |r| {
                     Ok((
@@ -74,29 +74,163 @@ impl EventLog {
         spec.resume = resume.or(spec.resume);
         Ok(Some(spec))
     }
+    /// Har id:t tagits emot? Även om meddelandet har levererats sedan dess.
+    fn was_received(&self, id: Uuid) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM received WHERE id=?)",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+    }
+    /// Sparar kön och id:t i samma transaktion, så att ett omskick aldrig möts av ett
+    /// mottaget id utan sitt meddelande.
+    fn accept(&self, session: Uuid, id: Uuid, q: &Queue) -> anyhow::Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO received(id,session_id) VALUES (?,?)",
+            params![id.to_string(), session.to_string()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO queues(session_id,items) VALUES (?,?)",
+            params![session.to_string(), serde_json::to_string(q)?],
+        )?;
+        tx.execute(
+            "DELETE FROM received WHERE rowid <= (SELECT MAX(rowid) FROM received) - 5000",
+            [],
+        )?;
+        Ok(tx.commit()?)
+    }
+    fn received(&self, session: Uuid) -> anyhow::Result<Vec<Uuid>> {
+        let mut q = self
+            .0
+            .prepare("SELECT id FROM received WHERE session_id=? ORDER BY rowid DESC LIMIT 100")?;
+        let ids = q.query_map([session.to_string()], |r| r.get::<_, String>(0))?;
+        ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
+    }
+    fn queued_sessions(&self) -> anyhow::Result<Vec<Uuid>> {
+        let mut q = self.0.prepare("SELECT session_id FROM queues")?;
+        let ids = q.query_map([], |r| r.get::<_, String>(0))?;
+        ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
+    }
 }
 impl Daemon {
     pub(super) fn snapshot(&self, session_id: Uuid) -> ServerMsg {
-        match self.log.lock().unwrap().queue(session_id) {
-            Ok(q) => ServerMsg::Queue {
+        let log = self.log.lock().unwrap();
+        match log
+            .queue(session_id)
+            .and_then(|q| Ok((q, log.received(session_id)?)))
+        {
+            Ok((q, received)) => ServerMsg::Queue {
                 session_id,
                 items: q.0,
+                received: Some(received),
             },
             Err(e) => ServerMsg::Error {
                 message: e.to_string(),
             },
         }
     }
-    fn save(&self, id: Uuid, q: Queue) -> anyhow::Result<()> {
-        self.log.lock().unwrap().0.execute(
+    pub(super) fn save(&self, id: Uuid, q: Queue) -> anyhow::Result<()> {
+        let log = self.log.lock().unwrap();
+        log.0.execute(
             "INSERT OR REPLACE INTO queues(session_id,items) VALUES (?,?)",
             params![id.to_string(), serde_json::to_string(&q)?],
         )?;
+        let received = Some(log.received(id)?);
         let _ = self.tx.send(ServerMsg::Queue {
             session_id: id,
             items: q.0,
+            received,
         });
         Ok(())
+    }
+    /// Lägger in köade meddelanden i Claudes pågående tur. De står kvar i kön tills
+    /// turen bekräftat att den läst dem (`delivered`).
+    fn hand_over(&self, id: Uuid, run: &Run, q: &mut Queue) -> anyhow::Result<bool> {
+        // Valdes plan-läge efter att turen startade får texten inte in i den, för
+        // turen får ändra filer. Den väntar och startar en plan-tur.
+        let hold = run.mode != RunMode::Plan
+            && self
+                .log
+                .lock()
+                .unwrap()
+                .template(id)?
+                .is_some_and(|t| t.mode == RunMode::Plan);
+        if run.provider != sc_core::Provider::Claude || run.compact || hold {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for m in q.0.iter_mut().filter(|m| !m.sent) {
+            if !run.handle.inject_queued(m.id, &m.text) {
+                break;
+            }
+            m.sent = true;
+            changed = true;
+        }
+        Ok(changed)
+    }
+    /// Som `hand_over` för det som redan står i kö.
+    pub(super) fn hand_over_queued(
+        &self,
+        runs: &HashMap<Uuid, Run>,
+        id: Uuid,
+    ) -> anyhow::Result<()> {
+        let Some(run) = runs.get(&id) else {
+            return Ok(());
+        };
+        let mut q = self.log.lock().unwrap().queue(id)?;
+        if self.hand_over(id, run, &mut q)? {
+            self.save(id, q)?;
+        }
+        Ok(())
+    }
+    /// Turen har läst meddelandet: nu lämnar det kön och syns i chatten.
+    pub(super) fn delivered(
+        &self,
+        id: Uuid,
+        provider: sc_core::Provider,
+        key: Uuid,
+    ) -> anyhow::Result<()> {
+        let _runs = self.runs.lock().unwrap();
+        let mut q = self.log.lock().unwrap().queue(id)?;
+        let Some(m) = q.remove(key) else {
+            return Ok(());
+        };
+        self.emit(id, provider, |seq| ServerMsg::Event {
+            session_id: id,
+            seq,
+            at: sc_core::now(),
+            event: AgentEvent::User {
+                during_work: true,
+                text: m.text,
+            },
+        });
+        self.save(id, q)
+    }
+    /// Turen är slut. Det den inte bekräftat går med nästa.
+    pub(super) fn unsend(&self, id: Uuid) -> anyhow::Result<bool> {
+        let mut q = self.log.lock().unwrap().queue(id)?;
+        let changed = q.reset_sent();
+        if changed {
+            self.save(id, q)?;
+        }
+        Ok(changed)
+    }
+    /// Anropas när tjänsten har startat. En tur som dog med den kan ha haft meddelanden
+    /// som den aldrig läste.
+    pub fn resume(self: &Arc<Self>) {
+        let mut runs = self.runs.lock().unwrap();
+        let ids = self.log.lock().unwrap().queued_sessions();
+        let resume = |runs: &mut HashMap<Uuid, Run>, id| -> anyhow::Result<()> {
+            if !runs.contains_key(&id) && self.unsend(id)? {
+                self.advance(runs, id, false)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = ids.and_then(|ids| ids.into_iter().try_for_each(|id| resume(&mut runs, id)))
+        {
+            eprintln!("Queue: {e}");
+        }
     }
     pub(super) fn change(self: &Arc<Self>, msg: ClientMsg) -> anyhow::Result<()> {
         let mut runs = self.runs.lock().unwrap();
@@ -106,58 +240,56 @@ impl Daemon {
             | ClientMsg::QueueSendNow { session_id, .. } => *session_id,
             _ => return Ok(()),
         };
+        if self.log.lock().unwrap().is_deleted(id) {
+            return Ok(());
+        }
         let mut q = self.log.lock().unwrap().queue(id)?;
         let force = matches!(msg, ClientMsg::QueueSendNow { .. });
         let key = match msg {
             ClientMsg::QueueRemove { id: key, .. } => {
-                q.remove(key);
-                if let Some(r) = runs.get_mut(&id)
+                if q.recall(key)
+                    && let Some(r) = runs.get_mut(&id)
                     && r.restart == Some(key)
                 {
                     r.restart = None;
                 }
                 return self.save(id, q);
             }
-            ClientMsg::QueueAdd { text, source, .. } if !text.trim().is_empty() => {
-                let key = q.add(text, source);
+            ClientMsg::QueueAdd {
+                text,
+                source,
+                id: chosen,
+                ..
+            } if !text.trim().is_empty() => {
+                let key = chosen.unwrap_or_else(Uuid::new_v4);
+                if chosen.is_some() && self.log.lock().unwrap().was_received(key)? {
+                    // Redan mottaget: svara med kön, så att klienten slutar skicka.
+                    return self.save(id, q);
+                }
+                q.add_with_id(key, text, source);
+                if chosen.is_some() {
+                    self.log.lock().unwrap().accept(id, key, &q)?;
+                }
                 (source == Source::Side).then_some(key)
             }
             ClientMsg::QueueSendNow { id: key, .. } => Some(key),
             _ => return Ok(()),
         };
         if let Some(r) = runs.get_mut(&id) {
-            // Valdes plan-läge efter att turen startade får texten inte in i den, för
-            // turen får ändra filer. Den väntar och startar en plan-tur.
-            let hold = r.mode != RunMode::Plan
-                && self
-                    .log
-                    .lock()
-                    .unwrap()
-                    .template(id)?
-                    .is_some_and(|t| t.mode == RunMode::Plan);
-            if let Some(key) = key
-                && let Some(m) = q.0.iter().find(|m| m.id == key)
-            {
-                if r.provider == sc_core::Provider::Claude {
-                    if !hold && r.handle.inject(&m.text) {
-                        self.emit(id, r.provider, |seq| ServerMsg::Event {
-                            session_id: id,
-                            seq,
-                            at: sc_core::now(),
-                            event: AgentEvent::User {
-                                during_work: true,
-                                text: m.text.clone(),
-                            },
-                        });
-                        q.remove(key);
-                    } else if force {
-                        q.force(key);
-                    }
-                } else if force {
+            if r.provider == sc_core::Provider::Claude {
+                self.hand_over(id, r, &mut q)?;
+                if force
+                    && let Some(key) = key
+                    && q.0.iter().any(|m| m.id == key && !m.sent)
+                {
                     q.force(key);
-                    r.restart = Some(key);
-                    r.handle.cancel();
                 }
+            } else if force
+                && let Some(key) = key
+                && q.force(key)
+            {
+                r.restart = Some(key);
+                r.handle.cancel();
             }
             return self.save(id, q);
         }
@@ -201,7 +333,10 @@ impl Daemon {
         spec.prompt = m.text;
         let provider = spec.provider;
         match self.start_locked(spec, runs) {
-            Ok(()) => self.save(id, q),
+            Ok(()) => {
+                self.save(id, q)?;
+                self.hand_over_queued(runs, id)
+            }
             Err(e) => {
                 start_failed(self, id, provider, format!("{e} Queued messages kept."));
                 Ok(())

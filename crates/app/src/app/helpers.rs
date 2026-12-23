@@ -381,6 +381,7 @@ impl App {
                     summary::apply(&mut r.text, &event);
                 }
             }
+            RunOutput::Delivered(_) => {}
             RunOutput::Exit(status) => {
                 let text = self
                     .summary_runs

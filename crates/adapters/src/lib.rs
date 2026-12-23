@@ -147,6 +147,8 @@ impl Claude {
                 a.extend(args(&["--permission-prompt-tool", "stdio"]));
             }
             a.extend(args(&["--input-format", "stream-json"]));
+            // Ekot visar när ett köat meddelande har lästs.
+            a.push("--replay-user-messages".into());
         } else {
             // A positional prompt may start with a dash.
             a.push("--".into());

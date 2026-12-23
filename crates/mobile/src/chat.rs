@@ -153,10 +153,12 @@ impl Chat {
                 session_id,
                 text,
             },
+            // Id:t sätts när meddelandet läggs i utkorgen.
             (None, true) => ClientMsg::QueueAdd {
                 session_id,
                 text,
                 source,
+                id: None,
             },
             (None, false) => self.start(text),
         }

@@ -50,6 +50,22 @@ impl Drop for Link {
     }
 }
 impl Link {
+    /// En länk utan server: testet läser det som skickas.
+    #[cfg(test)]
+    pub fn test(
+        runtime: &tokio::runtime::Runtime,
+    ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<ClientMsg>) {
+        let (send, messages) = unbounded_channel();
+        let (_, updates) = mpsc::channel();
+        let (refresh, _) = tokio::sync::mpsc::channel(1);
+        let link = Link {
+            refresh,
+            send,
+            updates,
+            job: runtime.spawn(async {}),
+        };
+        (link, messages)
+    }
     pub fn connect(
         runtime: &tokio::runtime::Runtime,
         p: Pairing,
@@ -212,7 +228,7 @@ async fn direct_daemon() -> Result<()> {
     loop {
         match rx.try_recv() {
             Ok(Update::Online) => send.send(ClientMsg::Sessions)?,
-            Ok(Update::Data(ServerMsg::Sessions { sessions })) => {
+            Ok(Update::Data(ServerMsg::Sessions { sessions, .. })) => {
                 if started {
                     ensure!(
                         sessions

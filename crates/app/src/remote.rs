@@ -5,6 +5,7 @@
 //! `127.0.0.1:<daemonport>` (när daemonen kör på samma dator, t.ex. för test).
 
 mod import;
+pub(crate) mod outbox;
 use crate::app::{App, post};
 use crate::relay::{self, Action};
 use sc_adapters::process::RunOutput;
@@ -39,6 +40,12 @@ pub struct Connection {
     /// Chattar med väntande godkännande att notisa om när historiken har kommit, och de
     /// godkännanden som appen redan kände till.
     pending_notice: HashMap<Uuid, Vec<String>>,
+    /// Meddelanden i utkorgen som skickas igen när chattens kö har kommit.
+    resend: HashMap<Uuid, Vec<Uuid>>,
+    /// Raderade chattar som VM:en redan ombetts ta bort.
+    delete_sent: HashSet<Uuid>,
+    /// Daemonen kan inte radera chattar.
+    lacks_delete: bool,
 }
 
 impl Connection {
@@ -72,6 +79,8 @@ pub struct Remotes {
     connecting: HashSet<String>,
     imported: bool,
     refresh: bool,
+    /// VM:ar vars gamla agenttjänst redan har nämnts.
+    told_delete: HashSet<String>,
     /// Senaste svaren från VM:arna: (VM, mapp) och chat.
     pub folder_trust: HashMap<(String, String), FolderTrust>,
     pub allowed_tools: HashMap<Uuid, Vec<String>>,
@@ -350,6 +359,11 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
     let target = name.to_string();
     let id = Uuid::new_v4();
     std::thread::spawn(move || pump(ws, rx, target, id));
+    connected(app, name, tx.clone(), tunnel, id);
+    tx
+}
+
+fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tunnel, id: Uuid) {
     app.remote.reconnect.remove(name);
     app.remote.connections.insert(
         name.into(),
@@ -367,9 +381,13 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
             lacks_plan: false,
             listed: false,
             pending_notice: Default::default(),
+            resend: Default::default(),
+            delete_sent: Default::default(),
+            lacks_delete: false,
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
+    prepare_resend(app, name);
     follow_current(app);
     if let Some(s) = app.current_session()
         && matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
@@ -377,7 +395,200 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
         app.ask_chat_permissions(s.id);
     }
     refresh_relay(app);
-    tx
+}
+
+/// En anslutning utan daemon: testet läser det som skulle skickas.
+#[cfg(all(test, unix))]
+pub(crate) fn connect_for_test(app: &mut App, name: &str) -> mpsc::Receiver<ClientMsg> {
+    let (tx, rx) = mpsc::channel();
+    let tunnel = Tunnel {
+        port: 0,
+        child: None,
+    };
+    connected(app, name, tx, tunnel, Uuid::new_v4());
+    rx
+}
+
+fn chats_on(app: &App, name: &str) -> Vec<Uuid> {
+    app.sessions()
+        .iter()
+        .filter(|s| matches!(&s.target, sc_core::Target::Remote { name: n } if n == name))
+        .map(|s| s.id)
+        .collect()
+}
+
+fn has_outbox(app: &App, name: &str) -> bool {
+    chats_on(app, name)
+        .into_iter()
+        .any(|id| !outbox::load(&app.store, id).is_empty())
+}
+
+/// Chattens kö hämtas först, så att det daemonen redan fått inte skickas igen. En äldre
+/// daemon kan bara känna igen det så.
+fn prepare_resend(app: &mut App, name: &str) {
+    for id in chats_on(app, name) {
+        let ids: Vec<Uuid> = outbox::load(&app.store, id)
+            .0
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let after_seq = stored_seq(&app.store, id).unwrap_or_default();
+        let Some(c) = app.remote.connections.get_mut(name) else {
+            return;
+        };
+        if !ids.is_empty() {
+            c.resend.insert(id, ids);
+            c.following.insert(id);
+            let _ = c.tx.send(ClientMsg::Attach {
+                session_id: id,
+                after_seq,
+            });
+        }
+    }
+}
+
+/// Skickar det i utkorgen som daemonens kö inte bekräftat.
+fn resend(app: &mut App, name: &str, session_id: Uuid, old_daemon: bool) {
+    let plan = app
+        .sessions()
+        .iter()
+        .any(|s| s.id == session_id && s.mode == RunMode::Plan);
+    let Some(c) = app.remote.connections.get_mut(name) else {
+        return;
+    };
+    let Some(ids) = c.resend.remove(&session_id) else {
+        return;
+    };
+    if plan {
+        // En äldre daemon skulle kunna köra meddelandet på riktigt.
+        if old_daemon || c.lacks_plan {
+            app.status(NO_PLAN);
+            return;
+        }
+        let mode = RunMode::Plan;
+        let _ = c.tx.send(ClientMsg::SetMode { session_id, mode });
+    }
+    for m in outbox::load(&app.store, session_id).0 {
+        if ids.contains(&m.id) {
+            let _ = c.tx.send(ClientMsg::QueueAdd {
+                session_id,
+                text: m.text,
+                source: m.source,
+                id: Some(m.id),
+            });
+        }
+    }
+}
+
+/// Lägger i kön på VM:en. Meddelandet ligger kvar i utkorgen tills daemonen har det.
+pub fn queue_add(
+    app: &mut App,
+    name: &str,
+    session_id: Uuid,
+    text: String,
+    source: sc_core::queue::Source,
+) {
+    // Ansluter före utkorgen, så att en ny anslutning inte skickar meddelandet två gånger.
+    let tx = connection(app, name);
+    let id = match outbox::add(&app.store, session_id, text.clone(), source) {
+        Ok(id) => id,
+        Err(e) => {
+            app.status(format!("Cannot save the queued message: {e}"));
+            Uuid::new_v4()
+        }
+    };
+    let items = app.queued.remove(&session_id).unwrap_or_default().0;
+    let items = outbox::load(&app.store, session_id).with_unsent(items);
+    app.queued.insert(session_id, sc_core::queue::Queue(items));
+    let sent = tx.and_then(|tx| {
+        let Some(c) = app.remote.connections.get_mut(name) else {
+            return Err("Daemon connection closed.".into());
+        };
+        // Utan att följa chatten kommer ingen kö som bekräftar.
+        if c.following.insert(session_id) {
+            let after_seq = stored_seq(&app.store, session_id).unwrap_or_default();
+            let _ = tx.send(ClientMsg::Attach {
+                session_id,
+                after_seq,
+            });
+        }
+        // Äldre meddelanden väntar på att skickas igen: det här går efter dem.
+        if let Some(ids) = c.resend.get_mut(&session_id) {
+            ids.push(id);
+            return Ok(());
+        }
+        tx.send(ClientMsg::QueueAdd {
+            session_id,
+            text,
+            source,
+            id: Some(id),
+        })
+        .map_err(|_| "Daemon connection closed.".to_string())
+    });
+    if let Err(e) = sent {
+        app.status(format!(
+            "{e} The message is saved and is sent when the VM can be reached."
+        ));
+        app.remote
+            .reconnect
+            .entry(name.into())
+            .or_insert_with(|| Instant::now() + POLL);
+    }
+}
+
+/// Ber VM:en ta bort chattarna. Går det inte nu görs det när VM:en listar dem igen.
+pub fn delete_sessions(app: &mut App, name: &str, ids: &[Uuid]) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Err(e) = connection(app, name) {
+        app.status(e);
+        return;
+    }
+    send_deletes(app, name, ids);
+}
+
+fn send_deletes(app: &mut App, name: &str, ids: &[Uuid]) {
+    let Some(c) = app.remote.connections.get_mut(name) else {
+        return;
+    };
+    for &session_id in ids {
+        if !c.lacks_delete && c.delete_sent.insert(session_id) {
+            let _ = c.tx.send(ClientMsg::DeleteSession { session_id });
+        }
+    }
+}
+
+/// Chattar som raderats här men finns kvar på VM:en tas bort där, och de som raderats
+/// på VM:en (t.ex. från telefonen) tas bort här.
+fn reconcile_deleted(
+    app: &mut App,
+    name: &str,
+    sessions: &[sc_core::protocol::SessionInfo],
+    deleted: &[Uuid],
+) {
+    let stale: Vec<Uuid> = sessions
+        .iter()
+        .map(|s| s.session_id)
+        .filter(|id| app.store.session_deleted(*id).unwrap_or(false))
+        .collect();
+    send_deletes(app, name, &stale);
+    for &id in deleted {
+        let here =
+            app.store.session(id).ok().flatten().is_some_and(
+                |s| matches!(&s.target, sc_core::Target::Remote { name: n } if n == name),
+            );
+        if !here {
+            continue;
+        }
+        if let Some(c) = app.remote.connections.get_mut(name) {
+            c.following.remove(&id);
+            c.resend.remove(&id);
+            c.plan_starts.remove(&id);
+        }
+        app.remote.started.remove(&id);
+        app.remove_chat(id);
+    }
 }
 
 const POLL: Duration = Duration::from_secs(60);
@@ -551,7 +762,7 @@ fn attach_run(app: &mut App, id: Uuid, tx: mpsc::Sender<ClientMsg>) {
 pub fn reattach(app: &mut App) {
     refresh_relay(app);
     for t in app.config.targets.clone() {
-        if !running_on(app, &t.name).is_empty() {
+        if !running_on(app, &t.name).is_empty() || has_outbox(app, &t.name) {
             ensure_connected(app, t);
         }
     }
@@ -599,7 +810,11 @@ pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
 
 fn handle(app: &mut App, name: &str, msg: ServerMsg) {
     let result = match msg {
-        ServerMsg::Queue { session_id, items } => {
+        ServerMsg::Queue {
+            session_id,
+            items,
+            received,
+        } => {
             // Daemonen skickar kön efter historiken, så godkännandekortet är nu aktuellt.
             if let Some(known) = app
                 .remote
@@ -618,10 +833,16 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     .unwrap()
                     .following
                     .insert(session_id);
+                let confirmed =
+                    outbox::confirm_queue(&app.store, session_id, &items, received.as_deref());
+                resend(app, name, session_id, received.is_none());
+                let items = outbox::load(&app.store, session_id).with_unsent(items);
                 app.queued.insert(session_id, sc_core::queue::Queue(items));
                 app.show_extras();
+                confirmed
+            } else {
+                Ok(())
             }
-            Ok(())
         }
         ServerMsg::ComputerNewChat { request_id, chat } => {
             create_phone_chat(app, name, request_id, chat);
@@ -637,12 +858,13 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             }
             Ok(())
         }
-        ServerMsg::Sessions { sessions } => {
+        ServerMsg::Sessions { sessions, deleted } => {
             let first = app
                 .remote
                 .connections
                 .get_mut(name)
                 .is_some_and(|c| !std::mem::replace(&mut c.listed, true));
+            reconcile_deleted(app, name, &sessions, &deleted);
             for info in sessions {
                 // Körningar som appen redan följer: efter en återanslutning är allt fram till
                 // hit historik.
@@ -713,8 +935,16 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             session_id,
             seq,
             event,
-            ..
-        } => output(app, name, session_id, seq, RunOutput::Event(event)),
+            at,
+        } => {
+            if let AgentEvent::User { text, .. } = &event
+                && app.vm_of(session_id).as_deref() == Some(name)
+                && let Err(e) = outbox::confirm_user(&app.store, session_id, text, at)
+            {
+                app.status(format!("Cannot save VM chat: {e}"));
+            }
+            output(app, name, session_id, seq, RunOutput::Event(event))
+        }
         ServerMsg::Done {
             session_id,
             seq,
@@ -776,6 +1006,17 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
         | ServerMsg::Workflows { .. }
         | ServerMsg::WorkflowText { .. } => Ok(()),
         // Först: felet räknar upp alla meddelanden daemonen känner till.
+        ServerMsg::Error { ref message }
+            if message.contains("unknown variant `delete_session`") =>
+        {
+            if let Some(c) = app.remote.connections.get_mut(name) {
+                c.lacks_delete = true;
+            }
+            if app.remote.told_delete.insert(name.into()) {
+                app.status("Update the agent service on the VM to delete chats there.");
+            }
+            Ok(())
+        }
         ServerMsg::Error { ref message } if message.contains("unknown variant `start_plan`") => {
             plan_rejected(app, name);
             Ok(())
@@ -1110,7 +1351,7 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         });
         return;
     }
-    if !matches!(action, Action::Archive(_)) {
+    if !matches!(action, Action::Archive(_) | Action::Delete) {
         c.relay.watch(id);
     }
     let Some(s) = stored else { return };
@@ -1142,6 +1383,7 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         Action::SendNow(key) => app.send_now_from_phone(id, key),
         Action::Cancel => app.stop_chat(id),
         Action::Archive(archived) => app.archive_chat(id, archived),
+        Action::Delete => app.delete_chat(id),
     }
 }
 

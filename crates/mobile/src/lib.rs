@@ -3,12 +3,14 @@ mod camera;
 mod chat;
 mod computers;
 use computers::Computers;
+mod delete;
 mod folders;
 mod helpers;
 #[cfg(target_os = "android")]
 mod installer;
 mod network;
 mod new_chat;
+mod outbox;
 #[cfg(any(test, target_os = "android"))]
 mod qr;
 mod render;
@@ -72,6 +74,11 @@ struct Settings {
     vm_workflows: Vec<WorkflowSummary>,
     #[serde(default)]
     vm_workflow_texts: HashMap<String, String>,
+    #[serde(default)]
+    outbox: HashMap<Uuid, outbox::Outgoing>,
+    /// Borttagna chattar, äldst först.
+    #[serde(default)]
+    deleted: Vec<Uuid>,
 }
 impl Settings {
     /// Migrates legacy `leaders[id]` entries into `session_workflows`.
@@ -459,6 +466,7 @@ fn show_queue(w: &Phone, items: &[sc_core::queue::QueuedMessage]) {
             badge: m.badge().into(),
             preview: m.preview().into(),
             time: m.time().into(),
+            sent: m.sent,
         })
         .collect();
     w.set_queue_rows(ModelRc::from(rows.as_slice()));
@@ -687,9 +695,47 @@ struct App {
     sending_state: Option<SendingState>,
     toast: Option<ToastState>,
     archive_pending: Option<PendingArchive>,
+    /// Obekräftade borttagningar, med datorn för en datorchatt.
+    delete_pending: HashMap<Uuid, Option<Uuid>>,
+    /// Meddelanden i utkorgen som skickas igen när chattens kö har kommit.
+    resend: HashMap<Uuid, Vec<Uuid>>,
     wf: workflows::WorkflowState,
 }
 impl App {
+    fn new(settings: Settings, path: PathBuf, runtime: tokio::runtime::Runtime) -> Self {
+        Self {
+            settings,
+            path,
+            runtime,
+            link: None,
+            sessions: vec![],
+            chat: None,
+            readonly_chat: None,
+            summary_runs: Default::default(),
+            tasks: Default::default(),
+            list_helpers: Default::default(),
+            daemon_task_subs: Default::default(),
+            computer_task_subs: Default::default(),
+            computers: Default::default(),
+            daemon: vec![],
+            cache: Default::default(),
+            updater: update::Updater::new(),
+            creation_sent: None,
+            usage_pending: None,
+            vm_models: Default::default(),
+            quotas: Default::default(),
+            browsing: None,
+            dir_path: String::new(),
+            dir_entries: vec![],
+            refresh_state: None,
+            sending_state: None,
+            toast: None,
+            archive_pending: None,
+            delete_pending: Default::default(),
+            resend: Default::default(),
+            wf: Default::default(),
+        }
+    }
     fn cache_path(&self) -> PathBuf {
         self.path
             .with_file_name(format!("sync-{}.json", self.settings.cache_id))
@@ -713,9 +759,10 @@ impl App {
         self.link = Some(Link::connect(&self.runtime, p, path));
     }
     fn render(&mut self, w: &Phone) {
-        let merged = self
+        let mut merged = self
             .computers
             .merged(self.cache.merged(&self.daemon), &self.daemon);
+        merged.retain(|s| !self.is_hidden(s.session_id));
         self.list_helpers.followed = self
             .daemon_task_subs
             .iter()
@@ -1067,6 +1114,9 @@ impl App {
         w.set_chat_can_archive(true);
         w.set_sending(false);
         self.sending_state = None;
+        if let Some(o) = self.settings.outbox.get(&c.info.session_id) {
+            c.queue = o.queue.with_unsent(std::mem::take(&mut c.queue));
+        }
         show_queue(w, &c.queue);
         show_rights(w, &self.computers);
         show_chat(w, &mut c);
@@ -1096,6 +1146,7 @@ impl App {
             } => (*session_id, *seq),
             _ => return Ok(()),
         };
+        self.confirm_sent(&msg)?;
         if self.wf.is_ai_run(id) {
             self.wf_ai_event(w, msg);
             return Ok(());
@@ -1222,6 +1273,10 @@ impl App {
                 Update::Synced(cache) => {
                     self.cache = cache;
                     w.set_sync_issue("".into());
+                    let open = self.chat.as_ref().or(self.readonly_chat.as_ref());
+                    if open.is_some_and(|c| self.cache.is_deleted(c.info.session_id)) {
+                        self.list(w);
+                    }
                     self.render(w);
                     if w.get_detail_open() {
                         self.open_helper(w, &w.get_helper().id);
@@ -1250,6 +1305,7 @@ impl App {
                     for msg in requests {
                         self.send(msg);
                     }
+                    self.prepare_resend();
                     self.send(ClientMsg::List);
                     self.refresh();
                     self.send(ClientMsg::Workflow {
@@ -1283,6 +1339,9 @@ impl App {
                     self.sending_state = None;
                     w.set_sending(false);
                     self.archive_pending = None;
+                    // Nästa lista visar om de togs bort.
+                    self.delete_pending.clear();
+                    self.resend.clear();
                     self.wf_offline(w);
                     w.set_online(false);
                     w.set_problem(reason.into());
@@ -1319,17 +1378,13 @@ impl App {
                         self.open_computer(w, session, host);
                     }
                 }
-                Update::Data(ServerMsg::Queue { session_id, items })
-                    if self.computers.current.is_none() =>
-                {
-                    if let Some(c) = &mut self.chat
-                        && c.info.session_id == session_id
-                    {
-                        if let Some(s) = &mut self.sending_state {
-                            s.acked = true;
-                        }
-                        c.queue = items;
-                        show_queue(w, &c.queue);
+                Update::Data(ServerMsg::Queue {
+                    session_id,
+                    items,
+                    received,
+                }) => {
+                    if let Err(e) = self.vm_queue(w, session_id, items, received) {
+                        w.set_problem(e.to_string().into());
                     }
                 }
                 Update::Data(ServerMsg::ComputerQueue {
@@ -1364,6 +1419,7 @@ impl App {
                     {
                         self.archive_pending = None;
                     }
+                    self.computer_listed(computer_id, &sessions);
                     if self.computers.current == Some(computer_id)
                         && let Some(c) = &mut self.chat
                         && let Some(s) = sessions.iter().find(|s| s.session_id == c.info.session_id)
@@ -1409,6 +1465,9 @@ impl App {
                         self.vm_models = catalog;
                     }
                 }
+                // Först: felet för ett okänt meddelande räknar upp alla andra.
+                Update::Data(ServerMsg::Error { ref message })
+                    if self.delete_failed(w, message) => {}
                 Update::Data(ServerMsg::Error { message })
                     if message.contains("list_computers") || message.contains("model_catalog") =>
                 {
@@ -1434,10 +1493,11 @@ impl App {
                     w.set_readonly("Computer offline – reconnects automatically".into());
                     w.set_running(false);
                 }
-                Update::Data(ServerMsg::Sessions { sessions }) => {
+                Update::Data(ServerMsg::Sessions { sessions, deleted }) => {
                     if let Some(r) = &mut self.refresh_state {
                         r.got_sessions = true;
                     }
+                    self.sessions_deleted(w, &deleted);
                     if self
                         .archive_pending
                         .as_ref()
@@ -1671,36 +1731,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
     w.set_version(env!("CARGO_PKG_VERSION").into());
     #[cfg(not(target_os = "android"))]
     w.window().set_size(slint::LogicalSize::new(412., 915.));
-    let mut app = App {
-        settings,
-        path,
-        runtime: tokio::runtime::Runtime::new()?,
-        link: None,
-        sessions: vec![],
-        chat: None,
-        readonly_chat: None,
-        summary_runs: Default::default(),
-        tasks: Default::default(),
-        list_helpers: Default::default(),
-        daemon_task_subs: Default::default(),
-        computer_task_subs: Default::default(),
-        computers: Default::default(),
-        daemon: vec![],
-        cache: Default::default(),
-        updater: update::Updater::new(),
-        creation_sent: None,
-        usage_pending: None,
-        vm_models: Default::default(),
-        quotas: Default::default(),
-        browsing: None,
-        dir_path: String::new(),
-        dir_entries: vec![],
-        refresh_state: None,
-        sending_state: None,
-        toast: None,
-        archive_pending: None,
-        wf: Default::default(),
-    };
+    let mut app = App::new(settings, path, tokio::runtime::Runtime::new()?);
     if let Some(p) = app.settings.pairing.clone() {
         app.connect(&w, p);
         w.set_page(1);
@@ -1770,6 +1801,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.refresh_state = None;
         a.sending_state = None;
         a.archive_pending = None;
+        a.delete_pending.clear();
+        a.resend.clear();
         a.wf = Default::default();
         a.clear_toast(ui);
         ui.set_refresh_state(0);
@@ -2102,6 +2135,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
         {
             let id = Uuid::parse_str(&key)?;
             let session_id = c.info.session_id;
+            if !now && !a.recall_queued(ui, id)? {
+                return Ok(());
+            }
             a.send(match (a.computers.current, now) {
                 (None, true) => ClientMsg::QueueSendNow { session_id, id },
                 (None, false) => ClientMsg::QueueRemove { session_id, id },
@@ -2138,7 +2174,10 @@ pub fn run(dir: PathBuf) -> Result<()> {
             if !ui.get_readonly().is_empty() {
                 return Ok(());
             }
-            a.send(c.submit(a.computers.current, ui.get_running(), prompt.to_string()));
+            let msg = c.submit(a.computers.current, ui.get_running(), prompt.to_string());
+            if let Some(msg) = a.keep_queued(ui, msg)? {
+                a.send(msg);
+            }
             a.sending_state = Some(SendingState {
                 started: std::time::Instant::now(),
                 acked: false,

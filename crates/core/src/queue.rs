@@ -21,6 +21,10 @@ pub struct QueuedMessage {
     /// Skrivet eller skickat från telefonen till en chat på datorn, som då är strängare.
     #[serde(default)]
     pub from_phone: bool,
+    /// Överlämnat till agenten som arbetar, men inte bekräftat läst. Kan inte tas tillbaka;
+    /// gränssnittet visar det som "Sending…".
+    #[serde(default)]
+    pub sent: bool,
 }
 impl QueuedMessage {
     pub fn badge(&self) -> &'static str {
@@ -53,20 +57,82 @@ impl QueuedMessage {
 }
 pub const DURING_WORK: &str = "You · sent during work";
 
+/// Prompten för `/compact`. En sådan tur får inga köade meddelanden.
+pub const COMPACT_PROMPT: &str = "Summarize this conversation so a fresh agent can continue the \
+work: the goal, decisions made, what is done, what remains, and important files and commands. \
+Be concise (at most 300 words). Do not change any files.";
+
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Queue(pub Vec<QueuedMessage>);
 impl Queue {
     pub fn add(&mut self, text: String, source: Source) -> Uuid {
         let id = Uuid::new_v4();
+        self.add_with_id(id, text, source);
+        id
+    }
+    pub fn add_with_id(&mut self, id: Uuid, text: String, source: Source) {
         self.0.push(QueuedMessage {
             id,
             text,
             source,
             created_at: crate::now(),
             from_phone: false,
+            sent: false,
         });
-        id
+    }
+    /// Användaren tar bort meddelandet. Ett överlämnat går inte att ta tillbaka.
+    pub fn recall(&mut self, id: Uuid) -> bool {
+        if self.0.iter().any(|m| m.id == id && m.sent) {
+            return false;
+        }
+        self.remove(id).is_some()
+    }
+    // En utkorg är meddelanden till en VM:s kö som klienten sparar tills daemonen visat att
+    // den har dem, så att de inte försvinner om anslutningen bryts före svaret.
+
+    /// Utkorgen efter daemonens kö: det den innehåller eller har tagit emot är framme. En
+    /// äldre daemon (`received` saknas) tar inte våra id:n, så där räcker samma text.
+    pub fn confirm_queue(&mut self, items: &[QueuedMessage], received: Option<&[Uuid]>) -> bool {
+        let before = self.0.len();
+        self.0.retain(|m| {
+            !items
+                .iter()
+                .any(|i| i.id == m.id || (received.is_none() && i.text == m.text))
+                && !received.is_some_and(|r| r.contains(&m.id))
+        });
+        self.0.len() != before
+    }
+    /// Utkorgen efter ett `User`-inlägg: samma text efter att meddelandet skrevs är det.
+    pub fn confirm_user(&mut self, text: &str, at: i64) -> bool {
+        // VM:ens klocka får gå så här mycket efter klientens.
+        const SLACK: i64 = 5;
+        let Some(i) = self
+            .0
+            .iter()
+            .position(|m| m.text == text && at >= m.created_at - SLACK)
+        else {
+            return false;
+        };
+        self.0.remove(i);
+        true
+    }
+    /// Daemonens kö följd av det i utkorgen som inte nått den, för visning.
+    pub fn with_unsent(&self, mut items: Vec<QueuedMessage>) -> Vec<QueuedMessage> {
+        for m in &self.0 {
+            if !items.iter().any(|i| i.id == m.id) {
+                items.push(m.clone());
+            }
+        }
+        items
+    }
+    /// Turen är slut: det som inte bekräftats går med en senare. `true` om något ändrades.
+    pub fn reset_sent(&mut self) -> bool {
+        let mut changed = false;
+        for m in &mut self.0 {
+            changed |= std::mem::take(&mut m.sent);
+        }
+        changed
     }
     pub fn remove(&mut self, id: Uuid) -> Option<QueuedMessage> {
         let i = self.0.iter().position(|m| m.id == id)?;
@@ -112,6 +178,46 @@ mod tests {
         assert_eq!((i, item.id), (1, mine));
         assert_eq!(q.take_sendable(false), None);
         assert_eq!(q.take_sendable(true).unwrap().1.id, phone);
+    }
+    #[test]
+    fn a_handed_over_message_stays_until_read_or_reset() {
+        let mut q = Queue::default();
+        let a = q.add("a".into(), Source::User);
+        q.0[0].sent = true;
+        assert!(!q.recall(a));
+        let saved = serde_json::to_string(&q).unwrap();
+        assert_eq!(serde_json::from_str::<Queue>(&saved).unwrap(), q);
+        assert!(q.reset_sent());
+        assert!(!q.reset_sent());
+        assert!(q.recall(a));
+        assert!(q.is_empty());
+        // Sparat före `sent` fanns.
+        let old = format!(r#"[{{"id":"{a}","text":"a"}}]"#);
+        assert!(!serde_json::from_str::<Queue>(&old).unwrap().0[0].sent);
+    }
+    #[test]
+    fn only_proof_from_the_daemon_empties_an_outbox() {
+        let mut outbox = Queue::default();
+        let a = outbox.add("a".into(), Source::User);
+        let b = outbox.add("b".into(), Source::User);
+        let mut other = Queue::default();
+        other.add("a".into(), Source::User);
+
+        // En ny daemon går på id: samma text från en annan klient räcker inte.
+        assert!(!outbox.confirm_queue(&other.0, Some(&[])));
+        assert_eq!(outbox.with_unsent(other.0.clone()).len(), 3);
+        // Mottaget och redan levererat.
+        assert!(outbox.confirm_queue(&[], Some(&[a])));
+        assert_eq!(outbox.0[0].id, b);
+        // Gammal historik bekräftar inget.
+        assert!(!outbox.confirm_user("b", 1));
+        assert!(outbox.confirm_user("b", crate::now()));
+        assert!(outbox.is_empty());
+
+        // En äldre daemon ger meddelandet ett eget id.
+        outbox.add("a".into(), Source::User);
+        assert!(outbox.confirm_queue(&other.0, None));
+        assert!(outbox.is_empty());
     }
     #[test]
     fn ordered_force_and_remove() {

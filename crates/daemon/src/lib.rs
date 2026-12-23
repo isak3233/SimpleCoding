@@ -16,6 +16,7 @@ use sc_core::protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo};
 use sc_core::{AgentEvent, Project, RunMode, RunStatus, Session, Target};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -85,6 +86,12 @@ impl EventLog {
         if !c.column_exists(None, "sessions", "archived_at")? {
             c.execute_batch("ALTER TABLE sessions ADD COLUMN archived_at INTEGER")?;
         }
+        if !c.column_exists(None, "sessions", "deleted_at")? {
+            c.execute_batch("ALTER TABLE sessions ADD COLUMN deleted_at INTEGER")?;
+        }
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS received(id TEXT PRIMARY KEY, session_id TEXT NOT NULL)",
+        )?;
         Ok(EventLog(c))
     }
 
@@ -128,12 +135,53 @@ impl EventLog {
         )
     }
 
+    fn is_deleted(&self, session_id: Uuid) -> bool {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=? AND deleted_at IS NOT NULL)",
+                [session_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Lämnar en gravsten, även för en chat som inte setts här.
+    fn delete(&self, session_id: Uuid) -> rusqlite::Result<()> {
+        self.0.execute(
+            "INSERT INTO sessions (session_id,workdir,provider,title,yolo,updated_at,deleted_at)
+             VALUES (?1,'','claude','',0,unixepoch(),unixepoch())
+             ON CONFLICT(session_id) DO UPDATE SET deleted_at=COALESCE(deleted_at,unixepoch())",
+            [session_id.to_string()],
+        )?;
+        let ids = [
+            session_id.to_string(),
+            sc_core::side::side_id(session_id).to_string(),
+        ];
+        self.0.execute(
+            "DELETE FROM queues WHERE session_id IN (?1,?2)",
+            ids.clone(),
+        )?;
+        self.0
+            .execute("DELETE FROM received WHERE session_id IN (?1,?2)", ids)?;
+        Ok(())
+    }
+
+    /// Senast borttagna först.
+    fn deleted(&self) -> anyhow::Result<Vec<Uuid>> {
+        let mut stmt = self.0.prepare(
+            "SELECT session_id FROM sessions WHERE deleted_at IS NOT NULL
+             ORDER BY deleted_at DESC, rowid DESC LIMIT 500",
+        )?;
+        let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
+    }
+
     fn sessions(&self, runs: &HashMap<Uuid, Run>) -> anyhow::Result<Vec<SessionInfo>> {
         let mut stmt = self.0.prepare(
             "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
              (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id),
              template
-             FROM sessions s ORDER BY updated_at DESC, rowid DESC",
+             FROM sessions s WHERE deleted_at IS NULL ORDER BY updated_at DESC, rowid DESC",
         )?;
         let mut rows = stmt.query([])?;
         let mut sessions = Vec::new();
@@ -254,6 +302,8 @@ struct Run {
     restart: Option<Uuid>,
     /// Läget turen körs i. `Plan` blir `Manual` när planen godkänts.
     mode: RunMode,
+    /// `/compact`: det som lades in i turen skulle försvinna med den.
+    compact: bool,
 }
 
 pub struct Daemon {
@@ -267,6 +317,7 @@ pub struct Daemon {
     tx: broadcast::Sender<ServerMsg>,
     /// Programmet som startas som MCP-server (`<exe> mcp`). `None` = ingen delegering.
     mcp_exe: Option<PathBuf>,
+    stopping: AtomicBool,
 }
 
 impl Daemon {
@@ -288,6 +339,7 @@ impl Daemon {
             seqs: Mutex::new(HashMap::new()),
             tx,
             mcp_exe,
+            stopping: Default::default(),
         }))
     }
 
@@ -307,10 +359,12 @@ impl Daemon {
         *cursor += 1;
         let seq = *cursor;
         let msg = make(seq);
-        self.log
-            .lock()
-            .unwrap()
-            .append(session, seq, provider, &msg);
+        let log = self.log.lock().unwrap();
+        // Sena händelser får inte väcka en borttagen chat.
+        if log.is_deleted(session) {
+            return;
+        }
+        log.append(session, seq, provider, &msg);
         let _ = self.tx.send(msg);
     }
 
@@ -334,7 +388,13 @@ impl Daemon {
     }
 
     pub fn start(self: &Arc<Self>, run: RunSpec) -> Result<(), String> {
-        self.start_locked(run, &mut self.runs.lock().unwrap())
+        let id = run.session_id;
+        let mut runs = self.runs.lock().unwrap();
+        self.start_locked(run, &mut runs)?;
+        if let Err(e) = self.hand_over_queued(&runs, id) {
+            eprintln!("Queue: {e}");
+        }
+        Ok(())
     }
     fn start_locked(
         self: &Arc<Self>,
@@ -344,6 +404,9 @@ impl Daemon {
         let id = run.session_id;
         if runs.contains_key(&id) {
             return Err("Session is already running.".into());
+        }
+        if self.log.lock().unwrap().is_deleted(id) {
+            return Err(DELETED.into());
         }
         let store = sc_store::Store::open(&self.db_path).map_err(|e| e.to_string())?;
         let trusted = store.folder_trusted(&run.workdir);
@@ -358,6 +421,7 @@ impl Daemon {
         let mode = run.mode;
         let side = run.edits_only;
         let main = !run.edits_only && !run.hidden;
+        let compact = run.prompt.ends_with(sc_core::queue::COMPACT_PROMPT);
         let mut reply = String::new();
         let mut quota = false;
         let me = self.clone();
@@ -372,6 +436,7 @@ impl Daemon {
         if cfg!(test) {
             permissions.timeout = std::time::Duration::from_secs(2);
             permissions.plan_timeout = permissions.timeout;
+            permissions.echo_timeout = permissions.timeout;
         }
         let handle = sc_adapters::spawn_turn(permissions, &run, mcp, move |out| {
             if !registered {
@@ -381,6 +446,11 @@ impl Daemon {
                 registered = true;
             }
             match out {
+                RunOutput::Delivered(key) => {
+                    if let Err(e) = me.delivered(id, provider, key) {
+                        eprintln!("Queue: {e}");
+                    }
+                }
                 RunOutput::Event(event) => {
                     if let AgentEvent::ApprovalResolved {
                         answer, request, ..
@@ -440,7 +510,13 @@ impl Daemon {
                 RunOutput::Exit(status) => {
                     let mut runs = me.runs.lock().unwrap();
                     let restart = runs.remove(&id).is_some_and(|r| r.restart.is_some());
-                    let pause = quota || (status == RunStatus::Cancelled && !restart);
+                    // När tjänsten stängs pausas inget: `resume` levererar efter omstarten
+                    // det som turen inte hann läsa.
+                    let stopping = me.stopping.load(Ordering::SeqCst);
+                    if !stopping && let Err(e) = me.unsend(id) {
+                        eprintln!("Queue: {e}");
+                    }
+                    let pause = quota || (status == RunStatus::Cancelled && !restart && !stopping);
                     if main {
                         if pause {
                             let _ = me.log.lock().unwrap().0.execute(
@@ -462,6 +538,7 @@ impl Daemon {
                     });
                     if main
                         && !pause
+                        && !stopping
                         && let Err(e) = me.advance(&mut runs, id, restart)
                     {
                         eprintln!("Queue: {e}");
@@ -474,6 +551,7 @@ impl Daemon {
                                 session_id: sc_core::side::side_id(id),
                                 text: sc_core::side::to_main(&reply),
                                 source: sc_core::queue::Source::Side,
+                                id: None,
                             })
                         {
                             eprintln!("Side queue: {e}");
@@ -504,6 +582,7 @@ impl Daemon {
                 provider,
                 restart: None,
                 mode,
+                compact,
             },
         );
         let _ = ready.send(());
@@ -530,8 +609,51 @@ impl Daemon {
 
     fn set_mode(&self, session: Uuid, mode: RunMode) -> anyhow::Result<()> {
         // Låst även för `advance`, så att ett köat meddelande inte hinner före.
-        let _runs = self.runs.lock().unwrap();
-        self.log.lock().unwrap().set_mode(session, mode)
+        let runs = self.runs.lock().unwrap();
+        self.log.lock().unwrap().set_mode(session, mode)?;
+        // Ett meddelande som väntat på plan-läget kan nu få gå in i turen.
+        self.hand_over_queued(&runs, session)
+    }
+
+    /// Stoppar chatten och dess hjälpare och tar bort den för alltid.
+    fn delete_session(&self, session: Uuid) -> anyhow::Result<()> {
+        let mut runs = self.runs.lock().unwrap();
+        self.log.lock().unwrap().delete(session)?;
+        for id in [
+            session,
+            sc_core::side::side_id(session),
+            sc_core::summary::summary_id(session),
+        ] {
+            if let Some(run) = runs.get_mut(&id) {
+                run.restart = None;
+                run.handle.cancel();
+            }
+        }
+        if self.db_path.exists() {
+            let store = sc_store::Store::open(&self.db_path)?;
+            store.fail_running_tasks(session, "Chat deleted")?;
+            if store.session(session)?.is_some() {
+                store.delete_session(session)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sessions_msg(&self) -> ServerMsg {
+        let read = || -> anyhow::Result<(Vec<SessionInfo>, Vec<Uuid>)> {
+            let runs = self.runs.lock().unwrap();
+            let log = self.log.lock().unwrap();
+            Ok((log.sessions(&runs)?, log.deleted()?))
+        };
+        match read() {
+            Ok((mut sessions, deleted)) => {
+                self.attach_helper_counts(&mut sessions);
+                ServerMsg::Sessions { sessions, deleted }
+            }
+            Err(e) => ServerMsg::Error {
+                message: e.to_string(),
+            },
+        }
     }
 
     pub fn cancel(&self, session: Uuid) {
@@ -621,6 +743,7 @@ impl Daemon {
     /// Stoppar alla agenter innan processen avslutas, på under en sekund: skripten som
     /// startar om tjänsten utan systemd väntar inte längre.
     pub async fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
         let handles: Vec<_> = {
             let runs = self.runs.lock().unwrap();
             runs.values().map(|r| r.handle.clone()).collect()
@@ -652,6 +775,8 @@ pub async fn stop_signal() {
     }
     let _ = tokio::signal::ctrl_c().await;
 }
+
+const DELETED: &str = "This chat was deleted.";
 
 /// Ett fel som börjar körningen men aldrig startar processen visas som händelse + done.
 fn start_failed(daemon: &Daemon, session: Uuid, provider: sc_core::Provider, message: String) {
@@ -782,14 +907,45 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     ClientMsg::Start { run } => {
                         let id = run.session_id;
                         let provider = run.provider;
+                        let deleted = daemon.log.lock().unwrap().is_deleted(id);
                         let last = daemon.log.lock().unwrap().last_seq(id);
+                        if deleted {
+                            // Sparas inte, men klienten får inte vänta på turen.
+                            let error = ServerMsg::Event {
+                                at: sc_core::now(),
+                                session_id: id,
+                                seq: last + 1,
+                                event: AgentEvent::Error { quota: false, message: DELETED.into() },
+                            };
+                            let done = ServerMsg::Done {
+                                at: sc_core::now(),
+                                session_id: id,
+                                seq: last + 2,
+                                status: RunStatus::Error,
+                            };
+                            if !send(&mut socket, &error).await
+                                || !send(&mut socket, &done).await
+                                || !send(&mut socket, &daemon.sessions_msg()).await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         following.insert(id, last);
                         if let Err(e) = daemon.start(run) {
                             start_failed(&daemon, id, provider, e);
                         }
                     }
                     m @ (ClientMsg::QueueAdd { .. } | ClientMsg::QueueRemove { .. } | ClientMsg::QueueSendNow { .. }) => {
-                        if let Err(e) = daemon.change(m) {
+                        let id = match &m {
+                            ClientMsg::QueueAdd { session_id, .. } => Some(*session_id),
+                            _ => None,
+                        };
+                        if let Some(id) = id
+                            && daemon.log.lock().unwrap().is_deleted(id)
+                        {
+                            if !send(&mut socket, &daemon.sessions_msg()).await { break; }
+                        } else if let Err(e) = daemon.change(m) {
                             send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
                         }
                     }
@@ -803,6 +959,11 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         }
                     }
                     ClientMsg::Attach { session_id, after_seq } => {
+                        if daemon.log.lock().unwrap().is_deleted(session_id) {
+                            following.remove(&session_id);
+                            if !send(&mut socket, &daemon.sessions_msg()).await { break; }
+                            continue;
+                        }
                         // A followed chat may have events that are not sent yet. They must
                         // not be skipped, so never move forward past them.
                         let after_seq = following
@@ -821,38 +982,28 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         }
                     }
                     ClientMsg::Sessions => {
-                        let reply = {
-                            let runs = daemon.runs.lock().unwrap();
-                            match daemon.log.lock().unwrap().sessions(&runs) {
-                                Ok(mut sessions) => {
-                                    daemon.attach_helper_counts(&mut sessions);
-                                    ServerMsg::Sessions { sessions }
-                                }
-                                Err(e) => ServerMsg::Error { message: e.to_string() },
+                        if !send(&mut socket, &daemon.sessions_msg()).await { break; }
+                    }
+                    ClientMsg::DeleteSession { session_id } => {
+                        following.remove(&session_id);
+                        match daemon.delete_session(session_id) {
+                            Ok(()) => {
+                                let _ = daemon.tx.send(daemon.sessions_msg());
                             }
-                        };
-                        if !send(&mut socket, &reply).await { break; }
+                            Err(e) => {
+                                let message = e.to_string();
+                                if !send(&mut socket, &ServerMsg::Error { message }).await { break; }
+                            }
+                        }
                     }
                     ClientMsg::Archive { session_id, archived } => {
-                        let reply = {
-                            let runs = daemon.runs.lock().unwrap();
-                            let log = daemon.log.lock().unwrap();
-                            match log.set_archived(session_id, archived) {
-                                Ok(_) => match log.sessions(&runs) {
-                                    Ok(mut sessions) => {
-                                        daemon.attach_helper_counts(&mut sessions);
-                                        Ok(ServerMsg::Sessions { sessions })
-                                    }
-                                    Err(e) => Err(e.to_string()),
-                                },
-                                Err(e) => Err(e.to_string()),
+                        let result = daemon.log.lock().unwrap().set_archived(session_id, archived);
+                        match result {
+                            Ok(_) => {
+                                let _ = daemon.tx.send(daemon.sessions_msg());
                             }
-                        };
-                        match reply {
-                            Ok(sessions) => {
-                                let _ = daemon.tx.send(sessions);
-                            }
-                            Err(message) => {
+                            Err(e) => {
+                                let message = e.to_string();
                                 if !send(&mut socket, &ServerMsg::Error { message }).await { break; }
                             }
                         }
@@ -886,7 +1037,8 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     if following.contains_key(session_id) && !send(&mut socket, &daemon.snapshot(*session_id)).await { break; }
                     continue;
                 }
-                if let ServerMsg::Sessions { .. } = &msg {
+                if let ServerMsg::Sessions { deleted, .. } = &msg {
+                    following.retain(|id, _| !deleted.contains(id));
                     if !send(&mut socket, &msg).await { break; }
                     continue;
                 }

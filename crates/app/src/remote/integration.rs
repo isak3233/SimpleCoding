@@ -122,7 +122,7 @@ echo '{"type":"result","is_error":false,"usage":{}}'
         while !matches!(recv(&mut phone), ServerMsg::Done { .. }) {}
         let (mut desktop, _tunnel) = dial(&vm, TOKEN).unwrap();
         send(&mut desktop, ClientMsg::Sessions);
-        let ServerMsg::Sessions { sessions } = recv(&mut desktop) else {
+        let ServerMsg::Sessions { sessions, .. } = recv(&mut desktop) else {
             panic!("Expected sessions")
         };
         let info = &sessions[0];
@@ -332,6 +332,7 @@ fn computer_host() {
                 for out in rx {
                     let messages = match &out {
                         RunOutput::Event(e) => transcript.apply(e),
+                        RunOutput::Delivered(_) => Vec::new(),
                         RunOutput::Exit(status) => transcript.finish(*status),
                     };
                     for m in messages {
@@ -359,7 +360,8 @@ fn computer_host() {
             | Action::Cancel
             | Action::Enqueue(..)
             | Action::Remove(_)
-            | Action::SendNow(_) => {}
+            | Action::SendNow(_)
+            | Action::Delete => {}
         }
     }
 }

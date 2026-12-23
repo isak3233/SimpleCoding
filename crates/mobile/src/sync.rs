@@ -91,6 +91,20 @@ impl Cache {
         }
         Ok(page.more)
     }
+    /// Chatten är raderad i synken (på datorn).
+    pub fn is_deleted(&self, id: Uuid) -> bool {
+        self.sessions
+            .get(&id.to_string())
+            .is_some_and(|row| !row["deleted_at"].is_null())
+    }
+    /// Glömmer chatten här. En senare synk kan ge tillbaka den; den döljs då ändå.
+    pub fn remove(&mut self, id: Uuid) {
+        let id = id.to_string();
+        self.sessions.remove(&id);
+        let of_chat = |data: &Value| data["session_id"].as_str() == Some(id.as_str());
+        self.messages.retain(|_, m| !of_chat(&m.data));
+        self.tasks.retain(|_, task| !of_chat(task));
+    }
     pub fn merged(&self, daemon: &[SessionInfo]) -> Vec<SessionInfo> {
         let mut extra = vec![];
         for (id, row) in &self.sessions {

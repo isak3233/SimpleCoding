@@ -731,6 +731,7 @@ impl App {
                     core_wf::apply_ai_event(&mut run.text, &mut run.error, &event);
                 }
             }
+            RunOutput::Delivered(_) => {}
             RunOutput::Exit(status) => {
                 let Some(run) = self.wf.ai_run.take() else {
                     return;

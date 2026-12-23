@@ -2244,7 +2244,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                if input.text == "": Text { font-size: Type.body * Zoom.factor; overflow: elide; text: root.running ? "Type to queue a message for when " + root.agent + " finishes…" : "Describe a task for " + root.agent + "… (/ for commands)"; horizontal-alignment: left; width: parent.width; color: Ui.muted; vertical-alignment: center; }
+                                if input.text == "": Text { font-size: Type.body * Zoom.factor; overflow: elide; text: root.running ? "Message " + root.agent + "…" : "Describe a task for " + root.agent + "… (/ for commands)"; horizontal-alignment: left; width: parent.width; color: Ui.muted; vertical-alignment: center; }
 
                             }
                         }

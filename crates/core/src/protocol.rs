@@ -15,6 +15,8 @@ pub struct ComputerCapabilities {
     pub allow_approvals: bool,
     /// May the phone create, edit, and delete global workflows on this computer?
     pub allow_workflows: bool,
+    /// Does it understand `ComputerDelete`? Older desktops ignore it silently.
+    pub can_delete: bool,
 }
 impl Default for ComputerCapabilities {
     fn default() -> Self {
@@ -25,6 +27,7 @@ impl Default for ComputerCapabilities {
             allow_yolo: false,
             allow_approvals: true,
             allow_workflows: false,
+            can_delete: false,
         }
     }
 }
@@ -158,6 +161,9 @@ pub enum ClientMsg {
         text: String,
         #[serde(default)]
         source: crate::queue::Source,
+        /// Klientens id. Samma id läggs bara till en gång, så att den kan skicka igen.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<Uuid>,
     },
     QueueRemove {
         session_id: Uuid,
@@ -240,6 +246,10 @@ pub enum ClientMsg {
         session_id: Uuid,
         archived: bool,
     },
+    ComputerDelete {
+        computer_id: Uuid,
+        session_id: Uuid,
+    },
     ComputerHistory {
         #[serde(default)]
         approvals: Box<crate::Approvals>,
@@ -319,6 +329,10 @@ pub enum ClientMsg {
         session_id: Uuid,
         archived: bool,
     },
+    /// Stoppar chatten och tar bort den för alltid. Svaret är `Sessions` till alla.
+    DeleteSession {
+        session_id: Uuid,
+    },
     Workflow {
         op: WorkflowOp,
     },
@@ -360,6 +374,9 @@ pub enum ServerMsg {
         session_id: Uuid,
         #[serde(default)]
         items: Vec<crate::queue::QueuedMessage>,
+        /// Senast mottagna `QueueAdd::id`, även levererade. Saknas från en äldre daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        received: Option<Vec<Uuid>>,
     },
     ComputerQueueAdd {
         request_id: Uuid,
@@ -427,6 +444,10 @@ pub enum ServerMsg {
         request_id: Uuid,
         session_id: Uuid,
         archived: bool,
+    },
+    ComputerDelete {
+        request_id: Uuid,
+        session_id: Uuid,
     },
     ComputerWorkflow {
         request_id: Uuid,
@@ -507,6 +528,9 @@ pub enum ServerMsg {
     Sessions {
         #[serde(default)]
         sessions: Vec<SessionInfo>,
+        /// Senast borttagna chattar, som klienterna ska glömma.
+        #[serde(default)]
+        deleted: Vec<Uuid>,
     },
     Event {
         /// Unix seconds at emission. Zero means unknown (older daemons).
@@ -610,6 +634,40 @@ pub struct SessionInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_and_queue_ids_work_with_older_versions() {
+        let id = Uuid::nil();
+        let old = serde_json::json!({"type":"sessions","sessions":[]});
+        let ServerMsg::Sessions { deleted, .. } = serde_json::from_value(old).unwrap() else {
+            panic!()
+        };
+        assert!(deleted.is_empty());
+        let old = serde_json::json!({"type":"queue","session_id":id});
+        let ServerMsg::Queue { received, .. } = serde_json::from_value(old).unwrap() else {
+            panic!()
+        };
+        assert_eq!(received, None);
+        let old = serde_json::json!({"type":"queue_add","session_id":id,"text":"a"});
+        let ClientMsg::QueueAdd { id: chosen, .. } = serde_json::from_value(old).unwrap() else {
+            panic!()
+        };
+        assert_eq!(chosen, None);
+
+        // En äldre klient struntar i de nya fälten.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Old {
+            Sessions { sessions: Vec<SessionInfo> },
+        }
+        let new = serde_json::to_string(&ServerMsg::Sessions {
+            sessions: vec![],
+            deleted: vec![id],
+        })
+        .unwrap();
+        let Old::Sessions { sessions } = serde_json::from_str(&new).unwrap();
+        assert!(sessions.is_empty());
+    }
 
     #[test]
     fn computer_creation_has_safe_defaults_and_no_path() {
@@ -753,6 +811,7 @@ mod tests {
                     helper_total: 3,
                     helper_running: 1,
                 }],
+                deleted: vec![id],
             },
             ServerMsg::Event {
                 at: 123,
