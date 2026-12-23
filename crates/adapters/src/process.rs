@@ -4,6 +4,7 @@ use crate::discover::Program;
 #[path = "permissions.rs"]
 mod permissions;
 pub use permissions::Permissions;
+pub(crate) use permissions::PlanRun;
 use permissions::{Allowed, Pending};
 use sc_core::{AgentEvent, CommandSpec, EventParser, RunStatus};
 use std::io::{BufRead, BufReader, Read};
@@ -62,9 +63,19 @@ impl RunHandle {
         self.allowed.lock().unwrap().tools.iter().any(|t| t == tool)
     }
 
-    /// Kör turen något verktyg utan att fråga?
+    /// Kör turen något verktyg utan att fråga, nu eller när en plan godkänts?
     pub fn has_allowed(&self) -> bool {
-        !self.allowed.lock().unwrap().tools.is_empty()
+        let allowed = self.allowed.lock().unwrap();
+        !allowed.tools.is_empty() || !allowed.held.is_empty()
+    }
+
+    /// Väntar `answer_id` på att en plan godkänns?
+    pub fn asks_plan(&self, answer_id: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.request.id == answer_id && p.request.is_plan())
     }
 
     fn write(&self, value: serde_json::Value) -> bool {
@@ -207,16 +218,19 @@ pub fn spawn(
     parser: Box<dyn EventParser>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
-    spawn_input(cmd, parser, Permissions::default(), None, sink)
+    spawn_input(cmd, parser, Permissions::default(), None, None, sink)
 }
 pub(crate) fn spawn_input(
     mut cmd: Command,
     mut parser: Box<dyn EventParser>,
     permissions: Permissions,
     prompt: Option<&str>,
+    plan: Option<PlanRun>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
-    if prompt.is_some() {
+    // Claude med `--input-format stream-json`: stdin är öppet för frågor och svar.
+    let stream = prompt.is_some();
+    if stream {
         cmd.stdin(Stdio::piped());
     }
     let mut child = cmd.spawn()?;
@@ -227,7 +241,10 @@ pub(crate) fn spawn_input(
     let child = Arc::new(Mutex::new(Some(child)));
     let handle = RunHandle {
         pending: Default::default(),
-        allowed: Arc::new(Mutex::new(Allowed::new(permissions.allowed))),
+        allowed: Arc::new(Mutex::new(Allowed::new(
+            permissions.allowed,
+            plan.is_some(),
+        ))),
         input,
         child: child.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -289,7 +306,9 @@ pub(crate) fn spawn_input(
                 .extract_if(.., |p| p.decision.is_some() || Instant::now() >= p.deadline)
                 .collect();
             for p in ready {
-                sink(RunOutput::Event(p.resolve(&h.allowed, |v| h.write(v))));
+                sink(RunOutput::Event(
+                    p.resolve(&h.allowed, plan, |v| h.write(v)),
+                ));
             }
             let line = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
                 Ok(line) => line,
@@ -324,19 +343,26 @@ pub(crate) fn spawn_input(
             for e in events {
                 match &e {
                     AgentEvent::ApprovalRequested { request } => {
+                        let timeout = if request.is_plan() {
+                            permissions.plan_timeout
+                        } else {
+                            permissions.timeout
+                        };
                         let mut p = Pending {
                             request: request.clone(),
-                            deadline: Instant::now() + permissions.timeout,
+                            deadline: Instant::now() + timeout,
                             decision: None,
                             resets: 0,
                         };
-                        if h.allows(&request.tool) {
+                        if !request.is_plan() && h.allows(&request.tool) {
                             p.decide(
                                 sc_core::ApprovalAnswer::new(request.id.clone(), true, false),
                                 "Chat rule",
                                 &h.allowed,
                             );
-                            sink(RunOutput::Event(p.resolve(&h.allowed, |v| h.write(v))));
+                            sink(RunOutput::Event(
+                                p.resolve(&h.allowed, plan, |v| h.write(v)),
+                            ));
                             continue;
                         }
                         h.pending.lock().unwrap().push(p);
@@ -346,6 +372,12 @@ pub(crate) fn spawn_input(
                         finished = Some(*ok)
                     }
                     AgentEvent::Error { .. } => had_error = true,
+                    // Efter init, så att prompten alltid är det första CLI:t läser.
+                    AgentEvent::Started { .. } if stream => {
+                        h.write(serde_json::json!({"type":"control_request",
+                            "request_id":crate::parse::SETTINGS_REQUEST,
+                            "request":{"subtype":"get_settings"}}));
+                    }
                     _ => {}
                 }
                 sink(RunOutput::Event(e));
@@ -353,7 +385,7 @@ pub(crate) fn spawn_input(
         }
         let abandoned = std::mem::take(&mut *h.pending.lock().unwrap());
         for p in abandoned {
-            sink(RunOutput::Event(p.resolve(&h.allowed, |_| false)));
+            sink(RunOutput::Event(p.resolve(&h.allowed, plan, |_| false)));
         }
         drop(readers);
         let exit = child.lock().unwrap().take().map(|mut c| c.wait());
@@ -438,6 +470,7 @@ mod tests {
             Box::new(ClaudeParser::default()),
             Permissions::default(),
             Some("first\nline"),
+            None,
             move |out| {
                 if let RunOutput::Exit(status) = out {
                     tx.send(status).unwrap();
@@ -486,6 +519,7 @@ mod tests {
             Box::new(ClaudeParser::default()),
             permissions,
             Some("go"),
+            None,
             move |out| {
                 let _ = tx.send(out);
             },
@@ -510,6 +544,82 @@ mod tests {
             "User"
         ));
         assert_eq!(next(), "User");
+    }
+
+    #[test]
+    fn a_plan_waits_for_the_user_despite_rules_and_then_uses_them() {
+        let ask = |id: &str, tool: &str, input: &str| {
+            format!(
+                r#"echo '{{"type":"control_request","request_id":"{id}","request":{{"subtype":"can_use_tool","tool_name":"{tool}","input":{input}}}}}'"#
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // The settings question comes after init; the answers are kept for the asserts.
+        let script = format!(
+            r#"read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"s"}}'
+read -r settings; echo "$settings" >> in
+{}
+read -r a; echo "$a" >> in
+{}
+read -r b; echo "$b" >> in
+{}
+read -r c; echo "$c" >> in
+echo '{{"type":"result","is_error":false,"usage":{{}}}}'"#,
+            ask("bash", "Bash", r#"{"command":"ls"}"#),
+            ask("plan", "ExitPlanMode", r##"{"plan":"# P"}"##),
+            ask("again", "Bash", r#"{"command":"ls"}"#),
+        );
+        let mut cmd = sh(&script);
+        cmd.current_dir(dir.path());
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_input(
+            cmd,
+            Box::new(ClaudeParser::default()),
+            Permissions {
+                allowed: vec!["Bash".into(), "ExitPlanMode".into()],
+                ..Default::default()
+            },
+            Some("go"),
+            Some(PlanRun {
+                full_access: true,
+                delegation: false,
+            }),
+            move |out| {
+                let _ = tx.send(out);
+            },
+        )
+        .unwrap();
+        let mut asked = Vec::new();
+        let mut answered = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                RunOutput::Event(AgentEvent::ApprovalRequested { request }) => {
+                    assert_eq!(handle.asks_plan(&request.id), request.is_plan());
+                    asked.push(request.id.clone());
+                    assert!(handle.has_allowed());
+                    assert!(handle.answer(
+                        sc_core::ApprovalAnswer::new(request.id, true, false),
+                        "User"
+                    ));
+                }
+                RunOutput::Event(AgentEvent::ApprovalResolved { by, .. }) => answered.push(by),
+                RunOutput::Exit(status) => {
+                    assert_eq!(status, RunStatus::Done);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(asked, ["bash", "plan"]);
+        assert_eq!(answered, ["User", "User", "Chat rule"]);
+        let input = std::fs::read_to_string(dir.path().join("in")).unwrap();
+        assert!(
+            input.lines().next().unwrap().contains("get_settings"),
+            "{input}"
+        );
+        assert!(input.lines().nth(2).unwrap().contains("bypassPermissions"));
+        assert!(!input.lines().nth(3).unwrap().contains("updatedPermissions"));
     }
 
     #[test]

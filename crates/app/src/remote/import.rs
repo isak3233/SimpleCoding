@@ -4,7 +4,7 @@ use super::{seq_key, stored_seq};
 use crate::chat::Transcript;
 use sc_adapters::process::RunOutput;
 use sc_core::protocol::{ClientMsg, SessionInfo};
-use sc_core::{AgentEvent, Message, Project, Session, Target};
+use sc_core::{AgentEvent, Message, Project, RunMode, Session, Target};
 use sc_store::{Result, Store};
 use std::collections::{HashMap, VecDeque};
 use uuid::Uuid;
@@ -46,10 +46,17 @@ fn create(store: &Store, target: Target, info: &SessionInfo) -> Result<()> {
     s.title.clone_from(&info.title);
     s.model.clone_from(&info.model);
     s.yolo = info.yolo;
+    s.mode = info.mode;
     s.archived = info.archived;
     s.conversation_id.clone_from(&info.conversation_id);
     s.updated_at = info.updated_at.saturating_mul(1000);
-    store.insert_session_if_missing(&s)
+    store.insert_session_if_missing(&s)?;
+    store.set_meta(&mode_seq_key(s.id), &info.last_seq.to_string())
+}
+
+/// Händelser till och med detta nummer ingick redan i `SessionInfo.mode` när chatten hämtades.
+fn mode_seq_key(id: Uuid) -> String {
+    format!("remote_mode_seq:{id}")
 }
 
 pub(super) fn discover(
@@ -241,6 +248,25 @@ impl Imports {
                     ..
                 })
             ));
+        match &out {
+            RunOutput::Event(AgentEvent::Model { model, effort }) => {
+                store.set_used_model(id, model, effort.as_deref())?;
+            }
+            RunOutput::Event(AgentEvent::ApprovalResolved {
+                request, answer, ..
+            }) if answer.allow
+                && request.is_plan()
+                && s.mode == RunMode::Plan
+                && seq
+                    > store
+                        .meta(&mode_seq_key(id))?
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0) =>
+            {
+                store.update_session(id, |s| s.mode = RunMode::Manual)?;
+            }
+            _ => {}
+        }
         for msg in replay.convert(seq, out) {
             store.add_message(&msg)?;
             replay.changed = true;
@@ -313,6 +339,59 @@ mod tests {
             .unwrap();
         assert!(store.approval_card(id).unwrap().pending.is_empty());
         assert!(store.allowed_tools(id).is_empty());
+    }
+
+    #[test]
+    fn an_approved_plan_ends_plan_mode_and_models_are_saved() {
+        let store = Store::in_memory().unwrap();
+        let project = Project::new("/demo", Target::Remote { name: "vm".into() });
+        store.upsert_project(&project).unwrap();
+        let mut session = Session::new(&project, Provider::Claude);
+        session.mode = RunMode::Plan;
+        store.upsert_session(&session).unwrap();
+        let id = session.id;
+        let resolved = |allow| {
+            RunOutput::Event(AgentEvent::ApprovalResolved {
+                request: Box::new(sc_core::ApprovalRequest {
+                    id: "p".into(),
+                    session_id: id,
+                    tool: sc_core::approval::EXIT_PLAN_MODE.into(),
+                    summary: "Plan".into(),
+                    input_json: r#"{"plan":"Plan"}"#.into(),
+                    created_at: 1,
+                }),
+                answer: sc_core::ApprovalAnswer::new("p".into(), allow, false),
+                by: "Android".into(),
+                at: 2,
+            })
+        };
+        let accept = |seq, out| {
+            Imports::default()
+                .accept(&store, "vm", id, seq, out)
+                .unwrap();
+        };
+        let mode = || store.session(id).unwrap().unwrap().mode;
+        accept(1, resolved(false));
+        assert_eq!(mode(), RunMode::Plan);
+        // Already part of the mode the chat was created with.
+        store.set_meta(&mode_seq_key(id), "5").unwrap();
+        accept(3, resolved(true));
+        assert_eq!(mode(), RunMode::Plan);
+        accept(6, resolved(true));
+        assert_eq!(mode(), RunMode::Manual);
+        let messages = store.messages(id).unwrap().len();
+        accept(
+            7,
+            RunOutput::Event(AgentEvent::Model {
+                model: "claude-sonnet-5-6".into(),
+                effort: None,
+            }),
+        );
+        assert_eq!(
+            store.used_model(id),
+            Some(("claude-sonnet-5-6".into(), None))
+        );
+        assert_eq!(store.messages(id).unwrap().len(), messages);
     }
 
     #[test]
@@ -463,6 +542,7 @@ mod tests {
             last_seq: 5,
             conversation_id: None,
             yolo: false,
+            mode: Default::default(),
             archived: false,
             archived_at: None,
             helper_total: 0,
@@ -516,6 +596,7 @@ mod tests {
             last_seq: 3,
             conversation_id: None,
             yolo: false,
+            mode: Default::default(),
             archived,
             archived_at,
             helper_total: 0,
@@ -603,6 +684,7 @@ mod tests {
             last_seq,
             conversation_id: None,
             yolo: false,
+            mode: Default::default(),
             archived,
             archived_at,
             helper_total: 0,

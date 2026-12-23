@@ -1,5 +1,5 @@
 use sc_core::{
-    AgentEvent as E, Role, RunStatus,
+    AgentEvent as E, Role, RunMode, RunStatus,
     protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo},
     summary::Activity,
     workflows::format_instructions,
@@ -164,22 +164,25 @@ impl Chat {
     pub fn start(&self, prompt: String) -> ClientMsg {
         let s = &self.info;
         let instructions = format_instructions(self.workflow_text.as_deref());
-        ClientMsg::Start {
-            run: RunSpec {
-                session_id: s.session_id,
-                provider: s.provider,
-                model: s.model.clone(),
-                workdir: s.workdir.clone(),
-                prompt,
-                resume: s.conversation_id.clone(),
-                yolo: s.yolo,
-                delegation: true,
-                effort: None,
-                instructions: Some(instructions),
-                edits_only: false,
-                hidden: false,
+        ClientMsg::start(RunSpec {
+            session_id: s.session_id,
+            provider: s.provider,
+            model: s.model.clone(),
+            workdir: s.workdir.clone(),
+            prompt,
+            resume: s.conversation_id.clone(),
+            yolo: s.yolo,
+            delegation: true,
+            effort: None,
+            instructions: Some(instructions),
+            edits_only: false,
+            hidden: false,
+            mode: if s.provider.modes().contains(&s.mode) {
+                s.mode
+            } else {
+                RunMode::Manual
             },
-        }
+        })
     }
     fn push(&mut self, role: Role, label: &str, text: String, error: bool, at: i64) {
         self.stream = None;
@@ -333,6 +336,14 @@ impl Chat {
                         by,
                         at: resolved_at,
                     } => {
+                        // Older events are already part of `info.mode`.
+                        if answer.allow
+                            && request.is_plan()
+                            && seq > self.info.last_seq
+                            && self.info.mode == RunMode::Plan
+                        {
+                            self.info.mode = RunMode::Manual;
+                        }
                         let entry = sc_core::approval::format_resolved(&request, &answer, &by);
                         let text = sc_core::approval::compact_text(&entry.body, &entry.detail);
                         let stream = self.stream;
@@ -407,6 +418,40 @@ fn computer_history_can_resume_a_partial_reply() {
 mod tests {
     use super::*;
     use uuid::Uuid;
+    #[test]
+    fn a_plan_chat_starts_with_start_plan_until_the_plan_is_approved() {
+        let mut chat = Chat::new(crate::session("/repo", 0, "", false), None, None);
+        chat.info.mode = RunMode::Plan;
+        let ClientMsg::StartPlan { run } = chat.start("plan".into()) else {
+            panic!()
+        };
+        assert_eq!(run.mode, RunMode::Plan);
+        let session_id = chat.info.session_id;
+        chat.apply(ServerMsg::Event {
+            at: 0,
+            session_id,
+            seq: 1,
+            event: E::ApprovalResolved {
+                request: Box::new(sc_core::ApprovalRequest {
+                    id: "p".into(),
+                    session_id,
+                    tool: sc_core::approval::EXIT_PLAN_MODE.into(),
+                    summary: "Plan".into(),
+                    input_json: "{}".into(),
+                    created_at: 0,
+                }),
+                answer: sc_core::ApprovalAnswer::new("p".into(), true, false),
+                by: "Android".into(),
+                at: 1,
+            },
+        });
+        assert!(matches!(chat.start("go".into()), ClientMsg::Start { .. }));
+        // Codex has no plan mode, so it never gets the plan message.
+        chat.info.provider = sc_core::Provider::Codex;
+        chat.info.mode = RunMode::Plan;
+        assert!(matches!(chat.start("go".into()), ClientMsg::Start { .. }));
+    }
+
     #[test]
     fn approval_replay_cannot_reopen_a_resolved_card() {
         let mut chat = Chat::new(crate::session("/repo", 0, "", false), None, None);

@@ -350,6 +350,7 @@ impl Transcript {
             | AgentEvent::Log { .. }
             | AgentEvent::Context { .. }
             | AgentEvent::Limits { .. }
+            | AgentEvent::Model { .. }
             | AgentEvent::Unknown => {}
         }
         done

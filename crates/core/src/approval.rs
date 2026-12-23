@@ -33,6 +33,9 @@ impl ApprovalAnswer {
     }
 }
 
+/// Claudes verktyg för att lämna plan-läget. Godkänns aldrig automatiskt.
+pub const EXIT_PLAN_MODE: &str = "ExitPlanMode";
+
 /// The most characters of one field that the approval card shows.
 const SHOWN_LIMIT: usize = 20_000;
 /// A summary longer than this may not fit on the card's one line.
@@ -49,6 +52,18 @@ pub struct ApprovalText {
 }
 
 impl ApprovalRequest {
+    /// Är det en plan som väntar på att godkännas?
+    pub fn is_plan(&self) -> bool {
+        self.tool == EXIT_PLAN_MODE
+    }
+
+    /// Planens Markdown.
+    fn plan(&self) -> Option<String> {
+        let input: serde_json::Value = serde_json::from_str(&self.input_json).ok()?;
+        let plan = input.get("plan")?.as_str()?.trim();
+        (self.is_plan() && !plan.is_empty()).then(|| plan.to_owned())
+    }
+
     pub fn shown(&self) -> ApprovalText {
         let summary = shown_text(&self.full_summary());
         let cut = summary.contains('\n') || summary.chars().nth(LINE_LIMIT).is_some();
@@ -63,6 +78,9 @@ impl ApprovalRequest {
     /// Summaries are sent with line breaks collapsed to spaces, which can make
     /// two commands read as one. Show the command from the input in that case.
     fn full_summary(&self) -> String {
+        if let Some(plan) = self.plan() {
+            return plan;
+        }
         let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         serde_json::from_str::<serde_json::Value>(&self.input_json)
             .ok()
@@ -227,6 +245,22 @@ mod tests {
             input_json: input_json.into(),
             created_at: 0,
         }
+    }
+
+    #[test]
+    fn a_plan_is_shown_as_its_markdown() {
+        let mut r = request(
+            "Fix it",
+            r##"{"plan":"# Fix it\n\n- one","planFilePath":"/p"}"##,
+        );
+        // Only the plan tool: another tool with a `plan` field keeps its summary.
+        assert!(!r.is_plan());
+        assert_eq!(r.shown().summary, "Fix it");
+        r.tool = EXIT_PLAN_MODE.into();
+        assert!(r.is_plan());
+        let shown = r.shown();
+        assert_eq!(shown.summary, "# Fix it\n\n- one");
+        assert!(shown.cut);
     }
 
     #[test]

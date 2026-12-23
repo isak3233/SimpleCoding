@@ -2,7 +2,7 @@
 use crate::chat::Transcript;
 use sc_adapters::process::RunOutput;
 use sc_core::{
-    Project, Provider, Role, RunStatus, Session, Target,
+    Project, Provider, Role, RunMode, RunStatus, Session, Target,
     protocol::{ClientMsg, HistoryItem, RunSpec, ServerMsg, SessionInfo},
     protocol::{
         ComputerCapabilities, ComputerProject, ComputerProvider, ComputerWorkflow, NewComputerChat,
@@ -31,6 +31,7 @@ pub fn own_projects(store: &Store) -> sc_store::Result<Vec<Project>> {
 
 /// Får telefonens text läggas in i en tur som redan pågår? Annars väntar den i kön, för
 /// turen kan köra verktyg som användaren bara godkänt för sina egna meddelanden.
+/// `has_allowed`: turen kör något utan att fråga (*Always allow* eller Auto).
 pub fn may_inject(run_yolo: bool, has_allowed: bool, allow_approvals: bool) -> bool {
     run_yolo || !has_allowed || allow_approvals
 }
@@ -368,6 +369,7 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
             last_seq: 0,
             conversation_id: None,
             yolo: false,
+            mode: s.mode,
             archived: s.archived,
             archived_at: None,
             helper_total: 0,
@@ -447,6 +449,7 @@ pub fn validate(
     session: Option<&Session>,
     owned: bool,
     running_yolo: bool,
+    answers_plan: bool,
     action: &Action,
     config: &sc_core::config::Config,
 ) -> Result<(), &'static str> {
@@ -462,6 +465,15 @@ pub fn validate(
             Err(YOLO_OFF)
         }
         Action::Answer(a) if a.allow && !config.allow_phone_approvals => Err(APPROVALS_OFF),
+        // I en Full access-chat slår en godkänd plan på Full access.
+        Action::Answer(a)
+            if a.allow
+                && answers_plan
+                && (session.yolo || running_yolo)
+                && !config.allow_phone_yolo =>
+        {
+            Err(YOLO_OFF)
+        }
         _ => Ok(()),
     }
 }
@@ -575,6 +587,11 @@ pub fn turn(session: &Session, prompt: String, instructions: String) -> RunSpec 
         instructions: Some(instructions),
         edits_only: false,
         hidden: false,
+        mode: if session.leader.modes().contains(&session.mode) {
+            session.mode
+        } else {
+            RunMode::Manual
+        },
     }
 }
 
@@ -698,7 +715,7 @@ mod tests {
         let mut s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
         let config = Default::default();
         let validate =
-            |s: Option<&Session>, action: &Action| validate(s, true, false, action, &config);
+            |s: Option<&Session>, action: &Action| validate(s, true, false, false, action, &config);
         let send = Action::Send("hello".into());
         assert!(validate(None, &send).is_err());
         assert!(validate(Some(&s), &send).is_ok());
@@ -710,14 +727,21 @@ mod tests {
             &Action::Archive(true),
             &Action::Archive(false),
         ] {
-            let result = super::validate(Some(&s), false, false, action, &config);
+            let result = super::validate(Some(&s), false, false, false, action, &config);
             assert_eq!(result, Err(NOT_OWNED));
         }
         s.archived = true;
         assert!(validate(Some(&s), &Action::Open { helpers: true }).is_ok());
         assert!(validate(Some(&s), &Action::Archive(false)).is_ok());
         assert_eq!(
-            super::validate(Some(&s), false, false, &Action::Archive(false), &config),
+            super::validate(
+                Some(&s),
+                false,
+                false,
+                false,
+                &Action::Archive(false),
+                &config
+            ),
             Err(NOT_OWNED)
         );
         s.archived = false;
@@ -769,15 +793,18 @@ mod tests {
         ];
         for action in &sends {
             s.yolo = false;
-            assert_eq!(validate(Some(&s), true, false, action, &config), Ok(()));
+            assert_eq!(
+                validate(Some(&s), true, false, false, action, &config),
+                Ok(())
+            );
             // Turned off while the agent still runs with it.
             assert_eq!(
-                validate(Some(&s), true, true, action, &config),
+                validate(Some(&s), true, true, false, action, &config),
                 Err(YOLO_OFF)
             );
             s.yolo = true;
             assert_eq!(
-                validate(Some(&s), true, false, action, &config),
+                validate(Some(&s), true, false, false, action, &config),
                 Err(YOLO_OFF)
             );
         }
@@ -786,11 +813,17 @@ mod tests {
             Action::Remove(Uuid::nil()),
             Action::Cancel,
         ] {
-            assert_eq!(validate(Some(&s), true, false, &action, &config), Ok(()));
+            assert_eq!(
+                validate(Some(&s), true, false, false, &action, &config),
+                Ok(())
+            );
         }
         config.allow_phone_yolo = true;
         for action in &sends {
-            assert_eq!(validate(Some(&s), true, false, action, &config), Ok(()));
+            assert_eq!(
+                validate(Some(&s), true, false, false, action, &config),
+                Ok(())
+            );
         }
     }
 
@@ -813,16 +846,16 @@ mod tests {
             .2
         };
         assert_eq!(
-            validate(Some(&s), true, false, &action(true), &config),
+            validate(Some(&s), true, false, false, &action(true), &config),
             Err(APPROVALS_OFF)
         );
         assert_eq!(
-            validate(Some(&s), true, false, &action(false), &config),
+            validate(Some(&s), true, false, false, &action(false), &config),
             Ok(())
         );
         config.allow_phone_approvals = true;
         assert_eq!(
-            validate(Some(&s), true, false, &action(true), &config),
+            validate(Some(&s), true, false, false, &action(true), &config),
             Ok(())
         );
         for allow in [true, false] {
@@ -830,6 +863,40 @@ mod tests {
                 matches!(action(allow), Action::Answer(a) if a.allow == allow && !a.always_for_chat && a.message.is_none())
             );
         }
+    }
+
+    #[test]
+    fn a_phone_approves_a_plan_only_where_it_may_unlock_what_follows() {
+        let mut s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
+        let mut config = sc_core::config::Config::default();
+        let yes = Action::Answer(sc_core::ApprovalAnswer::new("p".into(), true, false));
+        let no = Action::Answer(sc_core::ApprovalAnswer::new("p".into(), false, false));
+        let check = |s: &Session, running_yolo, action: &Action, config: &_| {
+            validate(Some(s), true, running_yolo, true, action, config)
+        };
+        assert_eq!(check(&s, false, &yes, &config), Err(APPROVALS_OFF));
+        config.allow_phone_approvals = true;
+        assert_eq!(check(&s, false, &yes, &config), Ok(()));
+        assert_eq!(check(&s, true, &yes, &config), Err(YOLO_OFF));
+        s.yolo = true;
+        assert_eq!(check(&s, false, &yes, &config), Err(YOLO_OFF));
+        assert_eq!(check(&s, false, &no, &config), Ok(()));
+        config.allow_phone_yolo = true;
+        assert_eq!(check(&s, true, &yes, &config), Ok(()));
+    }
+
+    #[test]
+    fn a_turn_takes_the_chats_mode_if_the_agent_has_it() {
+        let mut s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
+        s.mode = RunMode::Plan;
+        let mode = |s: &Session| turn(s, "x".into(), String::new()).mode;
+        assert_eq!(mode(&s), RunMode::Plan);
+        s.leader = Provider::Codex;
+        assert_eq!(mode(&s), RunMode::Manual);
+        s.mode = RunMode::Auto;
+        assert_eq!(mode(&s), RunMode::Auto);
+        let owned = HashSet::from([s.id]);
+        assert_eq!(sessions(&[s], &owned)[0].mode, RunMode::Auto);
     }
 
     #[test]

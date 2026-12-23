@@ -142,6 +142,7 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
         last_seq: 0,
         conversation_id: None,
         yolo,
+        mode: Default::default(),
         archived: false,
         archived_at: None,
         helper_total: 0,

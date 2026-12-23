@@ -8,9 +8,9 @@ mod import;
 use crate::app::{App, post};
 use crate::relay::{self, Action};
 use sc_adapters::process::RunOutput;
-use sc_core::AgentEvent;
 use sc_core::config::RemoteTarget;
 use sc_core::protocol::{ClientMsg, RunSpec, ServerMsg};
+use sc_core::{AgentEvent, RunMode};
 use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::process::{Child, Stdio};
@@ -30,6 +30,10 @@ pub struct Connection {
     following: HashSet<Uuid>,
     checked_tasks: HashSet<Uuid>,
     relay: relay::Relay,
+    /// Turer startade med `StartPlan`, ifall daemonen är för gammal för det.
+    plan_starts: HashSet<Uuid>,
+    /// Daemonen känner inte till körlägen.
+    lacks_plan: bool,
 }
 
 pub struct Tunnel {
@@ -93,6 +97,42 @@ fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port())
+}
+
+/// Visas när VM:ens agenttjänst är för gammal för plan-läget.
+pub const NO_PLAN: &str = "Update the agent service on the VM to use plan mode.";
+
+/// Har VM:en vägrat ett meddelande om körlägen?
+pub fn lacks_plan(app: &App, name: &str) -> bool {
+    app.remote
+        .connections
+        .get(name)
+        .is_some_and(|c| c.lacks_plan)
+}
+
+/// En äldre daemon startade inte turerna. Utan detta skulle chattarna stå som körande.
+fn plan_rejected(app: &mut App, name: &str) {
+    let Some(c) = app.remote.connections.get_mut(name) else {
+        return;
+    };
+    c.lacks_plan = true;
+    let rejected = std::mem::take(&mut c.plan_starts);
+    for id in &rejected {
+        c.following.remove(id);
+        app.remote.started.remove(id);
+    }
+    for id in rejected {
+        if app.has_run(id) {
+            app.on_output(
+                id,
+                RunOutput::Event(AgentEvent::Error {
+                    quota: false,
+                    message: NO_PLAN.into(),
+                }),
+            );
+            app.on_output(id, RunOutput::Exit(sc_core::RunStatus::Error));
+        }
+    }
 }
 
 /// Startar SSH-tunneln och väntar tills porten svarar.
@@ -300,6 +340,8 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
             following: Default::default(),
             checked_tasks: Default::default(),
             relay: Default::default(),
+            plan_starts: Default::default(),
+            lacks_plan: false,
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
@@ -449,13 +491,12 @@ pub fn publish_queue(app: &App, session_id: Uuid) {
 pub fn start(app: &mut App, name: &str, run: RunSpec) -> Result<RemoteRun, String> {
     let tx = connection(app, name)?;
     let session_id = run.session_id;
-    app.remote
-        .connections
-        .get_mut(name)
-        .unwrap()
-        .following
-        .insert(session_id);
-    tx.send(ClientMsg::Start { run })
+    let c = app.remote.connections.get_mut(name).unwrap();
+    c.following.insert(session_id);
+    if run.mode == RunMode::Plan {
+        c.plan_starts.insert(session_id);
+    }
+    tx.send(ClientMsg::start(run))
         .map_err(|_| "Daemon connection closed.".to_string())?;
     app.remote.started.insert(session_id);
     Ok(RemoteRun { session_id, tx })
@@ -661,6 +702,18 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
         | ServerMsg::Usage { .. }
         | ServerMsg::Workflows { .. }
         | ServerMsg::WorkflowText { .. } => Ok(()),
+        // Först: felet räknar upp alla meddelanden daemonen känner till.
+        ServerMsg::Error { ref message } if message.contains("unknown variant `start_plan`") => {
+            plan_rejected(app, name);
+            Ok(())
+        }
+        ServerMsg::Error { ref message } if message.contains("unknown variant `set_mode`") => {
+            if let Some(c) = app.remote.connections.get_mut(name) {
+                c.lacks_plan = true;
+            }
+            app.status(NO_PLAN);
+            Ok(())
+        }
         ServerMsg::Error { ref message }
             if [
                 "register_computer",
@@ -939,6 +992,7 @@ fn handle_phone_workflow(
 
 fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) {
     let running_yolo = app.runs_with_full_access(id);
+    let plan = matches!(&action, Action::Answer(a) if app.answers_plan(id, &a.id));
     let Some(c) = app
         .remote
         .connections
@@ -950,9 +1004,15 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
     let tx = c.tx.clone();
     let stored = app.store.session(id).ok().flatten();
     let owned = app.store.owned_sessions().is_ok_and(|o| o.contains(&id));
-    if let Err(message) =
-        relay::validate(stored.as_ref(), owned, running_yolo, &action, &app.config)
-    {
+    let valid = relay::validate(
+        stored.as_ref(),
+        owned,
+        running_yolo,
+        plan,
+        &action,
+        &app.config,
+    );
+    if let Err(message) = valid {
         let _ = tx.send(ClientMsg::ComputerError {
             request_id,
             message: message.into(),

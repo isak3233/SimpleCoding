@@ -13,7 +13,7 @@ use axum::{Router, routing::get};
 use rusqlite::{Connection, params};
 use sc_adapters::process::{RunHandle, RunOutput};
 use sc_core::protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo};
-use sc_core::{AgentEvent, Project, RunStatus, Session, Target};
+use sc_core::{AgentEvent, Project, RunMode, RunStatus, Session, Target};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -131,7 +131,8 @@ impl EventLog {
     fn sessions(&self, runs: &HashMap<Uuid, Run>) -> anyhow::Result<Vec<SessionInfo>> {
         let mut stmt = self.0.prepare(
             "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
-             (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id)
+             (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id),
+             template
              FROM sessions s ORDER BY updated_at DESC, rowid DESC",
         )?;
         let mut rows = stmt.query([])?;
@@ -150,6 +151,11 @@ impl EventLog {
                 model: row.get(3)?,
                 title: row.get(4)?,
                 yolo: row.get(5)?,
+                mode: row
+                    .get::<_, Option<String>>(11)?
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|t| Some(RunMode::from_id(t["mode"].as_str()?)))
+                    .unwrap_or_default(),
                 updated_at: row.get(6)?,
                 conversation_id: row.get(7)?,
                 archived: row.get(8)?,
@@ -246,6 +252,8 @@ struct Run {
     handle: RunHandle,
     provider: sc_core::Provider,
     restart: Option<Uuid>,
+    /// Läget turen körs i. `Plan` blir `Manual` när planen godkänts.
+    mode: RunMode,
 }
 
 pub struct Daemon {
@@ -347,6 +355,7 @@ impl Daemon {
             _ => None,
         };
         let provider = run.provider;
+        let mode = run.mode;
         let side = run.edits_only;
         let main = !run.edits_only && !run.hidden;
         let mut reply = String::new();
@@ -355,14 +364,15 @@ impl Daemon {
         // Processen kan svara direkt. Vänta på registrering och User före första utdata.
         let (ready, wait) = std::sync::mpsc::channel();
         let mut registered = false;
-        let permissions = sc_adapters::process::Permissions {
+        let mut permissions = sc_adapters::process::Permissions {
             allowed: store.allowed_tools(id),
             trusted,
-            #[cfg(test)]
-            timeout: std::time::Duration::from_secs(2),
-            #[cfg(not(test))]
-            timeout: sc_adapters::process::Permissions::default().timeout,
+            ..Default::default()
         };
+        if cfg!(test) {
+            permissions.timeout = std::time::Duration::from_secs(2);
+            permissions.plan_timeout = permissions.timeout;
+        }
         let handle = sc_adapters::spawn_turn(permissions, &run, mcp, move |out| {
             if !registered {
                 if wait.recv().is_err() {
@@ -387,6 +397,16 @@ impl Daemon {
                         {
                             eprintln!("Cannot remember approval: {e}");
                         }
+                    }
+                    // Före händelsen, så att den som frågar efter den ser det nya läget.
+                    if let AgentEvent::ApprovalResolved {
+                        answer, request, ..
+                    } = &event
+                        && answer.allow
+                        && request.is_plan()
+                        && let Err(e) = me.plan_approved(id)
+                    {
+                        eprintln!("Cannot leave plan mode: {e}");
                     }
                     match &event {
                         AgentEvent::TextDelta { text } if side => reply.push_str(text),
@@ -483,10 +503,35 @@ impl Daemon {
                 handle,
                 provider,
                 restart: None,
+                mode,
             },
         );
         let _ = ready.send(());
         Ok(())
+    }
+
+    /// Köade meddelanden ska inte börja i plan-läge igen.
+    fn plan_approved(&self, session: Uuid) -> anyhow::Result<()> {
+        let mut runs = self.runs.lock().unwrap();
+        if let Some(run) = runs.get_mut(&session)
+            && run.mode == RunMode::Plan
+        {
+            run.mode = RunMode::Manual;
+        }
+        let log = self.log.lock().unwrap();
+        if log
+            .template(session)?
+            .is_some_and(|t| t.mode == RunMode::Plan)
+        {
+            log.set_mode(session, RunMode::Manual)?;
+        }
+        Ok(())
+    }
+
+    fn set_mode(&self, session: Uuid, mode: RunMode) -> anyhow::Result<()> {
+        // Låst även för `advance`, så att ett köat meddelande inte hinner före.
+        let _runs = self.runs.lock().unwrap();
+        self.log.lock().unwrap().set_mode(session, mode)
     }
 
     pub fn cancel(&self, session: Uuid) {
@@ -697,6 +742,15 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         continue;
                     }
                 };
+                // Ett eget meddelande, så att en äldre daemon vägrar i stället för att köra på
+                // riktigt. Här är det en vanlig start i plan-läge.
+                let msg = match msg {
+                    ClientMsg::StartPlan { mut run } => {
+                        run.mode = RunMode::Plan;
+                        ClientMsg::Start { run }
+                    }
+                    other => other,
+                };
                 match msg {
                     ClientMsg::ModelCatalog => {
                         if model_jobs.is_empty() {
@@ -743,6 +797,11 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         if let Some(run)=daemon.runs.lock().unwrap().get(&session_id){run.handle.answer(answer,client);}
                     }
                     ClientMsg::Cancel { session_id } => daemon.cancel(session_id),
+                    ClientMsg::SetMode { session_id, mode } => {
+                        if let Err(e) = daemon.set_mode(session_id, mode) {
+                            send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
+                        }
+                    }
                     ClientMsg::Attach { session_id, after_seq } => {
                         // A followed chat may have events that are not sent yet. They must
                         // not be skipped, so never move forward past them.

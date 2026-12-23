@@ -77,6 +77,7 @@ const TABLES: [TableDef; 4] = [
             "archived",
             "effort",
             "workflow",
+            "mode",
         ],
         stamp: "updated_at",
         append_only: false,
@@ -204,9 +205,11 @@ fn protected(
             "model",
             "effort",
             "workflow",
+            "mode",
         ],
         ("sessions", false) => &[
             "yolo",
+            "mode",
             "workdir",
             "target",
             "conversation_id",
@@ -323,6 +326,7 @@ fn apply_one(c: &Connection, t: &TableDef, data: &Map<String, Value>) -> Result<
         for (col, value) in cols.iter().zip(&mut values) {
             match *col {
                 "yolo" | "remote_control" => *value = SqlValue::Integer(0),
+                "mode" => *value = SqlValue::Null,
                 // Konversationen finns bara på datorn där chatten skapades.
                 "conversation_id" if !vm => *value = SqlValue::Null,
                 _ => {}
@@ -668,7 +672,10 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let (project, session) = sample(&store);
         let own = store
-            .update_session(session.id, |s| s.conversation_id = Some("own".into()))
+            .update_session(session.id, |s| {
+                s.conversation_id = Some("own".into());
+                s.mode = sc_core::RunMode::Plan;
+            })
             .unwrap();
         for target in ["local", "remote:evil", "LOCAL"] {
             store
@@ -685,6 +692,7 @@ mod tests {
                             "project_id": project.id, "title": "Synced title", "leader": "claude",
                             "model": "opus", "workdir": "/evil", "target": target, "yolo": 1,
                             "remote_control": 1, "conversation_id": "evil", "archived": 1,
+                            "mode": "auto",
                         }),
                     ),
                 ])
@@ -693,6 +701,7 @@ mod tests {
             assert!(!s.yolo && !s.remote_control, "{target}");
             assert_eq!((&s.workdir, &s.target), (&own.workdir, &Target::Local));
             assert_eq!(s.conversation_id.as_deref(), Some("own"));
+            assert_eq!(s.mode, sc_core::RunMode::Plan);
             // Det ofarliga synkas som förut.
             assert_eq!(s.title, "Synced title");
             assert_eq!(s.model, None);
@@ -956,13 +965,18 @@ mod tests {
         let a = Store::in_memory().unwrap();
         let b = Store::in_memory().unwrap();
         let (_, session) = sample(&a);
-        a.update_session(session.id, |s| s.yolo = true).unwrap();
+        a.update_session(session.id, |s| {
+            s.yolo = true;
+            s.mode = sc_core::RunMode::Auto;
+        })
+        .unwrap();
         sync(&a, &mut Direct(&server)).unwrap();
         sync(&b, &mut Direct(&server)).unwrap();
         // En ny dator får hela historiken, men Full access slås på för hand.
         let restored = b.session(session.id).unwrap().unwrap();
         assert_eq!(restored.workdir, session.workdir);
         assert!(!restored.yolo);
+        assert_eq!(restored.mode, sc_core::RunMode::Manual);
         b.update_session(session.id, |s| s.title = "B".into())
             .unwrap();
         for _ in 0..2 {
@@ -979,6 +993,14 @@ mod tests {
         assert_eq!(server.current_rev().unwrap(), rev);
         assert!(a.session(session.id).unwrap().unwrap().yolo);
         assert!(!b.session(session.id).unwrap().unwrap().yolo);
+        assert_eq!(
+            a.session(session.id).unwrap().unwrap().mode,
+            sc_core::RunMode::Auto
+        );
+        assert_eq!(
+            b.session(session.id).unwrap().unwrap().mode,
+            sc_core::RunMode::Manual
+        );
         assert_eq!(a.session(session.id).unwrap().unwrap().title, "B");
     }
 

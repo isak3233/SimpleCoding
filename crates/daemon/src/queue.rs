@@ -17,7 +17,18 @@ impl EventLog {
             None => Queue::default(),
         })
     }
-    fn template(&self, id: Uuid) -> anyhow::Result<Option<RunSpec>> {
+    pub(super) fn set_mode(&self, id: Uuid, mode: RunMode) -> anyhow::Result<()> {
+        let Some(mut spec) = self.template(id)? else {
+            return Ok(());
+        };
+        spec.mode = mode;
+        self.0.execute(
+            "UPDATE sessions SET template=? WHERE session_id=?",
+            params![serde_json::to_string(&spec)?, id.to_string()],
+        )?;
+        Ok(())
+    }
+    pub(super) fn template(&self, id: Uuid) -> anyhow::Result<Option<RunSpec>> {
         let row = self
             .0
             .query_row(
@@ -57,6 +68,7 @@ impl EventLog {
                 instructions: None,
                 edits_only: false,
                 hidden: false,
+                mode: RunMode::Manual,
             }
         };
         spec.resume = resume.or(spec.resume);
@@ -114,11 +126,20 @@ impl Daemon {
             _ => return Ok(()),
         };
         if let Some(r) = runs.get_mut(&id) {
+            // Valdes plan-läge efter att turen startade får texten inte in i den, för
+            // turen får ändra filer. Den väntar och startar en plan-tur.
+            let hold = r.mode != RunMode::Plan
+                && self
+                    .log
+                    .lock()
+                    .unwrap()
+                    .template(id)?
+                    .is_some_and(|t| t.mode == RunMode::Plan);
             if let Some(key) = key
                 && let Some(m) = q.0.iter().find(|m| m.id == key)
             {
                 if r.provider == sc_core::Provider::Claude {
-                    if r.handle.inject(&m.text) {
+                    if !hold && r.handle.inject(&m.text) {
                         self.emit(id, r.provider, |seq| ServerMsg::Event {
                             session_id: id,
                             seq,

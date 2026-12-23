@@ -71,6 +71,66 @@ impl Provider {
     }
 }
 
+impl Provider {
+    /// Körlägen som leverantörens CLI klarar.
+    pub fn modes(self) -> &'static [RunMode] {
+        match self {
+            Provider::Claude | Provider::Antigravity => {
+                &[RunMode::Manual, RunMode::Plan, RunMode::Auto]
+            }
+            Provider::Codex => &[RunMode::Manual, RunMode::Auto],
+        }
+    }
+}
+
+/// Hur mycket agenten får göra i en chat. Full access (`yolo`) väljs för sig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RunMode {
+    /// Frågar som vanligt.
+    #[default]
+    Manual,
+    /// Gör en plan och väntar på att den godkänns.
+    Plan,
+    /// Säkra saker godkänns automatiskt av leverantörens CLI.
+    Auto,
+}
+
+impl RunMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            RunMode::Manual => "manual",
+            RunMode::Plan => "plan",
+            RunMode::Auto => "auto",
+        }
+    }
+
+    /// Okända värden (t.ex. från en nyare version) blir `Manual`.
+    pub fn from_id(id: &str) -> RunMode {
+        match id {
+            "plan" => RunMode::Plan,
+            "auto" => RunMode::Auto,
+            _ => RunMode::Manual,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RunMode::Manual => "Manual",
+            RunMode::Plan => "Plan",
+            RunMode::Auto => "Auto",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RunMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Option::<String>::deserialize(d)?
+            .map(|id| RunMode::from_id(&id))
+            .unwrap_or_default())
+    }
+}
+
 /// Var en session körs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -133,6 +193,8 @@ pub struct Session {
     /// Namnet på ett workflow (fil i workflow-mappen). `None` = inget.
     #[serde(default)]
     pub workflow: Option<String>,
+    #[serde(default)]
+    pub mode: RunMode,
 }
 
 impl Session {
@@ -153,6 +215,7 @@ impl Session {
             archived: false,
             effort: None,
             workflow: None,
+            mode: RunMode::Manual,
         }
     }
 }
@@ -355,6 +418,8 @@ pub struct RunRequest {
     pub edits_only: bool,
     /// Mappen har egna Claude-inställningar men är inte betrodd: läs bara användarens.
     pub ignore_project_settings: bool,
+    /// Ignoreras av sidoagenten (`edits_only`), utom `Plan`.
+    pub mode: RunMode,
 }
 
 /// En stdio-MCP-server som ledaren ska starta.
@@ -530,6 +595,26 @@ mod tests {
         ] {
             assert_eq!(Target::from_key(&t.key()), t);
         }
+    }
+
+    #[test]
+    fn run_modes_parse_leniently() {
+        for mode in [RunMode::Manual, RunMode::Plan, RunMode::Auto] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, format!("\"{}\"", mode.id()));
+            assert_eq!(serde_json::from_str::<RunMode>(&json).unwrap(), mode);
+            assert_eq!(RunMode::from_id(mode.id()), mode);
+        }
+        for unknown in ["\"yolo\"", "\"\"", "null"] {
+            assert_eq!(
+                serde_json::from_str::<RunMode>(unknown).unwrap(),
+                RunMode::Manual
+            );
+        }
+        assert!(!Provider::Codex.modes().contains(&RunMode::Plan));
+        assert!(Provider::Codex.modes().contains(&RunMode::Auto));
+        assert_eq!(Provider::Claude.modes().len(), 3);
+        assert_eq!(Provider::Antigravity.modes().len(), 3);
     }
 
     #[test]

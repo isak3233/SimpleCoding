@@ -98,12 +98,33 @@ pub fn parse_models(text: &str) -> Models {
         .collect()
 }
 
-pub fn codex_models() -> Models {
-    let home = std::env::var_os("CODEX_HOME")
+/// `$CODEX_HOME`, annars `~/.codex`.
+pub fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
-        .or_else(|| crate::config::home_dir().map(|p| p.join(".codex")));
-    read_codex_cache(home.as_deref())
+        .or_else(|| crate::config::home_dir().map(|p| p.join(".codex")))
+}
+
+pub fn codex_models() -> Models {
+    read_codex_cache(codex_home().as_deref())
+}
+
+/// Resonemangsnivån Codex använder för modellen när ingen är vald.
+pub fn codex_default_effort(model: &str) -> Option<String> {
+    let bytes = std::fs::read(codex_home()?.join("models_cache.json")).ok()?;
+    default_effort_in(&bytes, model)
+}
+
+fn default_effort_in(bytes: &[u8], model: &str) -> Option<String> {
+    let cache: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    cache["models"]
+        .as_array()?
+        .iter()
+        .find(|m| m["slug"] == model)?["default_reasoning_level"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned)
 }
 
 fn read_codex_cache(home: Option<&Path>) -> Models {
@@ -170,6 +191,15 @@ mod tests {
             parse_models("Fetching...\nx\tFriendly\r\n"),
             vec![("x".into(), "Friendly".into())]
         );
+    }
+
+    #[test]
+    fn codex_default_effort_comes_from_the_models_entry() {
+        let cache = br#"{"models":[{"slug":"a","default_reasoning_level":"low"},{"slug":"b"}]}"#;
+        assert_eq!(default_effort_in(cache, "a").as_deref(), Some("low"));
+        assert_eq!(default_effort_in(cache, "b"), None);
+        assert_eq!(default_effort_in(cache, "c"), None);
+        assert_eq!(default_effort_in(b"broken", "a"), None);
     }
 
     #[test]

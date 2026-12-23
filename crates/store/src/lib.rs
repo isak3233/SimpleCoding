@@ -3,8 +3,10 @@
 
 pub mod sync;
 
+use sc_core::approval::EXIT_PLAN_MODE;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use sc_core::{Message, Project, Provider, Role, RunStatus, Session, Target, Task};
+use sc_core::{Message, Project, Provider, Role, RunMode, RunStatus, Session, Target, Task};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -81,12 +83,13 @@ CREATE INDEX IF NOT EXISTS usage_by_time ON usage(created_at);
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
 /// `owned` synkas aldrig: raden skapades eller togs över på den här datorn, se `sync`.
-const ADDED_COLUMNS: [(&str, &str, &str); 5] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
     ("projects", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "effort", "TEXT"),
     ("sessions", "workflow", "TEXT"),
+    ("sessions", "mode", "TEXT"),
 ];
 
 /// Tokens per leverantör och modell under en period.
@@ -115,7 +118,7 @@ fn provider_col(row: &Row, i: usize) -> Result<Provider> {
 }
 
 const SESSION_COLS: &str = "id, project_id, title, leader, model, workdir, target, yolo, \
-     remote_control, conversation_id, status, updated_at, archived, effort, workflow";
+     remote_control, conversation_id, status, updated_at, archived, effort, workflow, mode";
 
 fn session_row(row: &Row) -> Result<Session> {
     Ok(Session {
@@ -134,6 +137,10 @@ fn session_row(row: &Row) -> Result<Session> {
         archived: row.get(12)?,
         effort: row.get(13)?,
         workflow: row.get(14)?,
+        mode: row
+            .get::<_, Option<String>>(15)?
+            .map(|m| RunMode::from_id(&m))
+            .unwrap_or_default(),
     })
 }
 
@@ -187,6 +194,10 @@ fn task_row(row: &Row) -> Result<Task> {
 fn trust_key(path: &str) -> String {
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
     format!("trusted:{}", real.display())
+}
+
+fn default_model_key(target: &Target, provider: Provider) -> String {
+    format!("default-model:{}:{}", provider.id(), target.key())
 }
 
 /// Strikt stigande tid i ms även om klockan står still mellan två anrop.
@@ -357,11 +368,12 @@ impl Store {
         self.0.execute(
             "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
                  remote_control, conversation_id, status, updated_at, archived, effort, workflow,
-                 dirty, owned)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,1,substr(?7,1,7) <> 'remote:')
+                 mode, dirty, owned)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?17,1,
+                 substr(?7,1,7) <> 'remote:')
              ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
                  workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
-                 status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15,
+                 status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15, mode=?17,
                  deleted_at=NULL, dirty=1 WHERE ?16",
             params![
                 s.id.to_string(),
@@ -380,6 +392,7 @@ impl Store {
                 s.effort,
                 s.workflow,
                 overwrite,
+                s.mode.id(),
             ],
         )?;
         Ok(())
@@ -688,11 +701,14 @@ impl Store {
     }
 
     pub fn allowed_tools(&self, id: Uuid) -> Vec<String> {
-        self.meta(&format!("allowed-tools:{id}"))
+        let mut tools: Vec<String> = self
+            .meta(&format!("allowed-tools:{id}"))
             .ok()
             .flatten()
             .and_then(|v| serde_json::from_str(&v).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        tools.retain(|t| t != EXIT_PLAN_MODE);
+        tools
     }
 
     pub fn remember_approval(&self, event: &sc_core::AgentEvent) -> Result<()> {
@@ -701,6 +717,7 @@ impl Store {
         } = event
             && answer.allow
             && answer.always_for_chat
+            && !request.is_plan()
         {
             let mut tools = self.allowed_tools(request.session_id);
             if !tools.contains(&request.tool) {
@@ -718,6 +735,66 @@ impl Store {
     /// `RunHandle::reset_allowed`.
     pub fn clear_allowed_tools(&self, id: Uuid) -> Result<()> {
         self.set_meta(&format!("allowed-tools:{id}"), "[]")
+    }
+
+    // ---- Använda modeller ----
+    // Ligger i `meta`: bara på den här datorn, synkas aldrig.
+
+    /// Modellen och nivån chatten senast faktiskt körde på. `None` efter byte av agent.
+    pub fn used_model(&self, session_id: Uuid) -> Option<(String, Option<String>)> {
+        let json = self.meta(&format!("used-model:{session_id}")).ok()??;
+        let (leader, model, effort): (String, String, Option<String>) =
+            serde_json::from_str(&json).ok()?;
+        let current = self.session(session_id).ok()??.leader;
+        (leader == current.id()).then_some((model, effort))
+    }
+
+    pub fn set_used_model(
+        &self,
+        session_id: Uuid,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let Some(session) = self.session(session_id)? else {
+            return Ok(());
+        };
+        let json = serde_json::json!([session.leader.id(), model, effort]);
+        self.set_meta(&format!("used-model:{session_id}"), &json.to_string())
+    }
+
+    /// Vad "Default" betydde senast på maskinen: (modell, nivå). `None` = inte känt än.
+    pub fn default_model(
+        &self,
+        target: &Target,
+        provider: Provider,
+    ) -> (Option<String>, Option<String>) {
+        self.meta(&default_model_key(target, provider))
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
+    }
+
+    /// Ange bara det som inte var valt i körningen. En ny modell glömmer den gamla nivån.
+    pub fn set_default_model(
+        &self,
+        target: &Target,
+        provider: Provider,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let (mut known_model, mut known_effort) = self.default_model(target, provider);
+        if let Some(model) = model {
+            if known_model.as_deref() != Some(model) {
+                known_effort = None;
+            }
+            known_model = Some(model.into());
+        }
+        if let Some(effort) = effort {
+            known_effort = Some(effort.into());
+        }
+        let json = serde_json::json!([known_model, known_effort]);
+        self.set_meta(&default_model_key(target, provider), &json.to_string())
     }
 
     // ---- Betrodda mappar ----
@@ -824,6 +901,111 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(store.session(session.id).unwrap().unwrap(), s);
+    }
+
+    #[test]
+    fn run_mode_is_stored_and_old_rows_are_manual() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        for mode in [RunMode::Plan, RunMode::Auto, RunMode::Manual] {
+            store.update_session(session.id, |s| s.mode = mode).unwrap();
+            assert_eq!(store.session(session.id).unwrap().unwrap().mode, mode);
+        }
+        for stored in ["NULL", "'from the future'"] {
+            store
+                .0
+                .execute_batch(&format!("UPDATE sessions SET mode={stored}"))
+                .unwrap();
+            assert_eq!(
+                store.session(session.id).unwrap().unwrap().mode,
+                RunMode::Manual
+            );
+        }
+        // Som databasen såg ut före kolumnen.
+        store
+            .0
+            .execute_batch("ALTER TABLE sessions DROP COLUMN mode")
+            .unwrap();
+        let store = Store::init(store.0).unwrap();
+        assert_eq!(
+            store.session(session.id).unwrap().unwrap().mode,
+            RunMode::Manual
+        );
+    }
+
+    #[test]
+    fn a_plan_is_never_an_allowed_tool() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        let request = sc_core::ApprovalRequest {
+            id: "p".into(),
+            session_id: session.id,
+            tool: EXIT_PLAN_MODE.into(),
+            summary: "Plan".into(),
+            input_json: "{}".into(),
+            created_at: 0,
+        };
+        store
+            .remember_approval(&sc_core::AgentEvent::ApprovalResolved {
+                request: Box::new(request),
+                answer: sc_core::ApprovalAnswer::new("p".into(), true, true),
+                by: "User".into(),
+                at: 1,
+            })
+            .unwrap();
+        assert!(store.allowed_tools(session.id).is_empty());
+        store
+            .set_meta(
+                &format!("allowed-tools:{}", session.id),
+                r#"["ExitPlanMode","Bash"]"#,
+            )
+            .unwrap();
+        assert_eq!(store.allowed_tools(session.id), ["Bash"]);
+    }
+
+    #[test]
+    fn used_and_default_models() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        assert_eq!(store.used_model(session.id), None);
+        store
+            .set_used_model(session.id, "claude-sonnet-5-6", Some("low"))
+            .unwrap();
+        assert_eq!(
+            store.used_model(session.id),
+            Some(("claude-sonnet-5-6".into(), Some("low".into())))
+        );
+        // Another agent has not used any model in this chat yet.
+        store
+            .update_session(session.id, |s| s.leader = Provider::Codex)
+            .unwrap();
+        assert_eq!(store.used_model(session.id), None);
+
+        let vm = Target::Remote { name: "vm".into() };
+        let get = |target| store.default_model(target, Provider::Claude);
+        let set = |model, effort| {
+            store
+                .set_default_model(&Target::Local, Provider::Claude, model, effort)
+                .unwrap()
+        };
+        assert_eq!(get(&Target::Local), (None, None));
+        set(Some("a"), Some("high"));
+        set(Some("a"), None);
+        assert_eq!(get(&Target::Local), (Some("a".into()), Some("high".into())));
+        set(Some("b"), None);
+        assert_eq!(get(&Target::Local), (Some("b".into()), None));
+        set(None, Some("low"));
+        assert_eq!(get(&Target::Local), (Some("b".into()), Some("low".into())));
+        assert_eq!(get(&vm), (None, None));
+        assert_eq!(
+            store.default_model(&Target::Local, Provider::Codex),
+            (None, None)
+        );
+        assert!(
+            !serde_json::to_string(&store.pending_changes().unwrap())
+                .unwrap()
+                .contains("claude-sonnet")
+        );
     }
 
     #[test]

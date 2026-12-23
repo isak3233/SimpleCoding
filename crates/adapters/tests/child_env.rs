@@ -21,6 +21,7 @@ fn spec(provider: Provider, workdir: &Path) -> RunSpec {
         instructions: None,
         edits_only: false,
         hidden: false,
+        mode: Default::default(),
     }
 }
 

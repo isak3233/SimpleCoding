@@ -122,6 +122,7 @@ pub fn run<'a>(
         instructions: None,
         edits_only: false,
         hidden: true,
+        mode: Default::default(),
     })
 }
 

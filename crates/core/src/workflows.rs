@@ -411,6 +411,7 @@ pub fn ai_run(
         instructions: None,
         edits_only: false,
         hidden: true,
+        mode: Default::default(),
     })
 }
 

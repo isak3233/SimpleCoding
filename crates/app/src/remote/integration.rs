@@ -115,6 +115,7 @@ echo '{"type":"result","is_error":false,"usage":{}}'
                     instructions: None,
                     edits_only: false,
                     hidden: false,
+                    mode: Default::default(),
                 },
             },
         );
@@ -289,6 +290,7 @@ fn computer_host() {
         if let Err(message) = relay::validate(
             store.session(id).unwrap().as_ref(),
             store.owned_sessions().unwrap().contains(&id),
+            false,
             false,
             &action,
             &Default::default(),

@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use sc_core::protocol::RunSpec;
-use sc_core::{AgentEvent, McpServer, Provider, RunStatus, Task};
+use sc_core::{AgentEvent, McpServer, Provider, RunMode, RunStatus, Task};
 use sc_store::Store;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ pub const ENV_DB: &str = "SIMPLECODING_DB";
 pub const ENV_SESSION: &str = "SIMPLECODING_SESSION";
 pub const ENV_WORKDIR: &str = "SIMPLECODING_WORKDIR";
 pub const ENV_YOLO: &str = "SIMPLECODING_YOLO";
+pub const ENV_MODE: &str = "SIMPLECODING_MODE";
 pub const ENV_TRUSTED: &str = "SIMPLECODING_TRUSTED";
 pub const ENV_DEPTH: &str = "SIMPLECODING_DEPTH";
 
@@ -39,6 +40,9 @@ pub struct Context {
     pub workdir: String,
     /// Ärvs från sessionen. Hjälpagenter får aldrig mer än ledaren.
     pub yolo: bool,
+    /// `Auto` ärvs. Plan-läge blir `Manual`: före godkännandet måste användaren ändå
+    /// godkänna varje delegering.
+    pub mode: RunMode,
     /// Mappens egna Claude-inställningar får användas. Ärvs på samma sätt.
     pub trusted: bool,
     /// 0 för ledarens MCP-server. Hjälpagenter får ingen MCP-server alls.
@@ -55,6 +59,9 @@ impl Context {
             session_id: Uuid::parse_str(&var(ENV_SESSION)?)?,
             workdir: var(ENV_WORKDIR)?,
             yolo: std::env::var(ENV_YOLO).is_ok_and(|v| v == "1"),
+            mode: helper_mode(RunMode::from_id(
+                &std::env::var(ENV_MODE).unwrap_or_default(),
+            )),
             trusted: std::env::var(ENV_TRUSTED).is_ok_and(|v| v == "1"),
             depth: std::env::var(ENV_DEPTH)
                 .ok()
@@ -76,12 +83,21 @@ impl Context {
             (ENV_SESSION.into(), self.session_id.to_string()),
             (ENV_WORKDIR.into(), self.workdir.clone()),
             (ENV_YOLO.into(), if self.yolo { "1" } else { "0" }.into()),
+            (ENV_MODE.into(), self.mode.id().into()),
             (
                 ENV_TRUSTED.into(),
                 if self.trusted { "1" } else { "0" }.into(),
             ),
             (ENV_DEPTH.into(), self.depth.to_string()),
         ]
+    }
+}
+
+/// Hjälpagenter planerar inte: bara `Auto` ärvs.
+fn helper_mode(mode: RunMode) -> RunMode {
+    match mode {
+        RunMode::Auto => RunMode::Auto,
+        _ => RunMode::Manual,
     }
 }
 
@@ -98,6 +114,7 @@ pub fn server_for(
         session_id: run.session_id,
         workdir: run.workdir.clone(),
         yolo: run.yolo,
+        mode: helper_mode(run.mode),
         trusted,
         depth: 0,
         timeout: Duration::ZERO,
@@ -506,6 +523,7 @@ impl Server {
             instructions: None,
             edits_only: false,
             hidden: true,
+            mode: self.ctx.mode,
         };
         let (cmd, parser) = match sc_adapters::prepare_helper(&spec, self.ctx.trusted) {
             Ok(x) => x,

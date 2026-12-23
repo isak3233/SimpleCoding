@@ -76,6 +76,7 @@ impl Side {
                 instructions: None,
                 edits_only: true,
                 hidden: true,
+                mode: Default::default(),
             },
         }
     }

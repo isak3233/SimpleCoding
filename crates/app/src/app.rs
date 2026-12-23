@@ -5,7 +5,7 @@ use crate::{MainWindow, ui};
 use sc_adapters::process::{RunHandle, RunOutput};
 use sc_core::config::Config;
 use sc_core::protocol::RunSpec;
-use sc_core::{AgentEvent, Message, Project, Provider, Role, RunStatus, Session, Target};
+use sc_core::{AgentEvent, Message, Project, Provider, Role, RunMode, RunStatus, Session, Target};
 use sc_store::Store;
 use slint::{Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -58,6 +58,10 @@ struct Running {
     ctl: RunCtl,
     /// Startad med Full access, även om det stängts av sedan dess.
     yolo: bool,
+    /// Läget turen körs i. `Plan` blir `Manual` när planen godkänts.
+    mode: RunMode,
+    /// (modell, nivå) valdes inte i en ny konversation, så turen visar vad standard är.
+    learns: (bool, bool),
     started: Instant,
 }
 
@@ -772,12 +776,21 @@ impl App {
         let had_conversation = self
             .session(id)
             .is_some_and(|s| s.conversation_id.is_some());
+        let lost_mode = self
+            .session(id)
+            .is_some_and(|s| !leader.modes().contains(&s.mode));
         self.update_session(id, |s| {
             s.leader = leader;
             s.conversation_id = None;
             s.model = None;
             s.effort = None;
+            if lost_mode {
+                s.mode = RunMode::Manual;
+            }
         });
+        if lost_mode {
+            self.send_mode(id);
+        }
         if had_conversation {
             self.info(
                 id,
@@ -800,6 +813,30 @@ impl App {
             && let Some(x) = self.sessions.iter_mut().find(|x| x.id == id)
         {
             *x = s;
+        }
+    }
+
+    /// Chattens läge, gäller från nästa meddelande. Ett läge agenten saknar ignoreras.
+    #[cfg_attr(not(test), expect(dead_code))] // Anropas av gränssnittet.
+    pub fn set_mode(&mut self, id: Uuid, mode: RunMode) {
+        if !self
+            .session(id)
+            .is_some_and(|s| s.mode != mode && s.leader.modes().contains(&mode))
+        {
+            return;
+        }
+        self.update_session(id, |s| s.mode = mode);
+        self.send_mode(id);
+    }
+
+    /// VM:en behöver läget för meddelanden som redan står i kö.
+    fn send_mode(&mut self, id: Uuid) {
+        if let Some(vm) = self.vm_of(id)
+            && let Some(mode) = self.session(id).map(|s| s.mode)
+        {
+            let session_id = id;
+            let msg = sc_core::protocol::ClientMsg::SetMode { session_id, mode };
+            crate::remote::queue_request(self, &vm, msg);
         }
     }
 
@@ -908,10 +945,21 @@ impl App {
             .workflow
             .as_deref()
             .and_then(|w| self.workflow_for(&session, w));
-        let spec = crate::relay::turn(
+        let mut spec = crate::relay::turn(
             &session,
             prompt,
             crate::workflow::instructions(workflow.as_ref()),
+        );
+        // Auto kör verktyg utan att fråga, så den räknas som *Always allow*.
+        if phone && !self.config.allow_phone_approvals && spec.mode == RunMode::Auto {
+            spec.mode = RunMode::Manual;
+        }
+        let mode = spec.mode;
+        // En återupptagen konversation kan ha kvar en tidigare vald modell.
+        let fresh = spec.resume.is_none();
+        let learns = (
+            fresh && spec.model.is_none(),
+            fresh && spec.effort.is_none(),
         );
         if session.target == Target::Local {
             crate::remote::publish(
@@ -933,6 +981,8 @@ impl App {
                     Running {
                         ctl,
                         yolo: session.yolo,
+                        mode,
+                        learns,
                         started: Instant::now(),
                     },
                 );
@@ -1084,9 +1134,20 @@ impl App {
                     self.show_footer();
                 }
             }
+            RunOutput::Event(AgentEvent::Model { model, effort }) => {
+                self.save_model(id, &model, effort.as_deref());
+            }
             RunOutput::Event(e) => {
                 if let AgentEvent::ApprovalRequested { request } = &e {
                     crate::desktop::notify_approval(request);
+                }
+                if let AgentEvent::ApprovalResolved {
+                    answer, request, ..
+                } = &e
+                    && answer.allow
+                    && request.is_plan()
+                {
+                    self.leave_plan_mode(id);
                 }
                 // En nollställning kan ha kommit medan händelsen var på väg hit.
                 let reset = matches!(&e, AgentEvent::ApprovalResolved { request, .. }
@@ -1165,6 +1226,46 @@ impl App {
         if self.current == Some(id) {
             self.show_chat();
         }
+    }
+
+    /// Planen godkändes: chatten och den pågående turen är inte längre i plan-läge.
+    fn leave_plan_mode(&mut self, id: Uuid) {
+        if let Some(run) = self.runs.get_mut(&id)
+            && run.mode == RunMode::Plan
+        {
+            run.mode = RunMode::Manual;
+        }
+        if self.session(id).is_some_and(|s| s.mode == RunMode::Plan) {
+            self.update_session(id, |s| s.mode = RunMode::Manual);
+        }
+    }
+
+    /// Sparar vad turen faktiskt kör på, och vad "Default" visade sig vara.
+    fn save_model(&mut self, id: Uuid, model: &str, effort: Option<&str>) {
+        if let Err(e) = self.store.set_used_model(id, model, effort) {
+            self.status(e.to_string());
+        }
+        let Some((new_model, new_effort)) = self.runs.get(&id).map(|r| r.learns) else {
+            return;
+        };
+        if (new_model || new_effort)
+            && let Some(s) = self.session(id)
+            && let Err(e) = self.store.set_default_model(
+                &s.target,
+                s.leader,
+                new_model.then_some(model),
+                effort.filter(|_| new_effort),
+            )
+        {
+            self.status(e.to_string());
+        }
+    }
+
+    /// Väntar chattens agent på att en plan godkänns med svaret `answer_id`?
+    pub(crate) fn answers_plan(&self, id: Uuid, answer_id: &str) -> bool {
+        self.runs
+            .get(&id)
+            .is_some_and(|r| matches!(&r.ctl, RunCtl::Local(h) if h.asks_plan(answer_id)))
     }
 
     /// Stoppar ledaren. Hjälpagenterna ligger i samma processgrupp och dör med den.
@@ -1330,6 +1431,8 @@ impl App {
             Running {
                 ctl: RunCtl::Remote(run),
                 yolo: false,
+                mode: RunMode::Manual,
+                learns: (false, false),
                 started: Instant::now(),
             },
         );

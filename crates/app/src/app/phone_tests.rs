@@ -138,6 +138,59 @@ fn phone_turns_are_stricter_than_the_users_own() {
     assert!(app.runs.contains_key(&id) && app.texts(id).is_empty());
     app.end_run(id);
 
+    // Auto kör verktyg utan att fråga, så en tur från telefonen får det bara med lov.
+    app.queued.clear();
+    app.update_session(id, |s| s.yolo = false);
+    app.set_mode(id, RunMode::Auto);
+    for allowed in [true, false] {
+        app.config.allow_phone_approvals = allowed;
+        app.send_from_phone(id, "phone".into());
+        let expected = if allowed {
+            RunMode::Auto
+        } else {
+            RunMode::Manual
+        };
+        assert_eq!(app.runs[&id].mode, expected);
+        app.end_run(id);
+    }
+
+    // En godkänd plan avslutar planläget för chatten och den pågående turen.
+    app.set_mode(id, RunMode::Plan);
+    app.update_session(id, |s| s.conversation_id = None);
+    app.send("plan it");
+    assert_eq!(app.runs[&id].mode, RunMode::Plan);
+    app.on_output(
+        id,
+        RunOutput::Event(AgentEvent::Model {
+            model: "claude-x".into(),
+            effort: Some("low".into()),
+        }),
+    );
+    let used = Some(("claude-x".to_string(), Some("low".to_string())));
+    assert_eq!(app.store.used_model(id), used);
+    let default = app.store.default_model(&Target::Local, Provider::Claude);
+    assert_eq!(default, (Some("claude-x".into()), Some("low".into())));
+    let request = sc_core::ApprovalRequest {
+        id: "p1".into(),
+        session_id: id,
+        tool: sc_core::approval::EXIT_PLAN_MODE.into(),
+        summary: "Plan".into(),
+        input_json: r##"{"plan":"# Plan"}"##.into(),
+        created_at: 0,
+    };
+    app.on_output(
+        id,
+        RunOutput::Event(AgentEvent::ApprovalResolved {
+            request: Box::new(request),
+            answer: sc_core::ApprovalAnswer::new("p1".into(), true, false),
+            by: "you".into(),
+            at: 0,
+        }),
+    );
+    assert_eq!(app.session(id).unwrap().mode, RunMode::Manual);
+    assert_eq!(app.runs[&id].mode, RunMode::Manual);
+    app.end_run(id);
+
     // Kön minns var meddelandet kom ifrån när appen startas om.
     app.update_session(id, |s| s.status = RunStatus::Cancelled);
     app.enqueue_from(id, "phone".into(), Source::User, true);

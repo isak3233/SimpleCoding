@@ -54,6 +54,7 @@ fn server(workdir: &Path, depth: u32) -> (Server, Uuid) {
         session_id: session.id,
         workdir: workdir.display().to_string(),
         yolo: false,
+        mode: Default::default(),
         trusted: false,
         depth,
         timeout: Duration::from_secs(60),
@@ -403,6 +404,37 @@ fn trust_and_full_access_are_inherited_from_the_chat() {
 }
 
 #[test]
+fn helpers_inherit_auto_but_never_plan() {
+    let work = tmp("mode");
+    let (s, session) = server(&work, 0);
+    for (mode, expected) in [
+        (RunMode::Manual, "manual"),
+        (RunMode::Plan, "manual"),
+        (RunMode::Auto, "auto"),
+    ] {
+        let run = RunSpec {
+            session_id: session,
+            provider: Provider::Claude,
+            model: None,
+            workdir: work.display().to_string(),
+            prompt: "x".into(),
+            resume: None,
+            yolo: false,
+            delegation: true,
+            effort: None,
+            instructions: None,
+            edits_only: false,
+            hidden: false,
+            mode,
+        };
+        let server = server_for(&run, false, Path::new("mcp"), &[], &s.ctx.db).unwrap();
+        let env: HashMap<_, _> = server.env.into_iter().collect();
+        assert_eq!(env[ENV_MODE], expected);
+        std::fs::remove_file(server.config_file.unwrap()).unwrap();
+    }
+}
+
+#[test]
 fn helpers_cannot_delegate_further() {
     let (s, _) = server(&tmp("w"), 1);
     let (text, is_error) = call(&s, "delegate_to_codex", json!({"task": "x"}));
@@ -452,6 +484,7 @@ fn real_leader_delegates_to_helper() {
         instructions: None,
         edits_only: false,
         hidden: false,
+        mode: Default::default(),
     };
     let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/simplecoding-mcp");
     let mcp = server_for(&run, false, &exe, &[], &db).unwrap();

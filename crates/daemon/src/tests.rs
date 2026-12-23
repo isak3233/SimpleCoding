@@ -4,7 +4,7 @@ use std::net::TcpStream;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{WebSocket as Client, stream::MaybeTlsStream};
 
-const FAKE_CLAUDE: &str = r#"#!/bin/sh
+const FAKE_CLAUDE: &str = r##"#!/bin/sh
 if [ "$1" = models ]; then
     printf 'test-model\tTest Model\n'
     exit 0
@@ -21,6 +21,11 @@ case "$*" in
     exit 0;;
 esac
 case "$prompt" in
+  *EXITPLAN*)
+    case "$*" in *"--permission-mode plan"*) ;; *) exit 1;; esac
+    echo '{"type":"control_request","request_id":"plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"# P"}}}'
+    IFS= read -r decision || exit 1;;
+  *NOPLAN*) case "$*" in *"--permission-mode plan"*) exit 1;; esac;;
   *APPROVAL*)
     echo '{"type":"control_request","request_id":"ask","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"gh --version"}}}'
     IFS= read -r decision || exit 1
@@ -42,7 +47,7 @@ echo '{"type":"system","subtype":"init","session_id":"c1"}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hej"}},"parent_tool_use_id":null}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hej från VM"}]},"parent_tool_use_id":null}'
 echo '{"type":"result","is_error":false,"usage":{}}'
-"#;
+"##;
 
 fn tmp(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("sc-daemon-{name}-{}", Uuid::new_v4()));
@@ -144,6 +149,7 @@ fn spec(prompt: &str) -> RunSpec {
         instructions: None,
         edits_only: false,
         hidden: false,
+        mode: Default::default(),
     }
 }
 
@@ -1564,4 +1570,127 @@ fn daemon_exit_cancels_only_main_chat_running_tasks_and_notifies_followers() {
     let got_late = got_late.expect("late follower should receive cancelled task");
     assert_eq!(got_late.status, RunStatus::Cancelled);
     assert_eq!(got_late.updated_at, pushed.updated_at);
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_mode_starts_is_changed_and_ends_when_the_plan_is_approved() {
+    let mut ws = connect(&start_daemon(), "hemlig").unwrap();
+    let mode = |ws: &mut Client<MaybeTlsStream<TcpStream>>, id: Uuid| {
+        send(ws, &ClientMsg::Sessions);
+        loop {
+            if let ServerMsg::Sessions { sessions } = recv(ws) {
+                return sessions.iter().find(|s| s.session_id == id).unwrap().mode;
+            }
+        }
+    };
+    // Reads until the plan is asked for, then answers and waits for the end of the turn.
+    let answer = |ws: &mut Client<MaybeTlsStream<TcpStream>>, id: Uuid, allow: bool| {
+        loop {
+            match recv(ws) {
+                ServerMsg::Event {
+                    event: AgentEvent::ApprovalRequested { request },
+                    ..
+                } => {
+                    assert!(request.is_plan());
+                    assert_eq!(mode(ws, id), RunMode::Plan);
+                    let answer = sc_core::ApprovalAnswer::new(request.id, allow, true);
+                    let session_id = id;
+                    send(ws, &ClientMsg::ApprovalAnswer { session_id, answer });
+                    break;
+                }
+                ServerMsg::Done { status, .. } => panic!("no plan: {status:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(until_done(ws).1, RunStatus::Done);
+    };
+    let queue = |id: Uuid, text: &str| ClientMsg::QueueAdd {
+        session_id: id,
+        text: text.into(),
+        source: sc_core::queue::Source::User,
+    };
+
+    // `StartPlan` is plan mode whatever the run says.
+    let run = spec("EXITPLAN");
+    let id = run.session_id;
+    send(&mut ws, &ClientMsg::StartPlan { run });
+    answer(&mut ws, id, false);
+    assert_eq!(mode(&mut ws, id), RunMode::Plan);
+    // A queued message keeps the mode, and approving the plan ends it.
+    send(&mut ws, &queue(id, "EXITPLAN again"));
+    answer(&mut ws, id, true);
+    assert_eq!(mode(&mut ws, id), RunMode::Manual);
+    send(
+        &mut ws,
+        &ClientMsg::AllowedTools {
+            session_id: id,
+            clear: false,
+        },
+    );
+    loop {
+        if let ServerMsg::AllowedTools { tools, .. } = recv(&mut ws) {
+            assert!(tools.is_empty(), "{tools:?}");
+            break;
+        }
+    }
+    send(&mut ws, &queue(id, "NOPLAN"));
+    assert_eq!(until_done(&mut ws).1, RunStatus::Done);
+    // The newly chosen mode is used by the next queued message.
+    for chosen in [RunMode::Auto, RunMode::Plan] {
+        let session_id = id;
+        send(
+            &mut ws,
+            &ClientMsg::SetMode {
+                session_id,
+                mode: chosen,
+            },
+        );
+        assert_eq!(mode(&mut ws, id), chosen);
+    }
+    send(&mut ws, &queue(id, "EXITPLAN queued"));
+    answer(&mut ws, id, true);
+    assert_eq!(mode(&mut ws, id), RunMode::Manual);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_message_queued_for_plan_mode_does_not_enter_a_running_turn() {
+    let mut ws = connect(&start_daemon(), "hemlig").unwrap();
+    let run = spec("WAIT");
+    let session_id = run.session_id;
+    send(&mut ws, &ClientMsg::Start { run });
+    send(
+        &mut ws,
+        &ClientMsg::SetMode {
+            session_id,
+            mode: RunMode::Plan,
+        },
+    );
+    send(
+        &mut ws,
+        &ClientMsg::QueueAdd {
+            session_id,
+            text: "EXITPLAN".into(),
+            source: sc_core::queue::Source::User,
+        },
+    );
+    let (events, _) = until_done(&mut ws);
+    assert!(!events.iter().any(|(_, e)| matches!(
+        e,
+        AgentEvent::User {
+            during_work: true,
+            ..
+        }
+    )));
+    loop {
+        if let ServerMsg::Event {
+            event: AgentEvent::ApprovalRequested { request },
+            ..
+        } = recv(&mut ws)
+        {
+            assert!(request.is_plan());
+            break;
+        }
+    }
 }

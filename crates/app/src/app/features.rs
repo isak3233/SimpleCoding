@@ -35,6 +35,16 @@ impl App {
             return;
         }
         if let Some(Target::Remote { name }) = self.session(id).map(|s| s.target.clone()) {
+            if self.session(id).is_some_and(|s| s.mode == RunMode::Plan) {
+                // En äldre daemon skulle köra det köade meddelandet på riktigt.
+                if crate::remote::lacks_plan(self, &name) {
+                    let note = format!("{} Not queued: {text}", crate::remote::NO_PLAN);
+                    self.info(id, &note);
+                    return;
+                }
+                // Ett tidigare byte kan ha skett utan anslutning.
+                self.send_mode(id);
+            }
             crate::remote::queue_request(
                 self,
                 &name,
@@ -119,6 +129,9 @@ impl App {
             .is_some_and(|s| s.leader == Provider::Claude);
         let yolo = self.runs_with_full_access(session_id)
             || self.session(session_id).is_some_and(|s| s.yolo);
+        let plan_chosen = self
+            .session(session_id)
+            .is_some_and(|s| s.mode == RunMode::Plan);
         let Some(q) = self.queued.get_mut(&session_id) else {
             return;
         };
@@ -134,11 +147,14 @@ impl App {
             }
         } else if let Some(run) = self.runs.get(&session_id) {
             if claude {
-                if let RunCtl::Local(handle) = &run.ctl
+                // Valdes plan-läge efter att turen startade får texten inte in i den, för
+                // turen får ändra filer. Den väntar och startar en plan-tur.
+                if (!plan_chosen || run.mode == RunMode::Plan)
+                    && let RunCtl::Local(handle) = &run.ctl
                     && (!from_phone
                         || crate::relay::may_inject(
                             run.yolo,
-                            handle.has_allowed(),
+                            handle.has_allowed() || run.mode == RunMode::Auto,
                             self.config.allow_phone_approvals,
                         ))
                     && let Some(m) = q.0.iter().find(|m| m.id == id)
@@ -790,6 +806,7 @@ impl App {
             instructions: None,
             edits_only: true,
             hidden: true,
+            mode: RunMode::Manual,
         };
         match self.start_spec(&session.target, spec, false) {
             Ok(ctl) => {

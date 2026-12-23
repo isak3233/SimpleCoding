@@ -1,6 +1,7 @@
 //! Tolkar för respektive CLI:s JSON-rader. Okända rader ignoreras, så att nya
 //! CLI-versioner med fler händelsetyper inte stör.
 
+use sc_core::approval::EXIT_PLAN_MODE;
 use sc_core::event::looks_like_quota_error;
 use sc_core::{AgentEvent, EventParser, LimitWindow};
 use serde_json::Value;
@@ -38,22 +39,85 @@ fn error(message: impl Into<String>) -> AgentEvent {
     }
 }
 
+type ModelUse = (String, Option<String>);
+
+/// En händelse när modell eller nivå blivit känd eller ändrats.
+fn model_change(
+    reported: &mut Option<ModelUse>,
+    model: &str,
+    effort: Option<&str>,
+) -> Option<AgentEvent> {
+    let model = model.trim();
+    if model.is_empty() || model == "<synthetic>" {
+        return None;
+    }
+    let now = (model.to_string(), effort.map(str::to_string));
+    if reported.as_ref() == Some(&now) {
+        return None;
+    }
+    *reported = Some(now.clone());
+    Some(AgentEvent::Model {
+        model: now.0,
+        effort: now.1,
+    })
+}
+
+/// Id för `get_settings`-frågan som köraren skickar i en strömmad körning.
+pub(crate) const SETTINGS_REQUEST: &str = "sc-settings";
+
 /// `claude -p --output-format stream-json --verbose --include-partial-messages`
 #[derive(Default)]
 pub struct ClaudeParser {
     session_id: uuid::Uuid,
     started: bool,
+    /// Ur `init`. Inte alltid den modell som används (t.ex. haiku i plan-läge).
     model: String,
     context: u64,
+    /// `--input-format stream-json`: inställningarna går att fråga efter.
+    stream: bool,
+    /// Ur svaret på `get_settings`.
+    applied: String,
+    /// `message.model` från huvudagenten: sanningen.
+    answered: String,
+    effort: Option<String>,
+    reported: Option<ModelUse>,
 }
 
 impl ClaudeParser {
     pub(crate) fn for_session(session_id: uuid::Uuid) -> Self {
         Self {
             session_id,
+            stream: true,
             ..Default::default()
         }
     }
+
+    /// Utan ström finns inget att fråga: nivån är den begärda.
+    pub(crate) fn with_effort(effort: Option<String>) -> Self {
+        Self {
+            effort,
+            ..Default::default()
+        }
+    }
+
+    fn model_event(&mut self) -> Option<AgentEvent> {
+        let model = [&self.answered, &self.applied, &self.model]
+            .into_iter()
+            .take(if self.stream { 2 } else { 3 })
+            .find(|m| !m.is_empty())?;
+        model_change(&mut self.reported, model, self.effort.as_deref())
+    }
+}
+
+/// Planens första rad, utan rubriktecken.
+fn plan_title(plan: &str) -> String {
+    plan.lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("Plan")
+        .chars()
+        .take(80)
+        .collect()
 }
 
 /// Namn på kvotfönster ur fönstrets längd.
@@ -210,20 +274,24 @@ impl EventParser for ClaudeParser {
                     input.as_object(),
                 ) {
                     let input_json = input.to_string();
-                    let summary = [
-                        "command",
-                        "file_path",
-                        "path",
-                        "notebook_path",
-                        "query",
-                        "url",
-                    ]
-                    .iter()
-                    .find_map(|k| input[*k].as_str())
-                    .unwrap_or(&input_json)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                    let summary = if tool == EXIT_PLAN_MODE {
+                        plan_title(input["plan"].as_str().unwrap_or_default())
+                    } else {
+                        [
+                            "command",
+                            "file_path",
+                            "path",
+                            "notebook_path",
+                            "query",
+                            "url",
+                        ]
+                        .iter()
+                        .find_map(|k| input[*k].as_str())
+                        .unwrap_or(&input_json)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                    };
                     out.push(AgentEvent::ApprovalRequested {
                         request: sc_core::ApprovalRequest {
                             id: id.into(),
@@ -244,6 +312,18 @@ impl EventParser for ClaudeParser {
                         conversation_id: str_of(&v["session_id"]),
                     });
                 }
+                if !self.stream {
+                    out.extend(self.model_event());
+                }
+            }
+            "control_response" if v["response"]["request_id"] == SETTINGS_REQUEST => {
+                // En äldre CLI svarar med fel; då räcker `message.model`.
+                let applied = &v["response"]["response"]["applied"];
+                if let Some(model) = applied["model"].as_str() {
+                    self.applied = model.into();
+                    self.effort = applied["effort"].as_str().map(str::to_string);
+                    out.extend(self.model_event());
+                }
             }
             "stream_event" if !from_subagent => {
                 let e = &v["event"];
@@ -254,6 +334,12 @@ impl EventParser for ClaudeParser {
                 }
             }
             "assistant" if !from_subagent => {
+                if let Some(model) = v["message"]["model"].as_str()
+                    && model != "<synthetic>"
+                {
+                    self.answered = model.into();
+                    out.extend(self.model_event());
+                }
                 let u = &v["message"]["usage"];
                 let used = u64_of(&u["input_tokens"])
                     + u64_of(&u["cache_creation_input_tokens"])
@@ -348,12 +434,20 @@ impl EventParser for ClaudeParser {
 #[derive(Default)]
 pub struct CodexParser {
     thread: String,
+    reported: Option<ModelUse>,
 }
 
-fn codex_home() -> Option<std::path::PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .map(Into::into)
-        .or_else(|| sc_core::config::home_dir().map(|h| h.join(".codex")))
+/// Modell och nivå ur sista `turn_context`-raden. Nivån saknas när den inte valts.
+fn codex_turn_context(text: &str) -> Option<ModelUse> {
+    let v = text
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"turn_context\""))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "turn_context")?;
+    let model = v["payload"]["model"].as_str()?;
+    let effort = v["payload"]["effort"].as_str().map(str::to_string);
+    Some((model.into(), effort))
 }
 
 /// Sessionsfilen för en tråd. Letar bara i de senaste dagarnas mappar.
@@ -373,7 +467,7 @@ fn codex_rollout(thread: &str) -> Option<std::path::PathBuf> {
     if thread.is_empty() {
         return None;
     }
-    let root = codex_home()?.join("sessions");
+    let root = sc_core::models::codex_home()?.join("sessions");
     let days = newest(&root)
         .into_iter()
         .take(2)
@@ -499,7 +593,7 @@ pub fn codex_session_limits(text: &str, now: i64) -> Option<(Vec<LimitWindow>, O
 
 /// Senaste Codex-kvoten på den här datorn (reservväg ur de 10 nyaste sessionsfilerna).
 pub fn codex_latest_limits(now: i64) -> Option<(Vec<LimitWindow>, i64)> {
-    let root = codex_home()?.join("sessions");
+    let root = sc_core::models::codex_home()?.join("sessions");
     let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     let mut dirs = vec![root];
     while let Some(dir) = dirs.pop() {
@@ -744,6 +838,11 @@ impl EventParser for CodexParser {
                     codex_rollout(&self.thread).and_then(|p| std::fs::read_to_string(p).ok())
                 {
                     out.extend(codex_token_count(&text));
+                    if let Some((model, effort)) = codex_turn_context(&text) {
+                        let effort =
+                            effort.or_else(|| sc_core::models::codex_default_effort(&model));
+                        out.extend(model_change(&mut self.reported, &model, effort.as_deref()));
+                    }
                 }
                 out.push(AgentEvent::Finished { ok: true });
             }
@@ -758,11 +857,89 @@ impl EventParser for CodexParser {
     }
 }
 
+/// `--log-file`. Filen tas bort när tolken försvinner.
+struct LogFile(std::path::PathBuf);
+
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// `agy --output-format stream-json` (agy 1.6.0).
 #[derive(Default)]
 pub struct AgyParser {
     /// Steg vars verktygsanrop redan skickats.
     announced: Vec<u64>,
+    /// Valda av användaren, och därför exakta.
+    picked_model: Option<String>,
+    picked_effort: Option<String>,
+    log: Option<LogFile>,
+    /// Ur loggen.
+    logged: Option<ModelUse>,
+    /// Senaste steget som loggen lästes för.
+    read_at: Option<u64>,
+    reported: Option<ModelUse>,
+}
+
+/// `Gemini Neon (High)` → modellen och nivån. Annat inom parentes hör till namnet.
+fn split_agy_label(label: &str) -> ModelUse {
+    if let Some((model, rest)) = label.rsplit_once(" (")
+        && let Some(effort) = rest.strip_suffix(')')
+    {
+        let effort = effort.to_ascii_lowercase();
+        if ["minimal", "low", "medium", "high", "xhigh", "max"].contains(&effort.as_str()) {
+            return (model.into(), Some(effort));
+        }
+    }
+    (label.into(), None)
+}
+
+/// Modellen agy:s bakgrund startades med, ur `--log-file`.
+fn agy_log_model(log: &str) -> Option<ModelUse> {
+    const MARK: &str = "Propagating selected model override to backend: label=\"";
+    log.lines().rev().find_map(|line| {
+        let (_, rest) = line.split_once(MARK)?;
+        let (label, _) = rest.split_once('"')?;
+        (!label.trim().is_empty()).then(|| split_agy_label(label.trim()))
+    })
+}
+
+impl AgyParser {
+    pub(crate) fn new(
+        picked_model: Option<String>,
+        picked_effort: Option<String>,
+        log: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            picked_model,
+            picked_effort,
+            log: log.map(LogFile),
+            ..Default::default()
+        }
+    }
+
+    fn model_event(&mut self) -> Option<AgentEvent> {
+        let logged = self.logged.as_ref();
+        let model = self
+            .picked_model
+            .as_deref()
+            .or_else(|| logged.map(|l| l.0.as_str()))?;
+        let effort = self
+            .picked_effort
+            .as_deref()
+            .or_else(|| logged.and_then(|l| l.1.as_deref()));
+        model_change(&mut self.reported, model, effort)
+    }
+
+    fn read_log(&mut self) {
+        if self.logged.is_none()
+            && let Some(log) = &self.log
+            && let Ok(bytes) = std::fs::read(&log.0)
+        {
+            self.logged = agy_log_model(&String::from_utf8_lossy(&bytes));
+        }
+    }
 }
 
 impl EventParser for AgyParser {
@@ -772,13 +949,21 @@ impl EventParser for AgyParser {
         };
         let mut out = Vec::new();
         match v["event"].as_str().unwrap_or_default() {
-            "init" => out.push(AgentEvent::Started {
-                conversation_id: str_of(&v["conversation_id"]),
-            }),
+            "init" => {
+                out.push(AgentEvent::Started {
+                    conversation_id: str_of(&v["conversation_id"]),
+                });
+                out.extend(self.model_event());
+            }
             "step_update" => {
                 let s = &v["step_update"];
                 let step = u64_of(&s["step_index"]);
                 let state = s["state"].as_str().unwrap_or_default();
+                if self.read_at != Some(step) {
+                    self.read_at = Some(step);
+                    self.read_log();
+                    out.extend(self.model_event());
+                }
                 match s["step_type"].as_str().unwrap_or_default() {
                     "agent_response" => {
                         let text = str_of(&s["text_delta"]);
@@ -808,6 +993,8 @@ impl EventParser for AgyParser {
                 }
             }
             "result" => {
+                self.read_log();
+                out.extend(self.model_event());
                 let r = &v["result"];
                 let u = &r["usage"];
                 out.push(AgentEvent::Usage {
@@ -1035,6 +1222,136 @@ mod tests {
             ClaudeParser::default().parse_line("hej"),
             vec![AgentEvent::Log { line: "hej".into() }]
         );
+    }
+
+    fn models(events: &[AgentEvent]) -> Vec<(&str, Option<&str>)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Model { model, effort } => Some((model.as_str(), effort.as_deref())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const SETTINGS: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"sc-settings","response":{"applied":{"model":"claude-haiku-5-5","effort":"medium"}}}}"#;
+
+    #[test]
+    fn claude_reports_the_model_that_answers_not_the_one_in_init() {
+        let mut p = ClaudeParser::for_session(uuid::Uuid::nil());
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-haiku-5-5"}"#,
+            SETTINGS,
+            // A subagent's model is not the chat's.
+            r#"{"type":"assistant","parent_tool_use_id":"t1","message":{"model":"claude-opus-5-6","content":[]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-sonnet-5-6","content":[]}}"#,
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[]}}"#,
+            r#"{"type":"assistant","message":{"model":"claude-sonnet-5-6","content":[]}}"#,
+            SETTINGS,
+        ];
+        let events = parse_all(&mut p, &lines.join("\n"));
+        assert_eq!(
+            models(&events),
+            [
+                ("claude-haiku-5-5", Some("medium")),
+                ("claude-sonnet-5-6", Some("medium"))
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_without_a_stream_reports_init_and_the_requested_effort() {
+        let mut p = ClaudeParser::with_effort(Some("low".into()));
+        let events = parse_all(
+            &mut p,
+            r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-haiku-5-5"}
+{"type":"assistant","message":{"model":"claude-haiku-5-5","content":[]}}"#,
+        );
+        assert_eq!(models(&events), [("claude-haiku-5-5", Some("low"))]);
+        // Effort can be null, and an old CLI may not answer at all.
+        let mut p = ClaudeParser::for_session(uuid::Uuid::nil());
+        let events = parse_all(
+            &mut p,
+            r#"{"type":"control_response","response":{"subtype":"error","request_id":"sc-settings","error":"no"}}
+{"type":"control_response","response":{"subtype":"success","request_id":"sc-settings","response":{"applied":{"model":"m","effort":null}}}}"#,
+        );
+        assert_eq!(models(&events), [("m", None)]);
+    }
+
+    #[test]
+    fn a_plan_is_summarized_by_its_first_line() {
+        let line = serde_json::json!({"type":"control_request","request_id":"p",
+            "request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode",
+            "input":{"plan":"\n## Add a file\n\nMore","planFilePath":"/p.md"}}});
+        let events = ClaudeParser::default().parse_line(&line.to_string());
+        let [AgentEvent::ApprovalRequested { request }] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert!(request.is_plan());
+        assert_eq!(request.summary, "Add a file");
+        assert_eq!(request.shown().summary, "## Add a file\n\nMore");
+        assert_eq!(plan_title(""), "Plan");
+    }
+
+    #[test]
+    fn codex_model_comes_from_the_last_turn_context() {
+        let rollout = r#"{"type":"turn_context","payload":{"model":"old","effort":"high"}}
+{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"low"}}
+{"type":"event_msg","payload":{"type":"other","text":"\"turn_context\""}}"#;
+        assert_eq!(
+            codex_turn_context(rollout),
+            Some(("gpt-6.3-astra".into(), Some("low".into())))
+        );
+        assert_eq!(
+            codex_turn_context(r#"{"type":"turn_context","payload":{"model":"m"}}"#),
+            Some(("m".into(), None))
+        );
+        assert_eq!(codex_turn_context("{}"), None);
+    }
+
+    #[test]
+    fn agy_model_comes_from_the_log_unless_picked() {
+        const LINE: &str = "I1223 main.go:1] Propagating selected model override to backend: \
+                            label=\"Gemini Neon (High)\"";
+        assert_eq!(
+            agy_log_model(&format!("noise\n{LINE}\n")),
+            Some(("Gemini Neon".into(), Some("high".into())))
+        );
+        assert_eq!(agy_log_model("Propagating something else"), None);
+        assert_eq!(
+            split_agy_label("Claude Sonnet (Thinking)"),
+            ("Claude Sonnet (Thinking)".into(), None)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("agy.log");
+        let init = r#"{"event":"init","conversation_id":"c"}"#;
+        let step = r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"x"}}"#;
+        let result = r#"{"event":"result","result":{"status":"SUCCESS"}}"#;
+        let run = |model: Option<&str>, effort: Option<&str>, line: &str| {
+            std::fs::write(&log, line).unwrap();
+            let mut p = AgyParser::new(
+                model.map(Into::into),
+                effort.map(Into::into),
+                Some(log.clone()),
+            );
+            let events = parse_all(&mut p, &[init, step, result].join("\n"));
+            drop(p);
+            assert!(!log.exists());
+            events
+        };
+        let events = run(None, None, LINE);
+        assert_eq!(models(&events), [("Gemini Neon", Some("high"))]);
+        assert_eq!(
+            models(&run(Some("m"), None, LINE)),
+            [("m", None), ("m", Some("high"))]
+        );
+        assert_eq!(
+            models(&run(Some("m"), Some("low"), LINE)),
+            [("m", Some("low"))]
+        );
+        assert_eq!(models(&run(None, Some("low"), "changed format")), []);
+        assert_eq!(models(&run(None, None, "")), []);
     }
 }
 

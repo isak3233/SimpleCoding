@@ -70,6 +70,12 @@ pub enum AgentEvent {
     Limits {
         windows: Vec<LimitWindow>,
     },
+    /// Modellen och resonemangsnivån turen faktiskt kör på. Blir inget inlägg i chatten.
+    Model {
+        model: String,
+        #[serde(default)]
+        effort: Option<String>,
+    },
     /// Händelse från en nyare version (daemon och app i olika versioner).
     #[serde(other)]
     Unknown,

@@ -10,8 +10,8 @@ pub mod usage;
 pub use project::{agy_customizations, git_root, has_agent_settings, has_claude_settings};
 
 use sc_core::protocol::RunSpec;
-use sc_core::{AgentAdapter, CommandSpec, EventParser, McpServer, Provider, RunRequest};
-use std::path::Path;
+use sc_core::{AgentAdapter, CommandSpec, EventParser, McpServer, Provider, RunMode, RunRequest};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub struct Claude;
@@ -89,6 +89,11 @@ pub fn efforts(provider: Provider) -> &'static [&'static str] {
 /// Namnet på MCP-servern som ger ledaren delegeringsverktygen.
 pub const MCP_NAME: &str = "simplecoding";
 
+/// Delegeringsverktygen som inte kan ändra något, och därför får köras i plan-läge.
+const PLAN_MCP_TOOLS: [&str; 2] = ["get_task_result", "list_agents"];
+
+pub const PLAN_UNSUPPORTED: &str = "Plan mode works with Claude and Antigravity.";
+
 impl Claude {
     fn command(r: &RunRequest, stream: bool) -> CommandSpec {
         let mut a = args(&[
@@ -109,20 +114,36 @@ impl Claude {
             text.push_str(READ_CLAUDE_MD);
         }
         push_option(&mut a, "--append-system-prompt", &instructions);
-        if r.yolo {
+        let plan = r.mode == RunMode::Plan;
+        if plan {
+            a.extend(args(&["--permission-mode", "plan"]));
+            if r.yolo {
+                // Låter godkännandet av planen slå på Full access.
+                a.push("--allow-dangerously-skip-permissions".into());
+            }
+        } else if r.yolo {
             a.push("--dangerously-skip-permissions".into());
         } else if r.edits_only {
             a.extend(args(&["--permission-mode", "acceptEdits"]));
+        } else if r.mode == RunMode::Auto {
+            a.extend(args(&["--permission-mode", "auto"]));
         }
         if let Some(path) = r.mcp.as_ref().and_then(|m| m.config_file.as_ref()) {
             a.push("--mcp-config".into());
             a.push(path.display().to_string());
             // Delegeringsverktygen får alltid köras; hjälpagenten ärver ändå bara sessionens YOLO.
             a.push("--allowedTools".into());
-            a.push(format!("mcp__{MCP_NAME}"));
+            a.push(if plan {
+                // `delegate_*` startar hjälpare som kan skriva filer.
+                PLAN_MCP_TOOLS
+                    .map(|tool| format!("mcp__{MCP_NAME}__{tool}"))
+                    .join(",")
+            } else {
+                format!("mcp__{MCP_NAME}")
+            });
         }
         if stream {
-            if !r.yolo {
+            if !r.yolo || plan {
                 a.extend(args(&["--permission-prompt-tool", "stdio"]));
             }
             a.extend(args(&["--input-format", "stream-json"]));
@@ -233,13 +254,29 @@ impl AgentAdapter for Codex {
             a.push("-c".into());
             a.push(format!("developer_instructions={}", toml_string(text)));
         }
-        if r.yolo {
+        // `exec resume` tar inte --sandbox; där gäller config i stället.
+        let sandbox = |a: &mut Vec<String>, mode: &str| match resume {
+            None => a.extend(args(&["--sandbox", mode])),
+            Some(_) => a.extend(args(&[
+                "-c",
+                &format!("sandbox_mode={}", toml_string(mode)),
+            ])),
+        };
+        if r.mode == RunMode::Plan {
+            // `prepare` vägrar; går någon förbi den får inget ändras.
+            sandbox(&mut a, "read-only");
+        } else if r.yolo {
             a.push("--dangerously-bypass-approvals-and-sandbox".into());
-        } else if r.edits_only && resume.is_none() {
-            // `exec resume` tar inte --sandbox; där gäller config i stället.
-            a.extend(args(&["--sandbox", "workspace-write"]));
         } else if r.edits_only {
-            a.extend(args(&["-c", "sandbox_mode=\"workspace-write\""]));
+            sandbox(&mut a, "workspace-write");
+        } else if r.mode == RunMode::Auto {
+            sandbox(&mut a, "workspace-write");
+            a.extend(args(&[
+                "-c",
+                "approvals_reviewer=\"auto_review\"",
+                "-c",
+                "approval_policy=\"on-request\"",
+            ]));
         }
         if let Some(m) = &r.mcp {
             a.extend(codex_mcp_args(m));
@@ -275,13 +312,19 @@ impl AgentAdapter for Antigravity {
         push_option(&mut a, "--model", &r.model);
         push_option(&mut a, "--conversation", &r.resume);
         push_option(&mut a, "--effort", &r.effort);
-        if r.yolo {
+        let plan = r.mode == RunMode::Plan;
+        if plan {
+            a.extend(args(&["--mode", "plan"]));
+        } else if r.yolo {
             a.push("--dangerously-skip-permissions".into());
         } else if r.edits_only {
             a.extend(args(&["--mode", "accept-edits"]));
+        } else if r.mode == RunMode::Auto {
+            a.extend(args(&["--mode", "auto"]));
         }
         let mut spec_env = Vec::new();
-        if let Some(m) = &r.mcp {
+        // Ingen delegering i plan-läge: agy kan inte fråga före ett verktygsanrop.
+        if let Some(m) = r.mcp.as_ref().filter(|_| !plan) {
             // agy läser MCP-servrar från sin globala config (`agy mcp add`). Servern registreras
             // utan sessionsdata; den ärver i stället miljön från agy-processen. `--no-server`
             // gör att MCP-processen blir vårt barn och därmed ärver miljön (och dödas av stopp).
@@ -354,6 +397,10 @@ pub fn spawn_turn(
 ) -> Result<process::RunHandle, String> {
     let main = !run.hidden && !run.edits_only;
     let stream = run.provider == Provider::Claude && main;
+    let plan = (run.mode == RunMode::Plan).then(|| process::PlanRun {
+        full_access: run.yolo,
+        delegation: mcp.as_ref().is_some_and(|m| m.config_file.is_some()),
+    });
     let p = prepare_inner(run, mcp, true, stream, permissions.trusted)?;
     let mut notice = p.ignored_settings && main && first_notice(run.session_id);
     process::spawn_input(
@@ -361,6 +408,7 @@ pub fn spawn_turn(
         p.parser,
         permissions,
         stream.then_some(run.prompt.as_str()),
+        plan,
         move |out| {
             if std::mem::take(&mut notice) {
                 // `Text` syns i alla versioner av appen och telefonen.
@@ -389,6 +437,9 @@ fn prepare_inner(
     trusted: bool,
 ) -> Result<Prepared, String> {
     check_values(run)?;
+    if run.mode == RunMode::Plan && !run.provider.modes().contains(&run.mode) {
+        return Err(PLAN_UNSUPPORTED.into());
+    }
     let adapter = adapter(run.provider);
     let name = run.provider.program();
     let program = discover::find(name).ok_or_else(|| {
@@ -417,27 +468,51 @@ fn prepare_inner(
         instructions: run.instructions.clone(),
         edits_only: run.edits_only,
         ignore_project_settings: ignored_settings,
+        mode: run.mode,
     };
-    let spec = if stream {
+    let mut spec = if stream {
         Claude::command(&request, true)
     } else {
         adapter.run_command(&request)
     };
+    // agy säger inte vilken modell den kör, bara i sin logg.
+    let agy_log = (run.provider == Provider::Antigravity
+        && own_group
+        && (clean(&run.model).is_none() || clean(&run.effort).is_none()))
+    .then(agy_log_file)
+    .flatten();
+    if let Some(path) = &agy_log {
+        spec.args
+            .insert(0, format!("--log-file={}", path.display()));
+    }
     let cmd = if own_group {
         process::command(&program, &spec, workdir)
     } else {
         process::command_in_parent_group(&program, &spec, workdir)
     };
-    let parser = if stream {
-        Box::new(parse::ClaudeParser::for_session(run.session_id)) as Box<dyn EventParser>
-    } else {
-        adapter.parser()
+    let effort = clean(&run.effort).map(str::to_string);
+    let parser: Box<dyn EventParser> = match run.provider {
+        Provider::Claude if stream => Box::new(parse::ClaudeParser::for_session(run.session_id)),
+        Provider::Claude => Box::new(parse::ClaudeParser::with_effort(effort)),
+        Provider::Antigravity => Box::new(parse::AgyParser::new(
+            clean(&run.model).map(str::to_string),
+            effort,
+            agy_log,
+        )),
+        Provider::Codex => adapter.parser(),
     };
     Ok(Prepared {
         cmd,
         parser,
         ignored_settings,
     })
+}
+
+/// En ny, privat loggfil. Tolken tar bort den när körningen är slut.
+fn agy_log_file() -> Option<PathBuf> {
+    let dir = sc_core::data_dir().join("agy-logs");
+    sc_core::private::own_dir(&dir).ok()?;
+    Some(dir.join(format!("{}.log", uuid::Uuid::new_v4())))
 }
 
 /// Kommandot som registrerar vår MCP-server hos agy (globalt, en gång).
@@ -516,6 +591,7 @@ mod tests {
             instructions: None,
             edits_only: false,
             hidden: false,
+            mode: RunMode::Manual,
         }
     }
 
@@ -685,6 +761,149 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--sandbox", "workspace-write"])
         );
+    }
+
+    /// Flaggorna som bestämmer vad körningen får göra.
+    fn permission_flags(spec: &CommandSpec) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut args = spec.args.iter();
+        while let Some(a) = args.next() {
+            if a.starts_with("--dangerously") || a.starts_with("--allow-dangerously") {
+                found.push(a.clone());
+            } else if ["--permission-mode", "--mode", "--sandbox"].contains(&a.as_str()) {
+                found.push(format!("{a} {}", args.next().unwrap()));
+            } else if a == "-c" {
+                let value = args.next().unwrap();
+                if ["sandbox_mode", "approval"]
+                    .iter()
+                    .any(|k| value.starts_with(k))
+                {
+                    found.push(value.clone());
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn flags_for_every_mode_and_permission() {
+        use RunMode::{Auto, Manual, Plan};
+        const SKIP: &str = "--dangerously-skip-permissions";
+        const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+        const ALLOW: &str = "--allow-dangerously-skip-permissions";
+        let codex_auto = [
+            "--sandbox workspace-write",
+            "approvals_reviewer=\"auto_review\"",
+            "approval_policy=\"on-request\"",
+        ];
+        for mode in [Manual, Plan, Auto] {
+            for yolo in [false, true] {
+                for edits_only in [false, true] {
+                    let r = RunRequest {
+                        prompt: "x".into(),
+                        yolo,
+                        edits_only,
+                        mode,
+                        ..Default::default()
+                    };
+                    let flags = |p| permission_flags(&adapter(p).run_command(&r));
+                    let claude: &[&str] = match (mode, yolo, edits_only) {
+                        (Plan, false, _) => &["--permission-mode plan"],
+                        (Plan, true, _) => &["--permission-mode plan", ALLOW],
+                        (_, true, _) => &[SKIP],
+                        (_, false, true) => &["--permission-mode acceptEdits"],
+                        (Auto, false, false) => &["--permission-mode auto"],
+                        (Manual, false, false) => &[],
+                    };
+                    assert_eq!(
+                        flags(Provider::Claude),
+                        claude,
+                        "{mode:?} {yolo} {edits_only}"
+                    );
+                    let codex: &[&str] = match (mode, yolo, edits_only) {
+                        (Plan, ..) => &["--sandbox read-only"],
+                        (_, true, _) => &[BYPASS],
+                        (_, false, true) => &["--sandbox workspace-write"],
+                        (Auto, false, false) => &codex_auto,
+                        (Manual, false, false) => &[],
+                    };
+                    assert_eq!(
+                        flags(Provider::Codex),
+                        codex,
+                        "{mode:?} {yolo} {edits_only}"
+                    );
+                    let agy: &[&str] = match (mode, yolo, edits_only) {
+                        (Plan, ..) => &["--mode plan"],
+                        (_, true, _) => &[SKIP],
+                        (_, false, true) => &["--mode accept-edits"],
+                        (Auto, false, false) => &["--mode auto"],
+                        (Manual, false, false) => &[],
+                    };
+                    assert_eq!(
+                        flags(Provider::Antigravity),
+                        agy,
+                        "{mode:?} {yolo} {edits_only}"
+                    );
+                    // The stream run must be able to ask, also with Full access in plan mode.
+                    let stream = Claude::command(&r, true).args;
+                    assert_eq!(
+                        stream.contains(&"--permission-prompt-tool".to_string()),
+                        !yolo || mode == Plan
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_auto_on_resume_uses_config_for_the_sandbox() {
+        let r = RunRequest {
+            prompt: "x".into(),
+            resume: Some("abc".into()),
+            mode: RunMode::Auto,
+            ..Default::default()
+        };
+        let spec = Codex.run_command(&r);
+        assert!(!spec.args.contains(&"--sandbox".to_string()));
+        assert_eq!(
+            permission_flags(&spec),
+            [
+                "sandbox_mode=\"workspace-write\"",
+                "approvals_reviewer=\"auto_review\"",
+                "approval_policy=\"on-request\""
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_mode_cannot_delegate_without_asking() {
+        let r = RunRequest {
+            prompt: "x".into(),
+            mode: RunMode::Plan,
+            mcp: Some(McpServer {
+                config_file: Some("/tmp/m.json".into()),
+                env: vec![("SIMPLECODING_SESSION".into(), "x".into())],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let a = Claude.run_command(&r).args;
+        let i = a.iter().position(|x| x == "--allowedTools").unwrap();
+        assert_eq!(
+            a[i + 1],
+            "mcp__simplecoding__get_task_result,mcp__simplecoding__list_agents"
+        );
+        let agy = Antigravity.run_command(&r);
+        assert!(!agy.args.contains(&"--no-server".to_string()) && agy.env.is_empty());
+    }
+
+    #[test]
+    fn codex_has_no_plan_mode() {
+        let mut run = spec(Provider::Codex);
+        run.mode = RunMode::Plan;
+        for result in [prepare(&run, None), prepare_helper(&run, true)] {
+            assert_eq!(result.err().unwrap(), PLAN_UNSUPPORTED);
+        }
     }
 
     #[test]

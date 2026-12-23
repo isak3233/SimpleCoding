@@ -1,6 +1,6 @@
 //! Daemon-protokollet (WebSocket, JSON, en meddelanderad per ram). Se SPEC avsnitt 9.
 
-use crate::{AgentEvent, LimitWindow, Provider, RunStatus, Task};
+use crate::{AgentEvent, LimitWindow, Provider, RunMode, RunStatus, Task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -110,6 +110,8 @@ pub struct RunSpec {
     /// Intern körning utan chattpost eller användarmeddelande.
     #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
+    pub mode: RunMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +294,16 @@ pub enum ClientMsg {
     Start {
         run: RunSpec,
     },
+    /// Som `Start` i plan-läge. En äldre daemon känner inte till meddelandet och vägrar,
+    /// i stället för att strunta i `mode` och köra planen på riktigt. Se [`ClientMsg::start`].
+    StartPlan {
+        run: RunSpec,
+    },
+    /// Byter läge för chattens köade meddelanden.
+    SetMode {
+        session_id: Uuid,
+        mode: RunMode,
+    },
     Cancel {
         session_id: Uuid,
     },
@@ -324,6 +336,16 @@ pub enum ClientMsg {
         id: String,
         content: String,
     },
+}
+
+impl ClientMsg {
+    /// Meddelandet som startar `run`. Plan-läget har ett eget.
+    pub fn start(run: RunSpec) -> ClientMsg {
+        match run.mode {
+            RunMode::Plan => ClientMsg::StartPlan { run },
+            _ => ClientMsg::Start { run },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -572,6 +594,9 @@ pub struct SessionInfo {
     pub conversation_id: Option<String>,
     #[serde(default)]
     pub yolo: bool,
+    /// Läget för chattens köade meddelanden.
+    #[serde(default)]
+    pub mode: RunMode,
     #[serde(default)]
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -633,6 +658,54 @@ mod tests {
     }
 
     #[test]
+    fn run_mode_is_optional_and_plan_has_its_own_start_message() {
+        let old = serde_json::json!({"session_id":Uuid::nil(),"provider":"claude","model":null,
+            "workdir":"/repo","prompt":"x","resume":null,"yolo":true,"delegation":false});
+        let run: RunSpec = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(run.mode, RunMode::Manual);
+        let mut newer = old;
+        newer["mode"] = "something new".into();
+        assert_eq!(
+            serde_json::from_value::<RunSpec>(newer).unwrap().mode,
+            RunMode::Manual
+        );
+        for mode in [RunMode::Manual, RunMode::Plan, RunMode::Auto] {
+            let run = RunSpec {
+                mode,
+                ..run.clone()
+            };
+            let wire = serde_json::to_value(ClientMsg::start(run)).unwrap();
+            let tag = if mode == RunMode::Plan {
+                "start_plan"
+            } else {
+                "start"
+            };
+            assert_eq!(wire["type"], tag);
+        }
+        let set = serde_json::to_value(ClientMsg::SetMode {
+            session_id: Uuid::nil(),
+            mode: RunMode::Plan,
+        })
+        .unwrap();
+        assert_eq!(
+            (&set["type"], &set["mode"]),
+            (&"set_mode".into(), &"plan".into())
+        );
+    }
+
+    /// The app recognises an old daemon by this text in the daemon's error.
+    #[test]
+    fn an_unknown_message_is_named_in_the_error() {
+        let error = serde_json::from_str::<ClientMsg>(r#"{"type":"from_the_future"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown variant `from_the_future`"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn usage_defaults_to_a_free_check() {
         let request: ClientMsg = serde_json::from_str(r#"{"type":"usage"}"#).unwrap();
         assert_eq!(
@@ -674,6 +747,7 @@ mod tests {
                     last_seq: 1,
                     conversation_id: Some("c1".into()),
                     yolo: true,
+                    mode: RunMode::Auto,
                     archived: false,
                     archived_at: None,
                     helper_total: 3,

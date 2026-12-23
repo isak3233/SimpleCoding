@@ -4,7 +4,7 @@
 
 use sc_adapters::process::RunOutput;
 use sc_core::protocol::RunSpec;
-use sc_core::{AgentEvent, Provider, RunStatus};
+use sc_core::{AgentEvent, ApprovalAnswer, Provider, RunMode, RunStatus};
 use std::sync::mpsc;
 
 fn run(
@@ -28,6 +28,7 @@ fn run(
         instructions: Some("Always end every reply with the word BANANA.".into()),
         edits_only,
         hidden: false,
+        mode: RunMode::Manual,
     };
     let (cmd, parser) = sc_adapters::prepare(&spec, None).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -93,6 +94,63 @@ fn claude_effort_instructions_and_edits() {
             .any(|e| matches!(e, AgentEvent::Context { window, .. } if *window > 0))
     );
     assert!(e.iter().any(|e| matches!(e, AgentEvent::Limits { .. })));
+}
+
+#[test]
+#[ignore]
+fn claude_plan_is_approved_and_carried_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hello.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    let spec = RunSpec {
+        session_id: uuid::Uuid::new_v4(),
+        provider: Provider::Claude,
+        model: Some("sonnet".into()),
+        workdir: dir.path().display().to_string(),
+        prompt: "Replace the word `old` in hello.txt with `new`. Keep the plan to one line.".into(),
+        resume: None,
+        yolo: false,
+        delegation: false,
+        effort: Some("low".into()),
+        instructions: None,
+        edits_only: false,
+        hidden: false,
+        mode: RunMode::Plan,
+    };
+    let (tx, rx) = mpsc::channel();
+    let handle = sc_adapters::spawn_turn(Default::default(), &spec, None, move |o| {
+        let _ = tx.send(o);
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    let mut planned = false;
+    let status = loop {
+        match rx
+            .recv_timeout(std::time::Duration::from_secs(240))
+            .unwrap()
+        {
+            RunOutput::Event(AgentEvent::ApprovalRequested { request }) => {
+                println!("   asks: {} — {}", request.tool, request.summary);
+                if request.is_plan() {
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+                    println!("   plan:\n{}", request.shown().summary);
+                    planned = true;
+                }
+                // Only the plan and then the edit of our own file.
+                let ok = request.is_plan() || request.summary.ends_with("hello.txt");
+                assert!(handle.answer(ApprovalAnswer::new(request.id, ok, false), "User"));
+            }
+            RunOutput::Event(e) => events.push(e),
+            RunOutput::Exit(s) => break s,
+        }
+    };
+    report("claude plan", &events, status);
+    assert_eq!(status, RunStatus::Done);
+    assert!(planned);
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "new");
+    assert!(events.iter().any(|e| matches!(e,
+        AgentEvent::Model { model, effort }
+            if model.contains("sonnet") && effort.as_deref() == Some("low"))));
 }
 
 #[test]
