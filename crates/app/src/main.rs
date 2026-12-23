@@ -49,6 +49,7 @@ fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("could not open {}: {e}", store_path.display()))?;
     let _ = store.reset_running();
     let _ = store.fail_local_running_tasks("App restarted");
+    let _ = store.remove_task_requests(None);
     let (config, config_error) = match sc_core::config::load() {
         Ok(c) => (c, None),
         Err(e) => (Default::default(), Some(format!("{e:#}"))),
@@ -74,6 +75,16 @@ fn main() -> anyhow::Result<()> {
         || {
             with_app(App::poll_tasks);
             with_app(remote::poll);
+        },
+    );
+
+    // Ledarnas beställningar av hjälpagenter tas utan att ledaren märker någon väntan.
+    let helper_timer = slint::Timer::default();
+    helper_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(300),
+        || {
+            with_app(App::host_helpers);
         },
     );
 
@@ -374,6 +385,9 @@ fn wire(w: &MainWindow) {
         if let Some(id) = uuid(&id) {
             with_app(|a| a.select_task(id));
         }
+    });
+    w.on_back_to_parent(|| {
+        with_app(App::back_to_parent);
     });
     w.on_summarize(|| {
         with_app(App::summarize);

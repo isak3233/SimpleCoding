@@ -22,6 +22,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 mod folders;
+mod helpers;
 mod models;
 mod queue;
 mod relay;
@@ -89,6 +90,10 @@ impl EventLog {
         if !c.column_exists(None, "sessions", "deleted_at")? {
             c.execute_batch("ALTER TABLE sessions ADD COLUMN deleted_at INTEGER")?;
         }
+        // Satt för hjälpagenters chattar, som inte är med i chattlistan.
+        if !c.column_exists(None, "sessions", "parent")? {
+            c.execute_batch("ALTER TABLE sessions ADD COLUMN parent TEXT")?;
+        }
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS received(id TEXT PRIMARY KEY, session_id TEXT NOT NULL)",
         )?;
@@ -126,6 +131,13 @@ impl EventLog {
             ],
         )?;
         Ok(())
+    }
+
+    fn set_parent(&self, session_id: Uuid, parent: Uuid) -> rusqlite::Result<usize> {
+        self.0.execute(
+            "UPDATE sessions SET parent=?1 WHERE session_id=?2",
+            params![parent.to_string(), session_id.to_string()],
+        )
     }
 
     fn set_archived(&self, session_id: Uuid, archived: bool) -> rusqlite::Result<usize> {
@@ -181,7 +193,8 @@ impl EventLog {
             "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
              (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id),
              template
-             FROM sessions s WHERE deleted_at IS NULL ORDER BY updated_at DESC, rowid DESC",
+             FROM sessions s WHERE deleted_at IS NULL AND parent IS NULL
+             ORDER BY updated_at DESC, rowid DESC",
         )?;
         let mut rows = stmt.query([])?;
         let mut sessions = Vec::new();
@@ -313,6 +326,8 @@ pub struct Daemon {
     /// Appens databasformat, så att MCP-servern kan spara uppgifter här.
     db_path: PathBuf,
     runs: Mutex<HashMap<Uuid, Run>>,
+    /// Hjälpagenternas pågående turer. Låses efter `runs`.
+    helpers: Mutex<HashMap<Uuid, sc_mcp::host::HelperTurn>>,
     seqs: Mutex<HashMap<Uuid, u64>>,
     tx: broadcast::Sender<ServerMsg>,
     /// Programmet som startas som MCP-server (`<exe> mcp`). `None` = ingen delegering.
@@ -328,19 +343,26 @@ impl Daemon {
             && let Ok(store) = sc_store::Store::open(&db_path)
         {
             let _ = store.fail_all_running_tasks("The VM service restarted");
+            let _ = store.remove_task_requests(None);
         }
         let (tx, _) = broadcast::channel(4096);
-        Ok(Arc::new(Daemon {
+        let delegates = mcp_exe.is_some();
+        let daemon = Arc::new(Daemon {
             relay: Default::default(),
             agy_models: Default::default(),
             log: Mutex::new(EventLog::open(&data_dir.join("events.db"))?),
             db_path,
             runs: Mutex::new(HashMap::new()),
+            helpers: Default::default(),
             seqs: Mutex::new(HashMap::new()),
             tx,
             mcp_exe,
             stopping: Default::default(),
-        }))
+        });
+        if delegates {
+            helpers::serve(Arc::downgrade(&daemon));
+        }
+        Ok(daemon)
     }
 
     /// Sparar och sänder ett meddelande med nästa löpnummer.
@@ -390,16 +412,18 @@ impl Daemon {
     pub fn start(self: &Arc<Self>, run: RunSpec) -> Result<(), String> {
         let id = run.session_id;
         let mut runs = self.runs.lock().unwrap();
-        self.start_locked(run, &mut runs)?;
+        self.start_locked(run, &mut runs, None)?;
         if let Err(e) = self.hand_over_queued(&runs, id) {
             eprintln!("Queue: {e}");
         }
         Ok(())
     }
+    /// `ordered`: ledarens beställning av en hjälpagent, med ledarens förtroende för mappen.
     fn start_locked(
         self: &Arc<Self>,
-        run: RunSpec,
+        mut run: RunSpec,
         runs: &mut HashMap<Uuid, Run>,
+        ordered: Option<bool>,
     ) -> Result<(), String> {
         let id = run.session_id;
         if runs.contains_key(&id) {
@@ -409,7 +433,16 @@ impl Daemon {
             return Err(DELETED.into());
         }
         let store = sc_store::Store::open(&self.db_path).map_err(|e| e.to_string())?;
-        let trusted = store.folder_trusted(&run.workdir);
+        // Det användaren skrev, även om agenten får med uppgiften också.
+        let shown = run.prompt.clone();
+        let helper = self.helper_turn(&store, &mut run)?;
+        let parent = helper.as_ref().map(|t| t.session_id);
+        let trusted = ordered.unwrap_or_else(|| {
+            store.folder_trusted(&run.workdir)
+                || helper
+                    .as_ref()
+                    .is_some_and(|t| store.folder_trusted(&t.workdir))
+        });
         let mcp = match (&self.mcp_exe, run.delegation) {
             (Some(exe), true) => {
                 self.ensure_session(&run).map_err(|e| e.to_string())?;
@@ -438,12 +471,37 @@ impl Daemon {
             permissions.plan_timeout = permissions.timeout;
             permissions.echo_timeout = permissions.timeout;
         }
-        let handle = sc_adapters::spawn_turn(permissions, &run, mcp, move |out| {
+        let recorder = helper.and_then(|_| self.store());
+        let spawned = sc_adapters::spawn_turn(permissions, &run, mcp, move |out| {
             if !registered {
                 if wait.recv().is_err() {
                     return;
                 }
                 registered = true;
+            }
+            // Ledarens tur i en hjälpagent kan inte fråga användaren om lov.
+            let mut ask_leader = None;
+            if let Some(store) = &recorder
+                && !matches!(out, RunOutput::Exit(_))
+                && let Some(turn) = me.helpers.lock().unwrap().get_mut(&id)
+            {
+                turn.apply(store, &out);
+                if turn.from_leader
+                    && let RunOutput::Event(AgentEvent::ApprovalRequested { request }) = &out
+                {
+                    ask_leader = Some(request.id.clone());
+                }
+            }
+            if let Some(request) = ask_leader {
+                if let Some(run) = me.runs.lock().unwrap().get(&id) {
+                    run.handle.answer(sc_mcp::host::refusal(request), "Helper");
+                }
+                return;
+            }
+            if let RunOutput::Event(AgentEvent::ApprovalResolved { by, .. }) = &out
+                && by == "Helper"
+            {
+                return;
             }
             match out {
                 RunOutput::Delivered(key) => {
@@ -513,6 +571,15 @@ impl Daemon {
                     // När tjänsten stängs pausas inget: `resume` levererar efter omstarten
                     // det som turen inte hann läsa.
                     let stopping = me.stopping.load(Ordering::SeqCst);
+                    // Före kön, så att ett köat meddelande blir en ny tur i uppgiften.
+                    // Stängs tjänsten står uppgiften kvar tills omstarten avslutar den.
+                    if !stopping
+                        && let Some(store) = &recorder
+                        && let Some(mut turn) = me.helpers.lock().unwrap().remove(&id)
+                    {
+                        turn.apply(store, &RunOutput::Exit(status));
+                        let _ = store.remove_task_request(id);
+                    }
                     if !stopping && let Err(e) = me.unsend(id) {
                         eprintln!("Queue: {e}");
                     }
@@ -524,11 +591,7 @@ impl Daemon {
                                 [id.to_string()],
                             );
                         }
-                        if me.db_path.exists()
-                            && let Ok(store) = sc_store::Store::open(&me.db_path)
-                        {
-                            let _ = store.fail_running_tasks(id, "Agent exited");
-                        }
+                        me.end_helpers(&mut runs, id);
                     }
                     me.emit(id, provider, |seq| ServerMsg::Done {
                         at: sc_core::now(),
@@ -559,9 +622,21 @@ impl Daemon {
                     }
                 }
             }
-        })?;
+        });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(e) => {
+                self.end_turn(id, &e);
+                return Err(e);
+            }
+        };
         if !run.edits_only && !run.hidden {
-            if let Err(e) = self.log.lock().unwrap().record_start(&run) {
+            let recorded = {
+                let log = self.log.lock().unwrap();
+                log.record_start(&run)
+                    .and_then(|()| parent.map_or(Ok(0), |p| log.set_parent(id, p)))
+            };
+            if let Err(e) = recorded {
                 handle.cancel();
                 return Err(e.to_string());
             }
@@ -571,7 +646,7 @@ impl Daemon {
                 seq,
                 event: AgentEvent::User {
                     during_work: false,
-                    text: run.prompt,
+                    text: shown,
                 },
             });
         }
@@ -618,20 +693,35 @@ impl Daemon {
     /// Stoppar chatten och dess hjälpare och tar bort den för alltid.
     fn delete_session(&self, session: Uuid) -> anyhow::Result<()> {
         let mut runs = self.runs.lock().unwrap();
+        let store = self.store();
+        let helpers: Vec<Uuid> = match &store {
+            Some(store) => store.tasks(session)?.iter().map(|t| t.id).collect(),
+            None => Vec::new(),
+        };
         self.log.lock().unwrap().delete(session)?;
+        for &id in &helpers {
+            self.helpers.lock().unwrap().remove(&id);
+            let log = self.log.lock().unwrap();
+            log.delete(id)?;
+            log.0
+                .execute("DELETE FROM events WHERE session_id=?1", [id.to_string()])?;
+        }
         for id in [
             session,
             sc_core::side::side_id(session),
             sc_core::summary::summary_id(session),
-        ] {
+        ]
+        .into_iter()
+        .chain(helpers)
+        {
             if let Some(run) = runs.get_mut(&id) {
                 run.restart = None;
                 run.handle.cancel();
             }
         }
-        if self.db_path.exists() {
-            let store = sc_store::Store::open(&self.db_path)?;
+        if let Some(store) = store {
             store.fail_running_tasks(session, "Chat deleted")?;
+            store.remove_task_requests(Some(session))?;
             if store.session(session)?.is_some() {
                 store.delete_session(session)?;
             }
@@ -713,7 +803,12 @@ impl Daemon {
             return Vec::new();
         }
         sc_store::Store::open(&self.db_path)
-            .and_then(|s| s.tasks(session))
+            .and_then(|s| {
+                let mut tasks = s.tasks(session)?;
+                // En hjälpagents egen chat får veta hur uppgiften går.
+                tasks.extend(s.task(session)?);
+                Ok(tasks)
+            })
             .unwrap_or_default()
     }
 
@@ -945,8 +1040,13 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             && daemon.log.lock().unwrap().is_deleted(id)
                         {
                             if !send(&mut socket, &daemon.sessions_msg()).await { break; }
-                        } else if let Err(e) = daemon.change(m) {
-                            send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
+                        } else {
+                            if let Some(id) = id {
+                                daemon.open_helper(id);
+                            }
+                            if let Err(e) = daemon.change(m) {
+                                send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
+                            }
                         }
                     }
                     ClientMsg::ApprovalAnswer{session_id,answer} => {
@@ -964,6 +1064,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             if !send(&mut socket, &daemon.sessions_msg()).await { break; }
                             continue;
                         }
+                        daemon.open_helper(session_id);
                         // A followed chat may have events that are not sent yet. They must
                         // not be skipped, so never move forward past them.
                         let after_seq = following

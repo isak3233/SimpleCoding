@@ -240,6 +240,9 @@ impl App {
 
     /// Alla sätt att ta bort en chat går hit.
     pub fn request_delete_chat(&mut self, id: Uuid) {
+        if self.parent_of(id).is_some() {
+            return;
+        }
         if !self.delete_guard.needs_confirmation(Instant::now()) {
             self.confirm_delete_chat(id);
             return;

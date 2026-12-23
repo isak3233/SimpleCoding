@@ -2,9 +2,38 @@
 //! "Summarize": en kort AI-sammanfattning av vad chatten gör och har gjort.
 
 use super::*;
-use crate::AgentEntry;
+use sc_adapters::process::Permissions;
+use sc_core::Task;
+use sc_core::summary;
 pub use sc_core::summary::summary_id;
-use sc_core::summary::{self, log_entries};
+use sc_mcp::host::{self, HelperTurn};
+use sc_store::TaskRequest;
+
+const AGENT_EXITED: &str = "Agent exited";
+pub(crate) const OLD_AGENT_SERVICE: &str =
+    "Update the agent service on the VM to write to this helper.";
+
+/// Mappen för en hjälpagent som saknar chat. Uppgiftsraden kan vara synkad från en annan
+/// dator, så den får bara peka in i projektet eller på ett av våra egna worktrees.
+fn helper_dir(parent: &Session, task: &Task) -> String {
+    let dir = task
+        .worktree
+        .as_deref()
+        .map_or(task.workdir.as_str(), host::worktree_path);
+    if parent.target != Target::Local {
+        return dir.to_string();
+    }
+    let path = std::path::Path::new(dir);
+    let own = std::path::Path::new(&parent.workdir);
+    let plain = !path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    let allowed = plain
+        && (path.starts_with(sc_core::data_dir().join("worktrees"))
+            || path.starts_with(own)
+            || sc_adapters::git_root(own).is_some_and(|root| path.starts_with(root)));
+    if allowed { dir } else { &parent.workdir }.to_string()
+}
 
 /// Collapsible helper-agent group under a chat in the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -139,24 +168,6 @@ impl ChatHelperExpansion {
     }
 }
 
-/// Cached state for the open agent view so polling skips unchanged renders and updates in place.
-pub(crate) struct AgentViewCache {
-    task: sc_core::Task,
-    entries: Vec<(String, String)>,
-}
-
-fn agent_entry(kind: &str, text: &str) -> AgentEntry {
-    AgentEntry {
-        kind: kind.to_lowercase().into(),
-        blocks: if kind == "Text" {
-            ui::blocks(text).as_slice().into()
-        } else {
-            Default::default()
-        },
-        text: text.into(),
-    }
-}
-
 fn activity(i: &chat::Item) -> summary::Activity<'_> {
     summary::Activity {
         role: i.msg.role,
@@ -203,97 +214,306 @@ impl App {
         }
     }
 
-    /// Läser om antalet uppgifter och uppdaterar sidopanel och agentvy om något ändrats.
+    /// Läser om antalet uppgifter och uppdaterar sidopanelen om något ändrats.
     pub(crate) fn poll_helpers(&mut self) {
         if self.sync_task_counts() {
             self.refresh_sidebar();
         }
-        if self.window.get_agent_open() {
-            self.show_agent();
-        }
+    }
+
+    // ---- Hjälpagenternas chattar ----
+
+    /// Chatten som startade `id`, om `id` är en hjälpagents chat.
+    pub(crate) fn parent_of(&self, id: Uuid) -> Option<Uuid> {
+        self.helper_sessions.get(&id).and_then(|s| s.parent)
+    }
+
+    pub(crate) fn helpers_of(&self, parent: Uuid) -> Vec<Uuid> {
+        self.helper_sessions
+            .values()
+            .filter(|s| s.parent == Some(parent))
+            .map(|s| s.id)
+            .collect()
     }
 
     pub fn select_task(&mut self, id: Uuid) {
-        let newly_opened = !self.window.get_agent_open() || self.agent_view != Some(id);
-        self.agent_view = Some(id);
-        if newly_opened {
-            self.agent_cache = None;
-        }
-        self.window.set_agent_open(true);
-        if let Ok(Some(t)) = self.store.task(id) {
-            if self.current != Some(t.session_id) {
-                self.select_chat(t.session_id);
-            } else {
-                self.refresh_sidebar();
-            }
-        }
-        self.show_agent();
-    }
-
-    pub(crate) fn show_agent(&mut self) {
-        let Some(t) = self
-            .agent_view
-            .and_then(|id| self.store.task(id).ok().flatten())
-        else {
-            self.window.set_agent_open(false);
-            self.agent_cache = None;
+        let Some(parent) = self.ensure_helper(id) else {
             return;
         };
-        if self.agent_cache.as_ref().is_some_and(|c| c.task == t) {
+        if let Ok(Some(task)) = self.store.task(id) {
+            let group = HelperGroup::of(task.status);
+            if !self.sidebar_groups.is_open(parent, group) {
+                self.sidebar_groups.toggle(parent, group);
+            }
+        }
+        self.select_chat(id);
+        if let Some(vm) = self.vm_of(id) {
+            crate::remote::open_helper(self, &vm, id);
+        }
+    }
+
+    pub fn back_to_parent(&mut self) {
+        if let Some(parent) = self.current.and_then(|id| self.parent_of(id)) {
+            self.select_chat(parent);
+        }
+    }
+
+    /// Ser till att uppgiften har en chat och returnerar chatten som startade den. En
+    /// hjälpagent från före den här versionen får uppdrag, logg och resultat som rader.
+    pub(crate) fn ensure_helper(&mut self, id: Uuid) -> Option<Uuid> {
+        if matches!(self.store.task_request_state(id), Ok(Some(s)) if s == "new") {
+            self.host_helpers();
+        }
+        if let Some(parent) = self.parent_of(id) {
+            return Some(parent);
+        }
+        if let Ok(Some(s)) = self.store.session(id) {
+            let parent = s.parent?;
+            self.helper_sessions.insert(id, s);
+            return Some(parent);
+        }
+        let task = self.store.task(id).ok().flatten()?;
+        let parent = self.store.session(task.session_id).ok().flatten()?;
+        let mut session = self.helper_session(&parent, &task);
+        if parent.target != Target::Local {
+            // Det ledaren hade, hade också hjälpagenten.
+            session.yolo = parent.yolo;
+            if parent.mode == RunMode::Auto {
+                session.mode = RunMode::Auto;
+            }
+        }
+        self.add_helper(session)?;
+        if parent.target == Target::Local {
+            for event in summary::replay(&task) {
+                let messages = self.transcript(id).apply(&event);
+                self.persist(&messages);
+            }
+            let messages = self.transcript(id).finish_at(None, task.status);
+            self.persist(&messages);
+        }
+        Some(parent.id)
+    }
+
+    fn helper_session(&self, parent: &Session, task: &Task) -> Session {
+        Session {
+            id: task.id,
+            project_id: parent.project_id,
+            title: title_from(&task.prompt),
+            leader: task.provider,
+            model: task.model.clone(),
+            workdir: helper_dir(parent, task),
+            target: parent.target.clone(),
+            yolo: false,
+            remote_control: false,
+            conversation_id: None,
+            status: task.status,
+            updated_at: task.updated_at,
+            archived: false,
+            effort: None,
+            workflow: None,
+            mode: RunMode::Manual,
+            parent: Some(parent.id),
+        }
+    }
+
+    fn add_helper(&mut self, session: Session) -> Option<()> {
+        if let Err(e) = self.store.upsert_session(&session) {
+            self.status(format!("Could not open the helper: {e}"));
+            return None;
+        }
+        self.helper_sessions.insert(session.id, session);
+        Some(())
+    }
+
+    // ---- Appen som värd för hjälpagenter ----
+
+    /// Kör det ledarnas MCP-servrar har beställt. Anropas ofta.
+    pub fn host_helpers(&mut self) {
+        for request in self.store.claim_task_requests().unwrap_or_default() {
+            self.start_helper(request);
+        }
+        let cancelled = self.store.cancelled_task_requests().unwrap_or_default();
+        let mut stop = Vec::new();
+        for (id, turn) in &mut self.helper_turns {
+            if cancelled.contains(id) && turn.from_leader {
+                turn.stopping(AGENT_EXITED);
+                stop.push(*id);
+            } else if turn.expired() {
+                stop.push(*id);
+            }
+        }
+        for id in cancelled {
+            if !self.runs.contains_key(&id) {
+                let _ = self.store.remove_task_request(id);
+            }
+        }
+        for id in stop {
+            self.restart.remove(&id);
+            if let Some(run) = self.runs.get(&id) {
+                run.ctl.cancel();
+            }
+        }
+    }
+
+    fn start_helper(&mut self, request: TaskRequest) {
+        let id = request.task_id;
+        let parent = self.store.session(request.spec.session_id).ok().flatten();
+        let turn = HelperTurn::delegated(&self.store, id, request.timeout);
+        let task = self.store.task(id).ok().flatten();
+        let (Some(parent), Some(turn), Some(task)) = (parent, turn, task) else {
+            let _ = self.store.remove_task_request(id);
+            return;
+        };
+        let spec = host::run_spec(id, request.spec);
+        let mut session = self.helper_session(&parent, &task);
+        session.workdir.clone_from(&spec.workdir);
+        session.yolo = spec.yolo;
+        session.mode = spec.mode;
+        session.effort.clone_from(&spec.effort);
+        if self.add_helper(session).is_none() {
             return;
         }
-        let prev = self.agent_cache.take().filter(|c| c.task.id == t.id);
-        let prev_task = prev.as_ref().map(|c| &c.task);
-
-        let w = &self.window;
-        w.set_agent_title(format!("{} helper", t.provider.label()).into());
-        w.set_agent_status(t.status.id().into());
-        let model = t.model.as_deref().unwrap_or("default model");
-        let worktree = t
-            .worktree
-            .as_deref()
-            .map(|wt| format!(" · worktree {wt}"))
-            .unwrap_or_default();
-        w.set_agent_subtitle(format!("{} · {model}{worktree}", t.status.label()).into());
-
-        // Replacing a block model resets the view, so only do it when the text changed.
-        if prev_task.is_none_or(|p| p.prompt != t.prompt) {
-            w.set_agent_prompt(ui::blocks(&t.prompt).as_slice().into());
+        self.helper_turns.insert(id, turn);
+        let message = self.transcript(id).prompt(None, &task.prompt);
+        self.persist(&[message]);
+        crate::remote::publish(
+            self,
+            id,
+            &RunOutput::Event(AgentEvent::User {
+                during_work: false,
+                text: task.prompt.clone(),
+            }),
+        );
+        let permissions = Permissions {
+            allowed: self.store.allowed_tools(id),
+            trusted: request.trusted,
+            ..Default::default()
+        };
+        let spawned = sc_adapters::spawn_turn(permissions, &spec, None, move |out| {
+            post(move |app| app.on_output(id, out))
+        });
+        match spawned {
+            Ok(handle) => {
+                self.runs.insert(
+                    id,
+                    Running {
+                        ctl: RunCtl::Local(handle),
+                        yolo: spec.yolo,
+                        mode: spec.mode,
+                        learns: (false, false),
+                    },
+                );
+            }
+            Err(message) => {
+                let event = AgentEvent::Error {
+                    quota: false,
+                    message,
+                };
+                self.on_output(id, RunOutput::Event(event));
+                self.on_output(id, RunOutput::Exit(RunStatus::Error));
+            }
         }
-        fn result(t: &sc_core::Task) -> Option<&str> {
-            (t.status != RunStatus::Running).then_some(t.result.as_str())
+        self.sync_task_counts();
+        self.refresh_sidebar();
+        if self.current == Some(id) {
+            self.show_chat();
         }
-        if prev_task.is_none_or(|p| result(p) != result(&t)) {
-            let blocks = result(&t).map(ui::blocks).unwrap_or_default();
-            w.set_agent_result(blocks.as_slice().into());
-        }
+    }
 
-        let entries = log_entries(&t.log);
-        let model = &self.agent_entries_model;
-        if let Some(prev) = &prev {
-            for (i, entry) in entries.iter().enumerate() {
-                if prev.entries.get(i) != Some(entry) {
-                    let row = agent_entry(&entry.0, &entry.1);
-                    if i < model.row_count() {
-                        model.set_row_data(i, row);
-                    } else {
-                        model.push(row);
+    /// Uppgiftsraden följer turen. `false`: händelsen ska inte visas i chatten.
+    pub(crate) fn record_helper(&mut self, id: Uuid, out: &RunOutput) -> bool {
+        // Svaret på en fråga som redan avvisats.
+        if let RunOutput::Event(AgentEvent::ApprovalResolved { by, .. }) = out
+            && by == "Helper"
+        {
+            return false;
+        }
+        let Some(turn) = self.helper_turns.get_mut(&id) else {
+            return true;
+        };
+        turn.apply(&self.store, out);
+        let from_leader = turn.from_leader;
+        if matches!(out, RunOutput::Exit(_)) {
+            self.helper_turns.remove(&id);
+            let _ = self.store.remove_task_request(id);
+        } else if from_leader
+            && let RunOutput::Event(AgentEvent::ApprovalRequested { request }) = out
+            && let Some(run) = self.runs.get(&id)
+            && let RunCtl::Local(handle) = &run.ctl
+        {
+            handle.answer(host::refusal(request.id.clone()), "Helper");
+            return false;
+        }
+        true
+    }
+
+    /// Ledaren är slut: dess hjälpagenter stoppas. Turer som användaren startat får gå klart.
+    pub(crate) fn end_helpers(&mut self, leader: Uuid) {
+        let mut keep = Vec::new();
+        for id in self.helpers_of(leader) {
+            match self.helper_turns.get_mut(&id) {
+                Some(turn) if turn.from_leader => {
+                    turn.stopping(AGENT_EXITED);
+                    if let Some(run) = self.runs.get(&id) {
+                        run.ctl.cancel();
                     }
                 }
+                _ if self.runs.contains_key(&id) => keep.push(id),
+                _ => {}
             }
-            while model.row_count() > entries.len() {
-                model.remove(model.row_count() - 1);
-            }
-        } else {
-            let rows: Vec<AgentEntry> = entries
-                .iter()
-                .map(|(kind, text)| agent_entry(kind, text))
-                .collect();
-            model.set_vec(rows);
-            w.invoke_agent_scroll_to_top();
         }
+        let _ = self
+            .store
+            .fail_running_tasks_except(leader, AGENT_EXITED, &keep);
+        let _ = self.store.remove_task_requests(Some(leader));
+    }
 
-        self.agent_cache = Some(AgentViewCache { task: t, entries });
+    /// Glömmer hjälpagenterna till en chat som tas bort.
+    pub(crate) fn forget_helpers(&mut self, parent: Uuid) {
+        let _ = self.store.remove_task_requests(Some(parent));
+        for id in self.helpers_of(parent) {
+            if let Some(run) = self.runs.remove(&id) {
+                run.ctl.cancel();
+            }
+            self.helper_turns.remove(&id);
+            self.user_turns.remove(&id);
+            self.restart.remove(&id);
+            let _ = crate::remote::outbox::clear(&self.store, id);
+            self.queued.remove(&id);
+            self.save_queue(id);
+            self.flows.remove(&id);
+            self.transcripts.remove(&id);
+            self.helper_sessions.remove(&id);
+            if self.current == Some(id) {
+                self.current = None;
+            }
+        }
+    }
+
+    /// En äldre agenttjänst har ingen historik: visa det uppgiftsraden vet.
+    pub(crate) fn show_task_rows(&mut self, id: Uuid) {
+        if !self.store.messages(id).is_ok_and(|m| m.is_empty()) {
+            return;
+        }
+        let Ok(Some(task)) = self.store.task(id) else {
+            return;
+        };
+        for event in summary::replay(&task) {
+            let messages = self.transcript(id).apply(&event);
+            self.persist(&messages);
+        }
+        if task.status != RunStatus::Running {
+            let messages = self.transcript(id).finish_at(None, task.status);
+            self.persist(&messages);
+        }
+        if self.current == Some(id) {
+            self.show_chat();
+        }
+    }
+
+    /// Kan användaren få en notis om en körning i `id`? Inte om ledaren startade den.
+    pub(crate) fn may_notify(&self, id: Uuid) -> bool {
+        self.parent_of(id).is_none() || self.user_turns.contains(&id)
     }
 
     // ---- Sammanfattning ----
@@ -422,7 +642,7 @@ mod tests {
         sc_mcp::push_log(&mut log, "Tool", "Read {\"file_path\":\"a.rs\"}");
         sc_mcp::push_log(&mut log, "Error", "boom");
         log.push_str("Tool: Shell cargo test\n");
-        let e = log_entries(&log);
+        let e = summary::log_entries(&log);
         assert_eq!(
             e,
             [

@@ -154,8 +154,16 @@ fn to_sql(v: &Value) -> SqlValue {
 }
 
 fn read_dirty(c: &Connection, t: &TableDef) -> Result<Vec<Change>> {
+    // Hjälpagenternas chattar lämnar aldrig datorn; andra enheter skulle visa dem som chattar.
+    let local_only = match t.name {
+        "sessions" => " AND parent IS NULL",
+        "messages" => {
+            " AND session_id NOT IN (SELECT id FROM sessions WHERE parent IS NOT NULL)"
+        }
+        _ => "",
+    };
     let sql = format!(
-        "SELECT {} FROM {} WHERE dirty = 1",
+        "SELECT {} FROM {} WHERE dirty = 1{local_only}",
         t.columns.join(", "),
         t.name
     );

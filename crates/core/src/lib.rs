@@ -197,6 +197,9 @@ pub struct Session {
     pub workflow: Option<String>,
     #[serde(default)]
     pub mode: RunMode,
+    /// Chatten är en hjälpagent som `parent` startat. Visas aldrig som egen rad och synkas inte.
+    #[serde(default)]
+    pub parent: Option<Uuid>,
 }
 
 impl Session {
@@ -218,6 +221,7 @@ impl Session {
             effort: None,
             workflow: None,
             mode: RunMode::Manual,
+            parent: None,
         }
     }
 }

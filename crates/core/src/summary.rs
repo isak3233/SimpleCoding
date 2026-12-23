@@ -28,6 +28,42 @@ pub fn log_entries(log: &str) -> Vec<(String, String)> {
     out
 }
 
+/// En hjälpagent utan sparat förlopp, som händelser ur uppgiftsraden: uppdraget, loggen
+/// och resultatet.
+pub fn replay(task: &Task) -> Vec<AgentEvent> {
+    let mut out = vec![AgentEvent::User {
+        during_work: false,
+        text: task.prompt.clone(),
+    }];
+    let mut last = String::new();
+    for (i, (kind, text)) in log_entries(&task.log).into_iter().enumerate() {
+        out.push(match kind.as_str() {
+            "Text" => {
+                last.clone_from(&text);
+                AgentEvent::Text { text }
+            }
+            "Tool" => {
+                let (name, input) = text.split_once(' ').unwrap_or((&text, ""));
+                AgentEvent::ToolCall {
+                    id: format!("log-{i}"),
+                    name: name.into(),
+                    input: input.into(),
+                }
+            }
+            _ => AgentEvent::Error {
+                quota: false,
+                message: text,
+            },
+        });
+    }
+    if !task.result.is_empty() && task.result.trim() != last.trim() {
+        out.push(AgentEvent::Text {
+            text: task.result.clone(),
+        });
+    }
+    out
+}
+
 fn short(text: &str, max: usize) -> String {
     let t: String = text.chars().take(max).collect();
     if text.chars().count() > max {

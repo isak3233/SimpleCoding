@@ -33,8 +33,20 @@ pub fn install(app: App) {
     APP.with(|a| *a.borrow_mut() = Some(app));
 }
 
+/// Testfönstret har ingen händelseslinga, så testet tar emot anropen själv.
+#[cfg(test)]
+pub(crate) type Posted = Box<dyn FnOnce(&mut App) + Send>;
+#[cfg(test)]
+pub(crate) static TEST_POSTS: std::sync::OnceLock<std::sync::mpsc::Sender<Posted>> =
+    std::sync::OnceLock::new();
+
 /// Skickar ett anrop till UI-tråden från vilken tråd som helst.
 pub fn post(f: impl FnOnce(&mut App) + Send + 'static) {
+    #[cfg(test)]
+    if let Some(tx) = TEST_POSTS.get() {
+        let _ = tx.send(Box::new(f));
+        return;
+    }
     let _ = slint::invoke_from_event_loop(move || {
         with_app(f);
     });
@@ -118,10 +130,14 @@ pub struct App {
     chat_helpers: helpers::ChatHelperExpansion,
     /// Grupptillstånd ("In progress" / "Done") per chat i sidopanelen.
     sidebar_groups: helpers::GroupOpenState,
-    /// Hjälpagenten som visas i agentvyn.
-    agent_view: Option<Uuid>,
-    agent_entries_model: Rc<VecModel<crate::AgentEntry>>,
-    agent_cache: Option<helpers::AgentViewCache>,
+    /// Hjälpagenternas chattar. De finns inte i `sessions` och visas inte i några listor.
+    helper_sessions: HashMap<Uuid, Session>,
+    /// Pågående turer i lokala hjälpagenter, som håller uppgiftsraden aktuell.
+    helper_turns: HashMap<Uuid, sc_mcp::host::HelperTurn>,
+    /// Hjälpagenter vars pågående tur användaren startat.
+    user_turns: HashSet<Uuid>,
+    /// Hjälpagenter på en VM med en för gammal agenttjänst.
+    pub(crate) read_only_helpers: HashSet<Uuid>,
     /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
     summaries: HashMap<Uuid, (String, String)>,
     summary_runs: HashMap<Uuid, SideRun>,
@@ -166,9 +182,7 @@ impl App {
     pub fn new(window: MainWindow, store: Store, config: Config) -> App {
         ui::set_mono_font(&window);
         let chat_model = Rc::new(VecModel::default());
-        let agent_entries_model = Rc::new(VecModel::default());
         window.set_messages(ModelRc::from(chat_model.clone()));
-        window.set_agent_entries(ModelRc::from(agent_entries_model.clone()));
         window.set_providers(ModelRc::new(VecModel::from(
             Provider::ALL
                 .iter()
@@ -209,9 +223,10 @@ impl App {
             task_counts: HashMap::new(),
             chat_helpers: Default::default(),
             sidebar_groups: Default::default(),
-            agent_view: None,
-            agent_entries_model,
-            agent_cache: None,
+            helper_sessions: HashMap::new(),
+            helper_turns: HashMap::new(),
+            user_turns: HashSet::new(),
+            read_only_helpers: HashSet::new(),
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
             phones_gen: 0,
@@ -259,10 +274,17 @@ impl App {
             }
             (Err(e), _) | (_, Err(e)) => self.status(format!("Database error: {e}")),
         }
-        if self
-            .current
-            .is_some_and(|id| !self.sessions.iter().any(|s| s.id == id))
-        {
+        match self.store.helper_sessions() {
+            Ok(helpers) => {
+                self.helper_sessions = helpers
+                    .into_iter()
+                    .filter(|h| self.sessions.iter().any(|s| Some(s.id) == h.parent))
+                    .map(|h| (h.id, h))
+                    .collect();
+            }
+            Err(e) => self.status(format!("Database error: {e}")),
+        }
+        if self.current.is_some_and(|id| self.session(id).is_none()) {
             self.current = None;
             self.refresh_permissions();
             self.show_chat();
@@ -288,15 +310,19 @@ impl App {
                 counts: &self.task_counts,
                 expanded: &self.expanded_tasks(),
                 groups: &self.sidebar_groups,
-                selected: self.agent_view.filter(|_| self.window.get_agent_open()),
+                selected: self.current.filter(|id| self.parent_of(*id).is_some()),
             },
         );
         self.window
             .set_side_rows(ModelRc::new(VecModel::from(rows)));
     }
 
-    fn session(&self, id: Uuid) -> Option<&Session> {
-        self.sessions.iter().find(|s| s.id == id)
+    /// Även hjälpagenternas chattar.
+    pub(crate) fn session(&self, id: Uuid) -> Option<&Session> {
+        self.sessions
+            .iter()
+            .find(|s| s.id == id)
+            .or_else(|| self.helper_sessions.get(&id))
     }
 
     pub fn current_session(&self) -> Option<&Session> {
@@ -310,6 +336,10 @@ impl App {
     /// Sparar en ändring av sessionen och flyttar den överst.
     fn update_session(&mut self, id: Uuid, change: impl FnOnce(&mut Session)) -> Option<Session> {
         match self.store.update_session(id, change) {
+            Ok(s) if s.parent.is_some() => {
+                self.helper_sessions.insert(id, s.clone());
+                Some(s)
+            }
             Ok(s) => {
                 self.sessions.retain(|x| x.id != id);
                 self.sessions.insert(0, s.clone());
@@ -492,6 +522,10 @@ impl App {
         self.queued.remove(&id);
         self.save_queue(id);
         self.flows.remove(&id);
+        let was_current = self.current.is_some();
+        self.forget_helpers(id);
+        // Var en av hjälpagenterna öppen visas en annan chat.
+        let helper_was_open = was_current && self.current.is_none();
         if let Err(e) = self.store.delete_session(id) {
             self.status(format!("Could not delete: {e}"));
             return;
@@ -502,7 +536,8 @@ impl App {
         self.chat_helpers.remove_chat(id);
         self.sidebar_groups.remove_chat(id);
         self.sessions.retain(|s| s.id != id);
-        if self.current == Some(id) {
+        self.helper_sessions.remove(&id);
+        if self.current == Some(id) || helper_was_open {
             self.current = None;
             if let Some(next) = self.next_visible(None) {
                 self.select_chat(next);
@@ -563,7 +598,9 @@ impl App {
         self.show_chat();
         self.window.invoke_scroll_to_bottom();
         self.refresh_sidebar();
-        if let Some(s) = self.session(id).cloned() {
+        if let Some(s) = self.session(id).cloned()
+            && s.parent.is_none()
+        {
             crate::presence::check(self, &s);
         }
     }
@@ -580,6 +617,15 @@ impl App {
                 w.set_model_label(self.model_in_use(s).into());
                 w.set_yolo(s.yolo);
                 w.set_remote_control(self.controls.active(s));
+                let parent = s.parent.and_then(|p| self.session(p));
+                let title = parent.map(|p| {
+                    let mut t: String = p.title.chars().take(24).collect();
+                    if t.len() < p.title.len() {
+                        t.push('…');
+                    }
+                    t
+                });
+                w.set_helper_parent(title.unwrap_or_default().into());
                 let project = self
                     .projects
                     .iter()
@@ -595,6 +641,7 @@ impl App {
                 w.set_model_label("".into());
                 w.set_yolo(false);
                 w.set_remote_control(false);
+                w.set_helper_parent("".into());
                 w.set_target_label("".into());
             }
         }
@@ -798,6 +845,11 @@ impl App {
         if self.session(id).is_some_and(|s| s.leader == leader) {
             return;
         }
+        if self.parent_of(id).is_some() {
+            self.status("A helper keeps its agent.");
+            self.show_toolbar();
+            return;
+        }
         if self.runs.contains_key(&id) {
             self.status("Stop the run before changing leaders.");
             self.show_toolbar();
@@ -842,7 +894,11 @@ impl App {
         let Some(id) = self.current else { return };
         let model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
         if let Ok(s) = self.store.update_session(id, |s| s.model = model)
-            && let Some(x) = self.sessions.iter_mut().find(|x| x.id == id)
+            && let Some(x) = self
+                .sessions
+                .iter_mut()
+                .find(|x| x.id == id)
+                .or_else(|| self.helper_sessions.get_mut(&id))
         {
             *x = s;
             self.show_in_use();
@@ -938,6 +994,11 @@ impl App {
         let Some(session) = self.session(id).cloned() else {
             return;
         };
+        if self.read_only_helpers.contains(&id) {
+            self.status(helpers::OLD_AGENT_SERVICE);
+            return;
+        }
+        let helper = session.parent.is_some();
         if !phone && let Err(e) = self.store.adopt_session(id) {
             self.status(e.to_string());
             return;
@@ -985,6 +1046,10 @@ impl App {
             prompt,
             crate::workflow::instructions(workflow.as_ref()),
         );
+        if helper {
+            spec.delegation = false;
+            spec.instructions = None;
+        }
         // Auto kör verktyg utan att fråga, så den räknas som *Always allow*.
         if phone && !self.config.allow_phone_approvals && spec.mode == RunMode::Auto {
             spec.mode = RunMode::Manual;
@@ -1008,6 +1073,19 @@ impl App {
         }
         self.status("");
         self.presence.remove(&id);
+        if helper {
+            self.user_turns.insert(id);
+            if session.target == Target::Local {
+                match sc_mcp::host::HelperTurn::follow_up(&self.store, id) {
+                    Ok(Some(turn)) => {
+                        self.helper_turns.insert(id, turn);
+                        self.sync_task_counts();
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.status(e.to_string()),
+                }
+            }
+        }
         let started = self.start_spec(&session.target, spec, phone);
         match started {
             Ok(ctl) => {
@@ -1029,6 +1107,10 @@ impl App {
                 };
                 crate::remote::publish(self, id, &RunOutput::Event(event.clone()));
                 crate::remote::publish(self, id, &RunOutput::Exit(RunStatus::Error));
+                self.record_helper(id, &RunOutput::Event(event.clone()));
+                self.record_helper(id, &RunOutput::Exit(RunStatus::Error));
+                self.user_turns.remove(&id);
+                self.sync_task_counts();
                 let msgs = self.transcript(id).apply(&event);
                 self.persist(&msgs);
                 self.update_session(id, |s| s.status = RunStatus::Error);
@@ -1055,7 +1137,11 @@ impl App {
     }
 
     fn start_local(&mut self, spec: RunSpec, phone: bool) -> Result<RunCtl, String> {
-        let trusted = self.store.folder_trusted(&spec.workdir);
+        // En hjälpagent ärver förtroendet för mappen som uppgiften gavs i.
+        let trusted = self.store.folder_trusted(&spec.workdir)
+            || (self.parent_of(spec.session_id).is_some()
+                && matches!(self.store.task(spec.session_id), Ok(Some(t))
+                    if self.store.folder_trusted(&t.workdir)));
         let mcp = if spec.delegation {
             crate::delegation::mcp_server(&spec, trusted).ok()
         } else {
@@ -1150,7 +1236,14 @@ impl App {
             self.on_summary_output(main, out);
             return;
         }
+        // Det sista från en körning i en chat som just tagits bort.
+        if self.session(id).is_none() && self.store.session_deleted(id).unwrap_or(false) {
+            return;
+        }
         if seq.is_none() {
+            if self.parent_of(id).is_some() && !self.record_helper(id, &out) {
+                return;
+            }
             crate::remote::publish(self, id, &out);
         }
         match out {
@@ -1180,6 +1273,7 @@ impl App {
             RunOutput::Event(e) => {
                 if let AgentEvent::ApprovalRequested { request } = &e
                     && !self.remote.replayed(id, seq)
+                    && self.may_notify(id)
                 {
                     crate::desktop::notify_approval(self, id, request);
                 }
@@ -1243,8 +1337,11 @@ impl App {
             RunOutput::Exit(status) => {
                 let msgs = self.transcript(id).finish_at(seq, status);
                 self.persist(&msgs);
-                let _ = self.store.fail_running_tasks(id, "Agent exited");
+                self.end_helpers(id);
                 self.sync_task_counts();
+                // Före `after_run`, där ett köat meddelande kan starta nästa tur.
+                let notify = self.may_notify(id);
+                self.user_turns.remove(&id);
                 self.note_plan_done(id, status);
                 self.runs.remove(&id);
                 self.unsend(id);
@@ -1255,7 +1352,11 @@ impl App {
                 let vm_continues = seq.is_some()
                     && !self.transcript(id).quota_hit
                     && self.queued.get(&id).is_some_and(|q| !q.is_empty());
-                if !self.runs.contains_key(&id) && !vm_continues && !self.remote.replayed(id, seq) {
+                if notify
+                    && !self.runs.contains_key(&id)
+                    && !vm_continues
+                    && !self.remote.replayed(id, seq)
+                {
                     crate::desktop::notify_run(self, id, status);
                 }
                 self.ask_chat_permissions(id);
@@ -1310,7 +1411,7 @@ impl App {
             .is_some_and(|r| matches!(&r.ctl, RunCtl::Local(h) if h.asks_plan(answer_id)))
     }
 
-    /// Stoppar ledaren. Hjälpagenterna ligger i samma processgrupp och dör med den.
+    /// Stoppar körningen. Stoppas en ledare stoppas dess hjälpagenter när den avslutats.
     pub fn stop(&mut self) {
         if let Some(id) = self.current {
             self.stop_chat(id)
@@ -1519,6 +1620,11 @@ impl App {
 
     pub fn sessions(&self) -> &[Session] {
         &self.sessions
+    }
+
+    /// Även hjälpagenternas, för sådant som gäller alla körningar.
+    pub(crate) fn sessions_and_helpers(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.iter().chain(self.helper_sessions.values())
     }
 }
 

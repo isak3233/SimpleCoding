@@ -79,17 +79,26 @@ CREATE TABLE IF NOT EXISTS usage (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_by_time ON usage(created_at);
+CREATE TABLE IF NOT EXISTS task_requests (
+    task_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    trusted INTEGER NOT NULL,
+    timeout INTEGER NOT NULL,
+    state TEXT NOT NULL
+);
 ";
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
 /// `owned` synkas aldrig: raden skapades eller togs över på den här datorn, se `sync`.
-const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 7] = [
     ("projects", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "effort", "TEXT"),
     ("sessions", "workflow", "TEXT"),
     ("sessions", "mode", "TEXT"),
+    ("sessions", "parent", "TEXT"),
 ];
 
 /// Tokens per leverantör och modell under en period.
@@ -105,6 +114,15 @@ pub struct UsageTotal {
 
 pub struct Store(pub(crate) Connection);
 
+/// En beställd hjälpagent. `spec.session_id` är ledarens chat.
+#[derive(Debug, Clone)]
+pub struct TaskRequest {
+    pub task_id: Uuid,
+    pub spec: sc_core::protocol::RunSpec,
+    pub trusted: bool,
+    pub timeout: std::time::Duration,
+}
+
 fn uuid_col(row: &Row, i: usize) -> Result<Uuid> {
     let s: String = row.get(i)?;
     Uuid::parse_str(&s).map_err(|e| {
@@ -118,7 +136,7 @@ fn provider_col(row: &Row, i: usize) -> Result<Provider> {
 }
 
 const SESSION_COLS: &str = "id, project_id, title, leader, model, workdir, target, yolo, \
-     remote_control, conversation_id, status, updated_at, archived, effort, workflow, mode";
+     remote_control, conversation_id, status, updated_at, archived, effort, workflow, mode, parent";
 
 fn session_row(row: &Row) -> Result<Session> {
     Ok(Session {
@@ -141,6 +159,9 @@ fn session_row(row: &Row) -> Result<Session> {
             .get::<_, Option<String>>(15)?
             .map(|m| RunMode::from_id(&m))
             .unwrap_or_default(),
+        parent: row
+            .get::<_, Option<String>>(16)?
+            .and_then(|s| Uuid::parse_str(&s).ok()),
     })
 }
 
@@ -368,9 +389,9 @@ impl Store {
         self.0.execute(
             "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
                  remote_control, conversation_id, status, updated_at, archived, effort, workflow,
-                 mode, dirty, owned)
+                 mode, dirty, owned, parent)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?17,1,
-                 substr(?7,1,7) <> 'remote:')
+                 substr(?7,1,7) <> 'remote:', ?18)
              ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
                  workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
                  status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15, mode=?17,
@@ -393,6 +414,7 @@ impl Store {
                 s.workflow,
                 overwrite,
                 s.mode.id(),
+                s.parent.map(|p| p.to_string()),
             ],
         )?;
         Ok(())
@@ -409,10 +431,19 @@ impl Store {
         Ok(s)
     }
 
-    /// Senast ändrade först.
+    /// Senast ändrade först. Hjälpagenternas chattar är inte med.
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let mut q = self.0.prepare(&format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC"
+            "SELECT {SESSION_COLS} FROM sessions WHERE deleted_at IS NULL AND parent IS NULL
+             ORDER BY updated_at DESC"
+        ))?;
+        q.query_map([], session_row)?.collect()
+    }
+
+    /// Alla hjälpagenters chattar.
+    pub fn helper_sessions(&self) -> Result<Vec<Session>> {
+        let mut q = self.0.prepare(&format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE deleted_at IS NULL AND parent IS NOT NULL"
         ))?;
         q.query_map([], session_row)?.collect()
     }
@@ -461,7 +492,7 @@ impl Store {
 
     pub fn delete_session(&self, id: Uuid) -> Result<()> {
         self.0.execute(
-            "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE id=?1",
+            "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE id=?1 OR parent=?1",
             params![id.to_string(), sc_core::now_millis()],
         )?;
         Ok(())
@@ -521,10 +552,12 @@ impl Store {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
+        // En träff i en hjälpagents chat leder till chatten som startade den.
         let mut q = self.0.prepare(
-            "SELECT id FROM sessions WHERE deleted_at IS NULL AND (title LIKE ?1 ESCAPE '\\'
+            "SELECT COALESCE(parent, id) FROM sessions WHERE deleted_at IS NULL
+                AND (title LIKE ?1 ESCAPE '\\'
                 OR id IN (SELECT session_id FROM messages WHERE body LIKE ?1 ESCAPE '\\'))
-             ORDER BY updated_at DESC",
+             GROUP BY 1 ORDER BY MAX(updated_at) DESC",
         )?;
         q.query_map([pattern], |r| uuid_col(r, 0))?.collect()
     }
@@ -627,6 +660,125 @@ impl Store {
                AND session_id IN (SELECT id FROM sessions WHERE target='local')",
             params![reason, sc_core::now_millis()],
         )
+    }
+
+    /// Som `fail_running_tasks`, men rör inte de uppgifter i `keep`.
+    pub fn fail_running_tasks_except(
+        &self,
+        session_id: Uuid,
+        reason: &str,
+        keep: &[Uuid],
+    ) -> Result<()> {
+        for t in self.tasks(session_id)? {
+            if t.status == RunStatus::Running && !keep.contains(&t.id) {
+                self.0.execute(
+                    "UPDATE tasks SET status='cancelled',
+                         result=CASE WHEN result='' THEN ?2 ELSE result END,
+                         updated_at=MAX(updated_at+1, ?3), dirty=1
+                     WHERE id=?1 AND status='running'",
+                    params![t.id.to_string(), reason, sc_core::now_millis()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Beställningar av hjälpagenter ----
+    // MCP-servern lägger dem här, appen eller daemonen kör dem. Synkas aldrig.
+
+    pub fn add_task_request(&self, r: &TaskRequest) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO task_requests (task_id, session_id, spec, trusted, timeout, state)
+             VALUES (?1,?2,?3,?4,?5,'new')",
+            params![
+                r.task_id.to_string(),
+                r.spec.session_id.to_string(),
+                serde_json::to_string(&r.spec).unwrap_or_default(),
+                r.trusted,
+                r.timeout.as_secs() as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Tar över alla nya beställningar. Varje beställning lämnas ut bara en gång.
+    pub fn claim_task_requests(&self) -> Result<Vec<TaskRequest>> {
+        let mut q = self.0.prepare(
+            "SELECT task_id, spec, trusted, timeout FROM task_requests WHERE state='new'",
+        )?;
+        let rows: Vec<(Uuid, String, bool, i64)> = q
+            .query_map([], |r| {
+                Ok((uuid_col(r, 0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<_>>()?;
+        let mut claimed = Vec::new();
+        for (task_id, spec, trusted, timeout) in rows {
+            let ours = self.0.execute(
+                "UPDATE task_requests SET state='claimed' WHERE task_id=?1 AND state='new'",
+                [task_id.to_string()],
+            )? == 1;
+            if ours && let Ok(spec) = serde_json::from_str(&spec) {
+                claimed.push(TaskRequest {
+                    task_id,
+                    spec,
+                    trusted,
+                    timeout: std::time::Duration::from_secs(timeout.max(0) as u64),
+                });
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// `new`, `claimed`, `cancel`, eller `None` när körningen är slut.
+    pub fn task_request_state(&self, task_id: Uuid) -> Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT state FROM task_requests WHERE task_id=?1",
+                [task_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Drar tillbaka en beställning som ingen tagit. `false` om någon hann före.
+    pub fn withdraw_task_request(&self, task_id: Uuid) -> Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM task_requests WHERE task_id=?1 AND state='new'",
+            [task_id.to_string()],
+        )? == 1)
+    }
+
+    /// Ber den som kör att stoppa.
+    pub fn cancel_task_request(&self, task_id: Uuid) -> Result<()> {
+        self.0.execute(
+            "UPDATE task_requests SET state='cancel' WHERE task_id=?1",
+            [task_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn cancelled_task_requests(&self) -> Result<Vec<Uuid>> {
+        let mut q = self
+            .0
+            .prepare("SELECT task_id FROM task_requests WHERE state='cancel'")?;
+        q.query_map([], |r| uuid_col(r, 0))?.collect()
+    }
+
+    pub fn remove_task_request(&self, task_id: Uuid) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM task_requests WHERE task_id=?1",
+            [task_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Alla beställningar från en ledare, eller alla när tjänsten startar.
+    pub fn remove_task_requests(&self, session_id: Option<Uuid>) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM task_requests WHERE ?1 IS NULL OR session_id=?1",
+            [session_id.map(|id| id.to_string())],
+        )?;
+        Ok(())
     }
 
     pub fn has_running_tasks(&self, session_id: Uuid) -> Result<bool> {

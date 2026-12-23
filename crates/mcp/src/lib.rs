@@ -7,16 +7,17 @@
 
 use anyhow::Result;
 use sc_core::protocol::RunSpec;
-use sc_core::{AgentEvent, McpServer, Provider, RunMode, RunStatus, Task};
-use sc_store::Store;
+use sc_core::{McpServer, Provider, RunMode, RunStatus, Task};
+use sc_store::{Store, TaskRequest};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+pub mod host;
 
 pub const ENV_DB: &str = "SIMPLECODING_DB";
 pub const ENV_SESSION: &str = "SIMPLECODING_SESSION";
@@ -31,6 +32,9 @@ pub const MAX_CONCURRENT: usize = 3;
 /// Codex avbryter MCP-anrop efter 60 s, så vi svarar alltid inom 50 s.
 const DEFAULT_WAIT_SECS: u64 = 50;
 const MAX_WAIT_SECS: u64 = 50;
+/// Så länge får appen eller daemonen dröja innan den tar en beställning.
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
+const STEP: Duration = Duration::from_millis(100);
 
 /// Sessionen som MCP-servern arbetar åt.
 #[derive(Debug, Clone)]
@@ -133,18 +137,13 @@ pub fn server_for(
     Ok(server)
 }
 
-#[derive(Default)]
-struct Shared {
-    /// Pågående hjälpagenter: task-id → handtag.
-    running: HashMap<Uuid, sc_adapters::process::RunHandle>,
-    /// Uppgifter vars slutstatus är sparad.
-    finished: std::collections::HashSet<Uuid>,
-}
-
-/// Tillståndet för en MCP-server.
+/// Tillståndet för en MCP-server. Hjälpagenterna körs av appen eller daemonen (värden):
+/// servern lägger en beställning i databasen och väntar på uppgiftsraden.
 pub struct Server {
     ctx: Context,
-    shared: Arc<(Mutex<Shared>, Condvar)>,
+    /// Den här serverns hjälpagenter: id → beställningen är lagd.
+    mine: Mutex<HashMap<Uuid, bool>>,
+    claim_timeout: Duration,
 }
 
 fn text_result(text: impl Into<String>, is_error: bool) -> Value {
@@ -337,7 +336,8 @@ impl Server {
     pub fn new(ctx: Context) -> Server {
         Server {
             ctx,
-            shared: Arc::new((Mutex::new(Shared::default()), Condvar::new())),
+            mine: Default::default(),
+            claim_timeout: CLAIM_TIMEOUT,
         }
     }
 
@@ -461,14 +461,33 @@ impl Server {
         if task_text.is_empty() {
             anyhow::bail!("Missing `task`.");
         }
-        {
-            let shared = self.shared.0.lock().unwrap();
-            if shared.running.len() >= MAX_CONCURRENT {
-                anyhow::bail!("Already running {MAX_CONCURRENT} helpers. Wait for one to finish.");
-            }
-        }
-        let workdir = self.helper_dir(args["workdir"].as_str())?;
         let task_id = Uuid::new_v4();
+        self.reserve(task_id)?;
+        let ordered = self.order(task_id, provider, task_text, args);
+        if ordered.is_err() {
+            self.mine.lock().unwrap().remove(&task_id);
+        }
+        ordered?;
+        self.wait_claimed(task_id)?;
+        self.wait_for(task_id, clamp_wait(&args["wait_seconds"]))
+    }
+
+    /// Räknar den nya hjälpagenten mot `MAX_CONCURRENT`, även när flera beställs samtidigt.
+    fn reserve(&self, task_id: Uuid) -> Result<()> {
+        let store = self.store()?;
+        let mut mine = self.mine.lock().unwrap();
+        mine.retain(|id, ordered| {
+            !*ordered || !matches!(store.task_request_state(*id), Ok(None))
+        });
+        if mine.len() >= MAX_CONCURRENT {
+            anyhow::bail!("Already running {MAX_CONCURRENT} helpers. Wait for one to finish.");
+        }
+        mine.insert(task_id, false);
+        Ok(())
+    }
+
+    fn order(&self, task_id: Uuid, provider: Provider, task_text: &str, args: &Value) -> Result<()> {
+        let workdir = self.helper_dir(args["workdir"].as_str())?;
         let readonly = args["readonly"].as_bool().unwrap_or(false);
         let worktree = if readonly {
             None
@@ -525,136 +544,48 @@ impl Server {
             hidden: true,
             mode: self.ctx.mode,
         };
-        let (cmd, parser) = match sc_adapters::prepare_helper(&spec, self.ctx.trusted) {
-            Ok(x) => x,
-            Err(e) => {
-                if let Some((path, branch)) = &worktree
-                    && let Some(top) = git(&workdir, &["rev-parse", "--show-toplevel"])
-                {
-                    remove_worktree(&top, path, branch);
-                    task.worktree = None;
-                }
-                task.status = RunStatus::Error;
-                task.result = e.clone();
-                task.updated_at = sc_core::now_millis();
-                self.store()?.upsert_task(&task)?;
-                anyhow::bail!(e);
+        // Samma kontroller som körningen gör, så att ledaren får felet direkt.
+        if let Err(e) = sc_adapters::prepare_helper(&spec, self.ctx.trusted) {
+            if let Some((path, branch)) = &worktree
+                && let Some(top) = git(&workdir, &["rev-parse", "--show-toplevel"])
+            {
+                remove_worktree(&top, path, branch);
+                task.worktree = None;
             }
-        };
-
-        let db = self.ctx.db.clone();
-        let shared = self.shared.clone();
-        let state = Arc::new(Mutex::new(task.clone()));
-        let text = Arc::new(Mutex::new(String::new()));
-        let (st, tx) = (state.clone(), text.clone());
-        let timeout = self.ctx.timeout;
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let stopped = timed_out.clone();
-        let kept = worktree.map(|(path, _)| path);
-        let logged = Arc::new(Mutex::new(false));
-        let handle = sc_adapters::process::spawn(cmd, parser, move |out| {
-            use sc_adapters::process::RunOutput;
-            let mut t = st.lock().unwrap();
-            let mut save = false;
-            match out {
-                RunOutput::Event(AgentEvent::TextDelta { text }) => {
-                    tx.lock().unwrap().push_str(&text)
-                }
-                RunOutput::Event(AgentEvent::Text { text }) => {
-                    push_log(&mut t.log, "Text", &text);
-                    *tx.lock().unwrap() = text;
-                    *logged.lock().unwrap() = true;
-                    save = true;
-                }
-                RunOutput::Event(AgentEvent::ToolCall { name, input, .. }) => {
-                    // agy strömmar bara delar; logga texten innan verktyget.
-                    let mut text = tx.lock().unwrap();
-                    if !*logged.lock().unwrap() && !text.trim().is_empty() {
-                        push_log(&mut t.log, "Text", &text);
-                    }
-                    push_log(
-                        &mut t.log,
-                        "Tool",
-                        &format!("{name} {}", first_line(&input)),
-                    );
-                    text.clear();
-                    *logged.lock().unwrap() = false;
-                    save = true;
-                }
-                RunOutput::Event(AgentEvent::ToolResult {
-                    output,
-                    is_error: true,
-                    ..
-                }) => {
-                    push_log(&mut t.log, "Failed", &first_line(&output));
-                    save = true;
-                }
-                RunOutput::Event(AgentEvent::Error { message, .. }) => {
-                    push_log(&mut t.log, "Error", &first_line(&message));
-                    if t.result.is_empty() {
-                        t.result = message;
-                    }
-                    save = true;
-                }
-                RunOutput::Event(_) | RunOutput::Delivered(_) => {}
-                RunOutput::Exit(status) => {
-                    t.status = status;
-                    let final_text = tx.lock().unwrap().trim().to_string();
-                    if !final_text.is_empty() {
-                        t.result = final_text;
-                    }
-                    if status == RunStatus::Cancelled && stopped.load(Ordering::SeqCst) {
-                        t.result = with_time_limit(timeout, kept.as_deref(), &t.result);
-                    } else if t.result.is_empty() {
-                        t.result = format!("(no response, status {})", status.id());
-                    }
-                    save = true;
-                }
-            }
-            if save {
-                t.updated_at = sc_core::now_millis();
-                if let Ok(store) = Store::open(&db) {
-                    let _ = if t.status == RunStatus::Running {
-                        store.save_task_progress(&t)
-                    } else {
-                        store.upsert_task(&t)
-                    };
-                }
-            }
-            // Först när slutstatusen är sparad får väntande anrop veta att den är klar.
-            if t.status != RunStatus::Running {
-                let id = t.id;
-                drop(t);
-                let (lock, cvar) = &*shared;
-                let mut s = lock.lock().unwrap();
-                s.running.remove(&id);
-                s.finished.insert(id);
-                cvar.notify_all();
-            }
-        })?;
-        {
-            let (lock, _) = &*self.shared;
-            let mut s = lock.lock().unwrap();
-            // Processen kan redan vara klar; lägg bara till den om den fortfarande kör.
-            if !s.finished.contains(&task_id) {
-                s.running.insert(task_id, handle.clone());
-            }
+            task.status = RunStatus::Error;
+            task.result = e.clone();
+            task.updated_at = sc_core::now_millis();
+            self.store()?.upsert_task(&task)?;
+            anyhow::bail!(e);
         }
-        // Tidsgräns.
-        let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            let (lock, cvar) = &*shared;
-            let guard = lock.lock().unwrap();
-            let (guard, result) = cvar
-                .wait_timeout_while(guard, timeout, |s| s.running.contains_key(&task_id))
-                .unwrap();
-            drop(guard);
-            if result.timed_out() {
-                timed_out.store(true, Ordering::SeqCst);
-                handle.cancel();
+        self.store()?.add_task_request(&TaskRequest {
+            task_id,
+            spec,
+            trusted: self.ctx.trusted,
+            timeout: self.ctx.timeout,
+        })?;
+        self.mine.lock().unwrap().insert(task_id, true);
+        Ok(())
+    }
+
+    /// Väntar tills värden har tagit beställningen, annars misslyckas uppgiften.
+    fn wait_claimed(&self, id: Uuid) -> Result<()> {
+        let store = self.store()?;
+        let deadline = Instant::now() + self.claim_timeout;
+        while store.task_request_state(id)?.as_deref() == Some("new") {
+            if Instant::now() >= deadline && store.withdraw_task_request(id)? {
+                let message = "SimpleCoding did not start the helper. Is the app still running?";
+                if let Some(mut task) = store.task(id)? {
+                    task.status = RunStatus::Error;
+                    task.result = message.into();
+                    task.updated_at = sc_core::now_millis().max(task.updated_at + 1);
+                    store.upsert_task(&task)?;
+                }
+                anyhow::bail!(message);
             }
-        });
-        self.wait_for(task_id, clamp_wait(&args["wait_seconds"]))
+            std::thread::sleep(STEP);
+        }
+        Ok(())
     }
 
     fn get_task_result(&self, args: &Value) -> Result<String> {
@@ -666,39 +597,45 @@ impl Server {
     /// Väntar tills uppgiften är klar eller tiden gått, och beskriver läget.
     fn wait_for(&self, id: Uuid, wait: Duration) -> Result<String> {
         let deadline = Instant::now() + wait;
-        let (lock, cvar) = &*self.shared;
-        let mut guard = lock.lock().unwrap();
-        while guard.running.contains_key(&id) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
+        let store = self.store()?;
+        loop {
+            let task = store
+                .task(id)?
+                .filter(|t| t.session_id == self.ctx.session_id)
+                .ok_or_else(|| anyhow::anyhow!("task {id} not found in this chat"))?;
+            if task.status != RunStatus::Running || Instant::now() >= deadline {
+                return Ok(describe(&task));
             }
-            guard = cvar.wait_timeout(guard, left).unwrap().0;
+            std::thread::sleep(STEP);
         }
-        drop(guard);
-        let task = self
-            .store()?
-            .task(id)?
-            .filter(|t| t.session_id == self.ctx.session_id)
-            .ok_or_else(|| anyhow::anyhow!("task {id} not found in this chat"))?;
-        Ok(describe(&task))
     }
 
-    /// Stoppar alla hjälpagenter (när ledaren avslutas).
+    /// Stoppar alla hjälpagenter som ledaren startat (när ledaren avslutas). Turer som
+    /// användaren själv startat i en hjälpagents chat har ingen beställning och får gå klart.
     pub fn shutdown(&self) {
-        let running: Vec<_> = {
-            let (lock, _) = &*self.shared;
-            lock.lock().unwrap().running.values().cloned().collect()
-        };
-        for h in &running {
-            h.cancel();
+        let Ok(store) = self.store() else { return };
+        let ordered: Vec<Uuid> = self.mine.lock().unwrap().keys().copied().collect();
+        for &id in &ordered {
+            if store.withdraw_task_request(id).unwrap_or(false) {
+                if let Ok(Some(mut task)) = store.task(id) {
+                    task.status = RunStatus::Cancelled;
+                    task.result = "Agent exited".into();
+                    task.updated_at = sc_core::now_millis().max(task.updated_at + 1);
+                    let _ = store.upsert_task(&task);
+                }
+            } else {
+                let _ = store.cancel_task_request(id);
+            }
         }
-        // Låt `Exit` hinna sparas.
-        let (lock, cvar) = &*self.shared;
-        let guard = lock.lock().unwrap();
-        let _ = cvar
-            .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.running.is_empty())
-            .unwrap();
+        // Låt värden hinna stoppa dem.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && ordered
+                .iter()
+                .any(|&id| !matches!(store.task_request_state(id), Ok(None)))
+        {
+            std::thread::sleep(STEP);
+        }
     }
 }
 
