@@ -32,8 +32,6 @@ fn show(app: &App) {
     w.with_winit_window(|w| w.focus_window());
 }
 
-/// Verktyget vars godkännande är en färdig plan.
-
 /// Det som kan ge en notis.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Notice {

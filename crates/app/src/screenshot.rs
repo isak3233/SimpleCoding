@@ -2751,6 +2751,7 @@ fn desktop_notifications_for_local_and_vm_chats() -> Result<()> {
         let msg = ServerMsg::Queue {
             session_id: id,
             items: Vec::new(),
+            received: None,
         };
         handle_for_test(app, "vm", msg);
     };
@@ -2765,6 +2766,7 @@ fn desktop_notifications_for_local_and_vm_chats() -> Result<()> {
         .unwrap();
         let msg = ServerMsg::Sessions {
             sessions: vec![info],
+            deleted: Vec::new(),
         };
         handle_for_test(app, "vm", msg);
     };

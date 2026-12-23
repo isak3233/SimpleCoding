@@ -775,34 +775,6 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
         .unwrap_or_default())
 }
 
-/// En ansluten VM utan daemon. Meddelandena till den hamnar i mottagaren.
-#[cfg(all(test, unix))]
-pub(crate) fn connect_for_test(app: &mut App, name: &str) -> mpsc::Receiver<ClientMsg> {
-    let (tx, rx) = mpsc::channel();
-    app.remote.connections.insert(
-        name.into(),
-        Connection {
-            tx,
-            _tunnel: Tunnel {
-                port: 0,
-                child: None,
-            },
-            id: Uuid::new_v4(),
-            last_poll: Instant::now(),
-            imports: Default::default(),
-            replay_through: Default::default(),
-            following: Default::default(),
-            checked_tasks: Default::default(),
-            relay: Default::default(),
-            plan_starts: Default::default(),
-            lacks_plan: false,
-            listed: false,
-            pending_notice: Default::default(),
-        },
-    );
-    rx
-}
-
 #[cfg(all(test, unix))]
 pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
     handle(app, name, msg);
