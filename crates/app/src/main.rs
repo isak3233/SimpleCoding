@@ -128,8 +128,28 @@ fn wire(w: &MainWindow) {
     });
     w.on_delete_chat(|id| {
         if let Some(id) = uuid(&id) {
-            with_app(|a| a.delete_chat(id));
+            with_app(|a| a.request_delete_chat(id));
         }
+    });
+    w.on_confirm_delete_chat(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.confirm_delete_chat(id));
+        }
+    });
+    w.on_pick_mode(|i| {
+        with_app(|a| a.pick_mode(i.max(0) as usize));
+    });
+    w.on_keep_planning(|key| {
+        with_app(|a| a.keep_planning(&key));
+    });
+    w.on_carry_out_plan(|| {
+        with_app(App::carry_out_plan);
+    });
+    w.on_dismiss_plan(|| {
+        with_app(App::dismiss_plan);
+    });
+    w.on_zoom_step(|direction| {
+        with_app(|a| a.zoom(direction));
     });
     w.on_add_project(|path, target| {
         with_app(|a| a.add_project(&path, target.max(0) as usize));

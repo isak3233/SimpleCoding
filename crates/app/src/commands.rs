@@ -1,7 +1,7 @@
 //! Snedstreckskommandon i chattfältet, t.ex. `/clear`.
 
 /// (namn, argument, beskrivning)
-pub const COMMANDS: [(&str, &str, &str); 13] = [
+pub const COMMANDS: [(&str, &str, &str); 15] = [
     ("/clear", "", "Clear the chat and start a fresh context"),
     (
         "/compact",
@@ -12,6 +12,12 @@ pub const COMMANDS: [(&str, &str, &str); 13] = [
     ("/archive", "", "Archive this chat"),
     ("/model", "<id>", "Set the model, e.g. /model opus"),
     ("/effort", "<level>", "Set reasoning effort: low … max"),
+    (
+        "/mode",
+        "<manual|plan|auto>",
+        "Set the mode, from the next message",
+    ),
+    ("/plan", "", "Turn on Plan mode"),
     (
         "/workflow",
         "<name>",

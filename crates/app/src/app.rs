@@ -17,6 +17,7 @@ mod features;
 pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
+pub(crate) mod view;
 mod workflows;
 
 thread_local! {
@@ -128,6 +129,12 @@ pub struct App {
     pub(crate) phones_gen: u64,
     /// Tillstånd för Workflows-dialogen och AI-skrivaren.
     pub(crate) wf: workflows::WorkflowUi,
+    /// Senaste borttagningen av en chat; strax efter frågar vi inte igen.
+    last_delete: Option<std::time::Instant>,
+    /// Chattar med en färdig plan som inte har något eget godkännande (Antigravity).
+    plan_done: HashSet<Uuid>,
+    /// Godkännandet vars plan visas i plankortet.
+    shown_plan: String,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -209,7 +216,11 @@ impl App {
             summary_runs: HashMap::new(),
             phones_gen: 0,
             wf: Default::default(),
+            last_delete: None,
+            plan_done: HashSet::new(),
+            shown_plan: String::new(),
         };
+        app.restore_zoom();
         app.task_counts = app.store.task_counts().unwrap_or_default();
         if let Some(dir) = crate::workflow::global_dir() {
             crate::workflow::ensure_defaults(&dir);
@@ -547,6 +558,8 @@ impl App {
                 crate::agents::toolbar(self, s.leader, s.model.as_deref().unwrap_or_default());
                 self.show_effort(s.leader, s.effort.as_deref());
                 self.show_workflow(s.workflow.as_deref());
+                self.show_mode(s);
+                w.set_model_label(self.model_in_use(s).into());
                 w.set_yolo(s.yolo);
                 w.set_remote_control(self.controls.active(s));
                 let project = self
@@ -561,6 +574,7 @@ impl App {
                 w.set_leader_index(default_leader(&self.config).index() as i32);
                 crate::agents::toolbar(self, default_leader(&self.config), "");
                 self.show_effort(default_leader(&self.config), None);
+                w.set_model_label("".into());
                 w.set_yolo(false);
                 w.set_remote_control(false);
                 w.set_target_label("".into());
@@ -618,6 +632,7 @@ impl App {
             })
             .unwrap_or_default();
         self.window.set_approval(approval);
+        self.show_plan(id);
         let model = self.chat_model.clone();
         if model.row_count() == 0 {
             self.chat_rows.clear();
@@ -771,6 +786,7 @@ impl App {
             return;
         }
         self.controls.stop(id);
+        self.plan_done.remove(&id);
         let had_conversation = self
             .session(id)
             .is_some_and(|s| s.conversation_id.is_some());
@@ -811,11 +827,11 @@ impl App {
             && let Some(x) = self.sessions.iter_mut().find(|x| x.id == id)
         {
             *x = s;
+            self.show_in_use();
         }
     }
 
     /// Chattens läge, gäller från nästa meddelande. Ett läge agenten saknar ignoreras.
-    #[cfg_attr(not(test), expect(dead_code))] // Anropas av gränssnittet.
     pub fn set_mode(&mut self, id: Uuid, mode: RunMode) {
         if !self
             .session(id)
@@ -907,6 +923,7 @@ impl App {
             return;
         }
         self.flows.remove(&id);
+        self.plan_done.remove(&id);
         // Ny ledare, /clear eller /compact: skicka historiken (och sammanfattningen) som text.
         let prompt = if session.conversation_id.is_none() {
             chat::with_history(&self.transcript(id).items, text, 12_000)
@@ -1202,6 +1219,7 @@ impl App {
                 self.persist(&msgs);
                 let _ = self.store.fail_running_tasks(id, "Agent exited");
                 self.sync_task_counts();
+                self.note_plan_done(id, status);
                 self.runs.remove(&id);
                 self.update_session(id, |s| s.status = status);
                 self.refresh_sidebar();
@@ -1430,13 +1448,15 @@ impl App {
     }
 
     pub fn attach_remote(&mut self, id: Uuid, run: crate::remote::RemoteRun) {
+        self.plan_done.remove(&id);
+        let mode = self.session(id).map_or(RunMode::Manual, |s| s.mode);
         self.update_session(id, |s| s.status = RunStatus::Running);
         self.runs.insert(
             id,
             Running {
                 ctl: RunCtl::Remote(run),
                 yolo: false,
-                mode: RunMode::Manual,
+                mode,
                 learns: (false, false),
             },
         );

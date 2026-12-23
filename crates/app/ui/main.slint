@@ -114,6 +114,10 @@ global Ui {
     out property <color> alert: #b91c1c;
     out property <color> veil: #00000066;
 }
+// Textstorleken i chatten (Ctrl +/−/0).
+export global Zoom {
+    in-out property <float> factor: 1.0;
+}
 component Spinner inherits Rectangle {
     in property <color> tint: Ui.info;
     width: 14px;
@@ -307,16 +311,17 @@ component Pill inherits Rectangle {
     horizontal-stretch: 0;
     in property <string> label;
     in property <string> status;
+    in property <float> zoom: 1;
     property <color> ink: status == "done" ? Ui.success : status == "error" ? Ui.danger : Ui.info;
     background: ink.with-alpha(0.12);
     border-radius: Ui.round;
-    height: 22px;
+    height: 22px * zoom;
     HorizontalLayout {
         padding-left: Ui.sm;
         padding-right: Ui.sm;
         spacing: Ui.xs;
         if root.status == "running": StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
-        Text { text: root.label; font-size: Type.caption; color: root.ink; vertical-alignment: center; }
+        Text { text: root.label; font-size: Type.caption * root.zoom; color: root.ink; vertical-alignment: center; }
     }
 }
 component Glyph inherits Image {
@@ -359,6 +364,7 @@ component Tooltip inherits TouchArea {
 component Block inherits Rectangle {
     in property <MdBlock> block;
     in property <bool> literal;
+    in property <float> zoom: 1;
     property <bool> is-table: !literal && block.kind == "table";
     property <bool> is-nowrap-code: !literal && block.kind == "code" && block.nowrap;
     property <bool> mono: literal || block.kind == "code" || block.kind == "add" || block.kind == "del" || block.kind == "ctx";
@@ -375,13 +381,14 @@ component Block inherits Rectangle {
         if !mono && (block.kind == "p" || block.kind == "li" || block.kind == "quote"): StyledText {
             text: block.styled;
             default-color: block.kind == "quote" ? Ui.muted : Palette.foreground;
+            default-font-size: Type.body * root.zoom;
             selectable: true;
             link-color: Ui.info;
         }
         if !mono && block.kind == "h": Text {
             text: block.text;
             font-weight: 600;
-            font-size: Type.section;
+            font-size: Type.section * root.zoom;
             wrap: word-wrap;
         }
         if is-table: TableView {
@@ -391,9 +398,9 @@ component Block inherits Rectangle {
             line: Ui.line;
             header-bg: Ui.hover;
             body-bg: Ui.card;
-            font-size: Type.body;
+            font-size: Type.body * root.zoom;
             radius: Ui.radius;
-            min-col-width: 110px;
+            min-col-width: 110px * root.zoom;
             selectable: true;
             pan-enabled: false;
             interactive-scrollbar: true;
@@ -415,7 +422,7 @@ component Block inherits Rectangle {
                     single-line: false;
                     wrap: no-wrap;
                     font-family: Mono.family;
-                    font-size: Type.help;
+                    font-size: Type.help * root.zoom;
                 }
             }
             HScrollBar {
@@ -433,7 +440,7 @@ component Block inherits Rectangle {
             single-line: false;
             wrap: word-wrap;
             font-family: Mono.family;
-            font-size: Type.help;
+            font-size: Type.help * root.zoom;
         }
     }
 }
@@ -463,8 +470,7 @@ component Bubble inherits Rectangle {
         padding-bottom: item.role == "info" ? 0px : is-tool ? Ui.sm : Ui.md;
         spacing: Ui.xs;
 
-        if is-tool: Tooltip {
-            hint: "Show or hide the tool calls.";
+        if is-tool: TouchArea {
             mouse-cursor: pointer;
             clicked => { root.toggle(); }
             HorizontalLayout {
@@ -477,29 +483,30 @@ component Bubble inherits Rectangle {
                 Text {
                     text: item.title;
                     vertical-alignment: center;
-                    font-size: Type.help;
+                    font-size: Type.help * Zoom.factor;
                     font-weight: item.open ? 600 : 500;
                     color: item.open ? Palette.foreground : Ui.muted;
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
-                if item.failed-label != "": Pill { label: item.failed-label; status: "error"; }
-                if item.open: Pill { label: item.step-label; status: "running"; }
+                if item.failed-label != "": Pill { label: item.failed-label; status: "error"; zoom: Zoom.factor; }
+                if item.open: Pill { label: item.step-label; status: "running"; zoom: Zoom.factor; }
             }
         }
         if item.role == "user" || item.role == "assistant": Text {
             text: (item.role == "user" ? (item.title == "" ? "You" : item.title) : root.agent) + root.stamp;
-            font-size: Type.help; font-weight: 600; color: Ui.muted;
+            font-size: Type.help * Zoom.factor; font-weight: 600; color: Ui.muted;
         }
         if item.role == "error": HorizontalLayout {
             spacing: Ui.sm;
             Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/triangle-alert.svg"); colorize: Ui.danger; }
             Text {
                 text: item.title == "" ? "Error" : item.title;
+                font-size: Type.body * Zoom.factor;
                 font-weight: 600;
                 color: Ui.danger; horizontal-stretch: 1;
             }
-            Text { text: item.sent; font-size: Type.help; color: Ui.muted; vertical-alignment: center; }
+            Text { text: item.sent; font-size: Type.help * Zoom.factor; color: Ui.muted; vertical-alignment: center; }
         }
 
         if is-tool && item.expanded: VerticalLayout {
@@ -526,7 +533,7 @@ component Bubble inherits Rectangle {
                         }
                         Text {
                             text: step.name;
-                            font-size: Type.help;
+                            font-size: Type.help * Zoom.factor;
                             font-weight: 600;
                             color: step.failed || step.denied ? Ui.danger : Palette.foreground;
                             vertical-alignment: center;
@@ -534,7 +541,7 @@ component Bubble inherits Rectangle {
                         }
                         Text {
                             text: step.summary;
-                            font-size: Type.help;
+                            font-size: Type.help * Zoom.factor;
                             font-family: Mono.family;
                             color: Ui.muted;
                             overflow: elide;
@@ -544,11 +551,11 @@ component Bubble inherits Rectangle {
                         if step.open: HorizontalLayout {
                             spacing: Ui.xs;
                             StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
-                            Text { text: "Running…"; font-size: Type.caption; color: Ui.info; vertical-alignment: center; }
+                            Text { text: "Running…"; font-size: Type.caption * Zoom.factor; color: Ui.info; vertical-alignment: center; }
                         }
                         if !step.open && step.failed: Text {
                             text: "Failed";
-                            font-size: Type.caption;
+                            font-size: Type.caption * Zoom.factor;
                             font-weight: 600;
                             color: Ui.danger;
                             vertical-alignment: center;
@@ -563,18 +570,18 @@ component Bubble inherits Rectangle {
                     padding-left: 22px;
                     padding-bottom: Ui.xs;
                     spacing: Ui.sm;
-                    for b in step.blocks: Block { block: b; literal: true; }
-                    for b in step.detail: Block { block: b; }
+                    for b in step.blocks: Block { block: b; literal: true; zoom: Zoom.factor; }
+                    for b in step.detail: Block { block: b; zoom: Zoom.factor; }
                 }
             }
         }
         if item.role != "info" && !is-tool: VerticalLayout {
             spacing: Ui.xs;
-            for b in item.blocks: Block { block: b; }
+            for b in item.blocks: Block { block: b; zoom: Zoom.factor; }
         }
         if item.role == "info" && item.title != "side": Text {
             text: item.blocks.length > 0 ? item.blocks[0].text : "";
-            font-size: Type.help;
+            font-size: Type.help * Zoom.factor;
             color: Ui.muted;
             wrap: word-wrap;
         }
@@ -589,9 +596,9 @@ component Bubble inherits Rectangle {
                 HorizontalLayout {
                     spacing: Ui.sm;
                     Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/message-circle.svg"); colorize: Ui.info; }
-                    Text { text: "Side agent" + root.stamp; font-size: Type.help; font-weight: 600; color: Ui.muted; vertical-alignment: center; }
+                    Text { text: "Side agent" + root.stamp; font-size: Type.help * Zoom.factor; font-weight: 600; color: Ui.muted; vertical-alignment: center; }
                 }
-                for b in item.blocks: Block { block: b; }
+                for b in item.blocks: Block { block: b; zoom: Zoom.factor; }
             }
         }
     }
@@ -626,11 +633,7 @@ component SideItem inherits Rectangle {
     background: active ? Ui.info.with-alpha(0.14) : area.has-hover ? Ui.hover : transparent;
     border-radius: Ui.radius;
     if active: Rectangle { x: 0; width: 2px; background: Ui.info; }
-    area := Tooltip {
-        hint: entry.kind == "project" ? entry.subtitle
-            : entry.kind == "group" ? (entry.expanded ? "Hide " + entry.title + " helper agents" : "Show " + entry.title + " helper agents")
-            : entry.kind == "task" ? "Show what this " + entry.leader + " helper is doing"
-            : "Open " + entry.title;
+    area := TouchArea {
         mouse-cursor: entry.kind == "group" ? pointer : default;
         clicked => { root.clicked(); }
     }
@@ -675,9 +678,8 @@ component SideItem inherits Rectangle {
     if entry.kind == "project": HorizontalLayout {
         spacing: Ui.xs;
         Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/chevron-down.svg"); }
-        Tooltip {
+        TouchArea {
             horizontal-stretch: 1;
-            hint: entry.subtitle;
             clicked => { root.clicked(); }
             Text { text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; }
         }
@@ -688,13 +690,13 @@ component SideItem inherits Rectangle {
             color: Ui.muted;
         }
 
-        if !switching: delp := Tooltip { hint: "Remove this project from SimpleCoding (files are kept)";
+        if !switching: delp := Tooltip { hint: "Remove project";
             Button { ghost: true; icon: @image-url("icons/trash-2.svg"); accessible-label: "Remove project";
                 opacity: area.has-hover || delp.has-hover ? 1 : 0;
                 clicked => { Tip.message = ""; root.remove(); }
             }
         }
-        Tooltip { hint: "New chat in this project";
+        Tooltip { hint: "New chat";
             Button { ghost: true; icon: @image-url("icons/plus.svg"); accessible-label: "New chat"; clicked => { root.new-chat(); } }
         }
     }
@@ -704,7 +706,7 @@ component SideItem inherits Rectangle {
         spacing: Ui.sm;
         if entry.tasks > 0 && !switching: Tooltip {
             width: 16px;
-            hint: entry.expanded ? "Hide the helper agents" : "Show the " + entry.tasks + " helper agent(s) this chat started";
+            hint: "Helper agents";
             clicked => { root.toggle-tasks(); }
             Rectangle { Glyph { y: (parent.height - self.height) / 2; source: entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); colorize: entry.running-tasks > 0 ? Ui.info : Palette.foreground; } }
         }
@@ -724,14 +726,14 @@ component SideItem inherits Rectangle {
 
         if switching && entry.selected: Help { text: "Current"; vertical-alignment: center; }
         if !switching: arch := Tooltip {
-            hint: entry.archived ? "Restore this chat" : "Archive this chat (hide it from the list)";
+            hint: entry.archived ? "Restore" : "Archive";
             Button { ghost: true; icon: @image-url("icons/archive.svg"); accessible-label: entry.archived ? "Restore chat" : "Archive chat";
                 opacity: area.has-hover || arch.has-hover ? 1 : 0;
                 clicked => { Tip.message = ""; root.archive(); }
             }
         }
         if !switching: del := Tooltip {
-            hint: "Stop and delete this chat and its history";
+            hint: "Delete";
             Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Delete chat";
                 opacity: area.has-hover || del.has-hover ? 1 : 0.45;
                 clicked => { Tip.message = ""; root.remove(); }
@@ -745,6 +747,28 @@ export { QueueRow }
 export component MainWindow inherits Window {
     in property <ApprovalView> approval;
     callback answer-approval(string, bool, bool);
+    // Plankortet, och raden för en plan utan godkännande (Antigravity).
+    in property <[MdBlock]> plan-blocks;
+    // Sätts i efterhand: fönsterhöjden direkt i layouten ger en bindningsslinga.
+    private property <length> plan-max-height: 320px;
+    changed height => { self.plan-max-height = self.height * 0.45; }
+    callback keep-planning(string);
+    in property <bool> plan-strip;
+    callback carry-out-plan();
+    callback dismiss-plan();
+    in property <[string]> mode-names;
+    in-out property <int> mode-index;
+    callback pick-mode(int);
+    // Modellen och nivån chatten kör på.
+    in property <string> model-label;
+    in-out property <string> deleting-chat;
+    in property <string> deleting-chat-title;
+    in property <bool> deleting-chat-running;
+    callback confirm-delete-chat(string);
+    callback zoom-step(int);
+    private property <string> zoom-label;
+    private property <length> zoom-wheel-travel;
+    private property <float> zoom-anchor: -1;
     in property <[QueueRow]> queue-rows;
     callback queue-action(string,bool);
     title: has-chat ? "SimpleCoding – " + chat-title : "SimpleCoding";
@@ -781,6 +805,10 @@ export component MainWindow inherits Window {
     changed agent-open => { Tip.message = ""; if !self.agent-open { root.agent-follow = false; } }
     changed summary-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
+    changed deleting-chat => {
+        Tip.message = "";
+        if self.deleting-chat != "" { keys.focus(); } else { input.focus(); }
+    }
     changed trusting-folder-id => { Tip.message = ""; }
     changed wf-open => { Tip.message = ""; }
     changed wf-new-open => { Tip.message = ""; }
@@ -1209,6 +1237,51 @@ export component MainWindow inherits Window {
         }
     }
 
+    zoom-label-timer := Timer {
+        interval: 1100ms;
+        running: root.zoom-label != "";
+        triggered => { root.zoom-label = ""; }
+    }
+
+    public function show-zoom(label: string) {
+        root.zoom-label = label;
+        zoom-label-timer.restart();
+    }
+
+    // Följer man slutet stannar man där, annars hålls ungefär samma ställe kvar.
+    public function apply-zoom(factor: float) {
+        if factor == Zoom.factor { return; }
+        if !root.chat-follow && chat-list.content-height > 0px {
+            root.zoom-anchor = -chat-list.content-y / chat-list.content-height;
+        }
+        Zoom.factor = factor;
+    }
+
+    function keep-zoom-place() {
+        let bottom = min(0px, chat-list.visible-height - chat-list.content-height);
+        chat-list.content-y = clamp(-root.zoom-anchor * chat-list.content-height, bottom, 0px);
+        root.chat-prev-y = chat-list.content-y;
+        root.chat-prev-bottom = bottom;
+    }
+
+    Timer {
+        interval: 0ms;
+        running: root.zoom-anchor >= 0;
+        triggered => {
+            root.keep-zoom-place();
+            root.zoom-anchor = -1;
+        }
+    }
+
+    // Styrplattan skickar många små steg.
+    function zoom-wheel(delta: length) {
+        root.zoom-wheel-travel += delta;
+        if abs(root.zoom-wheel-travel / 1px) >= 40 {
+            root.zoom-step(root.zoom-wheel-travel > 0px ? 1 : -1);
+            root.zoom-wheel-travel = 0px;
+        }
+    }
+
     public function focus-input() {
         input.focus();
     }
@@ -1298,6 +1371,11 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         capture-key-pressed(event) => {
+            if root.deleting-chat != "" {
+                if event.text == Key.Escape { root.deleting-chat = ""; }
+                else if event.text == Key.Return { root.confirm-delete-chat(root.deleting-chat); }
+                return accept;
+            }
             if root.wf-confirm-discard {
                 if event.text == Key.Escape {
                     root.wf-discard-cancel();
@@ -1412,6 +1490,18 @@ export component MainWindow inherits Window {
                 root.open-settings();
                 return accept;
             }
+            if (event.modifiers.control || event.modifiers.meta) && (event.text == "+" || event.text == "=") {
+                root.zoom-step(1);
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.meta) && event.text == "-" {
+                root.zoom-step(-1);
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.meta) && event.text == "0" {
+                root.zoom-step(0);
+                return accept;
+            }
             reject
         }
 
@@ -1429,7 +1519,7 @@ export component MainWindow inherits Window {
                         spacing: Ui.sm;
                         Text { text: "SimpleCoding"; font-weight: 600; font-size: Type.section; vertical-alignment: center; horizontal-stretch: 1; }
                         Tooltip {
-                            hint: "Usage limits for all agents (Ctrl+U)";
+                            hint: "Usage";
                             Button {
                                 accessible-label: "Usage";
                                 icon: @image-url("icons/gauge.svg");
@@ -1438,7 +1528,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         Tooltip {
-                            hint: "Open settings to configure agents, sync and shortcuts.";
+                            hint: "Settings";
                             Button {
                                 accessible-label: "Settings";
                                 icon: @image-url("icons/settings.svg");
@@ -1448,12 +1538,9 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if root.has-projects: Tooltip {
-                        hint: "Start a chat in the selected project";
-                        Button { text: "New chat"; icon: @image-url("icons/plus.svg"); shortcut: "Ctrl+N";
-                            primary: input.text == "" && !root.running && root.has-chat;
-                            clicked => { root.new-chat(""); input.focus(); }
-                        }
+                    if root.has-projects: Button { text: "New chat"; icon: @image-url("icons/plus.svg"); shortcut: "Ctrl+N";
+                        primary: input.text == "" && !root.running && root.has-chat;
+                        clicked => { root.new-chat(""); input.focus(); }
                     }
                     if !root.has-projects: VerticalLayout {
                         spacing: Ui.sm;
@@ -1461,13 +1548,10 @@ export component MainWindow inherits Window {
                         Text { text: "No projects yet"; horizontal-alignment: center; font-weight: 600; }
                         Help { text: "Add a folder to start chatting with an agent."; horizontal-alignment: center; }
                     }
-                    if root.has-chats || root.search-text != "": Tooltip { hint: "Find chats by title or content";
-                        LineEdit {
-                            placeholder-text: "Search chats…";
-                            text <=> root.search-text;
-                            edited(t) => { root.search-changed(t); }
-                        }
-
+                    if root.has-chats || root.search-text != "": LineEdit {
+                        placeholder-text: "Search chats…";
+                        text <=> root.search-text;
+                        edited(t) => { root.search-changed(t); }
                     }
                     if root.has-projects && root.side-rows.length == 0: Help { text: "No chats match ‘" + root.search-text + "’"; }
                     ListView {
@@ -1489,36 +1573,27 @@ export component MainWindow inherits Window {
                             archive => { root.archive-chat(row.id, !row.archived); }
                         }
                     }
-                    if root.update-state != "": Tooltip {
-                        hint: root.update-message;
-                        Button {
-                            text: root.update-state == "ready" ? "Restart to update" : root.update-state == "downloading" ? "Downloading update…" : "Update to " + root.update-version;
-                            icon: @image-url("icons/up.svg");
-                            primary: root.update-state != "downloading";
-                            enabled: root.update-state != "downloading";
-                            clicked => {
-                                if root.update-state == "ready" { root.restart-update(); }
-                                else { root.download-update(); }
-                            }
+                    if root.update-state != "": Button {
+                        text: root.update-state == "ready" ? "Restart to update" : root.update-state == "downloading" ? "Downloading update…" : "Update to " + root.update-version;
+                        icon: @image-url("icons/up.svg");
+                        primary: root.update-state != "downloading";
+                        enabled: root.update-state != "downloading";
+                        clicked => {
+                            if root.update-state == "ready" { root.restart-update(); }
+                            else { root.download-update(); }
                         }
                     }
-                    if root.archived-count > 0: Tooltip {
-                        hint: root.show-archived ? "Hide archived chats" : "Show archived chats in the list";
-                        Button {
-                            text: root.show-archived ? "Hide archived" : "Archived (" + root.archived-count + ")";
-                            icon: @image-url("icons/archive.svg");
-                            ghost: true;
-                            clicked => { root.toggle-archived(); }
-                        }
+                    if root.archived-count > 0: Button {
+                        text: root.show-archived ? "Hide archived" : "Archived (" + root.archived-count + ")";
+                        icon: @image-url("icons/archive.svg");
+                        ghost: true;
+                        clicked => { root.toggle-archived(); }
                     }
-                    Tooltip {
-                        hint: "Add a local or remote project folder";
-                        Button {
-                            text: "Add project";
-                            icon: @image-url("icons/plus.svg");
-                            ghost: true;
-                            clicked => { root.folder-path = ""; root.adding-project = true; }
-                        }
+                    Button {
+                        text: "Add project";
+                        icon: @image-url("icons/plus.svg");
+                        ghost: true;
+                        clicked => { root.folder-path = ""; root.adding-project = true; }
                     }
                 }
             }
@@ -1535,12 +1610,14 @@ export component MainWindow inherits Window {
                         spacing: Ui.xs;
                         horizontal-stretch: 1;
                         Text { text: root.chat-title; overflow: elide; font-size: Type.section; font-weight: 600; }
-                        Text { text: root.target-label; overflow: elide; color: Ui.muted; font-size: Type.help; }
+                        HorizontalLayout {
+                            alignment: start;
+                            Text { text: root.target-label; overflow: elide; min-width: 0px; color: Ui.muted; font-size: Type.help; }
+                            // Modellen kortas aldrig; sökvägen får ge plats.
+                            if root.model-label != "": Text { text: " · " + root.model-label; color: Ui.muted; font-size: Type.help; }
+                        }
                     }
-                    Tooltip {
-                        hint: "Ask an AI for a short summary of what this chat's agent and its helpers are doing and have done";
-                        Button { text: "Summarize"; icon: @image-url("icons/message-circle.svg"); clicked => { root.summarize(); } }
-                    }
+                    Button { text: "Summarize"; icon: @image-url("icons/message-circle.svg"); clicked => { root.summarize(); } }
                     Tooltip {
                         width: 192px;
                         hint: root.running ? root.locked : "Allow commands, file deletion and pushes without approval. Trust this folder first. In-app approvals work only with Claude.";
@@ -1560,7 +1637,7 @@ export component MainWindow inherits Window {
                     spacing: Ui.sm;
                     height: Ui.control;
                     Tooltip {
-                        width: 150px; hint: root.running ? root.locked : "Agent for this chat. The next message includes chat history.";
+                        min-width: 110px; preferred-width: 140px; horizontal-stretch: 0; hint: root.running ? root.locked : "";
                         if root.running: LockedChoice { value: root.providers[root.leader-index]; }
                         if !root.running: ComboBox {
                             min-width: 0px;
@@ -1571,8 +1648,8 @@ export component MainWindow inherits Window {
                     }
                     Tooltip {
                         // Fluent ComboBox scrolls after six rows and uses the control width for the popup.
-                        width: 220px;
-                        hint: root.running ? root.locked : "Model for this chat. Default lets the CLI decide.";
+                        min-width: 140px; preferred-width: 220px; horizontal-stretch: 0;
+                        hint: root.running ? root.locked : "";
                         if root.running: LockedChoice { value: root.model-names[root.model-index]; }
                         if !root.running: ComboBox {
                             min-width: 0px;
@@ -1582,8 +1659,8 @@ export component MainWindow inherits Window {
                         }
                     }
                     Tooltip {
-                        width: 150px;
-                        hint: root.running ? root.locked : "How hard the model thinks. Higher is slower and uses more quota.";
+                        min-width: 140px; preferred-width: 190px; horizontal-stretch: 0;
+                        hint: root.running ? root.locked : "";
                         if root.running: LockedChoice { value: root.effort-names[root.effort-index]; }
                         if !root.running: ComboBox {
                             min-width: 0px;
@@ -1592,9 +1669,17 @@ export component MainWindow inherits Window {
                             selected => { root.pick-effort(self.current-index); }
                         }
                     }
-                    Tooltip {
-                        min-width: 120px; preferred-width: 190px; horizontal-stretch: 0;
-                        hint: "A workflow is a short Markdown file that tells the agent how to work, e.g. which helpers and models to use.";
+                    VerticalLayout {
+                        min-width: 90px; preferred-width: 105px; horizontal-stretch: 0;
+                        ComboBox {
+                            min-width: 0px;
+                            model: root.mode-names;
+                            current-index <=> root.mode-index;
+                            selected => { root.pick-mode(self.current-index); }
+                        }
+                    }
+                    VerticalLayout {
+                        min-width: 110px; preferred-width: 190px; horizontal-stretch: 0;
                         ComboBox {
                             min-width: 0px;
                             model: root.workflow-names;
@@ -1604,13 +1689,10 @@ export component MainWindow inherits Window {
                     }
                     Rectangle { horizontal-stretch: 1; }
                 }
-                if root.has-chat && root.custom-model: Tooltip {
-                    hint: "Enter the exact model ID to pass to this agent.";
-                    LineEdit {
-                        enabled: !root.running; placeholder-text: "Custom model ID";
-                        text <=> root.model-text;
-                        edited(t) => { root.model-edited(t); }
-                    }
+                if root.has-chat && root.custom-model: LineEdit {
+                    enabled: !root.running; placeholder-text: "Custom model ID";
+                    text <=> root.model-text;
+                    edited(t) => { root.model-edited(t); }
                 }
                 if root.has-chat && (root.allowed-tools != "" || root.folder-trusted-settings): HorizontalLayout {
                     spacing: Ui.sm;
@@ -1624,16 +1706,10 @@ export component MainWindow inherits Window {
                             vertical-alignment: center;
                             overflow: elide;
                         }
-                        Tooltip {
-                            hint: "Clear saved Always allow approvals for this chat";
-                            Button { text: "Reset"; clicked => { root.reset-allowed-tools(); } }
-                        }
+                        Button { text: "Reset"; clicked => { root.reset-allowed-tools(); } }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    if root.folder-trusted-settings: Tooltip {
-                        hint: "Skip this folder's hooks and MCP servers from the next message";
-                        Button { text: "Stop trusting this folder"; clicked => { root.untrust-folder(); } }
-                    }
+                    if root.folder-trusted-settings: Button { text: "Stop trusting this folder"; clicked => { root.untrust-folder(); } }
                 }
 
                 if root.has-chat: Rectangle { height: 2px; background: root.running ? Ui.info : Ui.line; }
@@ -1646,9 +1722,8 @@ export component MainWindow inherits Window {
                         spacing: Ui.sm;
                         Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/triangle-alert.svg"); colorize: white; }
                         Text { text: "Full access is on – the agent will not ask before acting."; color: white; vertical-alignment: center; horizontal-stretch: 1; }
-                        Tooltip { hint: "Require approvals again"; Button { text: "Turn off"; primary: true; danger: true; clicked => { root.access(false); } } }
+                        Button { text: "Turn off"; primary: true; danger: true; clicked => { root.access(false); } }
                     }
-                    if !root.yolo && root.running: Help { text: root.locked; vertical-alignment: center; }
                 }
 
                 if !root.has-chat: VerticalLayout {
@@ -1661,8 +1736,8 @@ export component MainWindow inherits Window {
                     Text { text: !root.has-projects ? "No projects yet – click Add project" : root.has-chats ? "Select a chat or start a new one." : "No chats yet. Start a chat in your project."; horizontal-alignment: center; }
                     HorizontalLayout {
                         alignment: center; spacing: Ui.sm;
-                        Tooltip { hint: "Choose a project folder"; Button { text: "Add project"; primary: !root.has-projects; clicked => { root.folder-path = ""; root.adding-project = true; } } }
-                        if root.has-projects: Tooltip { hint: "Start a new chat"; Button { text: "New chat"; primary: true; clicked => { root.new-chat(""); input.focus(); } } }
+                        Button { text: "Add project"; primary: !root.has-projects; clicked => { root.folder-path = ""; root.adding-project = true; } }
+                        if root.has-projects: Button { text: "New chat"; primary: true; clicked => { root.new-chat(""); input.focus(); } }
                     }
                     for label[i] in ["New chat", "Switch chats", "Settings"]: HorizontalLayout {
                         alignment: center; spacing: Ui.sm;
@@ -1677,9 +1752,7 @@ export component MainWindow inherits Window {
                     Text { text: "Describe a task for " + root.agent; horizontal-alignment: center; font-size: Type.title; font-weight: 600; }
                     Help { text: "It can read and edit files here: " + root.target-label; horizontal-alignment: center; }
                     HorizontalLayout { alignment: center; spacing: Ui.sm;
-                        for prompt in ["Explain this project", "Find missing tests"]: Tooltip {
-                            hint: "Use this prompt"; Button { text: prompt; clicked => { input.text = prompt; input.focus(); } }
-                        }
+                        for prompt in ["Explain this project", "Find missing tests"]: Button { text: prompt; clicked => { input.text = prompt; input.focus(); } }
                     }
                 }
                 Rectangle {
@@ -1728,7 +1801,9 @@ export component MainWindow inherits Window {
                         }
                         changed content-height => {
                             let bottom = min(0px, self.visible-height - self.content-height);
-                            if root.chat-prepend-pending {
+                            if root.zoom-anchor >= 0 {
+                                root.keep-zoom-place();
+                            } else if root.chat-prepend-pending {
                                 root.anchor-prepended();
                                 root.chat-follow = false;
                             } else if root.chat-suppress-scroll {
@@ -1764,55 +1839,75 @@ export component MainWindow inherits Window {
                                 root.chat-prev-bottom = bottom;
                             }
                         }
-                        chat-history := VerticalLayout {
+                        chat-zoom := TouchArea {
+                            height: max(chat-history.preferred-height, chat-list.visible-height);
                             width: chat-list.visible-width;
-                            alignment: start;
-                            if root.hidden-messages > 0: VerticalLayout {
-                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
-                                padding-right: self.padding-left + Ui.sm;
-                                padding-top: Ui.xs;
-                                padding-bottom: Ui.md;
-                                HorizontalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        height: 28px;
-                                        border-radius: 14px;
-                                        border-width: 1px;
-                                        border-color: Ui.line;
-                                        background: earlier-touch.has-hover ? Ui.hover : transparent;
-                                        accessible-role: button;
-                                        accessible-label: "Show earlier messages (" + root.hidden-messages + ")";
-                                        accessible-action-default => { root.show-earlier(); }
-                                        HorizontalLayout {
-                                            padding-left: Ui.md;
-                                            padding-right: Ui.md;
-                                            alignment: center;
-                                            Text {
-                                                text: "Show earlier messages (" + root.hidden-messages + ")";
-                                                font-size: Type.help;
-                                                color: Ui.muted;
-                                                vertical-alignment: center;
+                            scroll-event(e) => {
+                                if !e.modifiers.control && !e.modifiers.meta { return reject; }
+                                root.zoom-wheel(e.delta-y);
+                                accept
+                            }
+                            chat-history := VerticalLayout {
+                                width: chat-list.visible-width;
+                                alignment: start;
+                                if root.hidden-messages > 0: VerticalLayout {
+                                    padding-left: max(0px, (chat-list.visible-width - 768px * max(1, Zoom.factor)) / 2);
+                                    padding-right: self.padding-left + Ui.sm;
+                                    padding-top: Ui.xs;
+                                    padding-bottom: Ui.md;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 28px;
+                                            border-radius: 14px;
+                                            border-width: 1px;
+                                            border-color: Ui.line;
+                                            background: earlier-touch.has-hover ? Ui.hover : transparent;
+                                            accessible-role: button;
+                                            accessible-label: "Show earlier messages (" + root.hidden-messages + ")";
+                                            accessible-action-default => { root.show-earlier(); }
+                                            HorizontalLayout {
+                                                padding-left: Ui.md;
+                                                padding-right: Ui.md;
+                                                alignment: center;
+                                                Text {
+                                                    text: "Show earlier messages (" + root.hidden-messages + ")";
+                                                    font-size: Type.help;
+                                                    color: Ui.muted;
+                                                    vertical-alignment: center;
+                                                }
                                             }
-                                        }
-                                        earlier-touch := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.show-earlier(); }
+                                            earlier-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.show-earlier(); }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            for item in root.messages: VerticalLayout {
-                                padding-left: max(0px, (chat-list.visible-width - 768px) / 2);
-                                padding-right: self.padding-left + Ui.sm;
-                                padding-bottom: Ui.lg;
-                                Bubble {
-                                    agent: root.agent;
-                                    item: item;
-                                    toggle => { root.toggle-run(item.run-start); }
-                                    toggle-step(item-index) => { root.toggle-item(item-index); }
+                                for item in root.messages: VerticalLayout {
+                                    padding-left: max(0px, (chat-list.visible-width - 768px * max(1, Zoom.factor)) / 2);
+                                    padding-right: self.padding-left + Ui.sm;
+                                    padding-bottom: Ui.lg;
+                                    Bubble {
+                                        agent: root.agent;
+                                        item: item;
+                                        toggle => { root.toggle-run(item.run-start); }
+                                        toggle-step(item-index) => { root.toggle-item(item-index); }
+                                    }
                                 }
                             }
                         }
+                    }
+                    if root.zoom-label != "": Rectangle {
+                        x: parent.width - self.width - 24px;
+                        y: Ui.sm;
+                        width: zoom-text.preferred-width + 2 * Ui.md;
+                        height: 28px;
+                        border-radius: Ui.round;
+                        background: Ui.card;
+                        border-width: 1px;
+                        border-color: Ui.line;
+                        zoom-text := Text { text: root.zoom-label; horizontal-alignment: center; vertical-alignment: center; }
                     }
                     if root.show-scroll-down: Rectangle {
                         width: 36px;
@@ -1837,7 +1932,7 @@ export component MainWindow inherits Window {
                             colorize: Palette.foreground;
                         }
                         scroll-down-tip := Tooltip {
-                            hint: "Jump to bottom";
+                            hint: "Scroll down";
                             mouse-cursor: pointer;
                             clicked => { root.scroll-to-bottom(); }
                         }
@@ -1849,8 +1944,8 @@ export component MainWindow inherits Window {
                     if root.running: StatusDot { status: "running"; y: 8px; }
                     if root.running: Text { text: root.agent + " is working…"; color: Ui.info; vertical-alignment: center; }
                     if root.queued-count > 0: Pill { label: root.queued-count + " queued"; status: "running"; y: 1px; }
-                    Tooltip { horizontal-stretch: 1; hint: root.status-text;
-                        Text { text: root.status-text; font-size: Type.help; color: Ui.muted; vertical-alignment: center; overflow: elide; }
+                    Tooltip { horizontal-stretch: 1; hint: status-line.preferred-width > self.width ? root.status-text : "";
+                        status-line := Text { text: root.status-text; font-size: Type.help; color: Ui.muted; vertical-alignment: center; overflow: elide; }
                     }
                 }
                 if root.has-chat && root.presence-warning != "": Rectangle {
@@ -1862,7 +1957,7 @@ export component MainWindow inherits Window {
                         padding: Ui.sm; spacing: Ui.sm;
                         Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/triangle-alert.svg"); colorize: Ui.warning; }
                         Text { text: root.presence-warning; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; font-size: Type.help; }
-                        Tooltip { hint: "Look for other agents in this folder again"; Button { text: "Check again"; clicked => { root.recheck-presence(); } } }
+                        Button { text: "Check again"; clicked => { root.recheck-presence(); } }
                     }
                 }
                 if root.has-chat && root.question.active: Rectangle {
@@ -1876,17 +1971,14 @@ export component MainWindow inherits Window {
                             spacing: Ui.sm;
                             Text { text: root.question.header != "" ? root.question.header : "Question"; font-weight: 600; color: Ui.info; vertical-alignment: center; }
                             Text { text: (root.question.index + 1) + " of " + root.question.total; color: Ui.muted; font-size: Type.help; vertical-alignment: center; horizontal-stretch: 1; }
-                            Tooltip { hint: "Answer every remaining question with the recommended (first) option and send";
-                                Button { text: "Use recommended"; clicked => { root.question-recommended(); input.focus(); } }
-                            }
-                            Tooltip { hint: "Close the questions and type your own reply";
+                            Button { text: "Use recommended"; clicked => { root.question-recommended(); input.focus(); } }
+                            Tooltip { hint: "Close";
                                 Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close questions"; clicked => { root.question-dismiss(); input.focus(); } }
                             }
                         }
                         Text { text: root.question.text; wrap: word-wrap; font-size: Type.section; }
                         if root.question.multi: Help { text: "Choose one or more, then Next."; }
-                        for option[i] in root.question.options: opt := Tooltip {
-                            hint: option.recommended ? "Recommended" : "Choose this answer";
+                        for option[i] in root.question.options: opt := TouchArea {
                             clicked => { root.question-pick(i); }
                             Rectangle {
                                 min-height: 36px;
@@ -1917,17 +2009,15 @@ export component MainWindow inherits Window {
                         }
                         HorizontalLayout {
                             spacing: Ui.sm;
-                            if root.question.index > 0: Tooltip { hint: "Previous question"; Button { text: "Back"; clicked => { root.question-back(); } } }
-                            Tooltip { horizontal-stretch: 1; hint: "Type another answer and press Enter";
+                            if root.question.index > 0: Button { text: "Back"; clicked => { root.question-back(); } }
+                            VerticalLayout { horizontal-stretch: 1;
                                 other := LineEdit {
                                     placeholder-text: "Other answer…";
                                     accepted => { root.question-next(self.text); self.text = ""; }
                                 }
                             }
-                            Tooltip { hint: "Use your own answer, or the options you picked";
-                                Button { text: root.question.index + 1 == root.question.total ? "Send answers" : "Next"; primary: other.text != "" || root.question.multi;
-                                    clicked => { root.question-next(other.text); other.text = ""; }
-                                }
+                            Button { text: root.question.index + 1 == root.question.total ? "Send answers" : "Next"; primary: other.text != "" || root.question.multi;
+                                clicked => { root.question-next(other.text); other.text = ""; }
                             }
                         }
                     }
@@ -1961,7 +2051,51 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if root.has-chat && root.approval.key != "": ApprovalCard {
+                if root.has-chat && root.approval.key != "" && root.approval.tool == "ExitPlanMode": Rectangle {
+                    border-radius: Ui.dialog;
+                    border-width: 1px;
+                    border-color: Ui.info.with-alpha(0.55);
+                    background: Ui.info.with-alpha(0.07);
+                    VerticalLayout {
+                        padding: Ui.md; spacing: Ui.sm;
+                        Text { text: "Plan ready"; color: Ui.info; font-weight: 600; font-size: Type.section * Zoom.factor; }
+                        plan-scroll := ScrollView {
+                            height: min(root.plan-max-height, plan-body.preferred-height);
+                            content-width: self.visible-width;
+                            content-height: plan-body.preferred-height;
+                            // En ny plan börjar på första raden.
+                            property <string> shown-id: root.approval.key;
+                            changed shown-id => { self.content-y = 0; }
+                            plan-body := VerticalLayout {
+                                width: plan-scroll.visible-width;
+                                alignment: start;
+                                padding-right: Ui.md;
+                                spacing: Ui.xs;
+                                for b in root.plan-blocks: Block { block: b; zoom: Zoom.factor; }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end; spacing: Ui.sm;
+                            Button { text: "Keep planning"; clicked => { root.keep-planning(root.approval.key); input.focus(); } }
+                            Button { text: "Approve plan"; primary: true; clicked => { root.answer-approval(root.approval.key, true, false); input.focus(); } }
+                        }
+                    }
+                }
+                if root.has-chat && root.plan-strip: Rectangle {
+                    background: Ui.info.with-alpha(0.07);
+                    border-radius: Ui.radius;
+                    border-width: 1px;
+                    border-color: Ui.info.with-alpha(0.55);
+                    HorizontalLayout {
+                        padding: Ui.xs; padding-left: Ui.md; spacing: Ui.sm;
+                        Text { text: "Plan ready"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                        Button { text: "Carry out plan"; primary: true; clicked => { root.carry-out-plan(); input.focus(); } }
+                        Tooltip { hint: "Dismiss";
+                            Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Dismiss"; clicked => { Tip.message = ""; root.dismiss-plan(); } }
+                        }
+                    }
+                }
+                if root.has-chat && root.approval.key != "" && root.approval.tool != "ExitPlanMode": ApprovalCard {
                 data: root.approval;
                 ink: Palette.foreground; accent: Ui.info; danger: Ui.danger;
                 answer(key, allow, always) => { root.answer-approval(key,allow,always); }
@@ -2018,9 +2152,11 @@ export component MainWindow inherits Window {
                             input-line := Text {
                                 visible: false;
                                 text: "Ag";
+                                font-size: Type.body * Zoom.factor;
                             }
                             measure := Text {
                                 visible: false;
+                                font-size: Type.body * Zoom.factor;
                                 width: parent.width - 30px;
                                 text: input.text + "\u{200b}";
                                 wrap: word-wrap;
@@ -2056,7 +2192,7 @@ export component MainWindow inherits Window {
                                     reject
                                 }
 
-                                Tooltip { hint: "Enter to send, Shift+Enter for a new line";
+                                Rectangle {
                                     Rectangle {
                                         compose-scroll := ScrollView {
                                             x: 0px;
@@ -2080,6 +2216,7 @@ export component MainWindow inherits Window {
                                                 height: max(compose-scroll.visible-height, self.preferred-height);
                                                 single-line: false;
                                                 wrap: word-wrap;
+                                                font-size: Type.body * Zoom.factor;
                                                 vertical-alignment: center;
                                                 color: Palette.foreground;
                                                 page-height: compose-scroll.visible-height;
@@ -2107,38 +2244,29 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                                if input.text == "": Text { text: root.running ? "Type to queue a message for when " + root.agent + " finishes…" : "Describe a task for " + root.agent + "… (/ for commands)"; horizontal-alignment: left; width: parent.width; color: Ui.muted; vertical-alignment: center; }
+                                if input.text == "": Text { font-size: Type.body * Zoom.factor; overflow: elide; text: root.running ? "Type to queue a message for when " + root.agent + " finishes…" : "Describe a task for " + root.agent + "… (/ for commands)"; horizontal-alignment: left; width: parent.width; color: Ui.muted; vertical-alignment: center; }
 
                             }
                         }
                         VerticalLayout {
                             alignment: end;
                             spacing: Ui.xs;
-                            if !root.running: Tooltip {
-                                hint: "Send the message and start the agent.";
-                                Button { width: 88px;
-                                    text: "Send"; icon: @image-url("icons/up.svg");
-                                    primary: true;
-                                    enabled: input.text != "";
-                                    clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
-                                }
+                            if !root.running: Button { width: 88px;
+                                text: "Send"; icon: @image-url("icons/up.svg");
+                                primary: true;
+                                enabled: input.text != "";
+                                clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
                             }
-                            if root.running && input.text != "": Tooltip {
-                                hint: "Send this message when the agent finishes.";
-                                Button { width: 88px;
-                                    text: "Queue"; icon: @image-url("icons/plus.svg");
-                                    primary: true;
-                                    clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
-                                }
+                            if root.running && input.text != "": Button { width: 88px;
+                                text: "Queue"; icon: @image-url("icons/plus.svg");
+                                primary: true;
+                                clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
                             }
-                            if root.running: Tooltip {
-                                hint: "Request cancellation. Changes already made will remain.";
-                                Button { width: 88px;
-                                    text: "Stop"; danger: true;
-                                    icon: @image-url("icons/square.svg");
-                                    ghost: true;
-                                    clicked => { root.stop(); }
-                                }
+                            if root.running: Button { width: 88px;
+                                text: "Stop"; danger: true;
+                                icon: @image-url("icons/square.svg");
+                                ghost: true;
+                                clicked => { root.stop(); }
                             }
                         }
 
@@ -2157,9 +2285,8 @@ export component MainWindow inherits Window {
                                 colorize: Ui.muted;
                             }
                         }
-                        Tooltip {
+                        VerticalLayout {
                             horizontal-stretch: 1;
-                            hint: "The side agent writes bugs to FIXES.md and ideas to ROADMAP.md, and tells the main agent if it needs to know. It works while the main agent runs.";
                             side-box := Rectangle {
                                 property <length> line-h: max(16px, side-line.preferred-height);
                                 property <length> pad-y: max(4px, (Ui.control - self.line-h) / 2);
@@ -2283,25 +2410,20 @@ export component MainWindow inherits Window {
                 if root.has-chat: HorizontalLayout {
                     spacing: Ui.sm;
                     Text { text: root.agent + " · " + (root.custom-model ? root.model-text : root.model-names[root.model-index]) + " · " + root.target-label; overflow: elide; horizontal-stretch: 1; font-size: Type.caption; color: Ui.muted; }
-                    if root.context-label != "": Tooltip {
-                        hint: "How much of the model's context window this chat uses. Type /compact to summarize or /clear to start fresh.";
-                        HorizontalLayout {
-                            spacing: Ui.xs;
-                            if root.context-percent > 0: Rectangle {
-                                width: 48px; height: 6px; y: (parent.height - self.height) / 2;
-                                border-radius: 3px; background: Ui.hover;
-                                Rectangle { x: 0; width: parent.width * root.context-percent; border-radius: 3px;
-                                    background: root.context-percent > 0.8 ? Ui.danger : root.context-percent > 0.6 ? Ui.warning : Ui.info; }
-                            }
-                            Text { text: root.context-label; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
+                    if root.context-label != "": HorizontalLayout {
+                        spacing: Ui.xs;
+                        if root.context-percent > 0: Rectangle {
+                            width: 48px; height: 6px; y: (parent.height - self.height) / 2;
+                            border-radius: 3px; background: Ui.hover;
+                            Rectangle { x: 0; width: parent.width * root.context-percent; border-radius: 3px;
+                                background: root.context-percent > 0.8 ? Ui.danger : root.context-percent > 0.6 ? Ui.warning : Ui.info; }
                         }
+                        Text { text: root.context-label; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
                     }
-                    if root.limits-label != "": Tooltip {
-                        hint: "Quota used for this agent. Click for all agents (Ctrl+U).";
+                    if root.limits-label != "": TouchArea {
                         clicked => { root.open-usage(); }
                         Text { text: root.limits-label; font-size: Type.caption; color: Ui.muted; }
                     }
-                    if root.context-label == "" && root.limits-label == "": Text { text: "Enter to send · Shift+Enter for new line · / for commands"; font-size: Type.caption; color: Ui.muted; }
                 }
             }
         }
@@ -2310,13 +2432,13 @@ export component MainWindow inherits Window {
             background: Ui.veil;
             TouchArea { clicked => { root.switcher-open = false; } }
             Panel {
-                height: 100px + min(320px, max(1, root.switcher-rows.length) * 44px);
+                height: 76px + min(320px, max(1, root.switcher-rows.length) * 44px);
                 VerticalLayout {
                     padding: Ui.lg; spacing: Ui.sm;
                     HorizontalLayout {
                         spacing: Ui.sm;
                         Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/search.svg"); }
-                        Tooltip { horizontal-stretch: 1; hint: "Search and open a chat";
+                        VerticalLayout { horizontal-stretch: 1;
                             switcher-input := LineEdit {
                                 placeholder-text: "Switch chats…";
                                 edited(t) => { root.active = 0; results.content-y = 0px; root.switcher-query(t); }
@@ -2344,7 +2466,6 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Help { text: "Up / Down to move · Enter to open · Esc to close"; }
                 }
             }
         }
@@ -2356,23 +2477,13 @@ export component MainWindow inherits Window {
                     spacing: Ui.md; padding: Ui.lg;
                     Text { text: "Add project"; font-size: Type.title; font-weight: 600; }
                     Text { text: "Where is the folder?"; }
-                    Tooltip {
-                        hint: "Choose where the folder lives and commands will run.";
-                        project-target := ComboBox { model: root.targets; current-index <=> root.last-target; selected(value) => { root.folder-path = ""; } }
-                    }
+                    project-target := ComboBox { model: root.targets; current-index <=> root.last-target; selected(value) => { root.folder-path = ""; } }
 
                     HorizontalLayout { spacing: Ui.sm;
-                        Tooltip {
-                            hint: "Paste a path on the selected computer or browse for a folder.";
-                            project-path := LineEdit { text <=> root.folder-path; placeholder-text: project-target.current-index > 0 ? "/home/user/project" : "Folder path"; }
-                        }
-                        Tooltip {
-                            hint: "Choose a folder locally or over SSH on the selected VM.";
-                            Button { text: "Browse…"; clicked => { root.browse(project-target.current-index, ""); } }
-                        }
+                        project-path := LineEdit { text <=> root.folder-path; placeholder-text: project-target.current-index > 0 ? "/home/user/project" : "Folder path"; }
+                        Button { text: "Browse…"; clicked => { root.browse(project-target.current-index, ""); } }
 
                     }
-                    if project-target.current-index > 0: Help { text: "If SSH fails, paste the full path on the VM."; }
                     if root.add-project-error != "": Text {
                         text: root.add-project-error;
                         color: Ui.danger;
@@ -2382,19 +2493,13 @@ export component MainWindow inherits Window {
 
                     Rule {}
                     HorizontalLayout { alignment: end; spacing: Ui.sm;
-                        Tooltip {
-                            hint: "Close the form without adding a project.";
-                            Button { text: "Cancel"; clicked => { root.adding-project = false; } }
-                        }
-                        Tooltip {
-                            hint: "Add this folder to the project list.";
-                            Button {
-                                text: "Add project";
-                                primary: true;
-                                clicked => {
-                                    root.add-project(project-path.text, project-target.current-index);
-                                    if root.add-project-error == "" { root.adding-project = false; input.focus(); }
-                                }
+                        Button { text: "Cancel"; clicked => { root.adding-project = false; } }
+                        Button {
+                            text: "Add project";
+                            primary: true;
+                            clicked => {
+                                root.add-project(project-path.text, project-target.current-index);
+                                if root.add-project-error == "" { root.adding-project = false; input.focus(); }
                             }
                         }
 
@@ -2417,7 +2522,7 @@ export component MainWindow inherits Window {
                             Text { text: root.agent-title; font-size: Type.title; font-weight: 600; overflow: elide; }
                             Text { text: root.agent-subtitle; color: Ui.muted; font-size: Type.help; overflow: elide; }
                         }
-                        Tooltip { hint: "Back to the chat"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.agent-open = false; } } }
+                        Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.agent-open = false; } } }
                     }
                     Rule {}
                     agent-scroll := ScrollView {
@@ -2561,7 +2666,6 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    Help { text: "Updates live while the helper works. The leader reads the result and continues."; }
                 }
             }
         }
@@ -2590,9 +2694,7 @@ export component MainWindow inherits Window {
                         spacing: Ui.sm; height: Ui.control;
                         if root.summary-busy: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
                         Text { text: root.summary-busy ? "Summarizing with a fast model…" : root.summary-time; color: Ui.muted; vertical-alignment: center; horizontal-stretch: 1; }
-                        Tooltip { hint: "Summarize again with the latest activity";
-                            Button { text: "Refresh"; primary: true; enabled: !root.summary-busy; clicked => { root.summarize(); } }
-                        }
+                        Button { text: "Refresh"; primary: true; enabled: !root.summary-busy; clicked => { root.summarize(); } }
                     }
                 }
             }
@@ -2607,10 +2709,27 @@ export component MainWindow inherits Window {
                     Text { text: "Its chats are removed from SimpleCoding and running agents in it are stopped. The folder and its files are not touched."; wrap: word-wrap; }
                     Rule {}
                     HorizontalLayout { alignment: end; spacing: Ui.sm;
-                        Tooltip { hint: "Keep the project"; Button { text: "Cancel"; clicked => { root.deleting-project = ""; } } }
-                        Tooltip { hint: "Remove the project and its chats"; Button { primary: true; danger: true; text: "Remove project";
-                                clicked => { root.delete-project(root.deleting-project); root.deleting-project = ""; }
-                            } }
+                        Button { text: "Cancel"; clicked => { root.deleting-project = ""; } }
+                        Button { primary: true; danger: true; text: "Remove project";
+                            clicked => { root.delete-project(root.deleting-project); root.deleting-project = ""; }
+                        }
+                    }
+                }
+            }
+        }
+        if root.deleting-chat != "": Rectangle {
+            background: Ui.veil; TouchArea {}
+            Panel {
+                height: delete-chat-form.preferred-height;
+                delete-chat-form := VerticalLayout {
+                    padding: Ui.xl; spacing: Ui.md;
+                    Text { text: "Delete this chat?"; font-size: Type.title; font-weight: 600; }
+                    Text { text: root.deleting-chat-title; font-weight: 600; overflow: elide; }
+                    Text { text: "This cannot be undone." + (root.deleting-chat-running ? " The agent will be stopped." : ""); wrap: word-wrap; }
+                    Rule {}
+                    HorizontalLayout { alignment: end; spacing: Ui.sm;
+                        Button { text: "Cancel"; clicked => { root.deleting-chat = ""; } }
+                        Button { primary: true; danger: true; text: "Delete"; clicked => { root.confirm-delete-chat(root.deleting-chat); } }
                     }
                 }
             }
@@ -2625,9 +2744,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: Ui.sm;
                         Text { text: "Usage"; font-size: Type.title; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                        Tooltip { hint: "Choose which computer's sign-ins to check";
-                            ComboBox { enabled: !root.usage-busy; model: root.targets; current-index <=> root.usage-target; selected => { root.show-usage(); root.refresh-usage(); } }
-                        }
+                        ComboBox { enabled: !root.usage-busy; model: root.targets; current-index <=> root.usage-target; selected => { root.show-usage(); root.refresh-usage(); } }
                         Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.usage-open = false; } } }
                     }
                     ScrollView {
@@ -2667,12 +2784,10 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: Ui.sm; height: Ui.control;
                         if root.usage-busy: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
-                        Tooltip { horizontal-stretch: 1; hint: root.usage-message;
-                            Text { text: root.usage-message != "" ? root.usage-message : "Checks all agents directly without using quota."; overflow: elide; color: Ui.muted; vertical-alignment: center; }
+                        Tooltip { horizontal-stretch: 1; hint: usage-line.preferred-width > self.width ? root.usage-message : "";
+                            usage-line := Text { text: root.usage-message; overflow: elide; color: Ui.muted; vertical-alignment: center; }
                         }
-                        Tooltip { hint: "Read quota directly from all agents (free)";
-                            Button { text: "Refresh"; primary: true; enabled: !root.usage-busy; clicked => { root.refresh-usage(); } }
-                        }
+                        Button { text: "Refresh"; primary: true; enabled: !root.usage-busy; clicked => { root.refresh-usage(); } }
                     }
                 }
             }
@@ -2685,15 +2800,13 @@ export component MainWindow inherits Window {
                     padding: Ui.xl; spacing: Ui.md;
                     Text { text: "Enable full access?"; font-size: Type.title; font-weight: 600; }
                     Text { text: "Allow the agent to run commands, edit and delete files and push without asking? Only use this in folders you trust."; wrap: word-wrap; }
-                    Tooltip { hint: "Skip confirmation until you quit SimpleCoding";
-                        remember := CheckBox { text: "Don’t ask again this session"; }
-                    }
+                    remember := CheckBox { text: "Don’t ask again this session"; }
                     Rule {}
                     HorizontalLayout { alignment: end; spacing: Ui.sm;
-                        Tooltip { hint: "Keep approvals enabled"; Button { text: "Cancel"; clicked => { root.confirming = false; } } }
-                        Tooltip { hint: "Allow all actions without approval"; Button { primary: true; danger: true; text: "Enable full access";
-                                clicked => { root.trusted = remember.checked; root.confirming = false; root.access(true); }
-                            } }
+                        Button { text: "Cancel"; clicked => { root.confirming = false; } }
+                        Button { primary: true; danger: true; text: "Enable full access";
+                            clicked => { root.trusted = remember.checked; root.confirming = false; root.access(true); }
+                        }
                     }
                 }
             }
@@ -2708,14 +2821,14 @@ export component MainWindow inherits Window {
                     Text { text: "Agents will run hooks and MCP servers from this folder without asking. Only do this for code you trust."; wrap: word-wrap; }
                     Rule {}
                     HorizontalLayout { alignment: end; spacing: Ui.sm;
-                        Tooltip { hint: "Keep skipping this folder's own settings"; Button { text: "Cancel"; clicked => { root.trusting-folder-id = ""; root.trusting-folder-path = ""; } } }
-                        Tooltip { hint: "Allow agents to run hooks and MCP servers from this folder"; Button { primary: true; danger: true; text: "Trust";
-                                clicked => {
-                                    root.confirm-trust-folder(root.trusting-folder-id);
-                                    root.trusting-folder-id = "";
-                                    root.trusting-folder-path = "";
-                                }
-                            } }
+                        Button { text: "Cancel"; clicked => { root.trusting-folder-id = ""; root.trusting-folder-path = ""; } }
+                        Button { primary: true; danger: true; text: "Trust";
+                            clicked => {
+                                root.confirm-trust-folder(root.trusting-folder-id);
+                                root.trusting-folder-id = "";
+                                root.trusting-folder-path = "";
+                            }
+                        }
                     }
                 }
             }
@@ -2729,7 +2842,7 @@ export component MainWindow inherits Window {
                     padding: Ui.lg; spacing: Ui.sm;
                     HorizontalLayout {
                         Text { text: "Settings"; font-size: Type.title; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                        Tooltip { hint: "Discard pending changes"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Cancel"; clicked => { root.settings-open = false; } } }
+                        Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Cancel"; clicked => { root.settings-open = false; } } }
                     }
                     ScrollView {
                         content-y: root.settings-bottom ? min(0px, self.visible-height - self.content-height)
@@ -2742,19 +2855,13 @@ export component MainWindow inherits Window {
                                 spacing: Ui.sm;
                                 Text { text: "Agents"; font-size: Type.section; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                                 Help { text: "Run agents on"; vertical-alignment: center; }
-                                Tooltip {
-                                    hint: "Choose where to check, install or sign in to agents.";
-                                    ComboBox {
-                                        enabled: !root.agent-busy;
-                                        model: root.targets;
-                                        current-index <=> root.agent-target;
-                                        selected => { root.refresh-cli(); }
-                                    }
+                                ComboBox {
+                                    enabled: !root.agent-busy;
+                                    model: root.targets;
+                                    current-index <=> root.agent-target;
+                                    selected => { root.refresh-cli(); }
                                 }
-                                Tooltip {
-                                    hint: "Refresh versions and sign-in status on the selected computer.";
-                                    Button { text: "Check again"; enabled: !root.agent-busy; clicked => { root.refresh-cli(); } }
-                                }
+                                Button { text: "Check again"; enabled: !root.agent-busy; clicked => { root.refresh-cli(); } }
                             }
                             for cli[i] in root.cli-rows: HorizontalLayout {
                                 spacing: Ui.sm;
@@ -2762,36 +2869,20 @@ export component MainWindow inherits Window {
                                 Rectangle { width: 16px; Glyph { y: (parent.height - self.height) / 2; source: cli.ok ? @image-url("icons/check.svg") : @image-url("icons/triangle-alert.svg"); colorize: cli.ok ? Ui.success : Ui.warning; } }
                                 Text { text: cli.name; font-weight: 600; width: 110px; vertical-alignment: center; }
                                 Text { text: cli.detail; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                                if cli.missing: Tooltip {
-                                    hint: "Run the official installer on the selected computer.";
-                                    Button { width: 128px; text: "Install"; clicked => { root.install-agent(i); } }
-                                }
-                                if cli.login: Tooltip {
-                                    hint: "Open a terminal to complete sign-in yourself.";
-                                    Button { width: 96px; text: "Log in"; clicked => { root.agent-login(i,false); } }
-                                }
-                                if cli.login: Tooltip {
-                                    hint: "Copy the login command to run in your own terminal.";
-                                    Button { width: 128px; text: "Copy command"; clicked => { root.agent-login(i,true); } }
-                                }
+                                if cli.missing: Button { width: 128px; text: "Install"; clicked => { root.install-agent(i); } }
+                                if cli.login: Button { width: 96px; text: "Log in"; clicked => { root.agent-login(i,false); } }
+                                if cli.login: Button { width: 128px; text: "Copy command"; clicked => { root.agent-login(i,true); } }
                             }
                             if root.agent-message != "": Help { text: root.agent-message; }
-                            if root.needs-node: Tooltip {
-                                hint: "Open the official Node.js download site in your browser.";
-                                Button { text: "Get Node.js and npm"; clicked => { Platform.open-url("https://nodejs.org"); } }
-                            }
+                            if root.needs-node: Button { text: "Get Node.js and npm"; clicked => { Platform.open-url("https://nodejs.org"); } }
 
                             Section { title: "Appearance"; }
                             Text { text: "Theme"; font-weight: 600; }
-                            Tooltip {
-                                hint: "System follows the computer's light or dark mode.";
-                                ComboBox {
-                                    model: ["System", "Light", "Dark"];
-                                    current-index <=> root.theme-index;
-                                    selected => { root.theme-changed(self.current-index); }
-                                }
+                            ComboBox {
+                                model: ["System", "Light", "Dark"];
+                                current-index <=> root.theme-index;
+                                selected => { root.theme-changed(self.current-index); }
                             }
-                            Help { text: "Applies immediately and is saved."; }
 
                             notifications-section := Section { title: "Notifications"; }
                             CheckBox { text: "Show notifications"; checked <=> root.notify-enabled; }
@@ -2804,13 +2895,9 @@ export component MainWindow inherits Window {
                                     CheckBox { text: "When a run is complete"; enabled: root.notify-enabled; checked <=> root.notify-run; }
                                 }
                             }
-                            Help { text: "Shown when the window is not focused or another chat is open. Press Save to keep changes."; }
                             HorizontalLayout {
                                 alignment: start;
-                                Tooltip {
-                                    hint: "Show a notification now to check that they work on this computer.";
-                                    Button { text: "Send test notification"; clicked => { root.test-notification(); } }
-                                }
+                                Button { text: "Send test notification"; clicked => { root.test-notification(); } }
                             }
 
                             Section { title: "Phone access"; }
@@ -2824,24 +2911,17 @@ export component MainWindow inherits Window {
                             Help { text: "Lets paired phones create, edit and delete global workflows on this computer. Off by default."; }
                             Section { title: "Chat defaults"; }
                             Text { text: "Default agent for new chats"; font-weight: 600; }
-                            Tooltip {
-                                hint: "Choose the initial agent for new chats. Existing chats keep their agent.";
-                                ComboBox { model: root.providers; current-index <=> root.default-leader-index; }
-                            }
-                            Help { text: "Applies only to new chats."; }
+                            ComboBox { model: root.providers; current-index <=> root.default-leader-index; }
 
                             Section { title: "Workflows"; }
                             HorizontalLayout {
                                 spacing: Ui.sm;
-                                Help { horizontal-stretch: 1; text: "Create, edit or write Markdown workflows with AI."; vertical-alignment: center; }
-                                Tooltip {
-                                    hint: "Create, edit, delete or write Markdown workflows with AI.";
-                                    Button { text: "Manage workflows…"; clicked => { root.open-workflows(); } }
-                                }
+                                alignment: start;
+                                Button { text: "Manage workflows…"; clicked => { root.open-workflows(); } }
                             }
 
                             if root.has-chat: Tooltip {
-                                hint: root.running ? root.locked : "Allow other devices to control this chat";
+                                hint: root.running ? root.locked : "";
                                 Toggle {
                                     label: "Allow remote access";
                                     enabled: !root.running;
@@ -2849,58 +2929,39 @@ export component MainWindow inherits Window {
                                     toggle => { root.remote-control-toggled(!root.remote-control); }
                                 }
                             }
-                            if root.has-chat: Help { text: "Lets other devices drive this chat. Changes apply immediately."; }
+                            if root.has-chat: Help { text: "Lets other devices drive this chat."; }
                             Section { title: "Sync"; }
                             if root.sync-vm != "": Text { text: "Syncing through " + root.sync-vm; font-weight: 600; overflow: elide; }
                             if root.sync-status != "": Help { text: root.sync-status; }
                             Text { text: "Sync server"; font-weight: 600; }
-                            Tooltip { hint: "Server URL for syncing chats";
-                                LineEdit { placeholder-text: "http://127.0.0.1:7878 (via SSH tunnel)"; text <=> root.server-url; }
-
-                            }
-                            Tooltip { hint: "Enter the access token provided by the sync server";
-                                LineEdit { placeholder-text: "Sync access token"; text <=> root.token; input-type: password; }
-
-                            }
+                            LineEdit { placeholder-text: "http://127.0.0.1:7878 (via SSH tunnel)"; text <=> root.server-url; }
+                            LineEdit { placeholder-text: "Sync access token"; text <=> root.token; input-type: password; }
                             Help { text: root.sync-vm == "" ? "Save the server URL and matching token before syncing." : "Manual server settings apply when VM sync is off."; }
 
                             Section { title: "Remote machines (VMs)"; }
                             HorizontalLayout { spacing: Ui.sm;
-                                Help { horizontal-stretch: 1; text: root.vm-list.length == 0 ? "No remote machines yet. Add one to run agents on a server over SSH." : "Manage SSH connections"; vertical-alignment: center; }
-                                Tooltip {
-                                    hint: "Configure a new SSH destination.";
-                                    Button { text: "Add VM"; clicked => { root.edit-vm(-1); } }
-                                }
+                                Help { horizontal-stretch: 1; text: root.vm-list.length == 0 ? "No remote machines yet. Add one to run agents on a server over SSH." : ""; vertical-alignment: center; }
+                                Button { text: "Add VM"; clicked => { root.edit-vm(-1); } }
                             }
                             for vm[i] in root.vm-list: HorizontalLayout {
                                 spacing: Ui.sm;
                                 Text { text: vm; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
-                                Tooltip {
-                                    hint: "Change the connection settings for this VM.";
-                                    Button { text: "Edit"; clicked => { root.edit-vm(i); } }
-                                }
+                                Button { text: "Edit"; clicked => { root.edit-vm(i); } }
                                 Tooltip {
                                     hint: "Remove this connection immediately. Files on the VM are unchanged.";
                                     Button { text: "Remove"; clicked => { root.remove-vm(i); } }
                                 }
                             }
-                            Help { text: "VM changes are saved immediately. Projects refer to VMs by name."; }
 
                             Section { title: "Updates"; }
                             HorizontalLayout {
                                 spacing: Ui.sm;
                                 Text { text: "SimpleCoding " + root.app-version; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                                if root.update-state == "available": Tooltip { hint: "Download and install the new version";
-                                    Button { text: "Update to " + root.update-version; primary: true; clicked => { root.download-update(); } }
-                                }
-                                if root.update-state == "ready": Tooltip { hint: "Start the new version";
-                                    Button { text: "Restart to update"; primary: true; clicked => { root.restart-update(); } }
-                                }
-                                Tooltip { hint: "Look for a newer release on GitHub";
-                                    Button { text: "Check for updates"; enabled: root.update-state != "downloading"; clicked => { root.check-update(); } }
-                                }
+                                if root.update-state == "available": Button { text: "Update to " + root.update-version; primary: true; clicked => { root.download-update(); } }
+                                if root.update-state == "ready": Button { text: "Restart to update"; primary: true; clicked => { root.restart-update(); } }
+                                Button { text: "Check for updates"; enabled: root.update-state != "downloading"; clicked => { root.check-update(); } }
                             }
-                            Help { text: root.update-message != "" ? root.update-message : "SimpleCoding checks GitHub for new versions at start and every 6 hours. VMs: Edit VM → Install or update on VM."; }
+                            if root.update-message != "": Help { text: root.update-message; }
 
                             Section { title: "Shortcuts"; }
                             HorizontalLayout {
@@ -2915,33 +2976,21 @@ export component MainWindow inherits Window {
                                 }
                             }
                             HorizontalLayout { spacing: Ui.sm;
-                                Tooltip { horizontal-stretch: 1; hint: "Type a shortcut or choose Record"; LineEdit { text <=> root.hotkey; } }
-                                Tooltip { hint: "Press a key with Ctrl, Alt or Command. Esc cancels.";
-                                    Button { text: root.recording ? "Press keys…" : "Record"; clicked => { root.recording = !root.recording; } }
-                                }
+                                VerticalLayout { horizontal-stretch: 1; LineEdit { text <=> root.hotkey; } }
+                                Button { text: root.recording ? "Press keys…" : "Record"; clicked => { root.recording = !root.recording; } }
                             }
-                            Help { text: "Show SimpleCoding from anywhere. Clear to restore the default."; }
                         }
                     }
                     Rule {}
                     HorizontalLayout {
                         spacing: Ui.sm; height: Ui.control;
-                        Tooltip {
-                            hint: "Exchange local and remote changes using saved server settings.";
-                            Button { ghost: true; text: "Sync now"; clicked => { root.sync-now(); } }
-                        }
+                        Button { ghost: true; text: "Sync now"; clicked => { root.sync-now(); } }
 
-                        Tooltip { horizontal-stretch: 1; hint: root.settings-message;
-                            Text { text: root.settings-message; overflow: elide; color: Ui.muted; vertical-alignment: center; }
+                        Tooltip { horizontal-stretch: 1; hint: settings-line.preferred-width > self.width ? root.settings-message : "";
+                            settings-line := Text { text: root.settings-message; overflow: elide; color: Ui.muted; vertical-alignment: center; }
                         }
-                        Tooltip {
-                            hint: "Close settings without saving pending edits.";
-                            Button { width: 88px; text: "Cancel"; clicked => { root.settings-open = false; } }
-                        }
-                        Tooltip {
-                            hint: "Save these settings and apply the global shortcut.";
-                            Button { width: 88px; text: "Save"; primary: true; clicked => { root.save-settings(); } }
-                        }
+                        Button { width: 88px; text: "Cancel"; clicked => { root.settings-open = false; } }
+                        Button { width: 88px; text: "Save"; primary: true; clicked => { root.save-settings(); } }
 
                     }
                 }
@@ -2967,53 +3016,43 @@ export component MainWindow inherits Window {
                             Text { text: "Name"; font-weight: 600; }
                             HorizontalLayout {
                                 spacing: Ui.sm;
-                                Tooltip {
+                                VerticalLayout {
                                     horizontal-stretch: 1;
-                                    hint: "Give this VM a unique project destination name.";
                                     LineEdit { enabled: !root.busy; placeholder-text: "Build machine"; text <=> root.vm-name; edited => { root.feedback = ""; } }
                                 }
                             }
                             Text { text: "SSH host"; font-weight: 600; }
 
                             HorizontalLayout { spacing: Ui.sm;
-                                Tooltip { horizontal-stretch: 1;
-                                    hint: "Type user@host or choose an SSH alias.";
+                                VerticalLayout { horizontal-stretch: 1;
                                     LineEdit { enabled: !root.busy; placeholder-text: "user@host or an alias from ~/.ssh/config"; text <=> root.host; edited => { root.feedback = ""; } }
                                 }
 
                                 if root.aliases.length > 0: Tooltip {
-                                    hint: "Pick an alias from ~/.ssh/config";
+                                    hint: "SSH aliases";
                                     Button { icon: @image-url("icons/chevron-down.svg"); accessible-label: "SSH aliases"; enabled: !root.busy; clicked => { aliases-popup.show(); } }
                                     aliases-popup := PopupWindow {
                                         y: Ui.control; x: -208px; width: 240px; height: min(240px, root.aliases.length * Ui.control);
                                         ListView {
-                                            for alias in root.aliases: Tooltip { hint: "Use " + alias;
-                                                Button { text: alias; clicked => { root.host = alias; root.feedback = ""; aliases-popup.close(); } }
-                                            }
+                                            for alias in root.aliases: Button { text: alias; clicked => { root.host = alias; root.feedback = ""; aliases-popup.close(); } }
                                         }
                                     }
                                 }
                             }
-                            Help { text: "We use your normal SSH keys unless you set a key file."; }
                             Text { text: "Key file (optional)"; font-weight: 600; }
                             HorizontalLayout {
                                 spacing: Ui.sm;
-                                Tooltip {
+                                VerticalLayout {
                                     horizontal-stretch: 1;
-                                    hint: "Leave empty to use your usual SSH keys.";
                                     LineEdit { enabled: !root.busy; placeholder-text: "Default SSH keys"; text <=> root.identity; edited => { root.feedback = ""; } }
                                 }
-                                Tooltip {
-                                    hint: "Choose a local private key file.";
-                                    Button { text: "Browse…"; enabled: !root.busy; clicked => { root.key-file(); } }
-                                }
+                                Button { text: "Browse…"; enabled: !root.busy; clicked => { root.key-file(); } }
                             }
                             Text { text: "Agent service port (on the VM) · 7879 by default"; font-weight: 600; }
                             HorizontalLayout {
                                 spacing: Ui.sm;
-                                Tooltip {
+                                VerticalLayout {
                                     horizontal-stretch: 1;
-                                    hint: "Use the port the daemon listens on inside the VM.";
                                     LineEdit { enabled: !root.busy; input-type: number; placeholder-text: "7879"; text <=> root.port; edited => { root.feedback = ""; } }
                                 }
                             }
@@ -3028,22 +3067,13 @@ export component MainWindow inherits Window {
                             Section { title: "Connection"; }
                             HorizontalLayout {
                                 spacing: Ui.sm;
+                                Button { text: "Test connection"; enabled: !root.busy; clicked => { root.vm-action("test"); } }
+                                Button { text: "Install or update on VM"; enabled: !root.busy; clicked => { root.vm-action("install"); } }
                                 Tooltip {
-                                    hint: "Run a non-interactive SSH check with an eight-second connection timeout.";
-                                    Button { text: "Test connection"; enabled: !root.busy; clicked => { root.vm-action("test"); } }
-                                }
-                                Tooltip {
-                                    hint: "Install or update the agent and sync services on this Linux VM and save this connection.";
-                                    Button { text: "Install or update on VM"; enabled: !root.busy; clicked => { root.vm-action("install"); } }
-                                }
-                                Tooltip {
-                                    hint: root.can-pair ? "Create a separate SSH key for the SimpleCoding Android app." : "Save the VM with an SSH host before pairing.";
+                                    hint: root.can-pair ? "" : "Save the VM with an SSH host before pairing.";
                                     Button { text: "Pair phone…"; enabled: root.can-pair && !root.busy; clicked => { root.vm-action("pair"); } }
                                 }
-                                if root.can-pair: Tooltip {
-                                    hint: "List or remove phones paired with this VM.";
-                                    Button { text: "Paired phones…"; enabled: !root.busy; clicked => { root.open-phones(); } }
-                                }
+                                if root.can-pair: Button { text: "Paired phones…"; enabled: !root.busy; clicked => { root.open-phones(); } }
                             }
                             Help { text: "Install enables sync unless another VM already handles it. Save alone does not install anything."; }
                             Help { text: "Pair phone lets the SimpleCoding Android app reach this VM’s agent service. The phone gets its own SSH key with TCP connections limited to that service. To see chats on the phone, use Install or update on VM to get daemon v0.5.0 or newer."; }
@@ -3055,22 +3085,18 @@ export component MainWindow inherits Window {
                                 height: 36px;
                                 spacing: 10px;
                                 Tooltip {
-                                    hint: "Open the parent folder.";
+                                    hint: "Parent folder";
                                     Button { icon: @image-url("icons/up.svg"); accessible-label: "Parent folder"; enabled: !root.busy && root.cwd != "/" && root.cwd != ""; clicked => { root.browse(-1, ".."); } }
                                 }
 
                                 Text { font-family: Mono.family; font-size: Type.help; text: root.cwd; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
-                                Tooltip {
-                                    hint: "Create a folder here.";
-                                    Button { icon: @image-url("icons/plus.svg"); text: "New folder"; enabled: !root.busy && root.cwd != ""; clicked => { root.new-folder-open = true; } }
-                                }
+                                Button { icon: @image-url("icons/plus.svg"); text: "New folder"; enabled: !root.busy && root.cwd != ""; clicked => { root.new-folder-open = true; } }
                             }
                             if root.new-folder-open: HorizontalLayout {
                                 height: Ui.control;
                                 spacing: Ui.sm;
-                                Tooltip {
+                                VerticalLayout {
                                     horizontal-stretch: 1;
-                                    hint: "Name of the new folder.";
                                     LineEdit {
                                         enabled: !root.busy; placeholder-text: "Folder name"; text <=> root.new-folder-name;
                                         init => { self.focus(); }
@@ -3078,20 +3104,14 @@ export component MainWindow inherits Window {
                                         accepted => { root.make-folder(root.new-folder-name); }
                                     }
                                 }
-                                Tooltip {
-                                    hint: "Create the folder and open it.";
-                                    Button { text: "Create"; primary: true; enabled: !root.busy && root.cwd != "" && root.new-folder-name != ""; clicked => { root.make-folder(root.new-folder-name); } }
-                                }
-                                Tooltip {
-                                    hint: "Do not create a folder.";
-                                    Button { text: "Cancel"; enabled: !root.busy; clicked => { root.close-new-folder(); root.feedback = ""; } }
-                                }
+                                Button { text: "Create"; primary: true; enabled: !root.busy && root.cwd != "" && root.new-folder-name != ""; clicked => { root.make-folder(root.new-folder-name); } }
+                                Button { text: "Cancel"; enabled: !root.busy; clicked => { root.close-new-folder(); root.feedback = ""; } }
                             }
 
                             ListView {
                                 height: clamp(root.folders.length * 36px, 160px, 320px);
-                                for folder in root.folders: row := Tooltip {
-                                    height: 36px; hint: "Open " + folder;
+                                for folder in root.folders: row := TouchArea {
+                                    height: 36px;
                                     clicked => { if !root.busy { root.browse(-1, folder); } }
                                     Rectangle {
                                         height: 36px;
@@ -3121,16 +3141,9 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     height: Ui.control;
                     alignment: end; spacing: Ui.sm;
-                    Tooltip {
-                        hint: "Close this dialog without saving.";
-                        Button { text: "Cancel"; enabled: !root.busy; clicked => { root.editing = false; root.picking = false; } }
-                    }
-                    if root.editing: Tooltip {
-                        hint: "Save this connection immediately.";
-                        Button { text: "Save VM"; primary: true; enabled: !root.busy; clicked => { root.vm-action("save"); } }
-                    }
-                    if root.picking: Tooltip {
-                        hint: "Choose " + root.cwd;
+                    Button { text: "Cancel"; enabled: !root.busy; clicked => { root.editing = false; root.picking = false; } }
+                    if root.editing: Button { text: "Save VM"; primary: true; enabled: !root.busy; clicked => { root.vm-action("save"); } }
+                    if root.picking: VerticalLayout {
                         max-width: 380px;
                         Button { text: "Choose " + root.cwd; primary: true; enabled: !root.busy && root.cwd != ""; clicked => { root.folder-path = root.cwd; root.picking = false; } }
                     }
@@ -3171,26 +3184,22 @@ export component MainWindow inherits Window {
                             border-color: Ui.line;
                             HorizontalLayout {
                                 padding-left: Ui.md; padding-right: Ui.xs; padding-top: Ui.xs; padding-bottom: Ui.xs; spacing: Ui.sm;
-                                Tooltip {
+                                VerticalLayout {
                                     horizontal-stretch: 1;
-                                    hint: phone.comment != "" ? phone.comment : phone.short;
                                     HorizontalLayout {
                                         spacing: Ui.md;
                                         Text { text: phone.created; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                                         Text { text: phone.short; font-family: Mono.family; color: Ui.muted; vertical-alignment: center; }
                                     }
                                 }
-                                Tooltip {
-                                    hint: "Remove this phone's key from the VM";
-                                    Button {
-                                        text: "Remove";
-                                        danger: true;
-                                        enabled: !root.phones-busy;
-                                        clicked => {
-                                            root.removing-phone-fp = phone.fingerprint;
-                                            root.removing-phone-short = phone.short;
-                                            root.removing-phone-created = phone.created;
-                                        }
+                                Button {
+                                    text: "Remove";
+                                    danger: true;
+                                    enabled: !root.phones-busy;
+                                    clicked => {
+                                        root.removing-phone-fp = phone.fingerprint;
+                                        root.removing-phone-short = phone.short;
+                                        root.removing-phone-created = phone.created;
                                     }
                                 }
                             }
@@ -3216,8 +3225,8 @@ export component MainWindow inherits Window {
                     height: Ui.control; spacing: Ui.sm;
                     Tooltip { hint: "Give the VM a new token. Stops all agents on the VM"; Button { text: "Change token…"; enabled: !root.phones-busy; clicked => { root.confirming-token = true; } } }
                     Rectangle { horizontal-stretch: 1; }
-                    Tooltip { hint: "Reload paired phones from the VM"; Button { text: "Refresh"; enabled: !root.phones-busy; clicked => { root.refresh-phones(); } } }
-                    Tooltip { hint: "Return to Edit VM"; Button { text: "Close"; primary: true; clicked => { root.close-phones(); } } }
+                    Button { text: "Refresh"; enabled: !root.phones-busy; clicked => { root.refresh-phones(); } }
+                    Button { text: "Close"; primary: true; clicked => { root.close-phones(); } }
                 }
             }
         }
@@ -3242,8 +3251,8 @@ export component MainWindow inherits Window {
                 Rule {}
                 HorizontalLayout {
                     alignment: end; spacing: Ui.sm;
-                    Tooltip { hint: "Keep this phone paired"; Button { text: "Cancel"; clicked => { root.removing-phone-fp = ""; root.removing-phone-short = ""; root.removing-phone-created = ""; } } }
-                    Tooltip { hint: "Delete this phone's SSH key and close its connection"; Button {
+                    Button { text: "Cancel"; clicked => { root.removing-phone-fp = ""; root.removing-phone-short = ""; root.removing-phone-created = ""; } }
+                    Button {
                         text: "Remove phone";
                         danger: true;
                         clicked => {
@@ -3252,7 +3261,7 @@ export component MainWindow inherits Window {
                             root.removing-phone-short = "";
                             root.removing-phone-created = "";
                         }
-                    } }
+                    }
                     Tooltip { hint: "Also give the VM a new token. Stops all agents on the VM"; Button {
                         primary: true;
                         danger: true;
@@ -3284,7 +3293,7 @@ export component MainWindow inherits Window {
                 Rule {}
                 HorizontalLayout {
                     alignment: end; spacing: Ui.sm;
-                    Tooltip { hint: "Keep the current token"; Button { text: "Cancel"; clicked => { root.confirming-token = false; } } }
+                    Button { text: "Cancel"; clicked => { root.confirming-token = false; } }
                     Tooltip { hint: "Give the VM a new token and stop all its agents"; Button {
                         text: "Change token";
                         danger: true;
@@ -3358,16 +3367,13 @@ export component MainWindow inherits Window {
                             overflow: elide;
                         }
                     }
-                    Tooltip {
-                        hint: "Open the workflows folder on your computer";
-                        Button {
-                            text: "Open folder";
-                            icon: @image-url("icons/folder.svg");
-                            clicked => { root.wf-open-folder(); }
-                        }
+                    Button {
+                        text: "Open folder";
+                        icon: @image-url("icons/folder.svg");
+                        clicked => { root.wf-open-folder(); }
                     }
                     Tooltip {
-                        hint: "Close Workflows";
+                        hint: "Close";
                         Button {
                             ghost: true;
                             icon: @image-url("icons/x.svg");
@@ -3388,16 +3394,13 @@ export component MainWindow inherits Window {
                         width: 248px;
                         horizontal-stretch: 0;
                         spacing: Ui.sm;
-                        Tooltip {
-                            hint: "Create a new global or project workflow";
-                            Button {
-                                horizontal-stretch: 1;
-                                text: "New workflow";
-                                icon: @image-url("icons/plus.svg");
-                                primary: !root.wf-editing;
-                                enabled: !root.wf-ai-busy;
-                                clicked => { root.wf-open-new(); }
-                            }
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "New workflow";
+                            icon: @image-url("icons/plus.svg");
+                            primary: !root.wf-editing;
+                            enabled: !root.wf-ai-busy;
+                            clicked => { root.wf-open-new(); }
                         }
                         if root.wf-rows.length == 0: Help {
                             text: "No workflows yet. Create one above.";
@@ -3508,45 +3511,33 @@ export component MainWindow inherits Window {
                                 if !root.wf-editing: HorizontalLayout {
                                     spacing: Ui.xs;
                                     alignment: end;
-                                    if root.wf-selected-default && root.wf-selected-modified-default: Tooltip {
-                                        hint: "Load the built-in default text for this workflow";
-                                        Button {
-                                            text: "Reset to default";
-                                            clicked => { root.wf-reset-default(); }
-                                        }
+                                    if root.wf-selected-default && root.wf-selected-modified-default: Button {
+                                        text: "Reset to default";
+                                        clicked => { root.wf-reset-default(); }
                                     }
-                                    Tooltip {
-                                        hint: "Edit this workflow's Markdown or improve it with AI";
-                                        Button {
-                                            text: "Edit";
-                                            primary: true;
-                                            clicked => { root.wf-start-edit(); }
-                                        }
+                                    Button {
+                                        text: "Edit";
+                                        primary: true;
+                                        clicked => { root.wf-start-edit(); }
                                     }
-                                    Tooltip {
-                                        hint: "Delete this workflow file";
-                                        Button {
-                                            text: "Delete";
-                                            danger: true;
-                                            icon: @image-url("icons/trash-2.svg");
-                                            clicked => { root.wf-request-delete(); }
-                                        }
+                                    Button {
+                                        text: "Delete";
+                                        danger: true;
+                                        icon: @image-url("icons/trash-2.svg");
+                                        clicked => { root.wf-request-delete(); }
                                     }
                                 }
 
                                 if root.wf-editing: HorizontalLayout {
                                     spacing: Ui.xs;
                                     alignment: end;
-                                    if root.wf-selected-default: Tooltip {
-                                        hint: "Replace editor text with the built-in default for this workflow";
-                                        Button {
-                                            text: "Reset to default";
-                                            enabled: !root.wf-ai-busy && root.wf-selected-modified-default;
-                                            clicked => { root.wf-reset-default(); }
-                                        }
+                                    if root.wf-selected-default: Button {
+                                        text: "Reset to default";
+                                        enabled: !root.wf-ai-busy && root.wf-selected-modified-default;
+                                        clicked => { root.wf-reset-default(); }
                                     }
                                     if !root.wf-is-new: Tooltip {
-                                        hint: "Delete this workflow file";
+                                        hint: "Delete";
                                         Button {
                                             danger: true;
                                             icon: @image-url("icons/trash-2.svg");
@@ -3555,21 +3546,15 @@ export component MainWindow inherits Window {
                                             clicked => { root.wf-request-delete(); }
                                         }
                                     }
-                                    Tooltip {
-                                        hint: "Discard changes and return to preview";
-                                        Button {
-                                            text: "Cancel";
-                                            clicked => { root.wf-cancel-edit(); }
-                                        }
+                                    Button {
+                                        text: "Cancel";
+                                        clicked => { root.wf-cancel-edit(); }
                                     }
-                                    Tooltip {
-                                        hint: "Save changes to disk (applies from the next message)";
-                                        Button {
-                                            text: "Save";
-                                            primary: true;
-                                            enabled: !root.wf-ai-busy && (root.wf-dirty || root.wf-is-new);
-                                            clicked => { root.wf-save(); }
-                                        }
+                                    Button {
+                                        text: "Save";
+                                        primary: true;
+                                        enabled: !root.wf-ai-busy && (root.wf-dirty || root.wf-is-new);
+                                        clicked => { root.wf-save(); }
                                     }
                                 }
                             }
@@ -3619,9 +3604,7 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                             if !root.wf-ai-busy: Tooltip {
-                                                hint: root.wf-has-draft-text
-                                                    ? "Ask " + root.wf-ai-agent + " to improve the current workflow text based on your instruction"
-                                                    : "Ask " + root.wf-ai-agent + " to write a new workflow from your description";
+                                                hint: root.wf-ai-prompt == "" ? "Describe the change first" : "";
                                                 Button {
                                                     text: root.wf-has-draft-text ? "Improve with AI" : "Write with AI";
                                                     primary: true;
@@ -3634,14 +3617,11 @@ export component MainWindow inherits Window {
                                                 primary: true;
                                                 busy: true;
                                             }
-                                            if root.wf-ai-busy: Tooltip {
-                                                hint: "Cancel the AI writing run";
-                                                Button {
-                                                    text: "Stop";
-                                                    danger: true;
-                                                    icon: @image-url("icons/square.svg");
-                                                    clicked => { root.wf-ai-stop(); }
-                                                }
+                                            if root.wf-ai-busy: Button {
+                                                text: "Stop";
+                                                danger: true;
+                                                icon: @image-url("icons/square.svg");
+                                                clicked => { root.wf-ai-stop(); }
                                             }
                                         }
                                         if root.wf-ai-busy: HorizontalLayout {
@@ -3774,7 +3754,7 @@ export component MainWindow inherits Window {
                                         ? root.wf-message
                                         : (root.wf-editing
                                             ? "First line `# Name` sets the display name. Saved changes take effect from the next message."
-                                            : "Saved changes take effect from the next message.");
+                                            : "");
                                     font-size: Type.help;
                                     color: root.wf-message-error ? Ui.danger : Ui.muted;
                                     overflow: elide;
@@ -3836,9 +3816,8 @@ export component MainWindow inherits Window {
                     Text { text: "Scope"; font-weight: 600; }
                     HorizontalLayout {
                         spacing: Ui.sm;
-                        Tooltip {
+                        VerticalLayout {
                             horizontal-stretch: 1;
-                            hint: "Available in all projects on this computer";
                             Button {
                                 horizontal-stretch: 1;
                                 text: "Global";
@@ -3848,7 +3827,7 @@ export component MainWindow inherits Window {
                         }
                         Tooltip {
                             horizontal-stretch: 1;
-                            hint: root.wf-has-project ? "Saved in " + root.wf-project-name + "/.simplecoding/workflows/" : "Open a local project chat to create a project workflow";
+                            hint: root.wf-has-project ? "" : "Open a local project chat first";
                             Button {
                                 horizontal-stretch: 1;
                                 text: root.wf-has-project ? "Project (" + root.wf-project-name + ")" : "Project";
@@ -3858,10 +3837,8 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    Help {
-                        text: root.wf-new-scope == 1
-                            ? "Project workflows apply only to this project and override global workflows with the same file name."
-                            : "Global workflows are available in every project.";
+                    if root.wf-new-scope == 1: Help {
+                        text: "Project workflows apply only to this project and override global workflows with the same file name.";
                     }
                 }
                 Rule {}

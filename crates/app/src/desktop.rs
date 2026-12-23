@@ -85,7 +85,12 @@ fn notify(app: &App, chat: Uuid, notice: Notice, request: Option<&ApprovalReques
 }
 
 pub fn notify_run(app: &App, chat: Uuid, status: RunStatus) {
-    notify(app, chat, Notice::Run(status), None);
+    let notice = if app.plan_ready(chat) {
+        Notice::Plan
+    } else {
+        Notice::Run(status)
+    };
+    notify(app, chat, notice, None);
 }
 
 pub fn notify_approval(app: &App, chat: Uuid, request: &ApprovalRequest) {

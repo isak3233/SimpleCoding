@@ -21,6 +21,8 @@ pub struct Config {
     pub default_leader: Option<String>,
     /// `system` (standard), `light` eller `dark`.
     pub theme: Option<String>,
+    /// Textstorlek i chatten i procent. `None` = 100.
+    pub chat_zoom: Option<u16>,
     /// Notiser på datorn. Sparas omvänt, så att en gammal fil och `Default` betyder på.
     pub disable_notifications: bool,
     pub disable_approval_notifications: bool,
@@ -158,6 +160,7 @@ ssh_host = "opc@vm"
         let c = Config {
             token: Some("hemlig".into()),
             default_leader: Some("codex".into()),
+            chat_zoom: Some(125),
             disable_plan_notifications: true,
             targets: vec![RemoteTarget {
                 name: "vm".into(),
