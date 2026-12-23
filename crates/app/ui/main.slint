@@ -122,7 +122,14 @@ component Spinner inherits Rectangle {
     width: 14px;
     height: 14px;
     horizontal-stretch: 0;
-    property <angle> phase: animation-tick() / 3ms * 1deg;
+    // Steps with a timer instead of animation-tick(): the software renderer would
+    // otherwise redraw the whole window at ~60 fps while a spinner is shown.
+    property <int> step;
+    property <angle> phase: self.step * 60deg;
+    Timer {
+        interval: 150ms;
+        triggered => { root.step = mod(root.step + 1, 6); }
+    }
     for i in 6: Rectangle {
         property <angle> a: i * 60deg;
         width: 3px;
@@ -295,7 +302,7 @@ component Section inherits VerticalLayout {
 }
 component StatusDot inherits Rectangle {
     in property <string> status;
-    opacity: status == "running" ? 0.65 + 0.35 * Math.sin(animation-tick() / 4ms * 1deg) : 1;
+    // No pulse: animation-tick() would keep the window redrawing while a chat runs.
     width: 8px;
     height: 8px;
     border-radius: 4px;
