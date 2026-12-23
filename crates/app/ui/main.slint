@@ -749,6 +749,9 @@ export component MainWindow inherits Window {
     callback answer-approval(string, bool, bool);
     // Plankortet, och raden för en plan utan godkännande (Antigravity).
     in property <[MdBlock]> plan-blocks;
+    // Sätts i efterhand: fönsterhöjden direkt i layouten ger en bindningsslinga.
+    private property <length> plan-max-height: 320px;
+    changed height => { self.plan-max-height = self.height * 0.45; }
     callback keep-planning(string);
     in property <bool> plan-strip;
     callback carry-out-plan();
@@ -2003,7 +2006,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: Ui.sm;
                             if root.question.index > 0: Button { text: "Back"; clicked => { root.question-back(); } }
-                            VerticalLayout { horizontal-stretch: 1; 
+                            VerticalLayout { horizontal-stretch: 1;
                                 other := LineEdit {
                                     placeholder-text: "Other answer…";
                                     accepted => { root.question-next(self.text); self.text = ""; }
@@ -2053,7 +2056,7 @@ export component MainWindow inherits Window {
                         padding: Ui.md; spacing: Ui.sm;
                         Text { text: "Plan ready"; color: Ui.info; font-weight: 600; font-size: Type.section * Zoom.factor; }
                         plan-scroll := ScrollView {
-                            height: min(root.height * 0.45, plan-body.preferred-height);
+                            height: min(root.plan-max-height, plan-body.preferred-height);
                             content-width: self.visible-width;
                             content-height: plan-body.preferred-height;
                             // En ny plan börjar på första raden.
@@ -2183,50 +2186,52 @@ export component MainWindow inherits Window {
                                 }
 
                                 Rectangle {
-                                    compose-scroll := ScrollView {
-                                        x: 0px;
-                                        y: 10px;
-                                        width: parent.width;
-                                        height: max(0px, parent.height - 20px);
-                                        horizontal-scrollbar-policy: always-off;
-                                        vertical-scrollbar-policy: as-needed;
-                                        content-width: self.visible-width;
-                                        content-height: input.height;
-                                        changed content-height => {
-                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
-                                        }
-                                        changed visible-height => {
-                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
-                                        }
-                                        input := TextInput {
+                                    Rectangle {
+                                        compose-scroll := ScrollView {
                                             x: 0px;
-                                            y: 0px;
-                                            width: max(1px, compose-scroll.visible-width - 2px);
-                                            height: max(compose-scroll.visible-height, self.preferred-height);
-                                            single-line: false;
-                                            wrap: word-wrap;
-                                            font-size: Type.body * Zoom.factor;
-                                            vertical-alignment: center;
-                                            color: Palette.foreground;
-                                            page-height: compose-scroll.visible-height;
-                                            accessible-label: "Task";
-                                            edited => { root.input-edited(self.text); }
-                                            changed text => {
-                                                if (self.text == "") { compose-scroll.content-y = 0px; }
+                                            y: 10px;
+                                            width: parent.width;
+                                            height: max(0px, parent.height - 20px);
+                                            horizontal-scrollbar-policy: always-off;
+                                            vertical-scrollbar-policy: as-needed;
+                                            content-width: self.visible-width;
+                                            content-height: input.height;
+                                            changed content-height => {
+                                                self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
                                             }
-                                            cursor-position-changed(cpos) => {
-                                                input-box.cursor-y = cpos.y;
-                                                if (cpos.y + compose-scroll.content-y < 0px) {
-                                                    compose-scroll.content-y = min(
-                                                        0px,
-                                                        compose-scroll.visible-height - cpos.y - input-box.line-h,
-                                                        max(compose-scroll.visible-height - self.height, -cpos.y),
-                                                    );
-                                                } else if (cpos.y + compose-scroll.content-y > compose-scroll.visible-height - input-box.line-h) {
-                                                    compose-scroll.content-y = min(
-                                                        0px,
-                                                        max(compose-scroll.visible-height - self.height, compose-scroll.visible-height - cpos.y - input-box.line-h),
-                                                    );
+                                            changed visible-height => {
+                                                self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                            }
+                                            input := TextInput {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: max(1px, compose-scroll.visible-width - 2px);
+                                                height: max(compose-scroll.visible-height, self.preferred-height);
+                                                single-line: false;
+                                                wrap: word-wrap;
+                                                font-size: Type.body * Zoom.factor;
+                                                vertical-alignment: center;
+                                                color: Palette.foreground;
+                                                page-height: compose-scroll.visible-height;
+                                                accessible-label: "Task";
+                                                edited => { root.input-edited(self.text); }
+                                                changed text => {
+                                                    if (self.text == "") { compose-scroll.content-y = 0px; }
+                                                }
+                                                cursor-position-changed(cpos) => {
+                                                    input-box.cursor-y = cpos.y;
+                                                    if (cpos.y + compose-scroll.content-y < 0px) {
+                                                        compose-scroll.content-y = min(
+                                                            0px,
+                                                            compose-scroll.visible-height - cpos.y - input-box.line-h,
+                                                            max(compose-scroll.visible-height - self.height, -cpos.y),
+                                                        );
+                                                    } else if (cpos.y + compose-scroll.content-y > compose-scroll.visible-height - input-box.line-h) {
+                                                        compose-scroll.content-y = min(
+                                                            0px,
+                                                            max(compose-scroll.visible-height - self.height, compose-scroll.visible-height - cpos.y - input-box.line-h),
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -2410,7 +2415,7 @@ export component MainWindow inherits Window {
                         clicked => { root.open-usage(); }
                         Text { text: root.limits-label; font-size: Type.caption; color: Ui.muted; }
                     }
-                                    }
+                }
             }
         }
         Rectangle {
@@ -2424,7 +2429,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: Ui.sm;
                         Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/search.svg"); }
-                        VerticalLayout { horizontal-stretch: 1; 
+                        VerticalLayout { horizontal-stretch: 1;
                             switcher-input := LineEdit {
                                 placeholder-text: "Switch chats…";
                                 edited(t) => { root.active = 0; results.content-y = 0px; root.switcher-query(t); }
@@ -3097,7 +3102,7 @@ export component MainWindow inherits Window {
                             ListView {
                                 height: clamp(root.folders.length * 36px, 160px, 320px);
                                 for folder in root.folders: row := TouchArea {
-                                    height: 36px; 
+                                    height: 36px;
                                     clicked => { if !root.busy { root.browse(-1, folder); } }
                                     Rectangle {
                                         height: 36px;

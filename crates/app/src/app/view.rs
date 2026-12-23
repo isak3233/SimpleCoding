@@ -34,11 +34,7 @@ type Picked = (Option<String>, Option<String>);
 
 /// Vad chatten kör på: (modell, nivå). `used` gäller bara så länge valet är detsamma
 /// som när det sparades (`pick`); annars visas det valda, om det är exakt.
-fn in_use(
-    chosen: Picked,
-    used: Option<(String, Option<String>)>,
-    pick: Option<Picked>,
-) -> Picked {
+fn in_use(chosen: Picked, used: Option<(String, Option<String>)>, pick: Option<Picked>) -> Picked {
     let same_model = used.is_some() && pick.as_ref().is_none_or(|p| p.0 == chosen.0);
     let same_effort = same_model && pick.is_none_or(|p| p.1 == chosen.1);
     let (used_model, used_effort) = used.map_or((None, None), |(m, e)| (Some(m), e));
@@ -165,8 +161,7 @@ impl App {
             self.store.used_model(s.id),
             self.store.used_pick(s.id),
         );
-        let model =
-            model.map(|m| sc_core::models::display_name(self.catalog.get(s.leader), &m));
+        let model = model.map(|m| sc_core::models::display_name(self.catalog.get(s.leader), &m));
         let effort = effort.map(|e| format!("{e} effort"));
         let parts: Vec<String> = model.into_iter().chain(effort).collect();
         parts.join(" · ")
@@ -194,9 +189,8 @@ impl App {
         let (key, text) = plan.unwrap_or_default();
         // Samma plan lämnas orörd, så att den inte rullar tillbaka till början.
         if key != self.shown_plan {
-            self.window.set_plan_blocks(ModelRc::new(VecModel::from(
-                crate::ui::blocks(&text),
-            )));
+            self.window
+                .set_plan_blocks(ModelRc::new(VecModel::from(crate::ui::blocks(&text))));
             self.shown_plan = key;
         }
     }
@@ -321,7 +315,10 @@ mod tests {
     fn delete_is_confirmed_again_after_a_while() {
         let now = Instant::now();
         assert!(delete_needs_confirmation(None, now));
-        assert!(!delete_needs_confirmation(Some(now), now + Duration::from_secs(4)));
+        assert!(!delete_needs_confirmation(
+            Some(now),
+            now + Duration::from_secs(4)
+        ));
         assert!(delete_needs_confirmation(Some(now), now + DELETE_GRACE));
     }
 
