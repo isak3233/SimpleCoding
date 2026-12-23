@@ -72,14 +72,20 @@ global Theme {
 component Spinner inherits Rectangle {
     in property <color> tint: Theme.accent;
     in property <length> size: 17px;
+    // Stepped Timer instead of animation-tick() to avoid continuous 60 fps redraws.
+    property <int> step;
     width: size;
     height: size;
+    Timer {
+        interval: 75ms;
+        triggered => { root.step = mod(root.step + 1, 12); }
+    }
     Image {
         width: parent.width;
         height: parent.height;
         source: @image-url("icons/loader.svg");
         colorize: root.tint;
-        transform-rotation: 360deg * mod(animation-tick() / 1ms, 900) / 900;
+        transform-rotation: root.step * 30deg;
     }
 }
 
