@@ -26,6 +26,8 @@ export component ApprovalCard inherits Rectangle {
     // False where the computer that owns the chat would refuse or ignore it.
     in property <bool> can-allow: true;
     in property <bool> can-always: true;
+    // En plan som väntar på godkännande; den godkänns bara en gång.
+    in property <bool> plan: data.tool == "ExitPlanMode";
     callback answer(string, bool, bool);
     private property <bool> expanded;
     private property <bool> always;
@@ -41,10 +43,10 @@ export component ApprovalCard inherits Rectangle {
         spacing: 6px;
         HorizontalLayout {
             spacing: 6px;
-            Text { text: "Claude wants to run · " + root.data.tool;
+            Text { text: root.plan ? "Plan ready" : "Claude wants to run · " + root.data.tool;
                 color: root.accent; font-weight: 600; font-size: 14px; vertical-alignment: center;
                 overflow: elide; horizontal-stretch: 1; }
-            Decision { width: 84px; caption: root.expanded ? "Hide" : "Details"; ink: root.ink;
+            if !root.plan: Decision { width: 84px; caption: root.expanded ? "Hide" : "Details"; ink: root.ink;
                 tapped => { root.expanded = !root.expanded; } }
         }
         // Never elided: what is approved must be readable.
@@ -69,7 +71,8 @@ export component ApprovalCard inherits Rectangle {
             }
         }
         if root.data.cut: Text {
-            text: "Long command · scroll to read all of it before you approve.";
+            text: root.plan ? "Long plan · scroll to read all of it before you approve."
+                : "Long command · scroll to read all of it before you approve.";
             color: root.ink; font-size: 13px; wrap: word-wrap;
         }
         if root.expanded: ScrollView {
@@ -80,7 +83,7 @@ export component ApprovalCard inherits Rectangle {
             text: "Approve on the computer, or turn on Approve tools from the phone in its settings.";
             color: root.ink; font-size: 14px; wrap: word-wrap;
         }
-        if root.can-allow && root.can-always: HorizontalLayout {
+        if root.can-allow && root.can-always && !root.plan: HorizontalLayout {
             spacing: 6px;
             min-height: 40px;
             CheckBox {
@@ -101,9 +104,9 @@ export component ApprovalCard inherits Rectangle {
         }
         HorizontalLayout {
             spacing: 8px;
-            if root.can-allow: Decision { caption: "Approve"; ink: root.accent;
-                tapped => { root.answer(root.data.key, true, root.can-always && root.always); } }
-            Decision { caption: "Deny"; ink: root.danger; tapped => { root.answer(root.data.key,false,false); } }
+            if root.can-allow: Decision { caption: root.plan ? "Approve plan" : "Approve"; ink: root.accent;
+                tapped => { root.answer(root.data.key, true, !root.plan && root.can-always && root.always); } }
+            Decision { caption: root.plan ? "Keep planning" : "Deny"; ink: root.danger; tapped => { root.answer(root.data.key,false,false); } }
         }
     }
 }

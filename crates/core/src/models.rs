@@ -89,6 +89,61 @@ pub fn index(list: &[(String, String)], id: &str) -> usize {
     }
 }
 
+/// Modellens namn för visning: katalogens, annars härlett ur ID:t.
+pub fn display_name(list: &[(String, String)], id: &str) -> String {
+    let find = |id: &str| list.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone());
+    if let Some(name) = find(id) {
+        return name;
+    }
+    // `[1m]`: samma modell med en miljon tokens kontext.
+    let (id, long) = match id.strip_suffix("[1m]") {
+        Some(id) => (id, " (1M)"),
+        None => (id, ""),
+    };
+    let dated = |d: &str| d.len() == 8 && d.bytes().all(|c| c.is_ascii_digit());
+    let id = match id.rsplit_once('-') {
+        Some((base, date)) if dated(date) => base,
+        _ => id,
+    };
+    let name = find(id)
+        .or_else(|| claude_name(id))
+        .or_else(|| gpt_name(id))
+        .unwrap_or_else(|| id.to_owned());
+    name + long
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// `claude-opus-5-6` eller `claude-3-5-sonnet`.
+fn claude_name(id: &str) -> Option<String> {
+    let (numbers, words): (Vec<&str>, Vec<&str>) = id
+        .strip_prefix("claude-")?
+        .split('-')
+        .partition(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()));
+    match words.as_slice() {
+        [family] if !numbers.is_empty() => {
+            Some(format!("{} {}", capitalized(family), numbers.join(".")))
+        }
+        _ => None,
+    }
+}
+
+fn gpt_name(id: &str) -> Option<String> {
+    let mut parts = id.strip_prefix("gpt-")?.split('-');
+    let mut name = format!("GPT-{}", parts.next()?);
+    for part in parts {
+        name.push(' ');
+        name.push_str(&capitalized(part));
+    }
+    Some(name)
+}
+
 /// Tab-separated output of `agy models`.
 pub fn parse_models(text: &str) -> Models {
     text.lines()
@@ -191,6 +246,24 @@ mod tests {
             parse_models("Fetching...\nx\tFriendly\r\n"),
             vec![("x".into(), "Friendly".into())]
         );
+    }
+
+    #[test]
+    fn model_ids_become_names() {
+        let list = defaults(Provider::Claude);
+        for (id, name) in [
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("opus", "Opus (latest)"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("claude-opus-5-6[1m]", "Opus 5.6 (1M)"),
+            ("claude-sonnet-7-1", "Sonnet 7.1"),
+            ("claude-3-5-sonnet-20241022", "Sonnet 3.5"),
+            ("gpt-7-nova", "GPT-7 Nova"),
+            ("something-else", "something-else"),
+            ("claude-", "claude-"),
+        ] {
+            assert_eq!(display_name(&list, id), name, "{id}");
+        }
     }
 
     #[test]

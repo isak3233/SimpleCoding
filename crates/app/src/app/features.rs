@@ -346,6 +346,8 @@ impl App {
                     ));
                 }
             }
+            "/mode" => self.mode_command(id, arg),
+            "/plan" => self.plan_command(id, arg),
             "/workflow" => {
                 let want = arg.to_lowercase();
                 if want.is_empty() || want == "none" || want == "off" {
@@ -385,6 +387,7 @@ impl App {
     /// Nollställer kontexten. Äldre inlägg döljs men finns kvar i databasen.
     pub(crate) fn clear(&mut self, id: Uuid, summary: Option<String>) {
         self.controls.stop(id);
+        self.plan_done.remove(&id);
         self.update_session(id, |s| s.conversation_id = None);
         let mut msgs = vec![Message::new(
             id,
@@ -547,9 +550,16 @@ impl App {
 
     pub(crate) fn show_effort(&self, p: Provider, effort: Option<&str>) {
         let levels = sc_adapters::efforts(p);
-        let names = std::iter::once("Effort: default".to_string())
-            .chain(levels.iter().map(|l| format!("Effort: {l}")));
-        self.window.set_effort_names(crate::settings::model(names));
+        let default = match self.default_effort(p) {
+            Some(level) => format!("Effort: {level} (default)"),
+            None => "Effort: default".into(),
+        };
+        let names: Vec<String> = std::iter::once(default)
+            .chain(levels.iter().map(|l| format!("Effort: {l}")))
+            .collect();
+        if super::view::differs(&self.window.get_effort_names(), &names) {
+            self.window.set_effort_names(crate::settings::model(names));
+        }
         let index = effort
             .and_then(|e| levels.iter().position(|l| *l == e))
             .map_or(0, |i| i + 1);

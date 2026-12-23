@@ -758,8 +758,16 @@ impl Store {
         let Some(session) = self.session(session_id)? else {
             return Ok(());
         };
+        let picked = serde_json::json!([session.model, session.effort]);
+        self.set_meta(&format!("used-pick:{session_id}"), &picked.to_string())?;
         let json = serde_json::json!([session.leader.id(), model, effort]);
         self.set_meta(&format!("used-model:{session_id}"), &json.to_string())
+    }
+
+    /// Vad som var valt (modell, nivå) när `used_model` sparades.
+    pub fn used_pick(&self, session_id: Uuid) -> Option<(Option<String>, Option<String>)> {
+        let json = self.meta(&format!("used-pick:{session_id}")).ok()??;
+        serde_json::from_str(&json).ok()
     }
 
     /// Vad "Default" betydde senast på maskinen: (modell, nivå). `None` = inte känt än.
@@ -975,6 +983,7 @@ pub(crate) mod tests {
             store.used_model(session.id),
             Some(("claude-sonnet-5-6".into(), Some("low".into())))
         );
+        assert_eq!(store.used_pick(session.id), Some((None, None)));
         // Another agent has not used any model in this chat yet.
         store
             .update_session(session.id, |s| s.leader = Provider::Codex)

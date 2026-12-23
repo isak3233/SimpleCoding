@@ -336,11 +336,13 @@ pub fn toolbar(a: &App, p: P, id: &str) {
     let list = a.catalog.get(p);
     let w = &a.window;
     let i = sc_core::models::index(list, id);
-    w.set_model_names(crate::settings::model(
-        std::iter::once("Default".into())
-            .chain(list.iter().map(|(_, n)| n.clone()))
-            .chain(["Custom…".into()]),
-    ));
+    let names: Vec<String> = std::iter::once(a.default_model_label(p))
+        .chain(list.iter().map(|(_, n)| n.clone()))
+        .chain(["Custom…".into()])
+        .collect();
+    if crate::app::view::differs(&w.get_model_names(), &names) {
+        w.set_model_names(crate::settings::model(names));
+    }
     w.set_model_index(i as i32);
     w.set_custom_model(i > list.len());
     w.set_model_text(id.into());
