@@ -1,9 +1,11 @@
 //! Skrivbordsintegration på Slints UI-tråd.
-use crate::app::{App, with_app};
+use crate::app::{App, post, with_app};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
-use sc_core::RunStatus;
+use sc_core::config::Config;
+use sc_core::{ApprovalRequest, RunStatus, Session};
 use slint::{ComponentHandle, Timer, TimerMode, winit_030::WinitWindowAccessor};
 use std::time::Duration;
+use uuid::Uuid;
 
 pub const DEFAULT: &str = "CmdOrCtrl+Shift+Space";
 
@@ -30,21 +32,120 @@ fn show(app: &App) {
     w.with_winit_window(|w| w.focus_window());
 }
 
-pub fn notify(title: &str, status: RunStatus) {
-    let title = title.to_owned();
+/// Verktyget vars godkännande är en färdig plan.
+const PLAN_TOOL: &str = "ExitPlanMode";
+
+/// Det som kan ge en notis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Notice {
+    Permission,
+    Plan,
+    Run(RunStatus),
+}
+
+/// Inställningarna, och att användaren inte redan ser chatten.
+pub fn should_notify(config: &Config, notice: Notice, focused: bool, chat_open: bool) -> bool {
+    if config.disable_notifications || (focused && chat_open) {
+        return false;
+    }
+    match notice {
+        Notice::Permission => !config.disable_approval_notifications,
+        Notice::Plan => !config.disable_plan_notifications,
+        // En avbruten körning har användaren själv stoppat.
+        Notice::Run(status) => {
+            !config.disable_run_notifications
+                && matches!(status, RunStatus::Done | RunStatus::Error)
+        }
+    }
+}
+
+fn body(notice: Notice, agent: &str, request: Option<&ApprovalRequest>) -> String {
+    match notice {
+        Notice::Permission => {
+            let (tool, summary) = request.map_or(("", ""), |r| (&r.tool, &r.summary));
+            let summary: String = summary.chars().take(160).collect();
+            format!("{agent} asks for permission · {tool}: {summary}")
+        }
+        Notice::Plan => "Plan ready · review it to continue".into(),
+        Notice::Run(RunStatus::Error) => "Run failed".into(),
+        Notice::Run(_) => "Run complete".into(),
+    }
+}
+
+fn notify(app: &App, chat: Uuid, notice: Notice, request: Option<&ApprovalRequest>) {
+    let open = app.current_session().is_some_and(|s| s.id == chat);
+    if !should_notify(&app.config, notice, window_focused(app), open) {
+        return;
+    }
+    // Databasen: en chat från en VM kan finnas där före listan i appen.
+    let Ok(Some(Session { title, leader, .. })) = app.store.session(chat) else {
+        return;
+    };
+    send(title, body(notice, leader.label(), request));
+}
+
+pub fn notify_run(app: &App, chat: Uuid, status: RunStatus) {
+    notify(app, chat, Notice::Run(status), None);
+}
+
+pub fn notify_approval(app: &App, chat: Uuid, request: &ApprovalRequest) {
+    let notice = if request.tool == PLAN_TOOL {
+        Notice::Plan
+    } else {
+        Notice::Permission
+    };
+    notify(app, chat, notice, Some(request));
+}
+
+/// Ett godkännande som redan väntade på VM:en när appen fick historiken.
+pub fn notify_pending(app: &App, chat: Uuid, known: &[String]) {
+    if let Ok(card) = app.store.approval_card(chat)
+        && let Some(request) = card.pending.iter().find(|r| !known.contains(&r.id))
+    {
+        notify_approval(app, chat, request);
+    }
+}
+
+fn show_notification(title: &str, body: &str) -> Result<(), String> {
+    notify_rust::Notification::new()
+        .summary(title)
+        .body(body)
+        .show()
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(test))]
+fn send(title: String, body: String) {
     std::thread::spawn(move || {
-        let body = match status {
-            RunStatus::Error => "Run failed",
-            RunStatus::Cancelled => "Run cancelled",
-            _ => "Run complete",
-        };
-        if let Err(e) = notify_rust::Notification::new()
-            .summary(&title)
-            .body(body)
-            .show()
-        {
+        if let Err(e) = show_notification(&title, &body) {
             eprintln!("Could not show notification: {e}");
         }
+    });
+}
+
+/// Testerna får aldrig visa notiser på datorn; de sparas så att testet kan läsa dem.
+#[cfg(test)]
+fn send(title: String, body: String) {
+    SENT.with(|s| s.borrow_mut().push((title, body)));
+}
+
+#[cfg(test)]
+thread_local! {
+    pub static SENT: std::cell::RefCell<Vec<(String, String)>> = Default::default();
+}
+
+/// Knappen i Settings. Resultatet visas bredvid Save.
+pub fn send_test() {
+    std::thread::spawn(|| {
+        let result = show_notification("SimpleCoding", "Test notification");
+        post(move |app| {
+            let message = match result {
+                Ok(()) => "Test notification sent.".into(),
+                Err(e) => format!("Could not show notification: {e}"),
+            };
+            app.window.set_settings_message(message.into());
+        });
     });
 }
 
@@ -151,21 +252,74 @@ fn shortcut_syntax() {
     assert!("Ctrl+UnknownKey".parse::<HotKey>().is_err());
 }
 
-pub fn notify_approval(request: &sc_core::ApprovalRequest) {
-    let title = format!("Claude needs approval · {}", request.tool);
-    let summary: String = request.summary.chars().take(160).collect();
-    show_approval(title, summary);
+#[test]
+fn notification_rules() {
+    use Notice::{Permission, Plan, Run};
+    let on = Config::default();
+    let all = [
+        Permission,
+        Plan,
+        Run(RunStatus::Done),
+        Run(RunStatus::Error),
+    ];
+    for notice in all {
+        // Bara tyst när fönstret har fokus och chatten är öppen.
+        assert!(!should_notify(&on, notice, true, true), "{notice:?}");
+        for (focused, open) in [(true, false), (false, true), (false, false)] {
+            assert!(should_notify(&on, notice, focused, open), "{notice:?}");
+        }
+        let off = Config {
+            disable_notifications: true,
+            ..Default::default()
+        };
+        assert!(!should_notify(&off, notice, false, false), "{notice:?}");
+    }
+    for status in [RunStatus::Cancelled, RunStatus::Running, RunStatus::Idle] {
+        assert!(!should_notify(&on, Run(status), false, false));
+    }
+    // Varje val stänger bara sin egen sort.
+    let shown = |c: Config| all.map(|n| should_notify(&c, n, false, false));
+    let approvals = Config {
+        disable_approval_notifications: true,
+        ..Default::default()
+    };
+    assert_eq!(shown(approvals), [false, true, true, true]);
+    let plans = Config {
+        disable_plan_notifications: true,
+        ..Default::default()
+    };
+    assert_eq!(shown(plans), [true, false, true, true]);
+    let runs = Config {
+        disable_run_notifications: true,
+        ..Default::default()
+    };
+    assert_eq!(shown(runs), [true, true, false, false]);
 }
 
-pub fn notify_pending(chat: &str) {
-    show_approval("Claude needs approval".into(), chat.to_owned());
-}
-
-fn show_approval(title: String, summary: String) {
-    std::thread::spawn(move || {
-        let _ = notify_rust::Notification::new()
-            .summary(&title)
-            .body(&summary)
-            .show();
-    });
+#[test]
+fn notification_texts() {
+    let request = ApprovalRequest {
+        id: "1".into(),
+        session_id: Uuid::nil(),
+        tool: "Bash".into(),
+        summary: "x".repeat(200),
+        input_json: "{}".into(),
+        created_at: 0,
+    };
+    assert_eq!(
+        body(Notice::Permission, "Claude", Some(&request)),
+        format!("Claude asks for permission · Bash: {}", "x".repeat(160))
+    );
+    assert_eq!(
+        body(Notice::Plan, "Claude", Some(&request)),
+        "Plan ready · review it to continue"
+    );
+    assert_eq!(
+        body(Notice::Run(RunStatus::Done), "Claude", None),
+        "Run complete"
+    );
+    assert_eq!(
+        body(Notice::Run(RunStatus::Error), "Claude", None),
+        "Run failed"
+    );
 }
