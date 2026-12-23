@@ -1,3 +1,16 @@
+# SimpleCoding v0.19.1: hjälpagenter bara i projektlistan, och ingen fastnar som "running"
+
+Senast uppdaterad 2026-12-23. Kod: Antigravity och Claude Sonnet. Planering och granskning: Opus.
+- **Fastnade hjälpagenter:** daemonen markerar kvarglömda hjälpare som avbrutna när huvudagenten avslutas och när tjänsten
+  startar. Datorn gör samma sak för lokala chattar vid start. En sen loggrad kan inte väcka en avslutad hjälpare.
+- **Projektlistan:** *In progress* och *Done* är borttagna ur chatten på datorn och mobilen. På mobilen fälls hjälparna ut
+  under sin chatt i listan ("1 running · 2 done"), och knappen *Helpers* är borta.
+- **Mobilen:** kvotraden klipps inte, hjälparnas rubriker visas utan markdown-tecken, och historiken tappas inte om nya
+  händelser kommer före uppspelningen. Loggar för klara hjälpare sparas inte i synkcachen.
+Ej verifierat: riktig telefon. Kräver daemon v0.19.1 för antalet hjälpare i mobilens lista.
+
+---
+
 # SimpleCoding v0.19.0: kvot direkt från agenterna, riktiga tabeller och lugnare chattvy
 
 Senast uppdaterad 2026-12-22. Kod: Antigravity. Planering, granskning och sammanslagning: Opus.
