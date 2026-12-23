@@ -759,6 +759,7 @@ export component MainWindow inherits Window {
     property <string> agent: providers[leader-index];
     property <string> locked: "Locked while the agent runs";
     in-out property <bool> settings-bottom;
+    in-out property <bool> settings-notifications;
     function access(on: bool) {
         root.yolo = on;
         root.yolo-toggled(on);
@@ -962,6 +963,11 @@ export component MainWindow inherits Window {
     in-out property <bool> phone-yolo;
     in-out property <bool> phone-approvals;
     in-out property <bool> phone-workflows;
+    in-out property <bool> notify-enabled: true;
+    in-out property <bool> notify-approval: true;
+    in-out property <bool> notify-plan: true;
+    in-out property <bool> notify-run: true;
+    callback test-notification();
     in-out property <string> server-url;
     in-out property <string> token;
 
@@ -1205,6 +1211,46 @@ export component MainWindow inherits Window {
 
     public function focus-input() {
         input.focus();
+    }
+
+    public function input-text() -> string {
+        input.text
+    }
+
+    public function set-input-text(t: string) {
+        input.text = t;
+        root.input-edited(t);
+        // Markören sist (förskjutningen klipps till textens längd).
+        input.set-selection-offsets(2147483000, 2147483000);
+    }
+
+    public function input-height() -> length {
+        input-box.height
+    }
+
+    public function input-visible-height() -> length {
+        compose-scroll.visible-height
+    }
+
+    public function input-content-height() -> length {
+        compose-scroll.content-height
+    }
+
+    public function input-scroll-y() -> length {
+        compose-scroll.content-y
+    }
+
+    public function input-origin() -> Point {
+        input-box.absolute-position
+    }
+
+    /// Markörens överkant räknat från textens början.
+    public function input-cursor-y() -> length {
+        input-box.cursor-y
+    }
+
+    public function input-line-height() -> length {
+        input-box.line-h
     }
 
     public function focus-side-input() {
@@ -1950,11 +1996,22 @@ export component MainWindow inherits Window {
                     background: Ui.field; border-radius: Ui.dialog;
                     border-color: input.has-focus ? Ui.info : Ui.edge;
                     border-width: input.has-focus ? 2px : 1px;
+                    // Klick i marginalen runt texten fokuserar fältet.
+                    TouchArea {
+                        enabled: root.has-chat;
+                        clicked => { input.focus(); }
+                    }
                     compose := HorizontalLayout {
                         padding: Ui.md;
                         spacing: Ui.sm;
-                        Rectangle {
+                        input-box := Rectangle {
+                            property <length> line-h: max(16px, input-line.preferred-height);
+                            property <length> cursor-y;
                             height: clamp(measure.preferred-height + 20px, 32px, 200px);
+                            input-line := Text {
+                                visible: false;
+                                text: "Ag";
+                            }
                             measure := Text {
                                 visible: false;
                                 width: parent.width - 30px;
@@ -1993,13 +2050,54 @@ export component MainWindow inherits Window {
                                 }
 
                                 Tooltip { hint: "Enter to send, Shift+Enter for a new line";
-                                    input := TextInput {
-                                        single-line: false;
-                                        wrap: word-wrap;
-                                        vertical-alignment: center;
-                                        color: Palette.foreground;
-                                        accessible-label: "Task";
-                                        edited => { root.input-edited(self.text); }
+                                    Rectangle {
+                                        compose-scroll := ScrollView {
+                                            x: 0px;
+                                            y: 10px;
+                                            width: parent.width;
+                                            height: max(0px, parent.height - 20px);
+                                            horizontal-scrollbar-policy: always-off;
+                                            vertical-scrollbar-policy: as-needed;
+                                            content-width: self.visible-width;
+                                            content-height: input.height;
+                                            changed content-height => {
+                                                self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                            }
+                                            changed visible-height => {
+                                                self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                            }
+                                            input := TextInput {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: max(1px, compose-scroll.visible-width - 2px);
+                                                height: max(compose-scroll.visible-height, self.preferred-height);
+                                                single-line: false;
+                                                wrap: word-wrap;
+                                                vertical-alignment: center;
+                                                color: Palette.foreground;
+                                                page-height: compose-scroll.visible-height;
+                                                accessible-label: "Task";
+                                                edited => { root.input-edited(self.text); }
+                                                changed text => {
+                                                    if (self.text == "") { compose-scroll.content-y = 0px; }
+                                                }
+                                                cursor-position-changed(cpos) => {
+                                                    input-box.cursor-y = cpos.y;
+                                                    if (cpos.y + compose-scroll.content-y < 0px) {
+                                                        compose-scroll.content-y = min(
+                                                            0px,
+                                                            compose-scroll.visible-height - cpos.y - input-box.line-h,
+                                                            max(compose-scroll.visible-height - self.height, -cpos.y),
+                                                        );
+                                                    } else if (cpos.y + compose-scroll.content-y > compose-scroll.visible-height - input-box.line-h) {
+                                                        compose-scroll.content-y = min(
+                                                            0px,
+                                                            max(compose-scroll.visible-height - self.height, compose-scroll.visible-height - cpos.y - input-box.line-h),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 if input.text == "": Text { text: root.running ? "Type to queue a message for when " + root.agent + " finishes…" : "Describe a task for " + root.agent + "… (/ for commands)"; horizontal-alignment: left; width: parent.width; color: Ui.muted; vertical-alignment: center; }
@@ -2625,7 +2723,9 @@ export component MainWindow inherits Window {
                         Tooltip { hint: "Discard pending changes"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Cancel"; clicked => { root.settings-open = false; } } }
                     }
                     ScrollView {
-                        content-y: root.settings-bottom ? min(0px, self.visible-height - self.content-height) : 0px;
+                        content-y: root.settings-bottom ? min(0px, self.visible-height - self.content-height)
+                            : root.settings-notifications ? max(min(0px, self.visible-height - self.content-height), -notifications-section.y)
+                            : 0px;
                         settings-body := VerticalLayout {
                             padding-right: Ui.lg; spacing: Ui.sm;
                             alignment: start;
@@ -2683,6 +2783,26 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Help { text: "Applies immediately and is saved."; }
+
+                            notifications-section := Section { title: "Notifications"; }
+                            CheckBox { text: "Show notifications"; checked <=> root.notify-enabled; }
+                            HorizontalLayout {
+                                padding-left: Ui.lg;
+                                VerticalLayout {
+                                    spacing: Ui.sm;
+                                    CheckBox { text: "When an agent asks for permission"; enabled: root.notify-enabled; checked <=> root.notify-approval; }
+                                    CheckBox { text: "When a plan is ready"; enabled: root.notify-enabled; checked <=> root.notify-plan; }
+                                    CheckBox { text: "When a run is complete"; enabled: root.notify-enabled; checked <=> root.notify-run; }
+                                }
+                            }
+                            Help { text: "Shown when the window is not focused or another chat is open. Press Save to keep changes."; }
+                            HorizontalLayout {
+                                alignment: start;
+                                Tooltip {
+                                    hint: "Show a notification now to check that they work on this computer.";
+                                    Button { text: "Send test notification"; clicked => { root.test-notification(); } }
+                                }
+                            }
 
                             Section { title: "Phone access"; }
                             CheckBox { text: "Let the phone use chats on this computer"; checked <=> root.computer-relay; }

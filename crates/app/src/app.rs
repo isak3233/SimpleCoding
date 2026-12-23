@@ -11,7 +11,6 @@ use slint::{Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Instant;
 use uuid::Uuid;
 
 mod features;
@@ -62,7 +61,6 @@ struct Running {
     mode: RunMode,
     /// (modell, nivå) valdes inte i en ny konversation, så turen visar vad standard är.
     learns: (bool, bool),
-    started: Instant,
 }
 
 /// En pågående sidoagentkörning för en chat.
@@ -983,7 +981,6 @@ impl App {
                         yolo: session.yolo,
                         mode,
                         learns,
-                        started: Instant::now(),
                     },
                 );
             }
@@ -1138,8 +1135,10 @@ impl App {
                 self.save_model(id, &model, effort.as_deref());
             }
             RunOutput::Event(e) => {
-                if let AgentEvent::ApprovalRequested { request } = &e {
-                    crate::desktop::notify_approval(request);
+                if let AgentEvent::ApprovalRequested { request } = &e
+                    && !self.remote.replayed(id, seq)
+                {
+                    crate::desktop::notify_approval(self, id, request);
                 }
                 if let AgentEvent::ApprovalResolved {
                     answer, request, ..
@@ -1203,19 +1202,17 @@ impl App {
                 self.persist(&msgs);
                 let _ = self.store.fail_running_tasks(id, "Agent exited");
                 self.sync_task_counts();
-                let run = self.runs.remove(&id);
+                self.runs.remove(&id);
                 self.update_session(id, |s| s.status = status);
-                let long = run.is_some_and(|r| r.started.elapsed().as_secs() >= 30);
-                let focused = crate::desktop::window_focused(self);
-                if long && !focused {
-                    let title = self
-                        .session(id)
-                        .map(|s| s.title.clone())
-                        .unwrap_or_default();
-                    crate::desktop::notify(&title, status);
-                }
                 self.refresh_sidebar();
                 self.after_run(id, status);
+                // Tar kön vid, här eller på VM:en (`seq`), är arbetet inte klart än.
+                let vm_continues = seq.is_some()
+                    && !self.transcript(id).quota_hit
+                    && self.queued.get(&id).is_some_and(|q| !q.is_empty());
+                if !self.runs.contains_key(&id) && !vm_continues && !self.remote.replayed(id, seq) {
+                    crate::desktop::notify_run(self, id, status);
+                }
                 self.ask_chat_permissions(id);
                 if self.current == Some(id) {
                     self.refresh_permissions();
@@ -1316,6 +1313,10 @@ impl App {
         w.set_phone_yolo(c.allow_phone_yolo);
         w.set_phone_approvals(c.allow_phone_approvals);
         w.set_phone_workflows(c.allow_phone_workflows);
+        w.set_notify_enabled(!c.disable_notifications);
+        w.set_notify_approval(!c.disable_approval_notifications);
+        w.set_notify_plan(!c.disable_plan_notifications);
+        w.set_notify_run(!c.disable_run_notifications);
         w.set_computer_relay(!c.disable_computer_relay);
         w.set_server_url(c.server_url.clone().unwrap_or_default().into());
         w.set_token(c.token.clone().unwrap_or_default().into());
@@ -1352,6 +1353,10 @@ impl App {
         c.allow_phone_yolo = w.get_phone_yolo();
         c.allow_phone_approvals = w.get_phone_approvals();
         c.allow_phone_workflows = w.get_phone_workflows();
+        c.disable_notifications = !w.get_notify_enabled();
+        c.disable_approval_notifications = !w.get_notify_approval();
+        c.disable_plan_notifications = !w.get_notify_plan();
+        c.disable_run_notifications = !w.get_notify_run();
         c.disable_computer_relay = !w.get_computer_relay();
         c.server_url = Some(w.get_server_url().trim().to_string()).filter(|s| !s.is_empty());
         c.token = Some(w.get_token().trim().to_string()).filter(|s| !s.is_empty());
@@ -1433,7 +1438,6 @@ impl App {
                 yolo: false,
                 mode: RunMode::Manual,
                 learns: (false, false),
-                started: Instant::now(),
             },
         );
         if self.current == Some(id) {

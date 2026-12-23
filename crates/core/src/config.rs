@@ -21,6 +21,11 @@ pub struct Config {
     pub default_leader: Option<String>,
     /// `system` (standard), `light` eller `dark`.
     pub theme: Option<String>,
+    /// Notiser på datorn. Sparas omvänt, så att en gammal fil och `Default` betyder på.
+    pub disable_notifications: bool,
+    pub disable_approval_notifications: bool,
+    pub disable_plan_notifications: bool,
+    pub disable_run_notifications: bool,
     /// Global genväg som visar fönstret. Standard `CmdOrCtrl+Shift+Space`.
     pub hotkey: Option<String>,
     /// VM:ar med `simplecoding-daemon`.
@@ -137,6 +142,9 @@ ssh_host = "opc@vm"
         )
         .unwrap();
         assert!(!c.allow_phone_yolo && !c.allow_phone_approvals && !c.allow_phone_workflows);
+        // Notiser är på för en fil som saknar inställningarna.
+        assert!(!c.disable_notifications && !c.disable_approval_notifications);
+        assert!(!c.disable_plan_notifications && !c.disable_run_notifications);
         assert_eq!(c.targets[0].daemon_port, 7879);
         assert!(!c.targets[0].sync);
         assert_eq!(c.targets[0].sync_port, 7878);
@@ -150,6 +158,7 @@ ssh_host = "opc@vm"
         let c = Config {
             token: Some("hemlig".into()),
             default_leader: Some("codex".into()),
+            disable_plan_notifications: true,
             targets: vec![RemoteTarget {
                 name: "vm".into(),
                 ssh_host: "h".into(),

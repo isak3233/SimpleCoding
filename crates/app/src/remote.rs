@@ -34,6 +34,20 @@ pub struct Connection {
     plan_starts: HashSet<Uuid>,
     /// Daemonen känner inte till körlägen.
     lacks_plan: bool,
+    /// Första chattlistan har kommit.
+    listed: bool,
+    /// Chattar med väntande godkännande att notisa om när historiken har kommit, och de
+    /// godkännanden som appen redan kände till.
+    pending_notice: HashMap<Uuid, Vec<String>>,
+}
+
+impl Connection {
+    fn await_approval(&mut self, store: &sc_store::Store, id: Uuid) {
+        self.pending_notice.entry(id).or_insert_with(|| {
+            let card = store.approval_card(id).unwrap_or_default();
+            card.pending.into_iter().map(|r| r.id).collect()
+        });
+    }
 }
 
 pub struct Tunnel {
@@ -76,6 +90,15 @@ impl Remotes {
     pub fn forget(&mut self, name: &str) {
         self.connections.remove(name);
         self.reconnect.remove(name);
+    }
+
+    /// Är händelsen äldre än anslutningen (uppspelad historik)? `None` = lokal körning.
+    pub fn replayed(&self, id: Uuid, seq: Option<u64>) -> bool {
+        seq.is_some_and(|seq| {
+            self.connections
+                .values()
+                .any(|c| c.replay_through.get(&id).is_some_and(|last| seq <= *last))
+        })
     }
 }
 
@@ -342,6 +365,8 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
             relay: Default::default(),
             plan_starts: Default::default(),
             lacks_plan: false,
+            listed: false,
+            pending_notice: Default::default(),
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
@@ -539,6 +564,34 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
         .unwrap_or_default())
 }
 
+/// En ansluten VM utan daemon. Meddelandena till den hamnar i mottagaren.
+#[cfg(all(test, unix))]
+pub(crate) fn connect_for_test(app: &mut App, name: &str) -> mpsc::Receiver<ClientMsg> {
+    let (tx, rx) = mpsc::channel();
+    app.remote.connections.insert(
+        name.into(),
+        Connection {
+            tx,
+            _tunnel: Tunnel {
+                port: 0,
+                child: None,
+            },
+            id: Uuid::new_v4(),
+            last_poll: Instant::now(),
+            imports: Default::default(),
+            replay_through: Default::default(),
+            following: Default::default(),
+            checked_tasks: Default::default(),
+            relay: Default::default(),
+            plan_starts: Default::default(),
+            lacks_plan: false,
+            listed: false,
+            pending_notice: Default::default(),
+        },
+    );
+    rx
+}
+
 #[cfg(all(test, unix))]
 pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
     handle(app, name, msg);
@@ -547,6 +600,15 @@ pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
 fn handle(app: &mut App, name: &str, msg: ServerMsg) {
     let result = match msg {
         ServerMsg::Queue { session_id, items } => {
+            // Daemonen skickar kön efter historiken, så godkännandekortet är nu aktuellt.
+            if let Some(known) = app
+                .remote
+                .connections
+                .get_mut(name)
+                .and_then(|c| c.pending_notice.remove(&session_id))
+            {
+                crate::desktop::notify_pending(app, session_id, &known);
+            }
             if app.sessions().iter().any(|s| {
                 s.id == session_id && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
             }) {
@@ -576,7 +638,23 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             Ok(())
         }
         ServerMsg::Sessions { sessions } => {
+            let first = app
+                .remote
+                .connections
+                .get_mut(name)
+                .is_some_and(|c| !std::mem::replace(&mut c.listed, true));
             for info in sessions {
+                // Körningar som appen redan följer: efter en återanslutning är allt fram till
+                // hit historik.
+                if first
+                    && app.has_run(info.session_id)
+                    && let Some(c) = app.remote.connections.get_mut(name)
+                {
+                    c.replay_through.insert(info.session_id, info.last_seq);
+                    if info.needs_approval {
+                        c.await_approval(&app.store, info.session_id);
+                    }
+                }
                 let was_archived = app
                     .store
                     .session(info.session_id)
@@ -587,13 +665,8 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     Ok(Some(attach)) => {
                         let c = app.remote.connections.get_mut(name).unwrap();
                         c.replay_through.insert(info.session_id, info.last_seq);
-                        if info.needs_approval
-                            && app
-                                .store
-                                .approval_card(info.session_id)
-                                .is_ok_and(|a| a.pending.is_empty())
-                        {
-                            crate::desktop::notify_pending(&info.title);
+                        if info.needs_approval {
+                            c.await_approval(&app.store, info.session_id);
                         }
                         app.remote.refresh = true;
                         let _ = app.remote.connections[name].tx.send(attach);
@@ -794,22 +867,23 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         if !own {
             app.output_at(id, Some(seq), out);
         }
-    } else if let Some(c) = app.remote.connections.get_mut(name) {
+    } else if app.remote.connections.contains_key(name) {
         app.remote.refresh |= matches!(out, RunOutput::Event(AgentEvent::User { .. }));
         if matches!(out, RunOutput::Exit(_)) {
             app.remote.started.remove(&id);
         }
+        let live = !app.remote.replayed(id, Some(seq));
         if let RunOutput::Event(
             e @ (AgentEvent::ApprovalRequested { .. } | AgentEvent::ApprovalResolved { .. }),
         ) = &out
         {
             if let AgentEvent::ApprovalRequested { request } = e
-                && seq > c.replay_through.get(&id).copied().unwrap_or_default()
+                && live
                 && app.store.session(id)?.is_some_and(|s| {
                     !s.archived && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
                 })
             {
-                crate::desktop::notify_approval(request);
+                crate::desktop::notify_approval(app, id, request);
             }
             app.remote.refresh = true;
         }
@@ -818,7 +892,24 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
                 &out,
                 RunOutput::Event(AgentEvent::ApprovalResolved { answer, .. }) if answer.always_for_chat
             );
-        app.remote.imported |= c.imports.accept(&app.store, name, id, seq, out)?;
+        let exit = match &out {
+            RunOutput::Exit(status) => Some(*status),
+            _ => None,
+        };
+        let Some(c) = app.remote.connections.get_mut(name) else {
+            return Ok(());
+        };
+        // `accept` svarar ja bara för en ny avslutad tur.
+        let done = c.imports.accept(&app.store, name, id, seq, out)?;
+        app.remote.imported |= done;
+        // En körning som appen följer utan att ha startat den. Kön fortsätter direkt.
+        if done
+            && live
+            && let Some(status) = exit
+            && app.queued.get(&id).is_none_or(|q| q.is_empty())
+        {
+            crate::desktop::notify_run(app, id, status);
+        }
         if ask_perms && app.current_session().is_some_and(|s| s.id == id) {
             app.ask_chat_permissions(id);
         }

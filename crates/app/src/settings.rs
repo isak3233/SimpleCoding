@@ -603,6 +603,7 @@ fn change_token(app: &mut App) {
 }
 
 pub fn wire(w: &MainWindow) {
+    w.on_test_notification(crate::desktop::send_test);
     w.on_open_phones(|| {
         with_app(open_phones);
     });

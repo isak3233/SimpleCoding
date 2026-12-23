@@ -369,6 +369,15 @@ pub fn run(dir: &Path) -> Result<()> {
     w.set_settings_bottom(true);
     save("settings-bottom.png")?;
     w.set_settings_bottom(false);
+    w.set_settings_notifications(true);
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        save(&format!("settings-notifications-{theme}.png"))?;
+    }
+    w.set_notify_enabled(false);
+    save("settings-notifications-off.png")?;
+    w.set_notify_enabled(true);
+    w.set_settings_notifications(false);
     w.set_targets(crate::settings::model([
         "Local".into(),
         "Build machine".into(),
@@ -989,6 +998,23 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_side_running(false);
         w.invoke_focus_input();
         pump(&w)?;
+
+        // Main composer: a long text and a long word stay inside the box.
+        let forty = (1..=40)
+            .map(|i| format!("Line {i} of a long task description"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (name, text) in [("lines", forty), ("word", "unbroken".repeat(250))] {
+            w.invoke_set_input_text(text.into());
+            pump(&w)?;
+            ensure!(w.invoke_input_content_height() > w.invoke_input_visible_height());
+            for theme in ["light", "dark"] {
+                w.invoke_set_dark(theme == "dark");
+                save(&format!("desktop-composer-long-{name}-{theme}.png"))?;
+            }
+        }
+        w.invoke_set_input_text("".into());
+        pump(&w)?;
     }
 
     // Tables (3-column with long text, bold, code, Swedish; box-drawn table; file tree; wide 7-column).
@@ -1214,6 +1240,8 @@ echo '{"type":"result","is_error":false,"usage":{}}'
     // The headless backend has no event loop. Dispatch process completion here.
     app.on_output(s.id, RunOutput::Exit(RunStatus::Done));
     assert_eq!(app.queued[&s.id].0[0].text, "second");
+    // Fönstret visas aldrig, men kön tar vid: ingen notis än.
+    crate::desktop::SENT.with(|sent| assert!(sent.borrow().is_empty()));
     app.on_output(s.id, RunOutput::Exit(RunStatus::Cancelled));
     assert_eq!(w.get_queue_rows().row_count(), 1);
     app.send("/queue clear");
@@ -2600,6 +2628,401 @@ fn desktop_tables_render_scroll_and_stream() -> Result<()> {
         }
     }
 
+    w.hide()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_notifications_for_local_and_vm_chats() -> Result<()> {
+    use crate::desktop::SENT;
+    use crate::remote::{connect_for_test, handle_for_test};
+    use sc_adapters::process::RunOutput;
+    use sc_core::protocol::ServerMsg;
+    use sc_core::{AgentEvent, ApprovalRequest};
+
+    if std::env::var_os("SC_NOTIFICATION_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::desktop_notifications_for_local_and_vm_chats",
+            ])
+            .env("SC_NOTIFICATION_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let local = Project::new("/demo/local", Target::Local);
+    let vm = Project::new("/demo/vm", Target::Remote { name: "vm".into() });
+    store.upsert_project(&local)?;
+    store.upsert_project(&vm)?;
+    let chat = |project: &Project, title: &str| -> Result<Uuid> {
+        let mut s = Session::new(project, Provider::Claude);
+        s.title = title.into();
+        store.upsert_session(&s)?;
+        Ok(s.id)
+    };
+    let open = chat(&local, "Open")?;
+    let other = chat(&local, "Other")?;
+    let live = chat(&vm, "Live")?;
+    let old = chat(&vm, "Old")?;
+    let w = MainWindow::new()?;
+    w.show()?;
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    app.select_chat(open);
+
+    /// Alla notiser sedan förra anropet, som "titel: text".
+    fn sent() -> Vec<String> {
+        SENT.with(|s| {
+            s.borrow_mut()
+                .drain(..)
+                .map(|(title, body)| format!("{title}: {body}"))
+                .collect()
+        })
+    }
+    let request = |session_id: Uuid, id: &str, tool: &str| ApprovalRequest {
+        id: id.into(),
+        session_id,
+        tool: tool.into(),
+        summary: "ls".into(),
+        input_json: "{}".into(),
+        created_at: 1,
+    };
+    let approval = |session_id, id, tool| AgentEvent::ApprovalRequested {
+        request: request(session_id, id, tool),
+    };
+
+    // Lokala chattar.
+    app.on_output(other, RunOutput::Event(approval(other, "a", "Bash")));
+    assert_eq!(
+        sent(),
+        ["Other: Claude Code asks for permission · Bash: ls"]
+    );
+    app.on_output(
+        other,
+        RunOutput::Event(approval(other, "p", "ExitPlanMode")),
+    );
+    assert_eq!(sent(), ["Other: Plan ready · review it to continue"]);
+    app.on_output(other, RunOutput::Exit(RunStatus::Done));
+    assert_eq!(sent(), ["Other: Run complete"]);
+    app.on_output(other, RunOutput::Exit(RunStatus::Cancelled));
+    app.on_output(open, RunOutput::Exit(RunStatus::Done));
+    assert!(sent().is_empty(), "cancelled, or visible to the user");
+    w.hide()?;
+    app.on_output(open, RunOutput::Exit(RunStatus::Error));
+    assert_eq!(sent(), ["Open: Run failed"]);
+    w.show()?;
+    app.config.disable_run_notifications = true;
+    app.on_output(other, RunOutput::Exit(RunStatus::Done));
+    assert!(sent().is_empty());
+    app.config.disable_run_notifications = false;
+
+    // VM.
+    let event = |app: &mut App, id: Uuid, seq: u64, event: AgentEvent| {
+        let msg = ServerMsg::Event {
+            at: 0,
+            session_id: id,
+            seq,
+            event,
+        };
+        handle_for_test(app, "vm", msg);
+    };
+    let user = || AgentEvent::User {
+        text: "go".into(),
+        during_work: false,
+    };
+    let done = |app: &mut App, id: Uuid, seq: u64| {
+        let msg = ServerMsg::Done {
+            at: 0,
+            session_id: id,
+            seq,
+            status: RunStatus::Done,
+        };
+        handle_for_test(app, "vm", msg);
+    };
+    // Daemonen skickar kön efter historiken.
+    let queue = |app: &mut App, id: Uuid| {
+        let msg = ServerMsg::Queue {
+            session_id: id,
+            items: Vec::new(),
+        };
+        handle_for_test(app, "vm", msg);
+    };
+    let sessions = |app: &mut App, id: Uuid, last_seq: u64, needs_approval: bool| {
+        let info = serde_json::from_value(serde_json::json!({
+            "session_id": id,
+            "workdir": "/demo/vm",
+            "provider": "claude",
+            "last_seq": last_seq,
+            "needs_approval": needs_approval,
+        }))
+        .unwrap();
+        let msg = ServerMsg::Sessions {
+            sessions: vec![info],
+        };
+        handle_for_test(app, "vm", msg);
+    };
+
+    let _rx = connect_for_test(&mut app, "vm");
+    // En körning som appen inte startat och inte har något handtag för.
+    event(&mut app, live, 1, user());
+    assert!(!app.has_run(live));
+    done(&mut app, live, 2);
+    assert_eq!(sent(), ["Live: Run complete"]);
+    done(&mut app, live, 2);
+    assert!(sent().is_empty(), "the same end twice");
+
+    // En följd chat får ett handtag när turen börjar.
+    queue(&mut app, live);
+    event(&mut app, live, 3, user());
+    assert!(app.has_run(live));
+    event(&mut app, live, 4, approval(live, "v", "Bash"));
+    assert_eq!(sent(), ["Live: Claude Code asks for permission · Bash: ls"]);
+    done(&mut app, live, 5);
+    assert_eq!(sent(), ["Live: Run complete"]);
+
+    // Kön tar vid: ingen notis för den första turen.
+    event(&mut app, live, 6, user());
+    app.queued
+        .entry(live)
+        .or_default()
+        .add("next".into(), sc_core::queue::Source::User);
+    done(&mut app, live, 7);
+    assert!(sent().is_empty(), "the queued message starts next");
+    app.queued.clear();
+
+    // Historik som hämtas efteråt ger ingenting.
+    sessions(&mut app, old, 3, false);
+    event(&mut app, old, 1, user());
+    event(&mut app, old, 2, approval(old, "h", "Bash"));
+    done(&mut app, old, 3);
+    assert!(sent().is_empty(), "replayed history");
+
+    // Ett godkännande som väntar när historiken hämtas ger exakt en notis.
+    sessions(&mut app, old, 5, true);
+    event(&mut app, old, 4, user());
+    event(&mut app, old, 5, approval(old, "w", "ExitPlanMode"));
+    assert!(sent().is_empty());
+    queue(&mut app, old);
+    queue(&mut app, old);
+    assert_eq!(sent(), ["Old: Plan ready · review it to continue"]);
+
+    // Återanslutning medan en körning följs: det som hände under avbrottet är historik.
+    event(&mut app, live, 8, user());
+    assert!(app.has_run(live));
+    let _rx = connect_for_test(&mut app, "vm");
+    sessions(&mut app, live, 9, false);
+    done(&mut app, live, 9);
+    assert!(!app.has_run(live));
+    assert!(sent().is_empty(), "finished while disconnected");
+    w.hide()?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
+    if std::env::var_os("SC_COMPOSER_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::desktop_composer_scrolls_inside_its_box",
+            ])
+            .env("SC_COMPOSER_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::LogicalPosition;
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/composer", Target::Local);
+    store.upsert_project(&project)?;
+    let chat = Session::new(&project, Provider::Claude);
+    store.upsert_session(&chat)?;
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    app.select_chat(chat.id);
+    let sent = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let sent_cb = sent.clone();
+    w.on_send(move |t| sent_cb.borrow_mut().push(t.to_string()));
+
+    // Att rita är långsamt i testbygget, så tangenterna kör bara timers.
+    let pump = || -> Result<()> {
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+        }
+        Ok(())
+    };
+    let draw = || -> Result<()> {
+        let _ = w.window().take_snapshot()?;
+        pump()
+    };
+    let press = |key: slint::SharedString| -> Result<()> {
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        w.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key });
+        pump()
+    };
+    let cursor_visible = |step: &str| {
+        let top = w.invoke_input_cursor_y() + w.invoke_input_scroll_y();
+        let bottom = top + w.invoke_input_line_height();
+        let visible = w.invoke_input_visible_height();
+        assert!(
+            top >= -1.0 && bottom <= visible + 1.0,
+            "{step}: cursor at {top}..{bottom} outside 0..{visible}"
+        );
+    };
+    draw()?;
+    let one_line = w.invoke_input_height();
+    let line = w.invoke_input_line_height();
+    assert!((one_line - (line + 20.0)).abs() <= 1.0, "{one_line} {line}");
+
+    // A click in the margin around the text focuses the field.
+    let origin = w.invoke_input_origin();
+    let margin = LogicalPosition::new(origin.x - 4.0, origin.y - 4.0);
+    w.window().dispatch_event(WindowEvent::PointerPressed {
+        position: margin,
+        button: PointerEventButton::Left,
+    });
+    w.window().dispatch_event(WindowEvent::PointerReleased {
+        position: margin,
+        button: PointerEventButton::Left,
+    });
+    press("a".into())?;
+    assert_eq!(w.invoke_input_text().as_str(), "a");
+    assert!((w.invoke_input_height() - one_line).abs() <= 0.5);
+
+    // Shift+Enter adds lines until the box stops growing; the cursor follows.
+    for i in 0..20 {
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Shift.into(),
+        });
+        press(Key::Return.into())?;
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Shift.into(),
+        });
+        press("b".into())?;
+        assert!(w.invoke_input_height() <= 200.5);
+        cursor_visible(&format!("new line {i}"));
+    }
+    assert!(sent.borrow().is_empty(), "Shift+Enter must not send");
+    assert!((w.invoke_input_height() - 200.0).abs() <= 0.5);
+    assert!(w.invoke_input_content_height() > w.invoke_input_visible_height());
+    assert!(w.invoke_input_scroll_y() < -line);
+
+    // Arrows up to the first line, then the wheel, then typing again.
+    for i in 0..25 {
+        press(Key::UpArrow.into())?;
+        cursor_visible(&format!("arrow up {i}"));
+    }
+    assert!(w.invoke_input_scroll_y().abs() <= 0.5);
+    let inside = LogicalPosition::new(origin.x + 40.0, origin.y + 60.0);
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: inside });
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: inside,
+        delta_x: 0.0,
+        delta_y: -120.0,
+    });
+    for dy in [-120.0, 120.0, -40.0] {
+        for x in [5.0, 40.0, 300.0] {
+            for y in [5.0, 20.0, 60.0, 100.0, 150.0] {
+                let position = LogicalPosition::new(origin.x + x, origin.y + y);
+                w.window()
+                    .dispatch_event(WindowEvent::PointerMoved { position });
+                let r = w.window().try_dispatch_event(WindowEvent::PointerScrolled {
+                    position,
+                    delta_x: 0.0,
+                    delta_y: dy,
+                });
+                draw()?;
+                eprintln!(
+                    "dy {dy} at {x},{y}: {} {:?}",
+                    w.invoke_input_scroll_y(),
+                    r.map(|r| format!("{r:?}"))
+                );
+            }
+        }
+    }
+    // Hjulet rullar mjukt, så flera bildrutor behövs.
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        draw()?;
+        eprintln!(
+            "scroll {} origin {:?} h {} content {} visible {}",
+            w.invoke_input_scroll_y(),
+            w.invoke_input_origin(),
+            w.invoke_input_height(),
+            w.invoke_input_content_height(),
+            w.invoke_input_visible_height()
+        );
+    }
+    assert!(w.invoke_input_scroll_y() < -line, "the wheel scrolls");
+    press("c".into())?;
+    cursor_visible("typing after scrolling away");
+    for i in 0..25 {
+        press(Key::DownArrow.into())?;
+        cursor_visible(&format!("arrow down {i}"));
+    }
+
+    // Deleting from the end shrinks the box back to one line.
+    for i in 0..45 {
+        press(Key::Backspace.into())?;
+        cursor_visible(&format!("delete {i}"));
+    }
+    assert!((w.invoke_input_height() - one_line).abs() <= 0.5);
+    assert!(w.invoke_input_scroll_y().abs() <= 0.5);
+
+    // Text set from code: the box holds it and shows the end.
+    let forty = (1..=40)
+        .map(|i| format!("Line {i} of a long task"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for text in [forty.clone(), "x".repeat(3000)] {
+        w.invoke_set_input_text(text.into());
+        draw()?;
+        assert!((w.invoke_input_height() - 200.0).abs() <= 0.5);
+        assert!(w.invoke_input_content_height() > w.invoke_input_visible_height());
+        cursor_visible("set from code");
+        // The end of the text is the end of the scroll range.
+        let end = w.invoke_input_visible_height() - w.invoke_input_content_height();
+        assert!((w.invoke_input_scroll_y() - end).abs() <= line);
+    }
+
+    // Enter sends, and the box is one line again.
+    w.invoke_set_input_text(forty.clone().into());
+    pump()?;
+    press(Key::Return.into())?;
+    assert_eq!(sent.borrow().as_slice(), &[forty]);
+    assert_eq!(w.invoke_input_text().as_str(), "");
+    assert!((w.invoke_input_height() - one_line).abs() <= 0.5);
+    assert!(w.invoke_input_scroll_y().abs() <= 0.5);
+
+    // Saving settings stores the notification choices.
+    app.open_settings();
+    assert!(w.get_notify_enabled() && w.get_notify_approval());
+    assert!(w.get_notify_plan() && w.get_notify_run());
+    w.set_notify_plan(false);
+    app.save_settings();
+    let saved = sc_core::config::load()?;
+    assert!(saved.disable_plan_notifications && !saved.disable_notifications);
+    assert!(!saved.disable_approval_notifications && !saved.disable_run_notifications);
     w.hide()?;
     Ok(())
 }
