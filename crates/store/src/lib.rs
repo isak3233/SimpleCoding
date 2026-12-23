@@ -584,6 +584,17 @@ impl Store {
         )
     }
 
+    /// Saves a running helper's log and partial result. Does nothing if the task has been
+    /// marked as ended meanwhile, so that a late log line cannot make it run forever.
+    pub fn save_task_progress(&self, t: &Task) -> Result<()> {
+        self.0.execute(
+            "UPDATE tasks SET log=?2, result=?3, updated_at=?4, dirty=1
+             WHERE id=?1 AND status='running'",
+            params![t.id.to_string(), t.log, t.result, t.updated_at],
+        )?;
+        Ok(())
+    }
+
     /// Mark every running task across all sessions as cancelled (e.g. daemon restart).
     pub fn fail_all_running_tasks(&self, reason: &str) -> Result<usize> {
         self.0.execute(
@@ -1038,6 +1049,18 @@ pub(crate) mod tests {
         assert_eq!(got_remote.result, "partial");
         assert!(got_remote.updated_at > remote_running.updated_at);
         assert!(!store.has_running_tasks(remote_session.id).unwrap());
+
+        // A late log line does not bring it back, but the helper's real end does count.
+        let mut late = remote_running.clone();
+        late.log = "Text: late".into();
+        store.save_task_progress(&late).unwrap();
+        assert_eq!(store.task(late.id).unwrap().unwrap(), got_remote);
+        let mut live = make(local_session.id, RunStatus::Running, "", now);
+        store.upsert_task(&live).unwrap();
+        live.log = "Text: working".into();
+        live.updated_at = now + 1;
+        store.save_task_progress(&live).unwrap();
+        assert_eq!(store.task(live.id).unwrap().unwrap(), live);
 
         // Another store holding a stale 'running' copy accepts the newer cancelled row via sync.
         let peer = Store::in_memory().unwrap();

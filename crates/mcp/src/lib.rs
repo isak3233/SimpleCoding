@@ -596,7 +596,11 @@ impl Server {
             if save {
                 t.updated_at = sc_core::now_millis();
                 if let Ok(store) = Store::open(&db) {
-                    let _ = store.upsert_task(&t);
+                    let _ = if t.status == RunStatus::Running {
+                        store.save_task_progress(&t)
+                    } else {
+                        store.upsert_task(&t)
+                    };
                 }
             }
             // Först när slutstatusen är sparad får väntande anrop veta att den är klar.
