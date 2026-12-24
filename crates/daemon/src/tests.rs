@@ -1136,9 +1136,10 @@ mod queues {
         let (id, dir) = gated(&d, "HOLD");
         d.set_mode(id, RunMode::Plan).unwrap();
         add(&d, id, "next");
+        let key = d.log.lock().unwrap().queue(id).unwrap().0[0].id;
         d.change(ClientMsg::QueueSendNow {
             session_id: id,
-            id: d.log.lock().unwrap().queue(id).unwrap().0[0].id,
+            id: key,
         })
         .unwrap();
         assert_eq!(queue(&d, id), owned(&[("next", false)]));
