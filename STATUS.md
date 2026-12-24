@@ -1,3 +1,13 @@
+# SimpleCoding v0.21.0: Usage visas direkt och workflows synkas med VM:en
+
+Senast uppdaterad 2026-12-24. Kod: Claude Sonnet. Planering, granskning och sammanslagning: Opus.
+- **Usage** visar sparade värden direkt på datorn och mobilen, och varje agent uppdateras när den är klar. Agenter som
+  lästs den senaste minuten hoppas över; *Refresh* kontrollerar alltid alla.
+- **Workflows:** datorns globala workflows synkas åt båda hållen med varje VM, även borttagningar. Vid konflikt behålls båda.
+Ej verifierat: riktig telefon och riktig VM. Snabbare Usage på mobilen kräver daemon v0.21.0, workflow-synken v0.18.0.
+
+---
+
 # SimpleCoding v0.20.0: körlägen, notiser, kö mellan stegen och hjälpagenter som chattar
 
 Senast uppdaterad 2026-12-24. Kod: Claude Sonnet och Antigravity. Planering, granskning och sammanslagning: Opus.

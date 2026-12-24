@@ -398,7 +398,9 @@ fn finish(app: &mut App, name: &str) {
                     && let Some((new, copy)) = keep_copy(&dir, id, text, name, &taken)
                 {
                     pulled.push(new.clone());
-                    push(&new, copy);
+                    if remote.get(&new).map(|t| normalize(t)).as_ref() != Some(&copy) {
+                        push(&new, copy);
+                    }
                     push(id, local.unwrap_or_default());
                 }
             }
