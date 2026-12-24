@@ -491,6 +491,18 @@ impl App {
     }
 
     /// En äldre agenttjänst har ingen historik: visa det uppgiftsraden vet.
+    /// En hjälpagent som inte går att följa: ingen körning, och uppgiftens status.
+    pub(crate) fn end_helper_run(&mut self, id: Uuid) {
+        self.runs.remove(&id);
+        if let Ok(Some(task)) = self.store.task(id) {
+            self.update_session(id, |s| s.status = task.status);
+        }
+        if self.current == Some(id) {
+            self.show_chat();
+        }
+        self.refresh_sidebar();
+    }
+
     pub(crate) fn show_task_rows(&mut self, id: Uuid) {
         if !self.store.messages(id).is_ok_and(|m| m.is_empty()) {
             return;

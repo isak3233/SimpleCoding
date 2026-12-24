@@ -783,8 +783,10 @@ fn helper_replayed(app: &mut App, name: &str, id: Uuid) {
         return;
     }
     let told = std::mem::replace(&mut c.told_helpers, true);
-    app.show_task_rows(id);
     app.read_only_helpers.insert(id);
+    // Körningen som `open_helper` lade upp skulle annars aldrig ta slut.
+    app.end_helper_run(id);
+    app.show_task_rows(id);
     if !told {
         app.status(crate::app::helpers::OLD_AGENT_SERVICE);
     }
@@ -833,6 +835,7 @@ fn running_on(app: &App, name: &str) -> Vec<Uuid> {
     app.sessions_and_helpers()
         .filter(|s| {
             !s.archived
+                && !app.read_only_helpers.contains(&s.id)
                 && s.status == sc_core::RunStatus::Running
                 && matches!(&s.target, sc_core::Target::Remote {name:n} if n == name)
         })
@@ -842,6 +845,14 @@ fn running_on(app: &App, name: &str) -> Vec<Uuid> {
 
 fn attach_run(app: &mut App, id: Uuid, tx: mpsc::Sender<ClientMsg>) {
     let after_seq = stored_seq(&app.store, id).unwrap_or_default();
+    // Även efter en omstart ska en äldre daemon märkas för en hjälpagent.
+    if after_seq == 0
+        && app.parent_of(id).is_some()
+        && let Some(name) = app.vm_of(id)
+        && let Some(c) = app.remote.connections.get_mut(&name)
+    {
+        c.helper_waiting.insert(id, false);
+    }
     let _ = tx.send(ClientMsg::Attach {
         session_id: id,
         after_seq,
