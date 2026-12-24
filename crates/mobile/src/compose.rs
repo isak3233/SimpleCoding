@@ -8,6 +8,8 @@ use sc_core::{
 use serde::{Deserialize, Serialize};
 
 const CARRY_OUT: &str = "Carry out the plan.";
+pub(crate) const NO_SETTINGS: &str =
+    "Update the VM's agent service to change settings during a run";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Place {
@@ -57,6 +59,15 @@ pub(crate) struct Pending {
     model: Option<String>,
     effort: Option<String>,
     yolo: bool,
+    /// Byte av workflow; `""` är inget.
+    #[serde(default)]
+    workflow: Option<String>,
+    /// Skickade `SetSettings` utan svar. En äldre app skickade aldrig något.
+    #[serde(default = "one")]
+    pub(crate) unsaved: u32,
+}
+fn one() -> u32 {
+    1
 }
 impl Pending {
     pub(crate) fn apply(&self, s: &mut SessionInfo) {
@@ -447,16 +458,32 @@ impl App {
                     });
                 }
                 Change::Workflow(flow) => {
-                    self.wf_select_chat_workflow(w, flow.as_deref().unwrap_or_default());
-                }
-                _ => {
+                    let flow = flow.unwrap_or_default();
+                    self.wf_select_chat_workflow(w, &flow);
+                    let old = self.settings.pending.get(&id);
                     let pending = Pending {
                         model: choice.model,
                         effort: choice.effort,
                         yolo: choice.yolo,
+                        workflow: Some(flow),
+                        unsaved: old.map_or(0, |p| p.unsaved),
+                    };
+                    self.settings.pending.insert(id, pending);
+                    self.send_settings(id);
+                    self.settings.save(&self.path)?;
+                }
+                _ => {
+                    let old = self.settings.pending.get(&id);
+                    let pending = Pending {
+                        model: choice.model,
+                        effort: choice.effort,
+                        yolo: choice.yolo,
+                        workflow: old.and_then(|p| p.workflow.clone()),
+                        unsaved: old.map_or(0, |p| p.unsaved),
                     };
                     self.set_chat_info(None, id, |s| pending.apply(s));
                     self.settings.pending.insert(id, pending);
+                    self.send_settings(id);
                     if let Some(c) = &mut self.chat {
                         c.used = None;
                     }
@@ -508,6 +535,87 @@ impl App {
                 c.plan_dismissed = true;
             }
             show_chat(w, c);
+        }
+        Ok(())
+    }
+
+    /// Skickas direkt, så att även köade meddelanden körs med bytet.
+    fn send_settings(&mut self, id: Uuid) {
+        let Some(p) = self.settings.pending.get_mut(&id) else {
+            return;
+        };
+        p.unsaved += 1;
+        let settings = ChatSettings {
+            model: Some(p.model.clone().unwrap_or_default()),
+            effort: Some(p.effort.clone().unwrap_or_default()),
+            yolo: Some(p.yolo),
+            workflow: p.workflow.clone(),
+            mode: None,
+        };
+        self.send(ClientMsg::SetSettings {
+            session_id: id,
+            settings,
+        });
+    }
+
+    /// Har VM:en inte svarat på ett byte? En äldre agenttjänst svarar aldrig.
+    pub(super) fn unsaved_settings(&self, id: Uuid) -> bool {
+        self.settings
+            .pending
+            .get(&id)
+            .is_some_and(|p| p.unsaved > 0)
+    }
+
+    /// Efter en ny anslutning: det VM:en inte bekräftat skickas igen.
+    pub(super) fn resend_settings(&mut self) {
+        self.lacks_settings = false;
+        let ids: Vec<Uuid> = self.settings.pending.keys().copied().collect();
+        for id in ids {
+            if self.unsaved_settings(id) {
+                if let Some(p) = self.settings.pending.get_mut(&id) {
+                    p.unsaved = 0;
+                }
+                self.send_settings(id);
+            }
+        }
+    }
+
+    /// När VM:en har bytet visar dess lista det, och senare byten från datorn syns.
+    pub(super) fn settings_saved(&mut self, id: Uuid) -> Result<()> {
+        if let Some(p) = self.settings.pending.get_mut(&id) {
+            p.unsaved = p.unsaved.saturating_sub(1);
+            if p.unsaved == 0 && self.daemon.iter().any(|s| s.session_id == id) {
+                self.settings.pending.remove(&id);
+            }
+            self.settings.save(&self.path)?;
+        }
+        Ok(())
+    }
+
+    /// En äldre agenttjänst startade inte plan-turen: texten och utkastet tillbaka.
+    pub(super) fn restore_plan(&mut self, w: &Phone) -> Result<()> {
+        let Some((id, text, draft)) = self.plan_sent.take() else {
+            return Ok(());
+        };
+        let open = self.computers.current.is_none()
+            && self.chat.as_ref().is_some_and(|c| c.info.session_id == id);
+        let Some(draft) = draft else {
+            if open && w.get_draft().is_empty() {
+                w.set_draft(text.into());
+            }
+            return Ok(());
+        };
+        self.settings.session_workflows.remove(&id);
+        self.settings.leaders.remove(&id);
+        // Ett nyare utkast med text får vara kvar.
+        self.keep_draft(w);
+        let newer = self.settings.draft.as_ref();
+        if newer.is_none_or(|d| d.text.trim().is_empty()) {
+            self.settings.draft = Some(draft);
+            self.settings.save(&self.path)?;
+            if open || self.drafting {
+                self.open_draft(w);
+            }
         }
         Ok(())
     }
@@ -732,7 +840,7 @@ impl App {
         let Some(d) = self.settings.draft.clone() else {
             return Ok(());
         };
-        let c = d.choice;
+        let c = d.choice.clone();
         w.set_problem("".into());
         if let Some(computer_id) = d.place.computer {
             anyhow::ensure!(self.place_ok(&d.place), "Computer offline");
@@ -775,7 +883,10 @@ impl App {
         self.draft_sent(w)?;
         let mut chat = Chat::new(s, c.workflow, wf_text);
         chat.info.running = true;
-        let msg = chat.start(text);
+        let msg = chat.start(text.clone());
+        if matches!(msg, ClientMsg::StartPlan { .. }) {
+            self.plan_sent = Some((id, text, Some(d)));
+        }
         self.open(w, chat);
         self.send(msg);
         Ok(())
@@ -793,13 +904,34 @@ impl App {
         };
         let id = c.info.session_id;
         let busy = w.get_running();
-        let msg = c.submit(self.computers.current, busy, text);
+        let computer = self.computers.current;
+        // Ett köat meddelande får inte köras med de gamla inställningarna.
+        let unsaved = busy && computer.is_none() && self.unsaved_settings(id);
+        if unsaved && self.lacks_settings {
+            w.set_problem(NO_SETTINGS.into());
+            return Ok(());
+        }
+        let msg = c.submit(computer, busy, text.clone());
+        let attach = c.attach();
+        if matches!(msg, ClientMsg::StartPlan { .. }) {
+            self.plan_sent = Some((id, text, None));
+        }
+        if unsaved {
+            // Skickas när kön kommer, efter svaret på bytet.
+            self.resend.entry(id).or_default();
+        }
         if let Some(msg) = self.keep_queued(w, msg)? {
             self.send(msg);
+        }
+        if unsaved {
+            self.send(attach.clone());
         }
         // Daemonen har nu bytet.
         if !busy && self.settings.pending.remove(&id).is_some() {
             self.settings.save(&self.path)?;
+            if self.resend.contains_key(&id) {
+                self.send(attach);
+            }
         }
         self.sending_state = Some(SendingState {
             started: std::time::Instant::now(),
@@ -1005,13 +1137,16 @@ mod tests {
         a.pick(&w, "effort", 5).unwrap();
         a.pick(&w, "mode", 2).unwrap();
         assert_eq!(w.get_cfg_line(), "Sonnet 5.6 · max · Auto");
-        assert_eq!(
-            sent(&mut rx),
-            [ClientMsg::SetMode {
-                session_id: vm.session_id,
-                mode: RunMode::Auto
-            }]
-        );
+        let messages = sent(&mut rx);
+        assert!(matches!(
+            &messages[..],
+            [
+                ClientMsg::SetSettings { .. },
+                ClientMsg::SetSettings { settings, .. },
+                ClientMsg::SetMode { mode: RunMode::Auto, .. },
+            ] if settings.effort.as_deref() == Some("max")
+                && settings.model.as_deref() == Some("claude-sonnet-5-6")
+        ));
         a.send_text(&w, "go".into()).unwrap();
         let messages = sent(&mut rx);
         let [ClientMsg::Start { run }] = messages.as_slice() else {
@@ -1129,6 +1264,111 @@ mod tests {
                 if run.prompt == CARRY_OUT && run.mode == RunMode::Manual
         ));
         assert!(!w.get_plan_strip());
+    }
+
+    #[test]
+    fn a_running_vm_chat_never_queues_with_the_old_settings() {
+        let (w, mut a, mut rx, _dir) = setup();
+        let (tx, updates) = std::sync::mpsc::channel();
+        a.link.as_mut().unwrap().updates = updates;
+        let mut vm = session("/repo", 0, "", true);
+        vm.running = true;
+        let id = vm.session_id;
+        a.daemon = vec![vm.clone()];
+        a.render(&w);
+        a.open(&w, Chat::new(vm, None, None));
+        w.set_running(true);
+        sent(&mut rx);
+        let added = |msgs: &[ClientMsg]| {
+            msgs.iter()
+                .filter(|m| matches!(m, ClientMsg::QueueAdd { .. }))
+                .count()
+        };
+
+        // Bytet skickas direkt, och meddelandet först efter VM:ens svar.
+        a.change(&w, Change::Full(false)).unwrap();
+        assert!(matches!(
+            &sent(&mut rx)[..],
+            [ClientMsg::SetSettings { settings, .. }] if settings.yolo == Some(false)
+        ));
+        a.send_text(&w, "next".into()).unwrap();
+        let messages = sent(&mut rx);
+        assert!(matches!(&messages[..], [ClientMsg::Attach { .. }]));
+        tx.send(network::Update::Data(ServerMsg::SettingsSaved {
+            session_id: id,
+        }))
+        .unwrap();
+        a.poll(&w);
+        assert!(a.settings.pending.is_empty());
+        a.vm_queue(&w, id, vec![], Some(vec![])).unwrap();
+        assert_eq!(added(&sent(&mut rx)), 1);
+
+        // En äldre agenttjänst: texten står kvar och inget köas.
+        a.sending_state = None;
+        a.change(&w, Change::Workflow(None)).unwrap();
+        a.change(&w, Change::Workflow(Some("leader".into())))
+            .unwrap();
+        assert!(sent(&mut rx).iter().any(|m| matches!(
+            m,
+            ClientMsg::SetSettings { settings, .. }
+                if settings.workflow.as_deref() == Some("leader")
+        )));
+        tx.send(network::Update::Data(ServerMsg::Error {
+            message: "invalid message: unknown variant `set_settings`, expected `archive`".into(),
+        }))
+        .unwrap();
+        a.poll(&w);
+        assert_eq!(w.get_problem(), NO_SETTINGS);
+        assert!(w.get_running());
+        a.send_text(&w, "never".into()).unwrap();
+        assert!(a.sending_state.is_none());
+        assert_eq!(added(&sent(&mut rx)), 0);
+        assert!(!fs::read_to_string(&a.path).unwrap().contains("never"));
+
+        // När körningen är slut går det med Start, som bär inställningarna.
+        w.set_running(false);
+        a.send_text(&w, "after".into()).unwrap();
+        assert!(sent(&mut rx).iter().any(|m| matches!(
+            m,
+            ClientMsg::Start { run } if !run.yolo && run.prompt == "after"
+        )));
+        assert!(a.settings.pending.is_empty());
+    }
+
+    #[test]
+    fn a_plan_an_old_vm_rejects_gives_the_text_back() {
+        let (w, mut a, mut rx, _dir) = setup();
+        let (tx, updates) = std::sync::mpsc::channel();
+        a.link.as_mut().unwrap().updates = updates;
+        let reject = || {
+            network::Update::Data(ServerMsg::Error {
+                message: "invalid message: unknown variant `start_plan`, expected `start`".into(),
+            })
+        };
+        a.place_chosen(&w, vm_place()).unwrap();
+        a.pick(&w, "mode", 1).unwrap();
+        w.set_draft("Plan the fix".into());
+        a.send_draft(&w).unwrap();
+        assert!(a.settings.draft.is_none());
+        sent(&mut rx);
+        tx.send(reject()).unwrap();
+        a.poll(&w);
+        assert!(w.get_draft_open() && a.chat.is_none());
+        assert_eq!(w.get_draft(), "Plan the fix");
+        let saved: Settings = serde_json::from_slice(&fs::read(&a.path).unwrap()).unwrap();
+        assert_eq!(saved.draft.unwrap().text, "Plan the fix");
+
+        // I en chat som redan finns.
+        let mut vm = session("/repo", 0, "", false);
+        vm.mode = RunMode::Plan;
+        a.daemon = vec![vm.clone()];
+        a.render(&w);
+        a.open(&w, Chat::new(vm, None, None));
+        w.set_draft("".into());
+        a.send_text(&w, "Plan more".into()).unwrap();
+        tx.send(reject()).unwrap();
+        a.poll(&w);
+        assert_eq!(w.get_draft(), "Plan more");
     }
 
     /// En öppen meny får inte hoppa till "Default" när listan byts under den.

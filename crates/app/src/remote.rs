@@ -35,6 +35,12 @@ pub struct Connection {
     plan_starts: HashSet<Uuid>,
     /// Daemonen känner inte till körlägen.
     lacks_plan: bool,
+    /// En kö har kommit, så daemonens ålder är känd.
+    queue_seen: bool,
+    /// Skickade `SetSettings` utan svar.
+    unsaved: HashMap<Uuid, u32>,
+    /// Daemonen känner inte till `SetSettings`.
+    lacks_settings: bool,
     /// Första chattlistan har kommit.
     listed: bool,
     /// Chattar med väntande godkännande att notisa om när historiken har kommit, och de
@@ -137,6 +143,74 @@ fn free_port() -> std::io::Result<u16> {
 
 /// Visas när VM:ens agenttjänst är för gammal för plan-läget.
 pub const NO_PLAN: &str = "Update the agent service on the VM to use plan mode.";
+
+/// Visas när VM:ens agenttjänst inte kan byta inställningar under en körning.
+pub const NO_SETTINGS: &str = "Update the agent service on the VM to change settings during a run.";
+
+/// Har VM:en inte bekräftat ett byte av modell, nivå, workflow eller Full access? Värdet
+/// är "w" om workflowet är med.
+fn settings_key(id: Uuid) -> String {
+    format!("vm_settings:{id}")
+}
+
+fn unsaved_settings(app: &App, id: Uuid) -> Option<String> {
+    let value = app.store.meta(&settings_key(id)).ok().flatten();
+    value.filter(|v| !v.is_empty())
+}
+
+fn settings_saved(app: &mut App, id: Uuid) {
+    if unsaved_settings(app, id).is_some()
+        && let Err(e) = app.store.set_meta(&settings_key(id), "")
+    {
+        app.status(e.to_string());
+    }
+}
+
+/// Ett byte som gäller köade meddelanden. Går det inte att skicka nu görs det vid nästa
+/// anslutning.
+pub fn settings_changed(app: &mut App, name: &str, id: Uuid, workflow: bool) {
+    let workflow = workflow || unsaved_settings(app, id).as_deref() == Some("w");
+    let value = if workflow { "w" } else { "1" };
+    if let Err(e) = app.store.set_meta(&settings_key(id), value) {
+        app.status(e.to_string());
+    }
+    send_settings(app, name, id);
+}
+
+fn send_settings(app: &mut App, name: &str, id: Uuid) {
+    let Some(value) = unsaved_settings(app, id) else {
+        return;
+    };
+    let Ok(Some(s)) = app.store.session(id) else {
+        return;
+    };
+    let settings = sc_core::protocol::ChatSettings {
+        model: Some(s.model.unwrap_or_default()),
+        effort: Some(s.effort.unwrap_or_default()),
+        yolo: Some(s.yolo),
+        workflow: (value == "w").then(|| s.workflow.unwrap_or_default()),
+        mode: None,
+    };
+    if let Some(c) = app.remote.connections.get_mut(name) {
+        let msg = ClientMsg::SetSettings {
+            session_id: id,
+            settings,
+        };
+        if c.tx.send(msg).is_ok() {
+            *c.unsaved.entry(id).or_default() += 1;
+        }
+    }
+}
+
+/// Har VM:en vägrat `SetSettings` för ett byte i chatten?
+pub fn settings_refused(app: &App, name: &str, id: Uuid) -> bool {
+    unsaved_settings(app, id).is_some()
+        && app
+            .remote
+            .connections
+            .get(name)
+            .is_some_and(|c| c.lacks_settings)
+}
 
 /// Har VM:en vägrat ett meddelande om körlägen?
 pub fn lacks_plan(app: &App, name: &str) -> bool {
@@ -383,6 +457,9 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             relay: Default::default(),
             plan_starts: Default::default(),
             lacks_plan: false,
+            queue_seen: false,
+            unsaved: Default::default(),
+            lacks_settings: false,
             listed: false,
             pending_notice: Default::default(),
             resend: Default::default(),
@@ -393,6 +470,10 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
+    // Före omsändningen, så att köade meddelanden körs med de valda inställningarna.
+    for id in chats_on(app, name) {
+        send_settings(app, name, id);
+    }
     prepare_resend(app, name);
     follow_current(app);
     if let Some(s) = app.current_session()
@@ -458,9 +539,17 @@ fn resend(app: &mut App, name: &str, session_id: Uuid, old_daemon: bool) {
         .sessions()
         .iter()
         .any(|s| s.id == session_id && s.mode == RunMode::Plan);
+    let unsaved = unsaved_settings(app, session_id).is_some();
     let Some(c) = app.remote.connections.get_mut(name) else {
         return;
     };
+    // Utan svar på bytet väntar meddelandena. En äldre daemon svarar aldrig.
+    if unsaved {
+        if c.lacks_settings && c.resend.remove(&session_id).is_some() {
+            app.status(NO_SETTINGS);
+        }
+        return;
+    }
     let Some(ids) = c.resend.remove(&session_id) else {
         return;
     };
@@ -505,6 +594,13 @@ pub fn queue_add(
     let items = app.queued.remove(&session_id).unwrap_or_default().0;
     let items = outbox::load(&app.store, session_id).with_unsent(items);
     app.queued.insert(session_id, sc_core::queue::Queue(items));
+    let unsaved = unsaved_settings(app, session_id).is_some();
+    let plan = app
+        .store
+        .session(session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.mode == RunMode::Plan);
     let sent = tx.and_then(|tx| {
         let Some(c) = app.remote.connections.get_mut(name) else {
             return Err("Daemon connection closed.".into());
@@ -521,6 +617,17 @@ pub fn queue_add(
         if let Some(ids) = c.resend.get_mut(&session_id) {
             ids.push(id);
             return Ok(());
+        }
+        // Först ska VM:en ha svarat på bytet, eller visat att den kan plan-läget.
+        if unsaved || (plan && !c.queue_seen) {
+            c.resend.insert(session_id, vec![id]);
+            let after_seq = stored_seq(&app.store, session_id).unwrap_or_default();
+            return tx
+                .send(ClientMsg::Attach {
+                    session_id,
+                    after_seq,
+                })
+                .map_err(|_| "Daemon connection closed.".to_string());
         }
         tx.send(ClientMsg::QueueAdd {
             session_id,
@@ -825,8 +932,19 @@ pub fn start(app: &mut App, name: &str, run: RunSpec) -> Result<RemoteRun, Strin
     if run.mode == RunMode::Plan {
         c.plan_starts.insert(session_id);
     }
+    // Turen bär alla inställningar. Det som väntat på dem skickas efter den.
+    c.unsaved.remove(&session_id);
+    let waiting = c.resend.contains_key(&session_id);
     tx.send(ClientMsg::start(run))
         .map_err(|_| "Daemon connection closed.".to_string())?;
+    if waiting {
+        let after_seq = stored_seq(&app.store, session_id).unwrap_or_default();
+        let _ = tx.send(ClientMsg::Attach {
+            session_id,
+            after_seq,
+        });
+    }
+    settings_saved(app, session_id);
     app.remote.started.insert(session_id);
     Ok(RemoteRun { session_id, tx })
 }
@@ -888,6 +1006,11 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             items,
             received,
         } => {
+            if let Some(c) = app.remote.connections.get_mut(name) {
+                c.queue_seen = true;
+                // Bara äldre daemoner utelämnar `received`, och de kan inte plan-läget.
+                c.lacks_plan |= received.is_none();
+            }
             // Daemonen skickar kön efter historiken, så godkännandekortet är nu aktuellt.
             if let Some(known) = app
                 .remote
@@ -1023,8 +1146,23 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             status,
             ..
         } => output(app, name, session_id, seq, RunOutput::Exit(status)),
+        ServerMsg::SettingsSaved { session_id } => {
+            if let Some(c) = app.remote.connections.get_mut(name)
+                && let Some(n) = c.unsaved.get_mut(&session_id)
+            {
+                *n -= 1;
+                if *n == 0 {
+                    c.unsaved.remove(&session_id);
+                    settings_saved(app, session_id);
+                }
+            }
+            Ok(())
+        }
         ServerMsg::Task { task } => import::save_task(&app.store, name, &task).map(|saved| {
             if saved {
+                if app.read_only_helpers.contains(&task.id) {
+                    app.end_helper_run(task.id);
+                }
                 if app.sync_task_counts() {
                     app.refresh_sidebar();
                 }
@@ -1075,6 +1213,20 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
         | ServerMsg::Workflows { .. }
         | ServerMsg::WorkflowText { .. } => Ok(()),
         // Först: felet räknar upp alla meddelanden daemonen känner till.
+        ServerMsg::Error { ref message } if message.contains("unknown variant `set_settings`") => {
+            if let Some(c) = app.remote.connections.get_mut(name) {
+                c.lacks_settings = true;
+            }
+            // Utan körning går bytet med nästa meddelande ändå.
+            let chats = chats_on(app, name).into_iter();
+            if chats
+                .into_iter()
+                .any(|id| app.has_run(id) && unsaved_settings(app, id).is_some())
+            {
+                app.status(NO_SETTINGS);
+            }
+            Ok(())
+        }
         ServerMsg::Error { ref message }
             if message.contains("unknown variant `delete_session`") =>
         {

@@ -85,7 +85,12 @@ impl App {
         {
             self.save_outbox(session_id)?;
         }
-        if let Some(ids) = self.resend.remove(&session_id)
+        // Utan svar på ett byte väntar meddelandena.
+        if self.unsaved_settings(session_id) {
+            if self.lacks_settings && self.resend.remove(&session_id).is_some() {
+                w.set_problem(compose::NO_SETTINGS.into());
+            }
+        } else if let Some(ids) = self.resend.remove(&session_id)
             && let Some(o) = self.settings.outbox.get(&session_id)
         {
             for m in o.queue.0.iter().filter(|m| ids.contains(&m.id)) {

@@ -32,6 +32,12 @@ impl App {
             return;
         }
         if let Some(Target::Remote { name }) = self.session(id).map(|s| s.target.clone()) {
+            // En äldre daemon skulle köra meddelandet med de gamla inställningarna.
+            if crate::remote::settings_refused(self, &name, id) {
+                let note = format!("{} Not queued: {text}", crate::remote::NO_SETTINGS);
+                self.info(id, &note);
+                return;
+            }
             if self.session(id).is_some_and(|s| s.mode == RunMode::Plan) {
                 // En äldre daemon skulle köra det köade meddelandet på riktigt.
                 if crate::remote::lacks_plan(self, &name) {
@@ -632,6 +638,7 @@ impl App {
     fn set_effort(&mut self, id: Uuid, effort: Option<String>) {
         let label = effort.clone().unwrap_or_else(|| "default".into());
         self.update_session(id, |s| s.effort = effort);
+        self.send_settings(id, false);
         self.show_toolbar();
         self.status(format!("Effort: {label}. Applies from the next message."));
     }
@@ -690,6 +697,7 @@ impl App {
             .and_then(|w| self.workflows.iter().find(|x| x.id == w))
             .map(|w| w.name.clone());
         self.update_session(id, |s| s.workflow = workflow);
+        self.send_settings(id, true);
         self.show_toolbar();
         self.info(
             id,
