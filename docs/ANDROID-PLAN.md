@@ -24,8 +24,15 @@ version 0.5.0, APK:n i GitHub Releases, självsignerad. Ledaren delegerar koden 
   (från v0.5.0-daemonen och framåt).
 - **Egen crate `crates/mobile`** (Slint, `backend-android-activity`), med mobil layout.
   Bygger även på Linux för tester och headless-skärmdumpar.
-- **Bygge:** `cargo-apk`, bara `aarch64-linux-android` (Pixel 7 Pro är arm64). Byggs i
-  GitHub Actions (Android NDK finns inte för Linux aarch64, så inte på servern).
+- **Bygge:** `android/build.sh` kompilerar `libsimplecoding_mobile.so` med cargo och NDK:ns
+  länkare och paketerar den med Gradle-projektet i `android/` (bara Java), bara
+  `aarch64-linux-android` (Pixel 7 Pro är arm64). Byggs i GitHub Actions (Android NDK finns
+  inte för Linux aarch64, så inte på servern). `versionName` är workspace-versionen och
+  `versionCode` är `(2<<24) | major<<16 | minor<<8 | patch`, alltid högre än de gamla
+  `cargo-apk`-byggena.
+- **Pushnotiser (FCM):** `Push.java`, `PushService.java`. Ingen `google-services.json` i
+  repot; Firebase konfigureras vid körning med värden från användarens VM. Telefonen visar
+  bara datameddelanden med `kind`, `session_id` och `title`, inte när appen syns.
 - **Signering:** egen nyckel (PKCS12 skapad med openssl), lagrad som GitHub-secrets
   `ANDROID_KEYSTORE_B64` och `ANDROID_KEYSTORE_PASSWORD`. Samma nyckel för alla versioner så att
   nya APK:er installeras över den gamla. Säkerhetskopia utanför git (se STATUS.md).

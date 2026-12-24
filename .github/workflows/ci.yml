@@ -34,18 +34,27 @@ jobs:
       - run: rustup target add aarch64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-bin: true
-      - run: cargo install cargo-apk --locked
-      - name: Build with a disposable CI signing key
+          key: android
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: Build APK, sign with a disposable CI key and check it
         run: |
-          export ANDROID_HOME ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
-          export ANDROID_NDK="$ANDROID_NDK_ROOT"
-          export CARGO_APK_RELEASE_KEYSTORE="$RUNNER_TEMP/ci.p12"
-          export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
-          keytool -genkeypair -keystore "$CARGO_APK_RELEASE_KEYSTORE" -storepass:env CARGO_APK_RELEASE_KEYSTORE_PASSWORD -alias ci -keyalg RSA -dname "CN=SimpleCoding CI" -validity 30
-          cargo apk build -p simplecoding-mobile --release --lib
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
+          android/build.sh release
+          CI_KEY_PASSWORD="$(openssl rand -hex 16)"
+          export CI_KEY_PASSWORD
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.p12" -storetype PKCS12 -storepass:env CI_KEY_PASSWORD -alias ci -keyalg RSA -dname "CN=SimpleCoding CI" -validity 30
+          build_tools="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          "$build_tools/zipalign" -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$build_tools/apksigner" sign --ks "$RUNNER_TEMP/ci.p12" --ks-pass env:CI_KEY_PASSWORD --out "$RUNNER_TEMP/simplecoding.apk" "$RUNNER_TEMP/aligned.apk"
+          android/verify.sh "$RUNNER_TEMP/simplecoding.apk"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: simplecoding-android
-          path: target/release/apk/simplecoding.apk
+          path: ${{ runner.temp }}/simplecoding.apk
           if-no-files-found: error

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Push-token och Firebase-nyckel hör till den här telefonen. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="push.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="push.xml" />
+    </device-transfer>
+</data-extraction-rules>

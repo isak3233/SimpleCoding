@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Push-token och Firebase-nyckel hör till den här telefonen. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="push.xml" />
+</full-backup-content>

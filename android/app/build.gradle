@@ -1,0 +1,66 @@
+plugins {
+    id "com.android.application"
+}
+
+// Versionen står bara i workspace-filen Cargo.toml.
+def cargo = rootProject.file("../Cargo.toml").text
+def found = cargo =~ /(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)/
+if (!found.find()) {
+    throw new GradleException("No workspace version in Cargo.toml")
+}
+def (major, minor, patch) = (1..3).collect { found.group(it) as int }
+if (major > 255 || minor > 255 || patch > 255) {
+    throw new GradleException("versionCode needs every version part below 256")
+}
+
+android {
+    namespace "io.github.isak3233.simplecoding"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "io.github.isak3233.simplecoding"
+        minSdk 28
+        targetSdk 34
+        // cargo-apk använde (1 << 24) + semver. 2 << 24 ligger över alla sådana släpp.
+        versionCode((2 << 24) | (major << 16) | (minor << 8) | patch)
+        versionName "${major}.${minor}.${patch}"
+        ndk {
+            // Släpp är bara arm64. Emulatortesterna bygger med -Pabi=x86_64.
+            abiFilters((project.findProperty("abi") ?: "arm64-v8a") as String)
+        }
+    }
+
+    sourceSets.main {
+        // Appikonen delas med crates/mobile.
+        res.srcDirs = ["src/main/res", "../../crates/mobile/res"]
+        // android/build.sh lägger libsimplecoding_mobile.so här.
+        jniLibs.srcDirs = ["../build/jniLibs"]
+    }
+
+    buildTypes {
+        release {
+            // Ingen signering här: APK:n signeras med apksigner efteråt.
+            minifyEnabled false
+            proguardFiles "proguard-rules.pro"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        // Komprimerat bibliotek som packas upp vid installation, som med cargo-apk.
+        jniLibs.useLegacyPackaging = true
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+}
+
+dependencies {
+    implementation "com.google.firebase:firebase-messaging:25.0.1"
+}

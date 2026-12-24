@@ -398,6 +398,11 @@ Rendera UI:t till PNG utan skärm:
 SIMPLECODING_SCREENSHOT=/tmp/shots cargo run -p simplecoding
 ```
 
+Android-appen byggs på x86_64-Linux med Android SDK, NDK och JDK 17 (`ANDROID_HOME`,
+`ANDROID_NDK_ROOT`, `JAVA_HOME`): `rustup target add aarch64-linux-android` och sedan
+`android/build.sh release`. Cargo bygger det nativa biblioteket och Gradle-projektet i
+`android/` paketerar en osignerad APK (`android/build.sh debug` ger en signerad för test).
+
 ## Ny release
 
 ```sh
