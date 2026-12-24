@@ -165,10 +165,21 @@ Slutar turen före ekot går det med en senare. Codex och Antigravity får sina 
 Klienten väljer `id`, sparar meddelandet i en utkorg tills `received` eller kön visar
 att daemonen har det, och skickar igen efter återanslutning. Samma id läggs bara till en gång.
 
+### Byta inställningar
+
+```
+→ {"type":"set_settings","session_id":"…","settings":{"model":"…","effort":"…","yolo":false}}
+← {"type":"settings_saved","session_id":"…"}
+```
+
+Bytet gäller även köade meddelanden. Klienten håller nya meddelanden tills svaret kommit.
+Stängs Full access av under en tur lämnas inget mer från kön till den turen.
+
 ### Ta bort chattar
 
-`{"type":"delete_session","session_id":"…"}` stoppar chatten och dess hjälpare och lämnar
-en gravsten: den listas, startas och återupplivas aldrig igen. `sessions` har
+`{"type":"delete_session","session_id":"…"}` stoppar chatten och dess hjälpare, raderar
+historiken och lämnar en gravsten: den listas, startas och återupplivas aldrig igen. Med
+`"keep_history":true` göms chatten bara; det används för chattar som raderats i äldre appar. `sessions` har
 `"deleted":[…]` (de 500 senaste), så att alla klienter tar bort den. Telefonen tar bort
 en chat på datorn med `computer_delete`.
 
