@@ -14,6 +14,9 @@ export struct Row {
     title: string,
     detail: string,
     folder: string,
+    // Headings for a computer's chats: the computer, then each project under it.
+    computer: string,
+    project: string,
     path: string,
     active: bool,
     helper-total: int,
@@ -1091,6 +1094,16 @@ export component Phone inherits Window {
                                 padding-top: 18px; padding-bottom: 6px;
                                 Label { text: row.folder; font-size: 20px; font-weight: 700; }
                                 Hint { text: row.path; }
+                            }
+                            if row.kind == "chat" && row.computer != "": VerticalLayout {
+                                padding-top: 18px;
+                                Label { text: row.computer; font-size: 20px; font-weight: 700; }
+                            }
+                            if row.kind == "chat" && row.project != "": VerticalLayout {
+                                padding-top: row.computer != "" ? 0px : 10px;
+                                padding-bottom: 4px;
+                                Label { text: row.project; font-weight: 700; }
+                                if row.path != "": Hint { text: row.path; }
                             }
                             if row.kind == "chat": ChatRowItem {
                                 item: row;

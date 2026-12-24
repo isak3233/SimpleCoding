@@ -313,6 +313,15 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     save(1, "mobile-approval-list-light.png")?;
     w.invoke_preview_dark();
     let computer_id = Uuid::new_v4();
+    // A Windows computer with two projects, one of them with a long name and path.
+    let mut desktop = sessions.clone();
+    for (s, folder) in desktop[2..].iter_mut().zip([
+        r"C:\Users\alex\code\SimpleCoding",
+        r"C:\Users\alex\Documents\Clients\Northwind\quarterly-planning-dashboard-rewrite",
+        r"C:\Users\alex\code\SimpleCoding",
+    ]) {
+        s.workdir = folder.into();
+    }
     let computers = Computers {
         hosts: vec![sc_core::protocol::ComputerInfo {
             computer_id,
@@ -321,19 +330,22 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             online: true,
             last_seen: sc_core::now(),
         }],
-        sessions: HashMap::from([(computer_id, sessions[2..].to_vec())]),
+        sessions: HashMap::from([(computer_id, desktop[2..].to_vec())]),
         current: None,
     };
     show_sessions(
         &w,
-        sessions.clone(),
-        &sessions,
+        desktop.clone(),
+        &desktop[..2],
         &computers,
         &HashMap::new(),
         &empty_cache,
         &empty_helpers,
     );
     save(1, "computers.png")?;
+    w.invoke_preview_light();
+    save(1, "computers-light.png")?;
+    w.invoke_preview_dark();
     show_sessions(
         &w,
         sessions.clone(),
@@ -1832,6 +1844,141 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
 
     let _ = PointerEventButton::Left;
     w.hide()?;
+    Ok(())
+}
+
+#[test]
+fn computer_chats_are_grouped_by_project() -> Result<()> {
+    use sc_core::protocol::{ComputerCapabilities, ComputerInfo, ComputerProject};
+    slint::platform::set_platform(Box::new(Headless))?;
+    let w = Phone::new()?;
+    let chat = |title: &str, folder: &str, at: i64| {
+        let mut s = session(folder, 0, "", false);
+        s.title = title.into();
+        s.updated_at = at;
+        s
+    };
+    let project = |name: &str, path: &str| ComputerProject {
+        project_id: Uuid::new_v4(),
+        name: name.into(),
+        path: path.into(),
+        workflows: vec![],
+    };
+    let host = |id: u128, name: &str, projects| ComputerInfo {
+        computer_id: Uuid::from_u128(id),
+        name: name.into(),
+        capabilities: ComputerCapabilities {
+            projects,
+            ..Default::default()
+        },
+        online: true,
+        last_seen: 0,
+    };
+    let now = sc_core::now();
+    let vm = chat("vm", "/srv/repo", now - 900);
+    let old_a = chat("old a", "/home/a/app", now - 500);
+    let b = chat("b", "/home/b/app/", now - 300);
+    let new_a = chat("new a", "/home/a/app/", now - 100);
+    let win = chat("win", r"C:\Code\Site", now - 400);
+    let win_again = chat("win again", "c:/code/site/", now - 600);
+    let other = chat("other", r"D:\work\tool\", now - 700);
+    let mut old = chat("archived", r"C:\Code\Site", now - 800);
+    old.archived = true;
+    let studio = vec![old_a.clone(), b.clone(), new_a.clone()];
+    let pc = vec![win.clone(), win_again.clone(), other.clone(), old.clone()];
+    let mut computers = Computers {
+        hosts: vec![
+            host(1, "Studio", vec![project("App", "/home/a/app")]),
+            host(2, "PC", vec![project("Website", r"C:\Code\Site\")]),
+        ],
+        sessions: HashMap::from([
+            (Uuid::from_u128(1), studio.clone()),
+            (Uuid::from_u128(2), pc.clone()),
+        ]),
+        current: None,
+    };
+    let mut all = vec![vm.clone()];
+    all.extend(studio);
+    all.extend(pc);
+    let show = |sessions: &[SessionInfo], computers: &Computers| {
+        show_sessions(
+            &w,
+            sessions.to_vec(),
+            std::slice::from_ref(&vm),
+            computers,
+            &HashMap::new(),
+            &sync::Cache::default(),
+            &helpers::ListHelpers::default(),
+        );
+        let rows: Vec<_> = w.get_rows().iter().collect();
+        rows.iter()
+            .map(|r| {
+                [&r.title, &r.computer, &r.project, &r.folder, &r.path]
+                    .map(SharedString::to_string)
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        show(&all, &computers),
+        [
+            "vm|||repo|/srv/repo",
+            "new a|Studio · Online|App||/home/a/app/",
+            "old a||||",
+            // The same folder name elsewhere is another project.
+            "b||app||/home/b/app/",
+            r"win|PC · Online|Website||C:\Code\Site",
+            "win again||||",
+            r"other||tool||D:\work\tool\",
+        ]
+    );
+    assert_eq!(
+        w.get_rows().row_data(1).unwrap().detail,
+        "Claude Code   ·   1m ago"
+    );
+    assert_eq!(
+        w.get_archived_rows().row_data(0).unwrap().detail,
+        "PC · Website · Claude Code · 13m ago"
+    );
+
+    // The headings follow when the chats change places.
+    for s in &mut all {
+        if s.session_id == old_a.session_id {
+            s.updated_at = now;
+        }
+        if s.session_id == other.session_id {
+            s.updated_at = now;
+        }
+    }
+    all.retain(|s| s.session_id != win.session_id);
+    assert_eq!(
+        show(&all, &computers)[1..],
+        [
+            "old a|Studio · Online|App||/home/a/app",
+            "new a||||",
+            "b||app||/home/b/app/",
+            r"other|PC · Online|tool||D:\work\tool\",
+            "win again||Website||c:/code/site/",
+        ]
+    );
+
+    // Offline, a synced row only has the project's name.
+    computers.hosts[0].online = false;
+    let synced: Vec<_> = [(&old_a, "App"), (&b, "my/app")]
+        .map(|(s, name)| {
+            let mut s = s.clone();
+            s.workdir = name.into();
+            s
+        })
+        .into();
+    assert_eq!(
+        show(&synced, &computers),
+        ["b|Studio · Offline|my/app||", "old a||App||"]
+    );
+    computers.hosts[0].online = true;
+    assert_eq!(show(&all, &computers)[0], "vm|||repo|/srv/repo");
+    assert_eq!(w.get_rows().row_count(), 6);
     Ok(())
 }
 

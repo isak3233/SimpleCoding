@@ -9,6 +9,52 @@ pub(super) fn heading(h: &ComputerInfo) -> String {
     )
 }
 
+/// A project as the chat list shows it under a computer.
+pub(super) struct Project<'a> {
+    pub name: &'a str,
+    /// Empty for a synced row, whose workdir is only the project's name.
+    pub path: &'a str,
+    /// The same for every spelling of one folder.
+    pub key: String,
+}
+
+fn windows_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic())
+}
+
+fn path_key(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if windows_drive(path) {
+        trimmed.replace('/', "\\").to_lowercase()
+    } else if trimmed.is_empty() {
+        path.into()
+    } else {
+        trimmed.into()
+    }
+}
+
+pub(super) fn project<'a>(h: &'a ComputerInfo, workdir: &'a str) -> Project<'a> {
+    if !(workdir.starts_with('/') || workdir.starts_with("\\\\") || windows_drive(workdir)) {
+        return Project {
+            name: workdir,
+            path: "",
+            key: workdir.into(),
+        };
+    }
+    let key = path_key(workdir);
+    let name = h
+        .capabilities
+        .projects
+        .iter()
+        .find(|p| path_key(&p.path) == key)
+        .map_or_else(|| basename(workdir), |p| p.name.as_str());
+    Project {
+        name,
+        path: workdir,
+        key,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Computers {
     pub hosts: Vec<ComputerInfo>,

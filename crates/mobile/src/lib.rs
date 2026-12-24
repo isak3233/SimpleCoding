@@ -175,10 +175,13 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
         used_effort: None,
     }
 }
+/// The last part of a path, from this computer or from a Windows one.
 fn basename(folder: &str) -> &str {
-    Path::new(folder)
-        .file_name()
-        .and_then(|n| n.to_str())
+    folder
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|n| !n.is_empty())
         .unwrap_or(folder)
 }
 fn can_archive(session_id: Uuid, daemon: &[SessionInfo], computers: &Computers) -> bool {
@@ -191,7 +194,8 @@ fn can_delete(session_id: Uuid, daemon: &[SessionInfo], computers: &Computers) -
             .owner(session_id)
             .is_some_and(|h| h.online && h.capabilities.can_delete)
 }
-/// Splits chats into active (grouped by folder/computer) and archived (newest first).
+/// Splits chats into active (grouped by folder, or computer and project) and archived
+/// (newest first).
 fn partition_sessions(
     sessions: Vec<SessionInfo>,
     computers: &Computers,
@@ -206,10 +210,24 @@ fn partition_sessions(
         }
     }
     active.sort_by_key(|s| folders.iter().position(|f| f.as_str() == s.workdir));
-    active.sort_by_key(|s| {
+    let group = |s: &SessionInfo| {
         computers
             .owner(s.session_id)
-            .map(|h| (h.computer_id, std::cmp::Reverse(s.updated_at)))
+            .map(|h| (h.computer_id, computers::project(h, &s.workdir).key))
+    };
+    // A computer's projects come in the order of their latest chat.
+    let mut latest = HashMap::new();
+    for s in &active {
+        if let Some(key) = group(s) {
+            let at = latest.entry(key).or_insert(s.updated_at);
+            *at = s.updated_at.max(*at);
+        }
+    }
+    active.sort_by_cached_key(|s| {
+        group(s).map(|key| {
+            let project_at = std::cmp::Reverse(latest[&key]);
+            (key.0, project_at, key.1, std::cmp::Reverse(s.updated_at))
+        })
     });
     archived.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     (active, archived)
@@ -375,11 +393,17 @@ fn show_sessions(
     let (active, archived) = partition_sessions(sessions, computers);
     let mut last = "";
     let mut previous = None;
+    let mut last_project = String::new();
     let mut rows = vec![];
     for s in &active {
         let time = age_label(s.updated_at);
         let host = computers.owner(s.session_id);
         let owner = host.map(|h| h.computer_id);
+        let new_computer = previous != owner;
+        let project = host.map(|h| computers::project(h, &s.workdir));
+        let new_project = project
+            .as_ref()
+            .filter(|p| new_computer || p.key != last_project);
         let chat = Row {
             kind: "chat".into(),
             id: s.session_id.to_string().into(),
@@ -390,26 +414,21 @@ fn show_sessions(
             } else {
                 s.title.as_str().into()
             },
-            detail: if host.is_some() {
-                format!("{} · {} · {time}", basename(&s.workdir), s.provider.label()).into()
-            } else {
-                format!("{}   ·   {time}", s.provider.label()).into()
-            },
-            folder: if let Some(h) = host {
-                if previous == owner {
-                    "".into()
-                } else {
-                    computers::heading(h).into()
-                }
-            } else if s.workdir == last {
+            detail: format!("{}   ·   {time}", s.provider.label()).into(),
+            computer: host
+                .filter(|_| new_computer)
+                .map(|h| computers::heading(h).into())
+                .unwrap_or_default(),
+            project: new_project.map(|p| p.name.into()).unwrap_or_default(),
+            folder: if host.is_some() || s.workdir == last {
                 "".into()
             } else {
                 basename(&s.workdir).into()
             },
-            path: if host.is_some() {
-                "Local chats".into()
-            } else {
-                s.workdir.as_str().into()
+            path: match new_project {
+                Some(p) => p.path.into(),
+                None if host.is_some() => "".into(),
+                None => s.workdir.as_str().into(),
             },
             active: s.running,
             archived: false,
@@ -420,6 +439,7 @@ fn show_sessions(
         source.push(&mut rows, s, chat);
         last = &s.workdir;
         previous = owner;
+        last_project = project.map(|p| p.key).unwrap_or_default();
     }
     let mut archived_rows = Vec::new();
     for s in &archived {
@@ -439,7 +459,7 @@ fn show_sessions(
                 format!(
                     "{} · {} · {} · {time}",
                     h.name,
-                    basename(&s.workdir),
+                    computers::project(h, &s.workdir).name,
                     s.provider.label()
                 )
                 .into()
