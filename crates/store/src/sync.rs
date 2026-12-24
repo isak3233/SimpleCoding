@@ -448,7 +448,7 @@ impl ServerStore {
         sc_core::private::database(path);
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(10))?;
-        c.pragma_update(None, "journal_mode", "WAL")?;
+        crate::use_wal(&c)?;
         Self::init(c)
     }
 

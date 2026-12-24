@@ -114,6 +114,23 @@ pub struct UsageTotal {
 
 pub struct Store(pub(crate) Connection);
 
+/// Byter till WAL. Öppnar flera en ny databas samtidigt svarar SQLite "locked" direkt,
+/// utan att vänta enligt `busy_timeout`, så här väntar vi själva.
+pub(crate) fn use_wal(c: &Connection) -> Result<()> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match c.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// En beställd hjälpagent. `spec.session_id` är ledarens chat.
 #[derive(Debug, Clone)]
 pub struct TaskRequest {
@@ -234,7 +251,7 @@ impl Store {
         sc_core::private::database(path);
         let c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(10))?;
-        c.pragma_update(None, "journal_mode", "WAL")?;
+        use_wal(&c)?;
         Self::init(c)
     }
 

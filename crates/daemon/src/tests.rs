@@ -2077,7 +2077,13 @@ mod helper_chats {
             })
         }
 
+        /// Beställningar hämtas bara medan ledaren kör.
         fn delegate(&self, mcp: &sc_mcp::Server, task: &str, wait: u64) -> Task {
+            let mut leader = spec("SOV");
+            leader.session_id = self.leader;
+            leader.workdir = self.work.clone();
+            // Kör ledaren redan händer inget.
+            let _ = self.daemon.start(leader);
             let reply = mcp
                 .handle(
                     &serde_json::json!({"id": 1, "method": "tools/call", "params": {
@@ -2170,11 +2176,6 @@ mod helper_chats {
         let s = setup();
         let mcp = s.mcp(Duration::from_secs(60));
         let done = s.delegate(&mcp, "hello", 20);
-
-        let mut leader = spec("SOV");
-        leader.session_id = s.leader;
-        leader.workdir = s.work.clone();
-        s.daemon.start(leader).unwrap();
         let running = s.delegate(&mcp, "SOV", 0);
         assert_eq!(running.status, RunStatus::Running);
         let mut user = spec("SOV");

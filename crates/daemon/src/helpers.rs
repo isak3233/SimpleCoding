@@ -15,9 +15,12 @@ pub(super) fn serve(daemon: std::sync::Weak<Daemon>) {
         // Samma anslutning hela tiden, i stället för att öppna databasen vid varje varv.
         let mut store = None;
         while let Some(d) = daemon.upgrade() {
-            store = store.or_else(|| d.store());
-            if let Some(store) = &store {
-                d.host_helpers(store);
+            // Beställningar och avbrott kommer bara från en körande ledare.
+            if !d.runs.lock().unwrap().is_empty() {
+                store = store.or_else(|| d.store());
+                if let Some(store) = &store {
+                    d.host_helpers(store);
+                }
             }
             drop(d);
             std::thread::sleep(POLL);
