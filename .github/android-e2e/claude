@@ -8,8 +8,10 @@ import time
 import select
 
 stream = "--input-format" in sys.argv
+# Unbuffered, so that select() below sees every line that has not been read.
+stdin = open(0, "rb", buffering=0, closefd=False)
 def read_prompt():
-    msg = json.loads(sys.stdin.readline())
+    msg = json.loads(stdin.readline())
     assert msg["type"] == "user" and msg["message"]["role"] == "user"
     return msg["message"]["content"]
 
@@ -32,6 +34,10 @@ else:
 
 print(json.dumps({"type": "system", "subtype": "init", "session_id": "c1"}))
 sys.stdout.flush()
+if stream:
+    # The app asks for the settings right after init.
+    msg = json.loads(stdin.readline())
+    assert msg["request"]["subtype"] == "get_settings", msg
 if prompt == "From_folder_browser":
     assert sys.argv[sys.argv.index("--permission-prompt-tool")+1] == "stdio"
     for request_id in ["first", "second"]:
@@ -39,7 +45,7 @@ if prompt == "From_folder_browser":
         print(json.dumps({"type": "control_request", "request_id": request_id, "request": {
             "subtype": "can_use_tool", "tool_name": "Bash", "input": tool_input
         }}), flush=True)
-        msg = json.loads(sys.stdin.readline())
+        msg = json.loads(stdin.readline())
         assert msg["type"] == "control_response"
         response = msg["response"]
         assert response["request_id"] == request_id and response["subtype"] == "success"
@@ -52,7 +58,7 @@ if prompt == "From_folder_browser":
             print(result["behavior"], file=f)
 elif stream:
     duration = {"Hello_from_phone": 10, "Queue_controls": 30}.get(prompt, 3)
-    if select.select([sys.stdin], [], [], duration)[0]:
+    if select.select([stdin], [], [], duration)[0]:
         reply = "Injected: " + read_prompt()
 print(json.dumps({"type": "assistant", "message": {
     "content": [{"type": "text", "text": reply}]
