@@ -2788,7 +2788,7 @@ export component Phone inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            if root.computer == "": Action {
+                            if root.computer == "" && root.helper-title == "": Action {
                                 height: 46px;
                                 horizontal-stretch: 1;
                                 caption: "Workflows…";
