@@ -40,6 +40,8 @@ public final class Push {
     private static final String TAG = "SimpleCodingPush";
     private static final String PREFS = "push";
     private static final String[] CONFIG = {"projectId", "appId", "apiKey", "senderId"};
+    /** Daemonens testnotis hör inte till någon chat. */
+    private static final String TEST_SESSION = "00000000-0000-0000-0000-000000000000";
     private static final int NOTIFICATION_ID = 1;
     private static final int PERMISSION_REQUEST = 43;
     private static final Pattern UUID = Pattern.compile(
@@ -203,7 +205,8 @@ public final class Push {
                     || sessionId == null
                     || !UUID.matcher(sessionId).matches()
                     || config(c) == null
-                    || App.inForeground()) {
+                    // Testnotisen skickas från appen och ska synas även där.
+                    || (App.inForeground() && !TEST_SESSION.equals(sessionId))) {
                 return;
             }
             String channel;
