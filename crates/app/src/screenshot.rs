@@ -85,9 +85,16 @@ fn mode_and_plan_views(
     let both = |name: &str| -> Result<()> {
         for theme in ["light", "dark"] {
             w.invoke_set_dark(theme == "dark");
-            // Två varv: först ändringshanterarna, sedan layouten de påverkar.
-            slint::platform::update_timers_and_animations();
-            w.window().take_snapshot()?;
+            // Flera varv: först ändringshanterarna, sedan layouten de påverkar.
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot()?;
+            }
+            let (at, bottom) = (w.invoke_chat_scroll_pos(), w.invoke_chat_scroll_bottom());
+            ensure!(
+                (at - bottom).abs() < 1.0,
+                "{name}: chat at {at}, not at its end {bottom}"
+            );
             save(&format!("{name}-{theme}.png"))?;
         }
         Ok(())
@@ -2947,6 +2954,53 @@ fn desktop_notifications_for_local_and_vm_chats() -> Result<()> {
     assert!(sent().is_empty(), "finished while disconnected");
     w.hide()?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_modes_plans_and_delete() -> Result<()> {
+    if std::env::var_os("SC_MODES_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "screenshot::desktop_modes_plans_and_delete"])
+            .env("SC_MODES_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/long", Target::Local);
+    store.upsert_project(&project)?;
+    let long = Session::new(&project, Provider::Claude);
+    store.upsert_session(&long)?;
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    // Från en lång chat till en kort: den korta ska synas från början.
+    for i in 0..30 {
+        app.transcript(long.id)
+            .add(Role::Assistant, "", &format!("Step {i}"));
+    }
+    app.select_chat(long.id);
+    w.window().take_snapshot()?;
+    let dir = std::env::var_os("SC_SHOT_DIR").map(std::path::PathBuf::from);
+    mode_and_plan_views(&mut app, &w, &|name| {
+        let Some(dir) = &dir else { return Ok(()) };
+        let pixels = w.window().take_snapshot()?;
+        image::save_buffer(
+            dir.join(name),
+            pixels.as_bytes(),
+            pixels.width(),
+            pixels.height(),
+            image::ColorType::Rgba8,
+        )?;
+        Ok(())
+    })
 }
 
 #[cfg(all(test, unix))]
