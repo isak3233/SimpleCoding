@@ -1,4 +1,4 @@
-# Nästa version (inte släppt): körlägen, notiser, kö mellan stegen och hjälpagenter som chattar
+# SimpleCoding v0.20.0: körlägen, notiser, kö mellan stegen och hjälpagenter som chattar
 
 Senast uppdaterad 2026-12-24. Kod: Claude Sonnet och Antigravity. Planering, granskning och sammanslagning: Opus.
 - **Skrivfältet** på datorn får rullist när texten blir lång. Chattexten kan zoomas (Ctrl/Cmd och +, -, 0 eller scrollhjul).
@@ -11,7 +11,7 @@ Senast uppdaterad 2026-12-24. Kod: Claude Sonnet och Antigravity. Planering, gra
 - **Radera** på datorn och mobilen, med fråga först men inte igen inom fem sekunder. Raderade chattar kommer inte tillbaka.
 - **Mobilen:** *New chat* öppnar en tom chatt direkt, och inställningarna ändras i chatten. Mindre infotext överallt.
 - **CI:** grenar `ci/**` testas på GitHub Actions (ca 5 minuter).
-Ej verifierat: riktig telefon och riktiga notiser på Windows/macOS. Kräver den nya daemonen på VM:en.
+Ej verifierat: riktig telefon och riktiga notiser på Windows/macOS. Kräver daemon v0.20.0.
 
 ---
 
