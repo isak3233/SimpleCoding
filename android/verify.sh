@@ -14,7 +14,7 @@ code=$(((2 << 24) | (major << 16) | (minor << 8) | patch))
 "$tools/aapt2" dump badging "$apk" | tee "$work/badging"
 "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" | tee "$work/manifest"
 grep -q "^package: name='io.github.isak3233.simplecoding' versionCode='$code' versionName='$version'" "$work/badging" || fail "wrong package or version"
-grep -qx "sdkVersion:'28'" "$work/badging" || fail "wrong minSdk"
+grep -qxE "(minSdkVersion|sdkVersion):'28'" "$work/badging" || fail "wrong minSdk"
 grep -qx "targetSdkVersion:'34'" "$work/badging" || fail "wrong targetSdk"
 grep -qx "native-code: 'arm64-v8a'" "$work/badging" || fail "not arm64 only"
 for permission in INTERNET REQUEST_INSTALL_PACKAGES CAMERA VIBRATE POST_NOTIFICATIONS; do
