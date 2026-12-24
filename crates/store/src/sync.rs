@@ -157,9 +157,7 @@ fn read_dirty(c: &Connection, t: &TableDef) -> Result<Vec<Change>> {
     // Hjälpagenternas chattar lämnar aldrig datorn; andra enheter skulle visa dem som chattar.
     let local_only = match t.name {
         "sessions" => " AND parent IS NULL",
-        "messages" => {
-            " AND session_id NOT IN (SELECT id FROM sessions WHERE parent IS NOT NULL)"
-        }
+        "messages" => " AND session_id NOT IN (SELECT id FROM sessions WHERE parent IS NOT NULL)",
         _ => "",
     };
     let sql = format!(

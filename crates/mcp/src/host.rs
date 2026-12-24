@@ -124,11 +124,7 @@ impl HelperTurn {
                 if !self.logged && !self.text.trim().is_empty() {
                     push_log(&mut t.log, "Text", &self.text);
                 }
-                push_log(
-                    &mut t.log,
-                    "Tool",
-                    &format!("{name} {}", first_line(input)),
-                );
+                push_log(&mut t.log, "Tool", &format!("{name} {}", first_line(input)));
                 self.text.clear();
                 self.logged = false;
                 true

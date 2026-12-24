@@ -1136,9 +1136,10 @@ mod queues {
         let (id, dir) = gated(&d, "HOLD");
         d.set_mode(id, RunMode::Plan).unwrap();
         add(&d, id, "next");
+        let key = d.log.lock().unwrap().queue(id).unwrap().0[0].id;
         d.change(ClientMsg::QueueSendNow {
             session_id: id,
-            id: d.log.lock().unwrap().queue(id).unwrap().0[0].id,
+            id: key,
         })
         .unwrap();
         assert_eq!(queue(&d, id), owned(&[("next", false)]));
@@ -2078,9 +2079,11 @@ mod helper_chats {
 
         fn delegate(&self, mcp: &sc_mcp::Server, task: &str, wait: u64) -> Task {
             let reply = mcp
-                .handle(&serde_json::json!({"id": 1, "method": "tools/call", "params": {
+                .handle(
+                    &serde_json::json!({"id": 1, "method": "tools/call", "params": {
                     "name": "delegate_to_claude",
-                    "arguments": {"task": task, "readonly": true, "wait_seconds": wait}}}))
+                    "arguments": {"task": task, "readonly": true, "wait_seconds": wait}}}),
+                )
                 .unwrap();
             assert_eq!(reply["result"]["isError"], false, "{reply}");
             self.store().tasks(self.leader).unwrap().pop().unwrap()

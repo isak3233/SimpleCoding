@@ -130,7 +130,11 @@ impl Daemon {
 
     /// Gör en hjälpagents tur till en vanlig chattur: aldrig delegering, alltid i dess egen
     /// mapp. Returnerar uppgiften om `run` gäller en hjälpagent.
-    pub(super) fn helper_turn(&self, store: &Store, run: &mut RunSpec) -> Result<Option<Task>, String> {
+    pub(super) fn helper_turn(
+        &self,
+        store: &Store,
+        run: &mut RunSpec,
+    ) -> Result<Option<Task>, String> {
         let id = run.session_id;
         let Some(task) = store.task(id).map_err(|e| e.to_string())? else {
             return Ok(None);

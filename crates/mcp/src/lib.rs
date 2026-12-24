@@ -476,9 +476,7 @@ impl Server {
     fn reserve(&self, task_id: Uuid) -> Result<()> {
         let store = self.store()?;
         let mut mine = self.mine.lock().unwrap();
-        mine.retain(|id, ordered| {
-            !*ordered || !matches!(store.task_request_state(*id), Ok(None))
-        });
+        mine.retain(|id, ordered| !*ordered || !matches!(store.task_request_state(*id), Ok(None)));
         if mine.len() >= MAX_CONCURRENT {
             anyhow::bail!("Already running {MAX_CONCURRENT} helpers. Wait for one to finish.");
         }
@@ -486,7 +484,13 @@ impl Server {
         Ok(())
     }
 
-    fn order(&self, task_id: Uuid, provider: Provider, task_text: &str, args: &Value) -> Result<()> {
+    fn order(
+        &self,
+        task_id: Uuid,
+        provider: Provider,
+        task_text: &str,
+        args: &Value,
+    ) -> Result<()> {
         let workdir = self.helper_dir(args["workdir"].as_str())?;
         let readonly = args["readonly"].as_bool().unwrap_or(false);
         let worktree = if readonly {

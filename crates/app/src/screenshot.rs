@@ -2160,6 +2160,8 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
     let back = Rc::new(std::cell::Cell::new(false));
     let pressed = back.clone();
     w.on_back_to_parent(move || pressed.set(true));
+    w.invoke_focus_input();
+    pump(&w)?;
     w.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Escape.into(),
     });
@@ -3018,9 +3020,11 @@ echo '{"type":"result","is_error":false,"usage":{}}'
         let (server, task) = (server.clone(), task.to_string());
         std::thread::spawn(move || {
             let reply = server
-                .handle(&serde_json::json!({"id": 1, "method": "tools/call", "params": {
+                .handle(
+                    &serde_json::json!({"id": 1, "method": "tools/call", "params": {
                     "name": "delegate_to_claude",
-                    "arguments": {"task": task, "readonly": true, "wait_seconds": wait}}}))
+                    "arguments": {"task": task, "readonly": true, "wait_seconds": wait}}}),
+                )
                 .unwrap();
             reply["result"]["content"][0]["text"].to_string()
         })
@@ -3039,7 +3043,10 @@ echo '{"type":"result","is_error":false,"usage":{}}'
     let call = delegate("first task", 30);
     pump(&mut app, &|_| call.is_finished());
     let reply = call.join().unwrap();
-    assert!(reply.contains("status: done") && reply.contains("answer"), "{reply}");
+    assert!(
+        reply.contains("status: done") && reply.contains("answer"),
+        "{reply}"
+    );
     let helper = app.store.tasks(chat.id)?[0].id;
     pump(&mut app, &|app| !app.has_run(helper));
     let rows = |app: &App| -> Vec<(Role, String)> {
@@ -3047,6 +3054,8 @@ echo '{"type":"result","is_error":false,"usage":{}}'
             .messages(helper)
             .unwrap()
             .into_iter()
+            // Förbrukningen står som en egen rad, som i alla chattar.
+            .filter(|m| m.role != Role::Info)
             .map(|m| (m.role, m.body))
             .collect()
     };
@@ -3079,7 +3088,10 @@ echo '{"type":"result","is_error":false,"usage":{}}'
     assert_eq!(app.store.task(helper)?.unwrap().status, RunStatus::Done);
     assert_eq!(rows(&app).len(), 4);
     let calls = std::fs::read_to_string(data.join("calls"))?;
-    assert!(calls.lines().nth(1).unwrap().contains("--resume=h1"), "{calls}");
+    assert!(
+        calls.lines().nth(1).unwrap().contains("--resume=h1"),
+        "{calls}"
+    );
 
     // Ett meddelande till en körande hjälpagent läggs in i turen.
     let call = delegate("HOLD", 30);
@@ -3109,7 +3121,10 @@ echo '{"type":"result","is_error":false,"usage":{}}'
     });
     call.join().unwrap();
     let third = app.store.tasks(chat.id)?[2].id;
-    app.on_output(chat.id, sc_adapters::process::RunOutput::Exit(RunStatus::Done));
+    app.on_output(
+        chat.id,
+        sc_adapters::process::RunOutput::Exit(RunStatus::Done),
+    );
     pump(&mut app, &|app| !app.has_run(third));
     let cancelled = app.store.task(third)?.unwrap();
     assert_eq!(
@@ -3154,7 +3169,7 @@ fn desktop_opens_helpers_without_a_transcript() -> Result<()> {
     let mut app = App::new(w.clone_strong(), store, Default::default());
     let task = app_store_task(&app, chat);
     app.select_task(task);
-    assert_eq!(w.get_helper_parent().is_empty(), false);
+    assert!(!w.get_helper_parent().is_empty());
     let messages = app.store.messages(task)?;
     assert_eq!(messages[0].role, Role::User);
     assert!(messages.iter().any(|m| m.role == Role::Tool));

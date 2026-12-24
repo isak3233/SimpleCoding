@@ -520,7 +520,10 @@ fn helpers_are_cancelled_when_the_leader_ends() {
     assert!(text.contains("status: running"), "{text}");
     s.shutdown();
     let store = Store::open(&s.ctx.db).unwrap();
-    assert_eq!(store.tasks(session).unwrap()[0].status, RunStatus::Cancelled);
+    assert_eq!(
+        store.tasks(session).unwrap()[0].status,
+        RunStatus::Cancelled
+    );
 }
 
 #[cfg(unix)]
