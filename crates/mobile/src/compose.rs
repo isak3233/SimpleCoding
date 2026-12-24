@@ -1094,8 +1094,10 @@ mod tests {
         let deleted: Vec<_> = sent(&mut rx);
         assert_eq!(
             deleted,
-            [first.session_id, second.session_id]
-                .map(|session_id| ClientMsg::DeleteSession { session_id })
+            [first.session_id, second.session_id].map(|session_id| ClientMsg::DeleteSession {
+                session_id,
+                keep_history: false
+            })
         );
 
         a.open(&w, Chat::new(agy.clone(), None, None));

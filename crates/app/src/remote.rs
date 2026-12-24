@@ -541,10 +541,28 @@ pub fn queue_add(
     }
 }
 
-/// Ber VM:en ta bort chattarna. Går det inte nu görs det när VM:en listar dem igen.
+/// Användaren har raderat chatten: även VM:ens historik ska bort. Utan markeringen, som
+/// för chattar raderade i äldre versioner, göms den bara.
+fn erase_key(id: Uuid) -> String {
+    format!("remote_erase:{id}")
+}
+
+fn erases(app: &App, id: Uuid) -> bool {
+    app.store
+        .meta(&erase_key(id))
+        .is_ok_and(|v| v.as_deref() == Some("1"))
+}
+
+/// Ber VM:en ta bort chattarna som användaren raderat. Går det inte nu görs det när VM:en
+/// listar dem igen.
 pub fn delete_sessions(app: &mut App, name: &str, ids: &[Uuid]) {
     if ids.is_empty() {
         return;
+    }
+    for &id in ids {
+        if let Err(e) = app.store.set_meta(&erase_key(id), "1") {
+            app.status(e.to_string());
+        }
     }
     if let Err(e) = connection(app, name) {
         app.status(e);
@@ -554,12 +572,16 @@ pub fn delete_sessions(app: &mut App, name: &str, ids: &[Uuid]) {
 }
 
 fn send_deletes(app: &mut App, name: &str, ids: &[Uuid]) {
+    let ids: Vec<(Uuid, bool)> = ids.iter().map(|&id| (id, !erases(app, id))).collect();
     let Some(c) = app.remote.connections.get_mut(name) else {
         return;
     };
-    for &session_id in ids {
+    for (session_id, keep_history) in ids {
         if !c.lacks_delete && c.delete_sent.insert(session_id) {
-            let _ = c.tx.send(ClientMsg::DeleteSession { session_id });
+            let _ = c.tx.send(ClientMsg::DeleteSession {
+                session_id,
+                keep_history,
+            });
         }
     }
 }
@@ -572,11 +594,24 @@ fn reconcile_deleted(
     sessions: &[sc_core::protocol::SessionInfo],
     deleted: &[Uuid],
 ) {
-    let stale: Vec<Uuid> = sessions
+    let mut stale: Vec<Uuid> = sessions
         .iter()
         .map(|s| s.session_id)
         .filter(|id| app.store.session_deleted(*id).unwrap_or(false))
         .collect();
+    // En annan dator kan ha gömt chatten innan användarens radering hann fram. När den
+    // har skickats och VM:en listar den som raderad är saken klar.
+    for &id in deleted {
+        if !erases(app, id) {
+            continue;
+        }
+        let sent = app.remote.connections.get(name);
+        if sent.is_some_and(|c| c.delete_sent.contains(&id)) {
+            let _ = app.store.set_meta(&erase_key(id), "");
+        } else {
+            stale.push(id);
+        }
+    }
     send_deletes(app, name, &stale);
     for &id in deleted {
         let here =

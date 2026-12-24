@@ -157,9 +157,11 @@ impl EventLog {
             .unwrap_or(false)
     }
 
-    /// Lämnar en gravsten, även för en chat som inte setts här.
-    fn delete(&self, session_id: Uuid) -> rusqlite::Result<()> {
-        self.0.execute(
+    /// Lämnar en gravsten, även för en chat som inte setts här. `erase` tar också bort
+    /// historiken, även sido- och sammanfattningschattarnas.
+    fn delete(&self, session_id: Uuid, erase: bool) -> rusqlite::Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO sessions (session_id,workdir,provider,title,yolo,updated_at,deleted_at)
              VALUES (?1,'','claude','',0,unixepoch(),unixepoch())
              ON CONFLICT(session_id) DO UPDATE SET deleted_at=COALESCE(deleted_at,unixepoch())",
@@ -169,19 +171,37 @@ impl EventLog {
             session_id.to_string(),
             sc_core::side::side_id(session_id).to_string(),
         ];
-        self.0.execute(
+        tx.execute(
             "DELETE FROM queues WHERE session_id IN (?1,?2)",
             ids.clone(),
         )?;
-        self.0
-            .execute("DELETE FROM received WHERE session_id IN (?1,?2)", ids)?;
-        Ok(())
+        tx.execute("DELETE FROM received WHERE session_id IN (?1,?2)", ids)?;
+        if erase {
+            let side = sc_core::side::side_id(session_id).to_string();
+            let summary = sc_core::summary::summary_id(session_id).to_string();
+            // Gravstenar även för sido- och sammanfattningschatten, så att sena händelser
+            // inte sparas. `parent` och tom mapp håller dem utanför `deleted`.
+            for id in [&side, &summary] {
+                tx.execute(
+                    "INSERT INTO sessions (session_id,workdir,provider,title,yolo,updated_at,deleted_at,parent)
+                     VALUES (?1,'','claude','',0,unixepoch(),unixepoch(),?2)
+                     ON CONFLICT(session_id) DO UPDATE SET deleted_at=COALESCE(deleted_at,unixepoch())",
+                    params![id, session_id.to_string()],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM events WHERE session_id IN (?1,?2,?3)",
+                params![session_id.to_string(), side, summary],
+            )?;
+        }
+        tx.commit()
     }
 
     /// Senast borttagna först.
     fn deleted(&self) -> anyhow::Result<Vec<Uuid>> {
         let mut stmt = self.0.prepare(
             "SELECT session_id FROM sessions WHERE deleted_at IS NOT NULL
+             AND NOT (parent IS NOT NULL AND workdir='')
              ORDER BY deleted_at DESC, rowid DESC LIMIT 500",
         )?;
         let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -319,6 +339,8 @@ struct Run {
     restart: Option<Uuid>,
     /// Läget turen körs i. `Plan` blir `Manual` när planen godkänts.
     mode: RunMode,
+    /// Turen körs med Full access.
+    yolo: bool,
     /// `/compact`: det som lades in i turen skulle försvinna med den.
     compact: bool,
 }
@@ -456,6 +478,7 @@ impl Daemon {
         };
         let provider = run.provider;
         let mode = run.mode;
+        let yolo = run.yolo;
         let side = run.edits_only;
         let main = !run.edits_only && !run.hidden;
         let compact = run.prompt.ends_with(sc_core::queue::COMPACT_PROMPT);
@@ -661,6 +684,7 @@ impl Daemon {
                 provider,
                 restart: None,
                 mode,
+                yolo,
                 compact,
             },
         );
@@ -694,21 +718,55 @@ impl Daemon {
         self.hand_over_queued(&runs, session)
     }
 
-    /// Stoppar chatten och dess hjälpare och tar bort den för alltid.
-    fn delete_session(&self, session: Uuid) -> anyhow::Result<()> {
+    /// Som `set_mode` för modell, nivå, workflow och Full access.
+    fn set_settings(
+        &self,
+        session: Uuid,
+        settings: sc_core::protocol::ChatSettings,
+    ) -> anyhow::Result<()> {
+        // Workflowet läses här, som telefonen läser det: `""` är inget workflow.
+        let instructions = match settings.workflow.as_deref() {
+            None => Ok(None),
+            Some("") => Ok(Some(sc_core::workflows::format_instructions(None))),
+            Some(id) => sc_core::workflows::global_dir()
+                .ok_or_else(|| "Could not locate the workflows folder.".to_string())
+                .and_then(|dir| {
+                    sc_core::workflows::ensure_defaults(&dir);
+                    let text = sc_core::workflows::read(&dir, id)?;
+                    Ok(Some(sc_core::workflows::format_instructions(Some(&text))))
+                }),
+        };
+        // Går workflowet inte att läsa gäller resten ändå: Full access ska kunna stängas av.
+        let (instructions, failed) = match instructions {
+            Ok(i) => (i, None),
+            Err(e) => (None, Some(e)),
+        };
+        let runs = self.runs.lock().unwrap();
+        self.log
+            .lock()
+            .unwrap()
+            .set_settings(session, &settings, instructions)?;
+        // Utan Full access får kön inte in i en tur med det, men annars kan den.
+        self.hand_over_queued(&runs, session)?;
+        match failed {
+            Some(e) => Err(anyhow::Error::msg(e)),
+            None => Ok(()),
+        }
+    }
+
+    /// Stoppar chatten och dess hjälpare och tar bort den för alltid. `keep_history`: bara
+    /// gravstenen, så att chatten försvinner ur listorna men historiken finns kvar.
+    fn delete_session(&self, session: Uuid, keep_history: bool) -> anyhow::Result<()> {
         let mut runs = self.runs.lock().unwrap();
-        let store = self.store();
+        let store = self.store().filter(|_| !keep_history);
         let helpers: Vec<Uuid> = match &store {
             Some(store) => store.tasks(session)?.iter().map(|t| t.id).collect(),
             None => Vec::new(),
         };
-        self.log.lock().unwrap().delete(session)?;
+        self.log.lock().unwrap().delete(session, !keep_history)?;
         for &id in &helpers {
             self.helpers.lock().unwrap().remove(&id);
-            let log = self.log.lock().unwrap();
-            log.delete(id)?;
-            log.0
-                .execute("DELETE FROM events WHERE session_id=?1", [id.to_string()])?;
+            self.log.lock().unwrap().delete(id, true)?;
         }
         for id in [
             session,
@@ -1062,6 +1120,17 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
                         }
                     }
+                    ClientMsg::SetSettings { session_id, settings } => {
+                        match daemon.set_settings(session_id, settings) {
+                            Ok(()) => {
+                                send(&mut socket, &ServerMsg::SettingsSaved { session_id }).await;
+                                let _ = daemon.tx.send(daemon.sessions_msg());
+                            }
+                            Err(e) => {
+                                send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;
+                            }
+                        }
+                    }
                     ClientMsg::Attach { session_id, after_seq } => {
                         if daemon.log.lock().unwrap().is_deleted(session_id) {
                             following.remove(&session_id);
@@ -1089,9 +1158,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     ClientMsg::Sessions => {
                         if !send(&mut socket, &daemon.sessions_msg()).await { break; }
                     }
-                    ClientMsg::DeleteSession { session_id } => {
+                    ClientMsg::DeleteSession { session_id, keep_history } => {
                         following.remove(&session_id);
-                        match daemon.delete_session(session_id) {
+                        match daemon.delete_session(session_id, keep_history) {
                             Ok(()) => {
                                 let _ = daemon.tx.send(daemon.sessions_msg());
                             }

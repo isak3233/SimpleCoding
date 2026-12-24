@@ -61,7 +61,10 @@ impl App {
         self.delete_pending.insert(id, computer_id);
         self.forget_chat(w, id);
         self.send(match computer_id {
-            None => ClientMsg::DeleteSession { session_id: id },
+            None => ClientMsg::DeleteSession {
+                session_id: id,
+                keep_history: false,
+            },
             Some(computer_id) => ClientMsg::ComputerDelete {
                 computer_id,
                 session_id: id,
@@ -289,7 +292,8 @@ mod tests {
         assert!(a.chat.is_none());
         assert_eq!(w.get_page(), 1);
         assert!(sent(&mut rx).contains(&ClientMsg::DeleteSession {
-            session_id: vm.session_id
+            session_id: vm.session_id,
+            keep_history: false,
         }));
         // En äldre agenttjänst: chatten kommer tillbaka med nästa lista.
         assert!(a.delete_failed(

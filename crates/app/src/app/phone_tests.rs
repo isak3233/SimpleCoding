@@ -176,12 +176,16 @@ fn vm_queue_outbox_and_deletes() {
     let deletes = |rx: &std::sync::mpsc::Receiver<ClientMsg>| {
         rx.try_iter()
             .filter_map(|m| match m {
-                ClientMsg::DeleteSession { session_id } => Some(session_id),
+                ClientMsg::DeleteSession {
+                    session_id,
+                    keep_history,
+                } => Some((session_id, keep_history)),
                 _ => None,
             })
             .collect::<Vec<_>>()
     };
-    for expected in [vec![old], vec![]] {
+    // Raderad av en äldre version: bara gömd, historiken är kvar.
+    for expected in [vec![(old, true)], vec![]] {
         let msg = ServerMsg::Sessions {
             sessions: vec![info(old)],
             deleted: vec![],
@@ -226,7 +230,27 @@ fn vm_queue_outbox_and_deletes() {
     let other_id = other.id;
     app.insert_chat(other).unwrap();
     app.delete_chat(other_id);
-    assert_eq!(deletes(&rx), [other_id]);
+    assert_eq!(deletes(&rx), [(other_id, false)]);
+
+    // Raderad utan anslutning: historiken tas bort när det går, även om en annan dator
+    // hann gömma chatten först.
+    app.remote.forget("vm");
+    let offline = [(); 2].map(|_| {
+        let s = Session::new(&project, Provider::Claude);
+        let id = s.id;
+        app.insert_chat(s).unwrap();
+        app.delete_chat(id);
+        id
+    });
+    let rx = remote::connect_for_test(&mut app, "vm");
+    for expected in [vec![(offline[0], false), (offline[1], false)], vec![]] {
+        let msg = ServerMsg::Sessions {
+            sessions: vec![info(offline[0])],
+            deleted: vec![offline[1]],
+        };
+        remote::handle_for_test(&mut app, "vm", msg);
+        assert_eq!(deletes(&rx), expected);
+    }
 
     // Telefonen raderar en chat på datorn.
     let msg = ServerMsg::ComputerDelete {
