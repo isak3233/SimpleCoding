@@ -74,29 +74,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: android
-      - name: Install cargo-apk
-        run: |
-          if ! cargo apk --help >/dev/null 2>&1; then
-            cargo install cargo-apk --locked
-          fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
       # Dependencies run code while they compile, so this job never sees the real key.
-      # cargo-apk needs some release key; the APK is signed again in the next job.
-      - name: Build APK with a disposable key
+      # The APK is left unsigned and signed in the next job.
+      - name: Build unsigned APK
         shell: bash
         run: |
           set -euo pipefail
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
-          export CARGO_APK_RELEASE_KEYSTORE="$RUNNER_TEMP/build.p12"
-          CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
-          export CARGO_APK_RELEASE_KEYSTORE_PASSWORD
-          keytool -genkeypair -keystore "$CARGO_APK_RELEASE_KEYSTORE" -storetype PKCS12 -storepass:env CARGO_APK_RELEASE_KEYSTORE_PASSWORD -alias build -keyalg RSA -dname "CN=SimpleCoding build" -validity 30
-          cargo apk build -p simplecoding-mobile --release --lib
-          apk="$(find target -name '*.apk' -path '*release*' | head -n 1)"
-          if [ -z "$apk" ] || [ ! -f "$apk" ]; then
-            echo "Error: release APK not found under target/" >&2
-            exit 1
-          fi
-          cp "$apk" "$RUNNER_TEMP/unsigned.apk"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
+          android/build.sh release
+          android/verify.sh android/app/build/outputs/apk/release/app-release-unsigned.apk
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/unsigned.apk"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned
@@ -161,7 +154,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Named one by one: the APK with the disposable key must not be published.
+      # Named one by one: the unsigned APK must not be published.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: app-*

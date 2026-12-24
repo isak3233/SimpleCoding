@@ -79,16 +79,13 @@ jobs:
             jq -r 'select(.executable != null and .target.name == "simplecoding") | .executable' > "$E2E/host-bin"
           test -x "$(cat "$E2E/host-bin")"
 
-      - name: Install cargo-apk
-        run: cargo apk --help >/dev/null 2>&1 || cargo install cargo-apk --locked
-
       - name: Build debug APK
         shell: bash
         run: |
           set -euo pipefail
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
-          cargo apk build -p simplecoding-mobile --lib --target x86_64-linux-android
-          cp target/debug/apk/simplecoding.apk "$GITHUB_WORKSPACE/app.apk"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
+          android/build.sh debug x86_64-linux-android
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/app.apk"
 
       - name: Start SSH and daemon and seed chat
         run: |
@@ -165,13 +162,10 @@ jobs:
       - run: rustup target add aarch64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-bin: true
-      - run: cargo install cargo-apk --locked
-      - name: Build with a disposable CI signing key
+          key: android
+      - name: Build release APK
         run: |
-          export ANDROID_HOME ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
-          export ANDROID_NDK="$ANDROID_NDK_ROOT"
-          export CARGO_APK_RELEASE_KEYSTORE="$RUNNER_TEMP/ci.p12"
-          export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
-          keytool -genkeypair -keystore "$CARGO_APK_RELEASE_KEYSTORE" -storepass:env CARGO_APK_RELEASE_KEYSTORE_PASSWORD -alias ci -keyalg RSA -dname "CN=SimpleCoding CI" -validity 30
-          cargo apk build -p simplecoding-mobile --release --lib
+          set -euo pipefail
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
+          android/build.sh release
+          android/verify.sh android/app/build/outputs/apk/release/app-release-unsigned.apk
