@@ -25,6 +25,7 @@ export struct Row {
     status: string,
     archived: bool,
     can-archive: bool,
+    can-delete: bool,
 }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text, nowrap: bool, table-rows: [TableRow] }
 export struct ToolStep { name: string, summary: string, detail: string, running: bool, failed: bool, denied: bool }
@@ -47,7 +48,6 @@ export struct LocalProject { id:string, name:string, path:string }
 export struct Folder { name: string, path: string, hidden: bool, git: bool }
 export struct WorkflowSource { id: string, label: string }
 export struct WorkflowRow { id: string, name: string, builtin: bool }
-export struct WorkflowChoice { id: string, name: string, selected: bool }
 
 global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark
@@ -616,6 +616,55 @@ component StatusChip inherits Rectangle {
     Label { text: root.status; color: root.tint; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
 }
 
+component Segments inherits Rectangle {
+    in property <[string]> items;
+    in property <int> current;
+    in property <string> name;
+    callback picked(int);
+    height: 50px;
+    border-radius: 14px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.border;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for item[i] in root.items: Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 11px;
+            background: root.current == i ? Theme.accent : touch.pressed ? Theme.accent-soft : transparent;
+            animate background { duration: 100ms; }
+            accessible-role: button;
+            accessible-label: root.name + " " + item;
+            accessible-action-default => { root.picked(i); }
+            Label {
+                x: 4px;
+                width: parent.width - 8px;
+                text: item;
+                font-size: 14px;
+                font-weight: root.current == i ? 700 : 500;
+                color: root.current == i ? Theme.bg : Theme.ink;
+                horizontal-alignment: center;
+            }
+            touch := TouchArea { clicked => { root.picked(i); } }
+        }
+    }
+}
+
+component Field inherits HorizontalLayout {
+    in property <string> caption;
+    spacing: 8px;
+    height: 46px;
+    Label { text: root.caption; font-size: 14px; font-weight: 600; width: 78px; }
+    @children
+}
+
+component Scrim inherits Rectangle {
+    callback dismissed();
+    background: #0008;
+    TouchArea { clicked => { root.dismissed(); } }
+}
+
 import { ApprovalView, ApprovalCard } from "../../core/ui/approval.slint";
 import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
 export { QueueRow }
@@ -707,19 +756,11 @@ export component Phone inherits Window {
     in property <bool> searchable;
     in property <string> host-id;
     in property <string> host-name;
-    in property <string> project-id;
-    in property <bool> allow-full;
     in property <bool> starting;
-    in property <[string]> agents;
-    in property <[string]> models;
-    in-out property <int> model-index;
-    in property <[string]> workflows;
-    in-out property <int> workflow-index;
     callback choose-host(string);
     callback filter-projects(string);
     callback choose-project(string);
-    callback choose-agent(int);
-    // Folder browser & New chat flow state
+    // Folder browser
     in-out property <string> directory;
     in property <string> parent-path;
     in property <[Folder]> crumbs;
@@ -730,18 +771,49 @@ export component Phone inherits Window {
     in-out property <bool> show-hidden;
     in-out property <bool> creating-folder;
     in-out property <string> new-folder-name;
-    in-out property <string> selected-folder;
-    in-out property <string> selected-folder-name;
-    in-out property <int> new-agent: 0;
-    in-out property <string> new-model;
-    in-out property <bool> new-full: false;
-    in-out property <string> new-prompt;
 
-    // Open VM chat workflow picker
-    in property <string> chat-workflow-name;
-    in-out property <bool> chat-wf-sheet-open;
-    in property <[WorkflowChoice]> chat-wf-options;
-    callback select-chat-workflow(string);
+    // Utkastet till en ny chat
+    in property <bool> draft-open;
+    in property <string> place-name;
+    in property <string> place-detail;
+    callback new-chat();
+    callback change-place();
+
+    // Raden vid textfältet och dess ark
+    in property <string> cfg-line;
+    in-out property <bool> cfg-open;
+    in property <bool> cfg-full;
+    in property <bool> cfg-can-full;
+    in property <[string]> cfg-agents;
+    in property <int> cfg-agent;
+    in property <[string]> cfg-models;
+    in-out property <int> cfg-model;
+    in-out property <string> cfg-custom;
+    in property <[string]> cfg-efforts;
+    in-out property <int> cfg-effort;
+    in property <[string]> cfg-modes;
+    in property <int> cfg-mode;
+    in property <[string]> cfg-workflows;
+    in-out property <int> cfg-workflow;
+    callback pick(string, int);
+    callback custom-model();
+    callback set-full(bool);
+    callback open-config();
+
+    in property <bool> plan-strip;
+    callback carry-out-plan();
+
+    // Borttagning
+    in property <string> chat-id;
+    in property <string> chat-title;
+    in property <bool> chat-can-delete;
+    in-out property <bool> sheet-can-delete;
+    in property <bool> confirm-delete;
+    in property <string> confirm-delete-title;
+    in property <bool> confirm-delete-running;
+    callback request-delete(string);
+    callback delete-confirmed();
+    callback delete-cancelled();
 
     // Workflows manager (Page 10)
     in-out property <int> wf-mode; // 0 = list, 1 = read, 2 = edit
@@ -802,7 +874,6 @@ export component Phone inherits Window {
     callback toggle-hidden();
     callback make-folder(string);
     callback side-note();
-    callback create(string, int, int, bool, string);
     callback toggle-tool-run(int);
     callback show-earlier();
     callback send();
@@ -874,7 +945,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.detail-open { root.detail-open = false; } else if root.summary-open { root.summary-open = false; } else if root.chat-wf-sheet-open { root.chat-wf-sheet-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.confirm-delete { root.delete-cancelled(); } else if root.detail-open { root.detail-open = false; } else if root.summary-open { root.summary-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -890,12 +961,14 @@ export component Phone inherits Window {
                 spacing: 8px;
                 if root.page > 1: Action { caption: "‹"; width: 54px; tapped => { root.confirming = false; root.back(); } }
                 VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
                     Label {
                         text: root.page == 1 ? root.vm
                             : root.page == 8 ? "Where?"
                             : root.page == 9 ? "Choose a project"
                             : root.page == 2 ? "Choose a folder"
-                            : root.page == 3 ? root.project
+                            : root.page == 3 ? (root.draft-open ? "New chat" : root.project)
                             : root.page == 7 ? "Usage"
                             : root.page == 4 ? "Settings"
                             : root.page == 5 ? "Browse folders"
@@ -903,83 +976,30 @@ export component Phone inherits Window {
                             : "New chat";
                         font-size: 21px; font-weight: 700;
                     }
-                    Hint {
-                        text: root.page == 8 ? "Choose where the agent will run"
-                            : (root.page == 9 || (root.page == 6 && root.host-id != "")) ? root.host-name
-                            : root.page == 2 ? "Step 1 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
-                            : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "Select a project folder")
-                            : root.page == 6 ? "Step 2 of 2  ·  " + (root.online ? "Connected" : "Connecting…")
-                            : root.page == 10 ? (root.wf-mode == 0 ? root.wf-source-label + " · Global workflows" : (root.wf-is-new ? root.wf-source-label : root.wf-selected-id + ".md · " + root.wf-source-label))
-                            : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer + (root.chat-archived ? " · Archived" : "")
-                            : (root.page == 3 ? root.agent + "  ·  " : "") + (!root.online ? "Connecting…" : root.page == 3 && root.chat-archived ? "Archived" : root.page == 3 && root.running ? "Running" : "Connected");
+                    property <string> subtitle: root.page == 9 ? root.host-name
+                        : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "")
+                        : root.page == 10 ? (root.wf-mode == 0 ? root.wf-source-label + " · Global workflows" : (root.wf-is-new ? root.wf-source-label : root.wf-selected-id + ".md · " + root.wf-source-label))
+                        : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer + (root.chat-archived ? " · Archived" : "")
+                        : !root.online ? "Connecting…"
+                        : root.page == 3 && root.draft-open ? (root.cfg-agents.length > root.cfg-agent ? root.cfg-agents[root.cfg-agent] : "")
+                        : root.page == 3 ? root.agent + "  ·  " + (root.chat-archived ? "Archived" : root.running ? "Running" : "Connected")
+                        : root.page == 1 ? "Connected" : "";
+                    if self.subtitle != "": Hint {
+                        text: parent.subtitle;
                         color: root.online ? Theme.accent : Theme.muted;
                     }
                 }
-                if root.page == 3 && root.chat-can-archive && root.computer == "": IconButton {
+                if root.page == 3 && (root.chat-can-archive || root.chat-can-delete): IconButton {
                     width: 48px; height: 48px;
-                    icon: root.chat-archived ? @image-url("icons/archive-restore.svg") : @image-url("icons/archive.svg");
-                    label: root.chat-archived ? "Unarchive" : "Archive";
-                    active: root.chat-archived;
-                    enabled: root.online;
-                    tapped => { root.archive-current(); }
-                }
-                if root.page == 3 && root.chat-can-archive && root.computer != "": Rectangle {
-                    width: root.chat-archived ? 116px : 102px; height: 48px;
-                    border-radius: 15px;
-                    background: archive-pill-touch.pressed && root.online ? (root.chat-archived ? Theme.accent.with-alpha(0.28) : Theme.accent-soft)
-                        : root.chat-archived ? Theme.accent-soft : Theme.card;
-                    border-width: root.chat-archived || (archive-pill-touch.pressed && root.online) ? 1.5px : 1px;
-                    border-color: root.chat-archived || (archive-pill-touch.pressed && root.online) ? Theme.accent : Theme.border;
-                    animate background, border-color { duration: 100ms; }
-                    opacity: root.online ? 1 : 0.5;
-                    accessible-role: button;
-                    accessible-label: root.chat-archived ? "Unarchive" : "Archive";
-                    accessible-action-default => { if root.online { root.archive-current(); } }
-                    HorizontalLayout {
-                        alignment: center; spacing: 6px;
-                        Image {
-                            width: 18px; height: 18px;
-                            y: (parent.height - self.height) / 2;
-                            source: root.chat-archived ? @image-url("icons/archive-restore.svg") : @image-url("icons/archive.svg");
-                            colorize: root.chat-archived ? Theme.accent : Theme.ink;
-                        }
-                        Label {
-                            text: root.chat-archived ? "Unarchive" : "Archive";
-                            font-size: 14px; font-weight: 600;
-                            color: root.chat-archived ? Theme.accent : Theme.ink;
-                        }
+                    icon: @image-url("icons/ellipsis.svg");
+                    label: "Chat menu";
+                    tapped => {
+                        root.sheet-chat-id = root.chat-id;
+                        root.sheet-title = root.chat-title;
+                        root.sheet-archived = root.chat-archived;
+                        root.sheet-can-delete = root.chat-can-delete;
+                        root.sheet-open = true;
                     }
-                    archive-pill-touch := TouchArea { enabled: root.online; clicked => { root.archive-current(); } }
-                }
-                if root.page == 3 && root.computer == "" && root.readonly == "": Rectangle {
-                    width: root.summary-busy ? 148px : 134px; height: 48px;
-                    border-radius: 15px;
-                    background: summarize-touch.pressed ? Theme.accent.with-alpha(0.28) : Theme.accent-soft;
-                    animate background { duration: 100ms; }
-                    accessible-role: button;
-                    accessible-label: root.summary-busy ? "Summarizing" : "Summarize";
-                    accessible-action-default => { root.summarize(); }
-                    HorizontalLayout {
-                        alignment: center; spacing: 7px;
-                        if root.summary-busy: Spinner {
-                            y: (parent.height - self.height) / 2;
-                            size: 18px;
-                            tint: Theme.accent;
-                        }
-                        if !root.summary-busy: Rectangle {
-                            width: 19px;
-                            Image {
-                                width: 19px; height: 19px;
-                                y: (parent.height - self.height) / 2;
-                                source: @image-url("icons/message-circle.svg"); colorize: Theme.accent;
-                            }
-                        }
-                        Label {
-                            text: root.summary-busy ? "Summarizing…" : "Summarize";
-                            font-size: 15px; font-weight: 600; color: Theme.accent;
-                        }
-                    }
-                    summarize-touch := TouchArea { clicked => { root.summarize(); } }
                 }
                 if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(); } }
                 if root.page == 1: Action {
@@ -1002,38 +1022,6 @@ export component Phone inherits Window {
             }
             if root.page == 3 && root.usage-line != "": Hint {
                 text: root.usage-line; font-size: 13px;
-            }
-            if root.page == 3 && root.computer == "" && root.readonly == "" && root.chat-workflow-name != "": Rectangle {
-                height: 38px;
-                border-radius: 12px;
-                background: chat-wf-touch.pressed ? Theme.accent-soft : Theme.surface;
-                border-width: 1px;
-                border-color: chat-wf-touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
-                animate background, border-color { duration: 100ms; }
-                accessible-role: button;
-                accessible-label: "Workflow: " + root.chat-workflow-name;
-                accessible-action-default => { root.chat-wf-sheet-open = true; }
-                HorizontalLayout {
-                    padding-left: 12px; padding-right: 12px; spacing: 6px;
-                    Hint { text: "Workflow:"; font-size: 13px; horizontal-stretch: 0; }
-                    Label {
-                        text: root.chat-workflow-name;
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: Theme.accent;
-                        horizontal-stretch: 1;
-                    }
-                    Hint { text: "Change"; font-size: 12px; horizontal-stretch: 0; }
-                    Image {
-                        width: 14px; height: 14px;
-                        y: (parent.height - self.height) / 2;
-                        source: @image-url("icons/chevron-down.svg");
-                        colorize: Theme.muted;
-                    }
-                }
-                chat-wf-touch := TouchArea {
-                    clicked => { root.chat-wf-sheet-open = true; }
-                }
             }
             if root.problem != "": Hint { text: root.problem; color: Theme.danger; wrap: word-wrap; max-height: 72px; }
             if root.scanning: VerticalLayout {
@@ -1118,6 +1106,7 @@ export component Phone inherits Window {
                                     root.sheet-chat-id = row.id;
                                     root.sheet-title = row.title;
                                     root.sheet-archived = row.archived;
+                                    root.sheet-can-delete = row.can-delete;
                                     root.sheet-open = true;
                                 }
                             }
@@ -1197,6 +1186,7 @@ export component Phone inherits Window {
                                             root.sheet-chat-id = row.id;
                                             root.sheet-title = row.title;
                                             root.sheet-archived = row.archived;
+                                            root.sheet-can-delete = row.can-delete;
                                             root.sheet-open = true;
                                         }
                                     }
@@ -1226,7 +1216,7 @@ export component Phone inherits Window {
                         }
                     }
                 }
-                Action { x: parent.width - self.width; y: parent.height - self.height; width: 144px; caption: "+ New chat"; primary: true; tapped => { root.page = 8; } }
+                Action { x: parent.width - self.width; y: parent.height - self.height; width: 144px; caption: "+ New chat"; primary: true; tapped => { root.new-chat(); } }
             }
             if root.page == 1 && root.upgrade != "": Action { caption: root.upgrade; primary: true; busy: root.busy; enabled: !root.busy; tapped => { root.install(); } }
             if root.page == 1 && root.upgrade != "" && root.notice != "": Hint { text: root.notice; wrap: char-wrap; }
@@ -1424,10 +1414,6 @@ export component Phone inherits Window {
                                 clicked => { root.browse(""); }
                             }
                         }
-                        Hint {
-                            text: "Explore directories on the VM or create a new folder for your project.";
-                            wrap: word-wrap;
-                        }
                     }
                 }
             }
@@ -1612,7 +1598,39 @@ export component Phone inherits Window {
                                 }
                             }
                         }
-                        if root.bubbles.length == 0 && root.readonly == "": Hint { text: "Send a message to begin."; }
+                        if root.draft-open: Rectangle {
+                            height: 68px;
+                            border-radius: 14px;
+                            background: place-touch.pressed ? Theme.accent-soft : Theme.card;
+                            border-width: 1px;
+                            border-color: place-touch.pressed ? Theme.accent : Theme.border;
+                            accessible-role: button;
+                            accessible-label: "Folder " + root.place-name + ", " + root.place-detail;
+                            accessible-action-default => { root.change-place(); }
+                            HorizontalLayout {
+                                padding-left: 14px; padding-right: 14px; spacing: 12px;
+                                Image {
+                                    width: 22px; height: 22px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/folder.svg");
+                                    colorize: Theme.accent;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Label { text: root.place-name; font-weight: 600; }
+                                    Hint { text: root.place-detail; font-size: 13px; }
+                                }
+                                Image {
+                                    width: 18px; height: 18px;
+                                    y: (parent.height - self.height) / 2;
+                                    source: @image-url("icons/chevron-right.svg");
+                                    colorize: Theme.muted;
+                                }
+                            }
+                            place-touch := TouchArea { enabled: !root.starting; clicked => { root.change-place(); } }
+                        }
                         for msg in root.bubbles: VerticalLayout {
                             if msg.tool: Rectangle {
                                 background: Theme.surface;
@@ -1897,9 +1915,49 @@ export component Phone inherits Window {
                 ink: Theme.ink; accent: Theme.accent; muted: Theme.muted;
                 act(key, now) => { root.queue-action(key, now); }
             }
+            if root.page == 3 && root.readonly == "" && root.plan-strip: Action {
+                height: 46px;
+                caption: "Carry out the plan";
+                primary: true;
+                enabled: root.online && !root.sending;
+                tapped => { root.carry-out-plan(); }
+            }
+            if root.page == 3 && root.readonly == "" && root.cfg-line != "": Rectangle {
+                height: 44px;
+                border-radius: 12px;
+                background: cfg-touch.pressed ? Theme.accent-soft : Theme.surface;
+                border-width: root.cfg-full ? 1.5px : 1px;
+                border-color: root.cfg-full ? Theme.danger : Theme.border;
+                accessible-role: button;
+                accessible-label: "Chat settings: " + root.cfg-line + (root.cfg-full ? ", Full access" : "");
+                accessible-action-default => { root.open-config(); }
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 8px;
+                    Label {
+                        text: root.cfg-line;
+                        font-size: 14px;
+                        font-weight: 600;
+                        horizontal-stretch: 1;
+                    }
+                    if root.cfg-full: Label {
+                        text: "Full access";
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.danger;
+                        horizontal-stretch: 0;
+                    }
+                    Image {
+                        width: 16px; height: 16px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/chevron-down.svg");
+                        colorize: Theme.muted;
+                    }
+                }
+                cfg-touch := TouchArea { enabled: !root.starting; clicked => { root.open-config(); } }
+            }
             if root.page == 3 && root.readonly == "": HorizontalLayout {
                 spacing: 8px; height: 76px;
-                if root.computer == "": IconButton {
+                if root.computer == "" && !root.draft-open: IconButton {
                     width: 50px; height: 76px;
                     icon: @image-url("icons/message-circle.svg");
                     active: root.show-note || root.side-working;
@@ -1919,15 +1977,18 @@ export component Phone inherits Window {
                         text <=> root.draft;
                         placeholder-text: root.running ? "Queue a message…" : "Message…";
                         wrap: word-wrap;
+                        // En ny chat öppnas med tangentbordet framme.
+                        init => { if root.draft-open { self.focus(); } }
                     }
                 }
                 Action {
-                    width: root.sending ? 118px : 82px; height: 76px;
-                    caption: root.sending ? "Sending…" : root.running ? (root.draft == "" ? "Stop" : "Queue") : "Send";
-                    primary: root.sending || !root.running || root.draft != "";
-                    danger: !root.sending && root.running && root.draft == "";
-                    busy: root.sending;
-                    enabled: !root.sending && root.online && (root.running || root.draft != "");
+                    property <bool> waiting: root.sending || root.starting;
+                    width: self.waiting ? 118px : 82px; height: 76px;
+                    caption: self.waiting ? "Sending…" : root.running ? (root.draft == "" ? "Stop" : "Queue") : "Send";
+                    primary: self.waiting || !root.running || root.draft != "";
+                    danger: !self.waiting && root.running && root.draft == "";
+                    busy: self.waiting;
+                    enabled: !self.waiting && root.online && (root.running || root.draft != "");
                     tapped => { if root.running && root.draft == "" { root.stop(); } else { root.send(); } }
                 }
             }
@@ -1952,7 +2013,6 @@ export component Phone inherits Window {
                             alignment: center;
                             spacing: 2px;
                             Label { text: "Workflows"; font-weight: 700; }
-                            Hint { text: "Read, edit and write workflows with AI"; }
                         }
                         Image {
                             width: 18px; height: 18px;
@@ -2269,160 +2329,6 @@ export component Phone inherits Window {
                 }
             }
 
-            // Page 6: New chat Step 2 — Agent, options, first message
-            if root.page == 6: Flickable {
-                content-width: self.width;
-                content-height: step2.height;
-                step2 := VerticalLayout {
-                    width: parent.width;
-                    height: self.preferred-height;
-                    padding-top: 4px;
-                    padding-bottom: 14px;
-                    spacing: 10px;
-
-                    // Selected folder summary
-                    Rectangle {
-                        background: Theme.card;
-                        border-radius: 14px;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        HorizontalLayout {
-                            padding: 12px;
-                            spacing: 10px;
-                            Image {
-                                width: 22px; height: 22px;
-                                y: (parent.height - self.height) / 2;
-                                source: @image-url("icons/folder.svg");
-                                colorize: Theme.accent;
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 2px;
-                                Label {
-                                    text: root.selected-folder-name != "" ? root.selected-folder-name : root.selected-folder;
-                                    font-weight: 600;
-                                }
-                                if root.selected-folder-name != "": Hint { text: root.selected-folder; }
-                            }
-                            Rectangle {
-                                width: 84px; height: 44px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 12px;
-                                background: change-touch.pressed ? Theme.accent-soft : Theme.surface;
-                                border-width: 1px;
-                                border-color: change-touch.pressed ? Theme.accent : Theme.border;
-                                animate background, border-color { duration: 100ms; }
-                                Label {
-                                    text: "Change";
-                                    font-size: 14px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                }
-                                change-touch := TouchArea { clicked => { root.back(); } }
-                            }
-                        }
-                    }
-
-                    // Agent segmented control
-                    VerticalLayout {
-                        spacing: 8px;
-                        Label { text: "Agent"; font-weight: 600; }
-                        Rectangle {
-                            height: 52px;
-                            border-radius: 14px;
-                            background: Theme.card;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            HorizontalLayout {
-                                padding: 4px;
-                                spacing: 4px;
-                                for name[idx] in (root.host-id == "" ? ["Claude", "Codex", "Antigravity"] : root.agents): Rectangle {
-                                    horizontal-stretch: 1;
-                                    border-radius: 11px;
-                                    background: root.new-agent == idx ? Theme.accent : seg-touch.pressed ? Theme.accent-soft : transparent;
-                                    animate background { duration: 100ms; }
-                                    Label {
-                                        text: name;
-                                        font-size: 14px;
-                                        font-weight: root.new-agent == idx ? 700 : 500;
-                                        color: root.new-agent == idx ? Theme.bg : Theme.ink;
-                                        horizontal-alignment: center;
-                                    }
-                                    seg-touch := TouchArea { clicked => { root.choose-agent(idx); } }
-                                }
-                            }
-                        }
-                    }
-
-                    if root.host-id != "" && root.agents.length == 0: Hint { text: "No agents installed on this computer"; color: Theme.danger; }
-                    ComboBox {
-                        height: 48px;
-                        model: root.models;
-                        current-index <=> root.model-index;
-                    }
-                    if root.model-index == root.models.length - 1: LineEdit {
-                        height: 50px;
-                        text <=> root.new-model;
-                        placeholder-text: "Custom model ID";
-                    }
-
-                    Rectangle {
-                        background: Theme.card;
-                        border-radius: 14px;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
-                            Label { text: "Workflow"; font-size: 14px; font-weight: 600; }
-                            ComboBox {
-                                height: 48px;
-                                model: root.workflows;
-                                current-index <=> root.workflow-index;
-                            }
-                            Hint {
-                                text: root.workflow-index == 0
-                                    ? "No extra workflow instructions."
-                                    : "Applied to every message in this chat.";
-                                wrap: word-wrap;
-                            }
-                            Rectangle { height: 1px; background: Theme.border; }
-                            if root.host-id != "" && !root.allow-full: Hint { text: "Turn on 'Allow Full access from the phone' on the computer"; wrap: word-wrap; }
-                            if root.host-id == "" || root.allow-full: Switch { height: 48px; text: "Full access"; checked <=> root.new-full; }
-                            if root.host-id == "" || root.allow-full: Hint { text: root.host-id != "" ? "Skip prompts on this computer. In-app approvals work only with Claude." : "Skip prompts on the VM. In-app approvals work only with Claude."; wrap: word-wrap; }
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 6px;
-                        Label { text: "First message"; font-weight: 600; }
-                        TextEdit {
-                            height: 92px;
-                            text <=> root.new-prompt;
-                            placeholder-text: "What should the agent work on?";
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    Action {
-                        height: 54px;
-                        caption: root.starting ? "Starting…" : "Start chat";
-                        primary: true;
-                        busy: root.starting;
-                        enabled: !root.starting && (root.host-id == "" || root.agents.length > 0) && root.online && root.selected-folder != "" && root.new-prompt != "";
-                        tapped => {
-                            root.create(
-                                root.selected-folder,
-                                root.new-agent,
-                                root.workflow-index,
-                                root.new-full,
-                                root.new-prompt
-                            );
-                        }
-                    }
-                }
-            }
-
             // Page 10: Workflows manager (list / read / edit + AI writer)
             if root.page == 10 && root.wf-mode == 0: VerticalLayout {
                 vertical-stretch: 1;
@@ -2736,10 +2642,6 @@ export component Phone inherits Window {
                             edited(val) => { root.wf-draft-changed(val); }
                         }
 
-                        Hint {
-                            text: "First line # Name sets the display name. Saved changes apply from the next message.";
-                            wrap: word-wrap;
-                        }
                     }
                 }
 
@@ -2977,70 +2879,119 @@ export component Phone inherits Window {
                 }
             }
         }
-        if root.chat-wf-sheet-open && root.page == 3: Rectangle {
-            background: #0008;
-            TouchArea { clicked => { root.chat-wf-sheet-open = false; } }
+        if root.cfg-open && root.page == 3: Scrim {
+            dismissed => { root.custom-model(); root.cfg-open = false; }
+            private property <length> bottom: max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
             Rectangle {
-                x: 12px + root.safe-area-insets.left;
-                width: parent.width - self.x - 12px - root.safe-area-insets.right;
-                height: min(chat-wf-sheet.preferred-height + 32px, parent.height - 80px - root.safe-area-insets.top - root.safe-area-insets.bottom);
-                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
+                x: 8px + root.safe-area-insets.left;
+                width: parent.width - self.x - 8px - root.safe-area-insets.right;
+                height: min(cfg-body.preferred-height, parent.height - 24px - root.safe-area-insets.top - parent.bottom);
+                y: parent.height - self.height - 8px - parent.bottom;
                 background: Theme.surface;
                 border-radius: 22px;
                 border-width: 1px;
                 border-color: Theme.border;
+                clip: true;
                 TouchArea {}
-                chat-wf-sheet := VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
-                    Label { text: "Chat workflow"; font-size: 18px; font-weight: 700; }
-                    Hint { text: "Applies from the next message."; }
-                    Flickable {
-                        height: min(chat-wf-list.preferred-height, 280px);
-                        content-width: self.width;
-                        content-height: chat-wf-list.height;
-                        chat-wf-list := VerticalLayout {
-                            width: parent.width;
-                            height: self.preferred-height;
-                            spacing: 8px;
-                            for opt in root.chat-wf-options: Rectangle {
-                                height: 50px;
-                                border-radius: 13px;
-                                background: opt-touch.pressed || opt.selected ? Theme.accent-soft : Theme.card;
-                                border-width: opt.selected || opt-touch.pressed ? 1.5px : 1px;
-                                border-color: opt.selected || opt-touch.pressed ? Theme.accent : Theme.border;
-                                animate background, border-color { duration: 100ms; }
-                                accessible-role: button;
-                                accessible-label: opt.name;
-                                accessible-action-default => { root.select-chat-workflow(opt.id); }
-                                HorizontalLayout {
-                                    padding-left: 14px; padding-right: 14px; spacing: 8px;
-                                    Label {
-                                        text: opt.name;
-                                        font-weight: opt.selected ? 700 : 500;
-                                        color: opt.selected ? Theme.accent : Theme.ink;
-                                        horizontal-stretch: 1;
-                                    }
-                                    if opt.selected: Image {
-                                        width: 18px; height: 18px;
-                                        y: (parent.height - self.height) / 2;
-                                        source: @image-url("icons/check.svg");
-                                        colorize: Theme.accent;
-                                    }
-                                }
-                                opt-touch := TouchArea {
-                                    clicked => { root.select-chat-workflow(opt.id); }
-                                }
+                Flickable {
+                    content-width: self.width;
+                    content-height: cfg-body.preferred-height;
+                    cfg-body := VerticalLayout {
+                        y: 0px;
+                        width: parent.width;
+                        height: self.preferred-height;
+                        padding: 14px;
+                        spacing: 8px;
+                        if root.cfg-agents.length > 1: Segments {
+                            name: "Agent";
+                            items: root.cfg-agents;
+                            current: root.cfg-agent;
+                            picked(i) => { root.pick("agent", i); }
+                        }
+                        Field {
+                            caption: "Model";
+                            ComboBox {
+                                model: root.cfg-models;
+                                current-index <=> root.cfg-model;
+                                selected => { root.pick("model", self.current-index); }
                             }
                         }
-                    }
-                    Action {
-                        caption: "Manage workflows…";
-                        tapped => { root.open-workflows(); }
-                    }
-                    Action {
-                        caption: "Cancel";
-                        tapped => { root.chat-wf-sheet-open = false; }
+                        if root.cfg-model == root.cfg-models.length - 1: LineEdit {
+                            height: 46px;
+                            text <=> root.cfg-custom;
+                            placeholder-text: "Custom model ID";
+                            accepted => { root.custom-model(); }
+                        }
+                        Field {
+                            caption: "Effort";
+                            ComboBox {
+                                model: root.cfg-efforts;
+                                current-index <=> root.cfg-effort;
+                                selected => { root.pick("effort", self.current-index); }
+                            }
+                        }
+                        if root.cfg-modes.length > 1: Segments {
+                            name: "Mode";
+                            items: root.cfg-modes;
+                            current: root.cfg-mode;
+                            picked(i) => { root.pick("mode", i); }
+                        }
+                        Field {
+                            caption: "Workflow";
+                            ComboBox {
+                                model: root.cfg-workflows;
+                                current-index <=> root.cfg-workflow;
+                                selected => { root.pick("workflow", self.current-index); }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 46px;
+                            spacing: 8px;
+                            Label {
+                                text: "Full access";
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: root.cfg-full ? Theme.danger : Theme.ink;
+                                horizontal-stretch: 1;
+                            }
+                            Switch {
+                                accessible-label: "Full access";
+                                enabled: root.cfg-can-full;
+                                checked: root.cfg-full;
+                                toggled => { root.set-full(self.checked); }
+                            }
+                        }
+                        if !root.cfg-can-full: Hint {
+                            text: "Turn on 'Allow Full access from the phone' on the computer";
+                            wrap: word-wrap;
+                            font-size: 13px;
+                        }
+                        if root.cfg-full: Hint {
+                            text: "Edits, commands and pushes run without asking.";
+                            wrap: word-wrap;
+                            font-size: 13px;
+                            color: Theme.danger;
+                        }
+                        if root.running && !root.draft-open: Hint {
+                            text: "Applies from the next message.";
+                            font-size: 13px;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if root.computer == "": Action {
+                                height: 46px;
+                                horizontal-stretch: 1;
+                                caption: "Workflows…";
+                                tapped => { root.custom-model(); root.cfg-open = false; root.open-workflows(); }
+                            }
+                            Action {
+                                height: 46px;
+                                horizontal-stretch: 1;
+                                caption: "Done";
+                                primary: true;
+                                tapped => { root.custom-model(); root.cfg-open = false; }
+                            }
+                        }
                     }
                 }
             }
@@ -3081,7 +3032,7 @@ export component Phone inherits Window {
                 }
             }
         }
-        if root.sheet-open && root.page == 1: Rectangle {
+        if root.sheet-open && (root.page == 1 || root.page == 3): Rectangle {
             background: #0008;
             TouchArea { clicked => { root.sheet-open = false; } }
             Rectangle {
@@ -3102,8 +3053,12 @@ export component Phone inherits Window {
                         font-size: 18px;
                         font-weight: 700;
                     }
-                    Hint {
-                        text: root.sheet-archived ? "Archived chat" : "Chat actions";
+                    if root.page == 3 && root.computer == "" && root.readonly == "": Action {
+                        caption: root.summary-busy ? "Summarizing…" : "Summarize";
+                        tapped => {
+                            root.sheet-open = false;
+                            root.summarize();
+                        }
                     }
                     Action {
                         caption: root.sheet-archived ? "Unarchive" : "Archive";
@@ -3111,12 +3066,60 @@ export component Phone inherits Window {
                         enabled: root.online;
                         tapped => {
                             root.sheet-open = false;
-                            root.archive-chat(root.sheet-chat-id, !root.sheet-archived);
+                            if root.page == 3 { root.archive-current(); } else { root.archive-chat(root.sheet-chat-id, !root.sheet-archived); }
+                        }
+                    }
+                    if root.sheet-can-delete: Action {
+                        caption: "Delete";
+                        danger: true;
+                        enabled: root.online;
+                        tapped => {
+                            root.sheet-open = false;
+                            root.request-delete(root.sheet-chat-id);
                         }
                     }
                     Action {
                         caption: "Cancel";
                         tapped => { root.sheet-open = false; }
+                    }
+                }
+            }
+        }
+        if root.confirm-delete: Scrim {
+            dismissed => { root.delete-cancelled(); }
+            Rectangle {
+                width: min(parent.width - 48px, 360px);
+                height: delete-body.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Theme.surface;
+                border-radius: 22px;
+                border-width: 1px;
+                border-color: Theme.border;
+                TouchArea {}
+                delete-body := VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    Label { text: "Delete chat?"; font-size: 20px; font-weight: 700; }
+                    Label { text: root.confirm-delete-title; font-size: 15px; }
+                    Hint {
+                        text: root.confirm-delete-running ? "The agent will be stopped." : "This cannot be undone.";
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        padding-top: 4px;
+                        spacing: 10px;
+                        Action {
+                            horizontal-stretch: 1;
+                            caption: "Cancel";
+                            tapped => { root.delete-cancelled(); }
+                        }
+                        Action {
+                            horizontal-stretch: 1;
+                            caption: "Delete";
+                            danger: true;
+                            tapped => { root.delete-confirmed(); }
+                        }
                     }
                 }
             }

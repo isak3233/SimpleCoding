@@ -361,7 +361,8 @@ fn computer_host() {
             | Action::Enqueue(..)
             | Action::Remove(_)
             | Action::SendNow(_)
-            | Action::Delete => {}
+            | Action::Delete
+            | Action::Settings(_) => {}
         }
     }
 }
@@ -452,6 +453,7 @@ fn computer_chat_roundtrip() {
             workflow: None,
             effort: None,
             yolo,
+            mode: Default::default(),
             text: "first turn".into(),
         },
     };

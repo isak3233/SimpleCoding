@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 mod camera;
 mod chat;
+mod compose;
 mod computers;
 use computers::Computers;
 mod delete;
@@ -79,6 +80,17 @@ struct Settings {
     /// Borttagna chattar, äldst först.
     #[serde(default)]
     deleted: Vec<Uuid>,
+    /// Den nya chatten innan första meddelandet.
+    #[serde(default)]
+    draft: Option<compose::Draft>,
+    /// Plats och val för den senast skapade chatten.
+    #[serde(default)]
+    last: Option<compose::Draft>,
+    #[serde(default)]
+    pending: HashMap<Uuid, compose::Pending>,
+    /// Vad "Default" betydde senast på VM:en: (modell, nivå).
+    #[serde(default)]
+    vm_defaults: HashMap<Provider, (Option<String>, Option<String>)>,
 }
 impl Settings {
     /// Migrates legacy `leaders[id]` entries into `session_workflows`.
@@ -154,6 +166,10 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
         archived_at: None,
         helper_total: 0,
         helper_running: 0,
+        effort: None,
+        workflow: None,
+        used_model: None,
+        used_effort: None,
     }
 }
 fn basename(folder: &str) -> &str {
@@ -165,6 +181,12 @@ fn basename(folder: &str) -> &str {
 fn can_archive(session_id: Uuid, daemon: &[SessionInfo], computers: &Computers) -> bool {
     daemon.iter().any(|d| d.session_id == session_id)
         || computers.owner(session_id).is_some_and(|h| h.online)
+}
+fn can_delete(session_id: Uuid, daemon: &[SessionInfo], computers: &Computers) -> bool {
+    daemon.iter().any(|d| d.session_id == session_id)
+        || computers
+            .owner(session_id)
+            .is_some_and(|h| h.online && h.capabilities.can_delete)
 }
 /// Splits chats into active (grouped by folder/computer) and archived (newest first).
 fn partition_sessions(
@@ -389,6 +411,7 @@ fn show_sessions(
             active: s.running,
             archived: false,
             can_archive: can_archive(s.session_id, daemon, computers),
+            can_delete: can_delete(s.session_id, daemon, computers),
             ..Default::default()
         };
         source.push(&mut rows, s, chat);
@@ -422,6 +445,7 @@ fn show_sessions(
             },
             archived: true,
             can_archive: can_archive(s.session_id, daemon, computers),
+            can_delete: can_delete(s.session_id, daemon, computers),
             ..Default::default()
         };
         source.push(&mut archived_rows, s, chat);
@@ -500,11 +524,14 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
             .unwrap_or_default(),
     );
     w.set_project(basename(&c.info.workdir).into());
+    w.set_chat_id(c.info.session_id.to_string().into());
+    w.set_chat_title(c.info.title.as_str().into());
     w.set_agent(c.info.provider.label().into());
     w.set_quota(c.quota.as_str().into());
     w.set_context_use(usage::context(c.context.0, c.context.1).into());
     let running = c.info.running || c.seq < c.info.last_seq;
     w.set_running(running);
+    w.set_plan_strip(!running && c.plan_ready());
     let model = w.get_bubbles();
     let rows = model
         .as_any()
@@ -700,6 +727,18 @@ struct App {
     /// Meddelanden i utkorgen som skickas igen när chattens kö har kommit.
     resend: HashMap<Uuid, Vec<Uuid>>,
     wf: workflows::WorkflowState,
+    /// Utkastet är den öppna chatten (även medan platsen byts).
+    drafting: bool,
+    /// Datorn som håller på att skapa utkastets chat.
+    creating: Option<Uuid>,
+    /// "Custom model…" är valt men inte skrivet klart.
+    custom_model: bool,
+    /// Ett byte som datorn kan säga nej till.
+    settings_pending: Option<Uuid>,
+    delete_guard: sc_core::DeleteGuard,
+    /// Chatten som dialogen frågar om.
+    delete_asked: Option<Uuid>,
+    draft_saved: std::time::Instant,
 }
 impl App {
     fn new(settings: Settings, path: PathBuf, runtime: tokio::runtime::Runtime) -> Self {
@@ -734,6 +773,13 @@ impl App {
             delete_pending: Default::default(),
             resend: Default::default(),
             wf: Default::default(),
+            drafting: false,
+            creating: None,
+            custom_model: false,
+            settings_pending: None,
+            delete_guard: Default::default(),
+            delete_asked: None,
+            draft_saved: std::time::Instant::now(),
         }
     }
     fn cache_path(&self) -> PathBuf {
@@ -787,6 +833,7 @@ impl App {
         }
         w.set_folders(ModelRc::from(folders.as_slice()));
         show_rights(w, &self.computers);
+        self.show_delete_rights(w);
     }
     fn subscribe_chat_tasks(&mut self, w: &Phone, id: Uuid) {
         if !w.get_online() {
@@ -1062,6 +1109,15 @@ impl App {
         }
     }
     fn list(&mut self, w: &Phone) {
+        self.keep_draft(w);
+        self.drafting = false;
+        self.custom_model = false;
+        w.set_draft_open(false);
+        w.set_cfg_open(false);
+        w.set_cfg_line("".into());
+        w.set_plan_strip(false);
+        w.set_chat_id("".into());
+        w.set_chat_can_delete(false);
         if let Some(computer_id) = self.computers.current.take()
             && let Some(chat) = &self.chat
             && !self.list_helpers.is_chat_open(chat.info.session_id)
@@ -1078,9 +1134,6 @@ impl App {
         w.set_computer("".into());
         w.set_chat_archived(false);
         w.set_chat_can_archive(false);
-        w.set_chat_workflow_name("".into());
-        w.set_chat_wf_sheet_open(false);
-        w.set_chat_wf_options(Default::default());
         w.set_sending(false);
         self.sending_state = None;
         w.set_summary_open(false);
@@ -1098,7 +1151,14 @@ impl App {
         self.send(ClientMsg::Sessions);
     }
     fn open(&mut self, w: &Phone, mut c: Chat) {
+        self.keep_draft(w);
+        self.drafting = false;
+        self.custom_model = false;
+        w.set_draft_open(false);
         self.readonly_chat = None;
+        if let Some(pending) = self.settings.pending.get(&c.info.session_id) {
+            pending.apply(&mut c.info);
+        }
         if w.get_online() {
             self.send(c.attach());
             // Attach also brings the helpers, so the list need not attach again.
@@ -1121,7 +1181,8 @@ impl App {
         show_rights(w, &self.computers);
         show_chat(w, &mut c);
         self.chat = Some(c);
-        self.wf_sync_chat_picker(w);
+        self.show_delete_rights(w);
+        self.show_config(w);
         w.invoke_stick_to_bottom();
         w.set_page(3);
     }
@@ -1170,6 +1231,20 @@ impl App {
                 && matches!(&msg, ServerMsg::Event {event: sc_core::AgentEvent::Limits { windows }, ..} if !windows.is_empty());
             if c.full_replay(id, seq) {
                 w.set_bubbles(ModelRc::new(VecModel::default()));
+            }
+            if let ServerMsg::Event {
+                event: sc_core::AgentEvent::Model { model, effort },
+                ..
+            } = &msg
+                && id == c.info.session_id
+                && seq > c.info.last_seq
+                && c.info.model.is_none()
+            {
+                let effort = effort.clone().filter(|_| c.info.effort.is_none());
+                self.settings
+                    .vm_defaults
+                    .insert(c.info.provider, (Some(model.clone()), effort));
+                save = true;
             }
             c.apply(msg);
             if live_limits {
@@ -1251,6 +1326,7 @@ impl App {
                 .is_some_and(|t| t.elapsed() > Duration::from_secs(30))
         {
             w.set_starting(false);
+            self.creating = None;
             w.set_problem(
                 "No response from the computer. Check the chat list before retrying.".into(),
             );
@@ -1266,6 +1342,10 @@ impl App {
         }
         self.wf_poll(w);
         self.updater.poll(w);
+        if self.draft_saved.elapsed() >= Duration::from_secs(1) {
+            self.draft_saved = std::time::Instant::now();
+            self.keep_draft(w);
+        }
         let mut changed = false;
         let mut redraw = false;
         while let Some(update) = self.link.as_ref().and_then(|l| l.updates.try_recv().ok()) {
@@ -1307,13 +1387,11 @@ impl App {
                     }
                     self.prepare_resend();
                     self.send(ClientMsg::List);
+                    self.send(ClientMsg::ModelCatalog);
                     self.refresh();
                     self.send(ClientMsg::Workflow {
                         op: WorkflowOp::List,
                     });
-                    if w.get_host_id().is_empty() && matches!(w.get_page(), 2 | 5 | 6) {
-                        self.send(ClientMsg::ModelCatalog);
-                    }
                     if w.get_page() == 7 {
                         self.request_usage(w);
                     }
@@ -1361,8 +1439,9 @@ impl App {
                     computer_id,
                     session,
                     ..
-                }) if w.get_starting() && computer_id.to_string() == w.get_host_id().as_str() => {
+                }) if w.get_starting() && self.creating == Some(computer_id) => {
                     w.set_starting(false);
+                    self.creating = None;
                     if let Some(host) = self
                         .computers
                         .hosts
@@ -1373,8 +1452,9 @@ impl App {
                         #[cfg(debug_assertions)]
                         println!("e2e: computer chat created");
                         w.set_problem("".into());
-                        w.set_new_prompt("".into());
-                        w.set_new_full(false);
+                        if let Err(e) = self.draft_sent(w) {
+                            w.set_problem(e.to_string().into());
+                        }
                         self.open_computer(w, session, host);
                     }
                 }
@@ -1431,6 +1511,10 @@ impl App {
                     self.computers.sessions.insert(computer_id, sessions);
                     self.subscribe_expanded_computers(w);
                     self.render(w);
+                    if self.computers.current == Some(computer_id) {
+                        self.settings_pending = None;
+                        self.show_config(w);
+                    }
                 }
                 Update::Data(
                     msg @ (ServerMsg::ComputerHistory { .. }
@@ -1460,10 +1544,16 @@ impl App {
                     self.wf_on_text(w, computer_id, id, content);
                 }
                 Update::Data(ServerMsg::ModelCatalog { catalog }) => {
-                    if w.get_host_id().is_empty() && matches!(w.get_page(), 2 | 5 | 6) {
-                        new_chat::refresh_vm(w, &self.vm_models, &catalog);
-                        self.vm_models = catalog;
-                    }
+                    self.vm_models = catalog;
+                    self.show_config(w);
+                }
+                // Före övriga fel: daemonens svar räknar upp alla meddelanden.
+                Update::Data(ServerMsg::Error { message })
+                    if message.contains("unknown variant `computer_settings`") =>
+                {
+                    self.settings_pending = None;
+                    self.send(ClientMsg::Sessions);
+                    w.set_problem("Update the VM's agent service to change chat settings".into());
                 }
                 // Först: felet för ett okänt meddelande räknar upp alla andra.
                 Update::Data(ServerMsg::Error { ref message })
@@ -1511,6 +1601,9 @@ impl App {
                         if let Some(s) = sessions.iter().find(|s| s.session_id == c.info.session_id)
                         {
                             c.info = s.clone();
+                            if let Some(pending) = self.settings.pending.get(&s.session_id) {
+                                pending.apply(&mut c.info);
+                            }
                             w.set_chat_archived(c.info.archived);
                         } else {
                             c.info.running = false;
@@ -1534,6 +1627,9 @@ impl App {
                     self.daemon = sessions;
                     self.subscribe_expanded_daemon(w);
                     self.render(w);
+                    if self.computers.current.is_none() && self.chat.is_some() {
+                        self.show_config(w);
+                    }
                 }
                 Update::Data(ServerMsg::Running { sessions }) => {
                     for (id, side) in &mut self.settings.sides {
@@ -1614,8 +1710,13 @@ impl App {
                         continue;
                     }
                     w.set_starting(false);
+                    self.creating = None;
                     self.sending_state = None;
                     w.set_sending(false);
+                    // Datorn sa kanske nej till ett byte: hämta vad chatten har.
+                    if let Some(computer_id) = self.settings_pending.take() {
+                        self.send(ClientMsg::ComputerSessionsRequest { computer_id });
+                    }
                     w.set_problem(message.into());
                 }
                 Update::Data(msg) => {
@@ -1640,7 +1741,8 @@ impl App {
             self.render(w);
         }
         if changed && let Some(c) = &mut self.chat {
-            show_chat(w, c)
+            show_chat(w, c);
+            self.show_config(w);
         }
     }
 }
@@ -1804,6 +1906,12 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.delete_pending.clear();
         a.resend.clear();
         a.wf = Default::default();
+        a.drafting = false;
+        a.creating = None;
+        a.delete_asked = None;
+        ui.set_draft_open(false);
+        ui.set_cfg_open(false);
+        ui.set_confirm_delete(false);
         a.clear_toast(ui);
         ui.set_refresh_state(0);
         ui.set_sending(false);
@@ -1847,7 +1955,6 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_open_workflows, |a, ui| {
         let return_page = ui.get_page();
-        ui.set_chat_wf_sheet_open(false);
         a.wf_open_page(ui, return_page);
     });
     callback!(on_wf_select_source, |a, ui, source_id| {
@@ -1882,9 +1989,6 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_wf_ai_stop, |a, ui| {
         a.wf_ai_stop(ui);
-    });
-    callback!(on_select_chat_workflow, |a, ui, id| {
-        a.wf_select_chat_workflow(ui, &id);
     });
     callback!(on_refresh, |a, ui| {
         a.start_refresh(ui);
@@ -1946,9 +2050,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 ro.dirty_from = 0;
                 ui.set_chat_archived(archived);
                 ui.set_chat_can_archive(false);
-                ui.set_chat_workflow_name("".into());
-                ui.set_chat_wf_sheet_open(false);
-                ui.set_chat_wf_options(Default::default());
+                ui.set_cfg_line("".into());
+                ui.set_chat_can_delete(false);
+                ui.set_plan_strip(false);
                 ui.set_readonly(note.into());
                 ui.set_bubbles(ModelRc::new(VecModel::default()));
                 show_chat(ui, &mut ro);
@@ -1989,47 +2093,63 @@ pub fn run(dir: PathBuf) -> Result<()> {
             },
         );
     });
-    callback!(on_choose_host, |a, ui, id| {
-        ui.set_problem("".into());
-        ui.set_host_id(id.clone());
-        ui.set_new_full(false);
-        if id.is_empty() {
-            a.vm_models = Default::default();
-            new_chat::vm_agent(ui, &a.vm_models, 0);
-            new_chat::vm_workflows(ui, &a.effective_vm_workflows(), false);
-            a.send(ClientMsg::ModelCatalog);
-            a.send(ClientMsg::Workflow {
-                op: WorkflowOp::List,
-            });
-            ui.set_page(2)
+    callback!(on_new_chat, |a, ui| {
+        a.new_chat(ui)?;
+    });
+    callback!(on_change_place, |a, ui| {
+        a.keep_draft(ui);
+        if a.computers.hosts.is_empty() {
+            a.choose_host(ui, "")?;
         } else {
-            new_chat::projects(ui, &a.computers.hosts, "")?;
-            ui.set_page(9);
+            ui.set_page(8);
         }
+    });
+    callback!(on_choose_host, |a, ui, id| {
+        a.choose_host(ui, &id)?;
     });
     callback!(on_filter_projects, |a, ui, q| {
         new_chat::projects(ui, &a.computers.hosts, &q)?;
     });
     callback!(on_choose_project, |a, ui, id| {
-        new_chat::select(ui, &a.computers.hosts, id.clone())?;
-    });
-    callback!(on_choose_agent, |a, ui, index| {
-        if index != ui.get_new_agent() {
-            if ui.get_host_id().is_empty() {
-                new_chat::vm_agent(ui, &a.vm_models, index);
-            } else {
-                new_chat::agent(ui, &a.computers.hosts, index)?;
-            }
-        }
+        a.choose_project(ui, &id)?;
     });
     callback!(on_select_folder, |a, ui, path| {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
+        let path = path.trim();
+        if !path.is_empty() {
             a.browsing = None;
-            ui.set_selected_folder(trimmed.into());
-            ui.set_selected_folder_name(basename(trimmed).into());
-            ui.set_page(6);
+            let place = compose::Place {
+                path: path.into(),
+                name: basename(path).into(),
+                ..Default::default()
+            };
+            a.place_chosen(ui, place)?;
         }
+    });
+    callback!(on_open_config, |a, ui| {
+        a.show_config(ui);
+        ui.set_cfg_open(true);
+    });
+    callback!(on_pick, |a, ui, field, index| {
+        a.pick(ui, &field, index)?;
+    });
+    callback!(on_custom_model, |a, ui| {
+        a.custom_done(ui)?;
+    });
+    callback!(on_set_full, |a, ui, on| {
+        a.change(ui, compose::Change::Full(on))?;
+    });
+    callback!(on_carry_out_plan, |a, ui| {
+        a.carry_out_plan(ui)?;
+    });
+    callback!(on_request_delete, |a, ui, id| {
+        a.request_delete(ui, Uuid::parse_str(&id)?);
+    });
+    callback!(on_delete_confirmed, |a, ui| {
+        a.confirm_delete(ui);
+    });
+    callback!(on_delete_cancelled, |a, ui| {
+        a.delete_asked = None;
+        ui.set_confirm_delete(false);
     });
     callback!(on_toggle_hidden, |a, ui| {
         let next = !ui.get_show_hidden();
@@ -2067,56 +2187,28 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }
         }
     });
-    callback!(on_create, |a,
-                          ui,
-                          folder,
-                          agent,
-                          workflow_index,
-                          full,
-                          first| {
-        anyhow::ensure!(
-            ui.get_online() && !first.trim().is_empty(),
-            "Enter a message while connected"
-        );
-        if !ui.get_host_id().is_empty() {
-            let msg = new_chat::request(ui, &a.computers.hosts)?;
-            ui.set_problem("".into());
-            a.creation_sent = Some(std::time::Instant::now());
-            ui.set_starting(true);
-            a.send(msg);
-            return Ok(());
-        }
-        anyhow::ensure!(!folder.trim().is_empty(), "Enter a project folder");
-        let model = new_chat::vm_model(ui, &a.vm_models)?;
-        let s = session(&folder, agent, model.as_deref().unwrap_or_default(), full);
-        let wf_list = a.effective_vm_workflows();
-        let wf_id = new_chat::vm_selected_workflow(&wf_list, workflow_index);
-        let wf_text = a.settings.workflow_text(wf_id.as_deref());
-        a.settings
-            .session_workflows
-            .insert(s.session_id, wf_id.clone());
-        a.settings
-            .leaders
-            .insert(s.session_id, wf_id.as_deref() == Some("leader"));
-        a.settings.save(&a.path)?;
-        ui.set_new_prompt("".into());
-        ui.set_new_model("".into());
-        ui.set_problem("".into());
-        let mut chat = Chat::new(s, wf_id, wf_text);
-        chat.info.running = true;
-        let msg = chat.start(first.to_string());
-        a.open(ui, chat);
-        a.send(msg);
-    });
     callback!(on_answer_approval, |a, ui, key, allow, always| {
         if ui.get_online()
             && ui.get_readonly().is_empty()
             && let Some(c) = &a.chat
         {
             let session_id = c.info.session_id;
-            let Some(answer) = a.computers.approval_answer(key.to_string(), allow, always) else {
+            let Some(mut answer) = a.computers.approval_answer(key.to_string(), allow, always)
+            else {
                 return Ok(());
             };
+            // "Keep planning": det skrivna följer med. Datorer tar inte emot text här.
+            let typed = ui.get_draft().trim().to_string();
+            if !allow
+                && a.computers.current.is_none()
+                && !typed.is_empty()
+                && c.approvals
+                    .card()
+                    .is_some_and(|r| r.id == key.as_str() && r.is_plan())
+            {
+                answer.message = Some(typed);
+                ui.set_draft("".into());
+            }
             a.send(if let Some(computer_id) = a.computers.current {
                 ClientMsg::ComputerApprovalAnswer {
                     computer_id,
@@ -2166,26 +2258,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_send, |a, ui| {
         let prompt = ui.get_draft();
-        if let Some(c) = &a.chat
-            && !prompt.trim().is_empty()
-            && ui.get_online()
-            && a.sending_state.is_none()
-        {
-            if !ui.get_readonly().is_empty() {
-                return Ok(());
+        if a.drafting {
+            a.send_draft(ui)?;
+        } else if !prompt.trim().is_empty() && ui.get_online() && a.sending_state.is_none() {
+            a.send_text(ui, prompt.to_string())?;
+            if a.sending_state.is_some() {
+                ui.set_draft("".into());
             }
-            let msg = c.submit(a.computers.current, ui.get_running(), prompt.to_string());
-            if let Some(msg) = a.keep_queued(ui, msg)? {
-                a.send(msg);
-            }
-            a.sending_state = Some(SendingState {
-                started: std::time::Instant::now(),
-                acked: false,
-            });
-            ui.set_sending(true);
-            ui.set_running(true);
-            ui.set_draft("".into());
-            ui.invoke_stick_to_bottom();
         }
     });
     callback!(on_stop, |a, ui| {
@@ -2209,13 +2288,21 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
         if ui.get_page() == 10 {
             a.wf_back(ui);
+        } else if a.drafting && ui.get_page() == 8 {
+            ui.set_problem("".into());
+            ui.set_page(3);
         } else if matches!(ui.get_page(), 2 | 9) {
             ui.set_problem("".into());
-            ui.set_page(8);
-        } else if ui.get_page() == 6 && !ui.get_host_id().is_empty() {
-            new_chat::projects(ui, &a.computers.hosts, "")?;
-            ui.set_page(9);
-        } else if matches!(ui.get_page(), 5 | 6) {
+            a.browsing = None;
+            // Utan datorer finns ingen platssida att gå tillbaka till.
+            if !a.computers.hosts.is_empty() {
+                ui.set_page(8);
+            } else if a.drafting {
+                ui.set_page(3);
+            } else {
+                a.list(ui)
+            }
+        } else if ui.get_page() == 5 {
             a.browsing = None;
             ui.set_page(2);
         } else if ui.get_page() > 1 {

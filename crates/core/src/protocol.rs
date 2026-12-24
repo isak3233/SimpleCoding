@@ -17,6 +17,8 @@ pub struct ComputerCapabilities {
     pub allow_workflows: bool,
     /// Does it understand `ComputerDelete`? Older desktops ignore it silently.
     pub can_delete: bool,
+    /// `ComputerSettings`, lägen i nya chattar och vilken modell en chat kör på.
+    pub can_configure: bool,
 }
 impl Default for ComputerCapabilities {
     fn default() -> Self {
@@ -28,6 +30,7 @@ impl Default for ComputerCapabilities {
             allow_approvals: true,
             allow_workflows: false,
             can_delete: false,
+            can_configure: false,
         }
     }
 }
@@ -55,6 +58,11 @@ pub struct ComputerProvider {
     /// Labels in the same order as `models`. Older desktops send only IDs.
     #[serde(default)]
     pub model_names: Vec<String>,
+    /// Vad "Default" betydde senast på datorn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewComputerChat {
@@ -65,7 +73,26 @@ pub struct NewComputerChat {
     pub effort: Option<String>,
     #[serde(default)]
     pub yolo: bool,
+    #[serde(default)]
+    pub mode: RunMode,
     pub text: String,
+}
+
+/// Ändringar i en chat på en dator. Bara det som ändras skickas; `""` betyder standard
+/// (modell och nivå) eller inget workflow.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RunMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yolo: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,6 +276,11 @@ pub enum ClientMsg {
     ComputerDelete {
         computer_id: Uuid,
         session_id: Uuid,
+    },
+    ComputerSettings {
+        computer_id: Uuid,
+        session_id: Uuid,
+        settings: ChatSettings,
     },
     ComputerHistory {
         #[serde(default)]
@@ -449,6 +481,11 @@ pub enum ServerMsg {
         request_id: Uuid,
         session_id: Uuid,
     },
+    ComputerSettings {
+        request_id: Uuid,
+        session_id: Uuid,
+        settings: ChatSettings,
+    },
     ComputerWorkflow {
         request_id: Uuid,
         op: WorkflowOp,
@@ -629,6 +666,16 @@ pub struct SessionInfo {
     pub helper_total: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub helper_running: u32,
+    /// Vald nivå och valt workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// Vad en dators chat faktiskt kör på, om det är känt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_effort: Option<String>,
 }
 
 #[cfg(test)]
@@ -810,6 +857,10 @@ mod tests {
                     archived_at: None,
                     helper_total: 3,
                     helper_running: 1,
+                    effort: Some("high".into()),
+                    workflow: Some("leader".into()),
+                    used_model: None,
+                    used_effort: None,
                 }],
                 deleted: vec![id],
             },
@@ -947,6 +998,55 @@ mod tests {
             serde_json::from_value::<SessionInfo>(wire).unwrap(),
             archived
         );
+    }
+
+    #[test]
+    fn chat_settings_work_with_older_versions() {
+        let id = Uuid::nil();
+        // En äldre dator annonserar inget av det nya.
+        let old: ComputerCapabilities =
+            serde_json::from_value(serde_json::json!({"allow_yolo":true,"can_delete":true}))
+                .unwrap();
+        assert!(!old.can_configure);
+        let old: ComputerProvider =
+            serde_json::from_value(serde_json::json!({"provider":"claude"})).unwrap();
+        assert_eq!((old.default_model, old.default_effort), (None, None));
+        let old: SessionInfo = serde_json::from_value(
+            serde_json::json!({"session_id":id,"workdir":"/r","provider":"claude"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (&old.effort, &old.workflow, &old.used_model),
+            (&None, &None, &None)
+        );
+        let wire = serde_json::to_value(&old).unwrap();
+        for new in ["effort", "workflow", "used_model", "used_effort"] {
+            assert!(wire.get(new).is_none(), "{new}");
+        }
+        let old = serde_json::json!({"type":"computer_new_chat","computer_id":id,"project_id":id,
+            "provider":"claude","text":"Hi"});
+        let ClientMsg::ComputerNewChat { chat, .. } = serde_json::from_value(old).unwrap() else {
+            panic!()
+        };
+        assert_eq!(chat.mode, RunMode::Manual);
+
+        // Bara det som ändras skickas.
+        let msg = ClientMsg::ComputerSettings {
+            computer_id: id,
+            session_id: id,
+            settings: ChatSettings {
+                model: Some(String::new()),
+                yolo: Some(false),
+                ..Default::default()
+            },
+        };
+        let wire = serde_json::to_value(&msg).unwrap();
+        assert_eq!(wire["type"], "computer_settings");
+        assert_eq!(
+            wire["settings"],
+            serde_json::json!({"model":"","yolo":false})
+        );
+        assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), msg);
     }
 
     #[test]

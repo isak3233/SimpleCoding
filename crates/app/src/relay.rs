@@ -3,7 +3,7 @@ use crate::chat::Transcript;
 use sc_adapters::process::RunOutput;
 use sc_core::{
     Project, Provider, Role, RunMode, RunStatus, Session, Target,
-    protocol::{ClientMsg, HistoryItem, RunSpec, ServerMsg, SessionInfo},
+    protocol::{ChatSettings, ClientMsg, HistoryItem, RunSpec, ServerMsg, SessionInfo},
     protocol::{
         ComputerCapabilities, ComputerProject, ComputerProvider, ComputerWorkflow, NewComputerChat,
         WorkflowOp, WorkflowSummary,
@@ -71,6 +71,8 @@ pub fn capabilities(
                     installed: sc_adapters::discover::is_installed(provider.program()),
                     models,
                     model_names,
+                    default_model: None,
+                    default_effort: None,
                 }
             })
             .collect(),
@@ -82,6 +84,7 @@ pub fn capabilities(
         allow_approvals,
         allow_workflows,
         can_delete: true,
+        can_configure: true,
     }
 }
 
@@ -294,27 +297,44 @@ fn new_session(
     {
         return Err("Unknown workflow");
     }
-    if let Some(level) = &chat.effort
-        && !sc_adapters::efforts(chat.provider).contains(&level.as_str())
-    {
-        return Err("Invalid effort");
+    if let Some(level) = &chat.effort {
+        check_effort(chat.provider, level)?;
     }
     let mut session = Session::new(project, chat.provider);
     if let Some(raw) = &chat.model {
-        let model = raw.trim();
-        if model.is_empty()
-            || model.chars().count() > 100
-            || raw.chars().any(char::is_control)
-            || model.starts_with('-')
-        {
-            return Err("Invalid model ID");
-        }
-        session.model = Some(model.into());
+        session.model = Some(check_model(raw)?.into());
     }
+    if !chat.provider.modes().contains(&chat.mode) {
+        return Err("Invalid mode");
+    }
+    // Auto kör utan att fråga, så den kräver samma sak som *Always allow*.
+    if chat.mode == RunMode::Auto && !caps.allow_approvals {
+        return Err(APPROVALS_OFF);
+    }
+    session.mode = chat.mode;
     session.workflow = chat.workflow.clone();
     session.effort = chat.effort.clone();
     session.yolo = chat.yolo;
     Ok(session)
+}
+
+fn check_model(raw: &str) -> Result<&str, &'static str> {
+    let model = raw.trim();
+    if model.is_empty()
+        || model.chars().count() > 100
+        || raw.chars().any(char::is_control)
+        || model.starts_with('-')
+    {
+        return Err("Invalid model ID");
+    }
+    Ok(model)
+}
+
+fn check_effort(provider: Provider, level: &str) -> Result<(), &'static str> {
+    sc_adapters::efforts(provider)
+        .contains(&level)
+        .then_some(())
+        .ok_or("Invalid effort")
 }
 
 pub fn registration(
@@ -369,8 +389,12 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
             running: s.status == RunStatus::Running,
             last_seq: 0,
             conversation_id: None,
-            yolo: false,
+            yolo: s.yolo,
             mode: s.mode,
+            effort: s.effort.clone(),
+            workflow: s.workflow.clone(),
+            used_model: None,
+            used_effort: None,
             archived: s.archived,
             archived_at: None,
             helper_total: 0,
@@ -390,6 +414,7 @@ pub enum Action {
     Cancel,
     Archive(bool),
     Delete,
+    Settings(ChatSettings),
 }
 pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
     Some(match msg {
@@ -446,6 +471,11 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             request_id,
             session_id,
         } => (request_id, session_id, Action::Delete),
+        ServerMsg::ComputerSettings {
+            request_id,
+            session_id,
+            settings,
+        } => (request_id, session_id, Action::Settings(settings)),
         _ => return None,
     })
 }
@@ -470,6 +500,30 @@ pub fn validate(
         {
             Err(YOLO_OFF)
         }
+        // Att stänga av Full access går alltid, och då gäller resten en vanlig chat.
+        Action::Settings(s)
+            if (s.yolo == Some(true)
+                || (s.yolo.is_none() && (session.yolo || running_yolo))
+                || (running_yolo && *s != ONLY_YOLO_OFF))
+                && !config.allow_phone_yolo =>
+        {
+            Err(YOLO_OFF)
+        }
+        Action::Settings(s) if s.mode == Some(RunMode::Auto) && !config.allow_phone_approvals => {
+            Err(APPROVALS_OFF)
+        }
+        Action::Settings(s) => {
+            if let Some(model) = s.model.as_deref().filter(|m| !m.is_empty()) {
+                check_model(model)?;
+            }
+            if let Some(level) = s.effort.as_deref().filter(|e| !e.is_empty()) {
+                check_effort(session.leader, level)?;
+            }
+            if s.mode.is_some_and(|m| !session.leader.modes().contains(&m)) {
+                return Err("Invalid mode");
+            }
+            Ok(())
+        }
         Action::Answer(a) if a.allow && !config.allow_phone_approvals => Err(APPROVALS_OFF),
         // I en Full access-chat slår en godkänd plan på Full access.
         Action::Answer(a)
@@ -483,6 +537,13 @@ pub fn validate(
         _ => Ok(()),
     }
 }
+const ONLY_YOLO_OFF: ChatSettings = ChatSettings {
+    model: None,
+    effort: None,
+    mode: None,
+    workflow: None,
+    yolo: Some(false),
+};
 pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
     let items = t
         .items
@@ -629,6 +690,57 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_the_phone_are_checked_like_messages() {
+        let project = Project::new(".", Target::Local);
+        let mut session = Session::new(&project, Provider::Claude);
+        let mut config = sc_core::config::Config::default();
+        config.allow_phone_yolo = false;
+        config.allow_phone_approvals = false;
+        let check = |session: &Session, config: &sc_core::config::Config, s: ChatSettings| {
+            let action = Action::Settings(s);
+            validate(Some(session), true, false, false, &action, config)
+        };
+        let set = |f: fn(&mut ChatSettings)| {
+            let mut s = ChatSettings::default();
+            f(&mut s);
+            s
+        };
+        let full = set(|s| s.yolo = Some(true));
+        assert_eq!(check(&session, &config, full.clone()), Err(YOLO_OFF));
+        assert_eq!(
+            check(&session, &config, set(|s| s.mode = Some(RunMode::Auto))),
+            Err(APPROVALS_OFF)
+        );
+        for ok in [
+            set(|s| s.mode = Some(RunMode::Plan)),
+            set(|s| s.model = Some("claude-opus-5-6".into())),
+            set(|s| s.model = Some(String::new())),
+            set(|s| s.effort = Some("max".into())),
+            set(|s| s.yolo = Some(false)),
+        ] {
+            assert_eq!(check(&session, &config, ok.clone()), Ok(()), "{ok:?}");
+        }
+        assert!(check(&session, &config, set(|s| s.model = Some("-x".into()))).is_err());
+        assert!(check(&session, &config, set(|s| s.effort = Some("ultra".into()))).is_err());
+
+        // En Full access-chat: bara att stänga av den, om inte datorn tillåter mer.
+        session.yolo = true;
+        let off = set(|s| s.yolo = Some(false));
+        assert_eq!(check(&session, &config, off), Ok(()));
+        let model = set(|s| s.model = Some("opus".into()));
+        assert_eq!(check(&session, &config, model.clone()), Err(YOLO_OFF));
+        config.allow_phone_yolo = true;
+        assert_eq!(check(&session, &config, model), Ok(()));
+        assert_eq!(check(&session, &config, full), Ok(()));
+
+        let action = Action::Settings(ChatSettings::default());
+        assert_eq!(
+            validate(Some(&session), false, false, false, &action, &config),
+            Err(NOT_OWNED)
+        );
+    }
+
+    #[test]
     fn phone_creation_policy() {
         let mut p = Project::new(".", Target::Local);
         let mut caps = ComputerCapabilities {
@@ -643,6 +755,8 @@ mod tests {
                 installed: true,
                 models: vec![],
                 model_names: vec![],
+                default_model: None,
+                default_effort: None,
             }],
             workflows: vec![ComputerWorkflow {
                 id: "leader".into(),
@@ -657,6 +771,7 @@ mod tests {
             workflow: Some("leader".into()),
             effort: None,
             yolo: true,
+            mode: RunMode::Manual,
             text: "hello".into(),
         };
         assert!(
@@ -953,6 +1068,7 @@ mod tests {
             workflow: None,
             effort: None,
             yolo: false,
+            mode: RunMode::Manual,
             text: "hello".into(),
         };
         let caps = capabilities(

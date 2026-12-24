@@ -1,4 +1,4 @@
-use crate::{App, Phone, WorkflowChoice, WorkflowRow, WorkflowSource, new_chat, render};
+use crate::{App, Phone, WorkflowRow, WorkflowSource, render};
 use sc_core::{
     Provider, RunStatus,
     protocol::{ClientMsg, ServerMsg, WorkflowOp, WorkflowSummary},
@@ -98,47 +98,7 @@ impl App {
         id.to_string()
     }
 
-    pub(crate) fn wf_sync_chat_picker(&self, w: &Phone) {
-        if self.computers.current.is_some() {
-            w.set_chat_workflow_name("".into());
-            w.set_chat_wf_options(Default::default());
-            return;
-        }
-        let Some(c) = &self.chat else {
-            w.set_chat_workflow_name("".into());
-            w.set_chat_wf_options(Default::default());
-            return;
-        };
-        let current = c.workflow.as_deref();
-        w.set_chat_workflow_name(self.wf_name_for(current).into());
-        let list = self.effective_vm_workflows();
-        let mut options = Vec::with_capacity(list.len() + 1);
-        options.push(WorkflowChoice {
-            id: "".into(),
-            name: "No workflow".into(),
-            selected: current.is_none(),
-        });
-        for item in &list {
-            options.push(WorkflowChoice {
-                id: item.id.as_str().into(),
-                name: item.name.as_str().into(),
-                selected: current == Some(item.id.as_str()),
-            });
-        }
-        if let Some(id) = current
-            && !list.iter().any(|w| w.id == id)
-        {
-            options.push(WorkflowChoice {
-                id: id.into(),
-                name: self.wf_name_for(Some(id)).into(),
-                selected: true,
-            });
-        }
-        w.set_chat_wf_options(ModelRc::from(options.as_slice()));
-    }
-
     pub(crate) fn wf_select_chat_workflow(&mut self, w: &Phone, id: &str) {
-        w.set_chat_wf_sheet_open(false);
         if self.computers.current.is_some() {
             return;
         }
@@ -165,15 +125,7 @@ impl App {
                 op: WorkflowOp::Read { id: wf_id.clone() },
             });
         }
-        self.wf_sync_chat_picker(w);
-        self.show_toast(
-            w,
-            "Workflow updated (next message)",
-            "",
-            false,
-            Duration::from_millis(2500),
-            None,
-        );
+        self.show_config(w);
     }
 
     pub(crate) fn wf_sync_sources(&mut self, w: &Phone) {
@@ -663,10 +615,10 @@ impl App {
             }
 
             if w.get_host_id().is_empty() && matches!(w.get_page(), 2 | 5 | 6) {
-                new_chat::vm_workflows(w, &self.effective_vm_workflows(), true);
+                self.show_config(w);
             }
             if w.get_page() == 3 && self.computers.current.is_none() {
-                self.wf_sync_chat_picker(w);
+                self.show_config(w);
             }
         }
 

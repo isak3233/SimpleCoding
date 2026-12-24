@@ -80,6 +80,15 @@ impl Catalog {
     }
 }
 
+/// Resonemangsnivåer som respektive CLI tar emot (utan "Default").
+pub fn efforts(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
+        Provider::Codex => &["minimal", "low", "medium", "high", "xhigh"],
+        Provider::Antigravity => &["low", "medium", "high", "xhigh", "max"],
+    }
+}
+
 /// Default is first and Custom is last, including for unknown saved IDs.
 pub fn index(list: &[(String, String)], id: &str) -> usize {
     if id.is_empty() {

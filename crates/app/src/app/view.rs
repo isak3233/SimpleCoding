@@ -169,6 +169,66 @@ impl App {
         }
     }
 
+    /// Vad chatten kör på, för telefonen.
+    pub(crate) fn used_now(&self, id: Uuid) -> Picked {
+        self.session(id).map_or((None, None), |s| {
+            in_use(
+                (s.model.clone(), s.effort.clone()),
+                self.store.used_model(id),
+                self.store.used_pick(id),
+            )
+        })
+    }
+
+    /// Ett byte från telefonen, redan kontrollerat mot datorns inställningar.
+    pub(crate) fn apply_phone_settings(
+        &mut self,
+        id: Uuid,
+        new: sc_core::protocol::ChatSettings,
+    ) -> Result<(), &'static str> {
+        let Some(s) = self.session(id).cloned() else {
+            return Err("Unknown local chat");
+        };
+        if let Some(w) = new.workflow.as_deref().filter(|w| !w.is_empty())
+            && self.workflow_for(&s, w).is_none()
+        {
+            return Err("Unknown workflow");
+        }
+        let pick = |v: String| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+        self.update_session(id, |s| {
+            if let Some(model) = new.model {
+                s.model = pick(model);
+            }
+            if let Some(effort) = new.effort {
+                s.effort = pick(effort);
+            }
+            if let Some(workflow) = new.workflow {
+                s.workflow = pick(workflow);
+            }
+        });
+        if let Some(on) = new.yolo.filter(|on| *on != s.yolo) {
+            self.update_session(id, |s| s.yolo = on);
+            self.info(
+                id,
+                if on {
+                    "Full access turned on from the phone. It starts with the next message."
+                } else {
+                    "Full access turned off from the phone."
+                },
+            );
+        }
+        if let Some(mode) = new.mode {
+            self.plan_done.remove(&id);
+            self.set_mode(id, mode);
+        }
+        if self.current == Some(id) {
+            self.show_toolbar();
+            self.show_chat();
+        }
+        self.refresh_sidebar();
+        Ok(())
+    }
+
     // ---- Plan ----
 
     pub(super) fn show_plan(&mut self, id: Uuid) {

@@ -98,7 +98,7 @@ impl App {
             w.set_running(false);
         }
         new_chat::destinations(w, &hosts);
-        if matches!(w.get_page(), 6 | 9) && !w.get_host_id().is_empty() {
+        if w.get_page() == 9 && !w.get_host_id().is_empty() {
             let selected =
                 |h: &&ComputerInfo| h.computer_id.to_string() == w.get_host_id().as_str();
             let next = hosts.iter().find(selected);
@@ -122,6 +122,7 @@ impl App {
         self.subscribe_expanded_computers(w);
         self.wf_sync_sources(w);
         self.render(w);
+        self.show_config(w);
     }
     pub(super) fn computer_message(&mut self, w: &Phone, msg: ServerMsg) {
         let Some(id) = self.computers.current else {
@@ -186,6 +187,10 @@ impl App {
         }
     }
     pub(super) fn open_computer(&mut self, w: &Phone, s: SessionInfo, host: ComputerInfo) {
+        self.keep_draft(w);
+        self.drafting = false;
+        self.custom_model = false;
+        w.set_draft_open(false);
         self.readonly_chat = None;
         let computer_id = host.computer_id;
         self.computers.current = Some(computer_id);
@@ -195,9 +200,6 @@ impl App {
         w.set_chat_can_archive(host.online);
         let session_id = s.session_id;
         let mut c = Chat::new(s, None, None);
-        w.set_chat_workflow_name("".into());
-        w.set_chat_wf_sheet_open(false);
-        w.set_chat_wf_options(Default::default());
         w.set_bubbles(ModelRc::new(VecModel::default()));
         show_queue(w, &c.queue);
         if host.online && w.get_online() {
@@ -216,6 +218,8 @@ impl App {
             show_chat(w, &mut c);
         }
         self.chat = Some(c);
+        self.show_delete_rights(w);
+        self.show_config(w);
         w.invoke_stick_to_bottom();
         w.set_page(3);
     }

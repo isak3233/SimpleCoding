@@ -1,13 +1,44 @@
 //! Ta bort chattar för alltid, på VM:en eller på en dator.
 
 use super::*;
+use std::time::Instant;
 
 /// Så många borttagna chattar kommer telefonen ihåg, för synkade rader som hänger kvar.
 const REMEMBERED: usize = 1000;
 
 impl App {
-    /// Bekräftelsen sköter gränssnittet (`sc_core::DeleteGuard`).
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// Frågar först, om inte en chat nyss togs bort.
+    pub(super) fn request_delete(&mut self, w: &Phone, id: Uuid) {
+        if !self.delete_guard.needs_confirmation(Instant::now()) {
+            return self.delete_chat(w, id);
+        }
+        let Some(s) = self.sessions.iter().find(|s| s.session_id == id) else {
+            return;
+        };
+        let title = if s.title.is_empty() {
+            "Untitled chat"
+        } else {
+            s.title.as_str()
+        };
+        w.set_confirm_delete_title(title.into());
+        w.set_confirm_delete_running(s.running || s.helper_running > 0);
+        w.set_confirm_delete(true);
+        self.delete_asked = Some(id);
+    }
+
+    pub(super) fn confirm_delete(&mut self, w: &Phone) {
+        w.set_confirm_delete(false);
+        if let Some(id) = self.delete_asked.take() {
+            self.delete_chat(w, id);
+        }
+    }
+
+    /// Menyn i den öppna chatten visar Delete bara där det går.
+    pub(super) fn show_delete_rights(&self, w: &Phone) {
+        let id = self.chat.as_ref().map(|c| c.info.session_id);
+        w.set_chat_can_delete(id.is_some_and(|id| can_delete(id, &self.daemon, &self.computers)));
+    }
+
     pub(super) fn delete_chat(&mut self, w: &Phone, id: Uuid) {
         if !w.get_online() {
             return self.delete_refused(w, "Offline: cannot delete");
@@ -26,6 +57,7 @@ impl App {
                 None => return self.delete_refused(w, "Computer offline: cannot delete"),
             }
         };
+        self.delete_guard.deleted(Instant::now());
         self.delete_pending.insert(id, computer_id);
         self.forget_chat(w, id);
         self.send(match computer_id {
@@ -75,6 +107,7 @@ impl App {
         s.leaders.remove(&id);
         s.session_workflows.remove(&id);
         s.outbox.remove(&id);
+        s.pending.remove(&id);
         if self
             .archive_pending
             .as_ref()

@@ -23,6 +23,10 @@ pub struct Chat {
     pub workflow_text: Option<String>,
     pub quota: String,
     pub context: (u64, u64),
+    /// Modell och nivå som den senaste turen körde på.
+    pub used: Option<(String, Option<String>)>,
+    /// Plan-läget valdes efter turen, så den gav ingen plan.
+    pub plan_dismissed: bool,
     quota_after: u64,
     pub items: Vec<Item>,
     pub expanded_runs: HashSet<usize>,
@@ -63,6 +67,8 @@ impl Chat {
             workflow_text,
             quota: String::new(),
             context: (0, 0),
+            used: None,
+            plan_dismissed: false,
             quota_after: 0,
             items: vec![],
             expanded_runs: HashSet::new(),
@@ -74,6 +80,19 @@ impl Chat {
             stream: None,
             dirty_from: 0,
         }
+    }
+
+    /// Antigravity har inget godkännande av planer: en klar plan-tur är en färdig plan.
+    pub fn plan_ready(&self) -> bool {
+        let last = self
+            .items
+            .iter()
+            .rev()
+            .find(|i| i.tool.is_none() && !(i.label == "Run" && i.text == "Completed"));
+        self.info.provider == sc_core::Provider::Antigravity
+            && self.info.mode == RunMode::Plan
+            && !self.plan_dismissed
+            && last.is_some_and(|i| i.role == Role::Assistant)
     }
 
     pub fn toggle_run(&mut self, start: usize) {
@@ -175,7 +194,7 @@ impl Chat {
             resume: s.conversation_id.clone(),
             yolo: s.yolo,
             delegation: true,
-            effort: None,
+            effort: s.effort.clone(),
             instructions: Some(instructions),
             edits_only: false,
             hidden: false,
@@ -297,7 +316,9 @@ impl Chat {
                             self.context.1 = window;
                         }
                     }
+                    E::Model { model, effort } => self.used = Some((model, effort)),
                     E::User { text, during_work } => {
+                        self.plan_dismissed &= during_work;
                         if self.info.title.is_empty() {
                             self.info.title = text.chars().take(80).collect();
                         }
