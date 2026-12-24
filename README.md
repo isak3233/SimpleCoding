@@ -30,11 +30,15 @@ Binärerna är inte signerade:
 
 ### Android
 
-- **Hjälpagenter:** tryck på *Helpers* i chatten för att följa uppgifter, verktyg och resultat live.
-  De som arbetar ligger under *In progress*, de som är klara under *Done* (hopfälld tills du trycker).
-
-- **New chat → Where?** Välj VM:en eller en dator som är *Online*. På datorn väljer du
-  ett befintligt lokalt projekt, en installerad agent, modell och arbetsflöde. Telefonen
+- **Hjälpagenter:** fäll ut chatten i listan och tryck på en hjälpagent. Den öppnas som en vanlig
+  chatt som du kan läsa och skriva i. De som arbetar ligger under *In progress*, de som är klara
+  under *Done* (hopfälld tills du trycker).
+- **Radera:** håll inne en chatt (eller använd menyn i chatten) och välj **Delete**. Chatten tas
+  bort på VM:en, datorn och telefonen. Appen frågar först, men inte igen inom fem sekunder.
+- **New chat** öppnar en tom chatt direkt, i samma mapp och med samma agent, modell och läge som
+  senast. Tryck på mappen överst för att byta plats: VM:en eller ett lokalt projekt på en dator som
+  är *Online*. Tryck på raden ovanför skrivfältet för att byta agent, modell, effort, läge,
+  arbetsflöde och *Full access*, även senare i chatten. Telefonen
   skickar projektets id och kan inte ange en egen sökväg på datorn.
   Uppdatera daemonen och håll desktopappen öppen. Välj en chatt under *datornamn · Online*
   för att se historik, skicka meddelanden och följa svaren direkt. Agenten körs på datorn
@@ -72,10 +76,9 @@ Binärerna är inte signerade:
   Antigravity avbryter arbetet och fortsätter med meddelandet i en ny tur.
   **Sidoagenten** finns i VM-chatten (pratbubbla-knappen bredvid meddelandefältet): en anteckning
   skrivs i `FIXES.md`/`ROADMAP.md` och vidarebefordras automatiskt vid behov, även om du
-  stänger appen. Claude får meddelandet direkt, övriga agenter när turen är klar. **New chat** har en mappväljare för VM:en (senaste projekt, bläddra i mappträdet
-  med brödsmulor, git-märkning, dolda mappar, **New folder**, **Use this folder**), sedan
-  agent, modell, *Leader*, *Full access* och första meddelandet. På både VM och dator kan
-  du välja **Default model**, en viss modellversion eller **Custom model…** för ett eget
+  stänger appen. Claude får meddelandet direkt, övriga agenter när turen är klar. Mappväljaren för VM:en har senaste projekt, mappträd
+  med brödsmulor, git-märkning, dolda mappar, **New folder** och **Use this folder**. På både VM och dator kan
+  du välja en viss modellversion eller **Custom model…** för ett eget
   modell-id. Listan hämtas från maskinen som kör chatten. Med en äldre VM-tjänst visas
   en inbyggd lista. Värdnyckeln kontrolleras vid varje anslutning. Appen ansluter igen av
   sig själv när nätet kommer tillbaka.
@@ -154,8 +157,7 @@ systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-
 ## Vad appen gör (v0.17.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
-Alla knappar, switchar och listor har en tooltip som visas när man håller musen över dem,
-och viktiga inställningar har en kort hjälptext under sig. Appen följer systemets
+Bara ikonknappar och riskabla val har en tooltip. Appen följer systemets
 mörka/ljusa tema.
 
 - **Chatta** med Claude Code, Codex eller Antigravity som ledare i en projektmapp.
@@ -172,7 +174,7 @@ mörka/ljusa tema.
 - **Kortkommandon:** Ctrl/Cmd+N *New chat*, Ctrl/Cmd+K *Switch chats*, Ctrl/Cmd+, *Settings*,
   Enter skickar, Shift+Enter ny rad. **Stop** dödar ledaren och alla hjälpagenter.
 - **Agent och modell** per chat: listan **Agent** byter ledare (den nya ledaren får historiken
-  som text). **Default** låter CLI:n välja modell. För Claude kan du följa den senaste
+  som text). Raden visar exakt vilken modell och effort chatten kör med. För Claude kan du följa den senaste
   versionen, t.ex. **Opus (latest)**, eller välja en viss version, t.ex. **Opus 5.5**.
   Codex hämtar listan från CLI:ns `models_cache.json` och Antigravity från `agy models`.
   Om det inte går visas en inbyggd lista. Med **Custom…** skriver du ett eget modell-id.
@@ -252,8 +254,13 @@ mörka/ljusa tema.
   `/model <id>`, `/effort <nivå>`, `/workflow <namn|none>`, `/agent <claude|codex|antigravity>`,
   `/side <anteckning>`, `/usage`, `/context`, `/queue` (`/queue clear`) och `/help`.
   Okända `/kommandon` skickas vidare till agenten (t.ex. Claude-skills).
+- **Lägen** per chat: **Manual** frågar innan verktyg körs, **Plan** låter Claude läsa och skriva en
+  plan som du godkänner innan något ändras, och **Auto** arbetar utan att fråga om filändringar.
+  Codex saknar Plan.
+- **Zooma chattexten** med Ctrl/Cmd och + eller -, eller Ctrl/Cmd och scrollhjulet. Ctrl/Cmd+0 återställer.
 - **Kö:** medan agenten arbetar kan du skriva och trycka Enter (**Queue**). Meddelandena visas
-  ovanför skrivfältet och skickas i ordning, ett per tur. **Remove** tar bort ett meddelande.
+  ovanför skrivfältet. Claude får dem mellan två arbetssteg, Codex och Antigravity när turen är
+  klar. **Remove** tar bort ett meddelande.
   **Send now** skickar direkt till Claude under arbetet. För Codex och Antigravity stoppas
   arbetet och en ny tur startar med meddelandet i samma chatt. **Stop** och förbrukad kvot
   lämnar kön kvar. VM-kön finns på VM:en och fortsätter även med appen stängd. Datorn
@@ -271,8 +278,8 @@ mörka/ljusa tema.
 - **Hjälpagenter i sidopanelen:** när ledaren startar en annan agent (t.ex. med workflowet
   *Leader*) får chatten en pil i sidopanelen. Fäll ut den för att se varje hjälpagent
   (Codex, Claude, Antigravity) med status. Chattar med hjälpagenter som arbetar fälls ut av sig
-  själva. Klicka på en hjälpagent för att se uppgiften från ledaren, vad den skriver, vilka
-  verktyg den kör, fel och resultatet, live medan den arbetar.
+  själva. Klicka på en hjälpagent för att öppna den som en vanlig chatt: du ser uppgiften, verktygen
+  och svaren live och kan skriva till den.
 - **Kontext och kvot** i sidfoten: *Context 45k / 1.0M (4%)* för chatten och kvoten för chattens
   agent (*5h 31% · Week 32%*). **Usage** (mätarikonen uppe till vänster, Ctrl/Cmd+U eller
   `/usage`) visar alla agenters kvotfönster för den valda datorn (lokalt eller VM) och tokens som
@@ -286,7 +293,7 @@ mörka/ljusa tema.
   `agy login --status`), lokalt och på VM:en. Tidigare räckte det att en fil fanns, vilket gav fel
   svar för agy på Windows/macOS (token i nyckelringen) och för utloggade konton.
 - **Snabbåtkomst:** global genväg (*Global shortcut*, standard Ctrl/Cmd+Shift+Space, ändras
-  med **Record**), notis när en körning över 30 s blir klar, tray-meny på Windows/macOS.
+  med **Record**), notiser när agenten ber om lov, när en plan är klar och när en körning är klar, tray-meny på Windows/macOS.
 
 ## Godkänn verktyg på datorn och Android
 
