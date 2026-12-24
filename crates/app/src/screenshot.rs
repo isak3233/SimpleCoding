@@ -3,7 +3,7 @@ use crate::{
     App, CliRow, LimitBar, MainWindow, PhoneRow, QuestionOption, QuestionView, TokenRow, UsageRow,
 };
 use anyhow::{Result, ensure};
-use sc_core::{Message, Project, Provider, Role, RunStatus, Session, Target, Task};
+use sc_core::{Message, Project, Provider, Role, RunMode, RunStatus, Session, Target, Task};
 use sc_store::Store;
 use slint::platform::{
     Platform, WindowAdapter,
@@ -74,6 +74,125 @@ fn seed(store: &Store) -> Result<(Uuid, Uuid)> {
 
 fn app_store_task(app: &App, chat: Uuid) -> Uuid {
     app.store.tasks(chat).unwrap()[0].id
+}
+
+/// Läge, plan, exakta modellnamn, borttagning och textstorlek.
+fn mode_and_plan_views(
+    app: &mut App,
+    w: &MainWindow,
+    save: &dyn Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let both = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            // Två varv: först ändringshanterarna, sedan layouten de påverkar.
+            slint::platform::update_timers_and_animations();
+            w.window().take_snapshot()?;
+            save(&format!("{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    let size = |width, height| w.window().set_size(PhysicalSize::new(width, height));
+    let project = Project::new("/demo/Website", Target::Local);
+    app.store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Dark mode for the settings page".into();
+    chat.mode = RunMode::Plan;
+    app.store.upsert_session(&chat)?;
+    app.store.set_default_model(
+        &Target::Local,
+        Provider::Claude,
+        Some("claude-opus-5-6"),
+        Some("high"),
+    )?;
+    app.store
+        .set_used_model(chat.id, "claude-opus-5-6", Some("high"))?;
+    app.reload();
+    app.select_chat(chat.id);
+    let transcript = app.transcript(chat.id);
+    transcript.add(Role::User, "", "Add a dark mode to the settings page.");
+    transcript.add(
+        Role::Assistant,
+        "",
+        "## Where the colors live\nAll colors are in `theme.css`; **three** files use them.\n\n| File | Colors |\n|---|---|\n| theme.css | 14 |\n| settings.tsx | 3 |\n\n```css\n:root { --page: #fff; --ink: #111; }\n```",
+    );
+    app.select_chat(chat.id);
+    size(1160, 900);
+    both("options-row")?;
+    size(900, 640);
+    both("options-row-narrow")?;
+    w.set_running(true);
+    both("options-row-running-narrow")?;
+    w.set_running(false);
+
+    let steps: String = (1..=14)
+        .map(|i| format!("{i}. Update component {i} to use the theme variables.\n"))
+        .collect();
+    let plan = format!(
+        "# Dark mode\n\nThe settings page gets a **Theme** choice.\n\n## Steps\n{steps}\n```css\n[data-theme=dark] {{ --page: #111; --ink: #eee; }}\n```"
+    );
+    app.transcript(chat.id)
+        .apply(&sc_core::AgentEvent::ApprovalRequested {
+            request: sc_core::ApprovalRequest {
+                id: "plan".into(),
+                session_id: chat.id,
+                tool: "ExitPlanMode".into(),
+                summary: "Dark mode".into(),
+                input_json: serde_json::json!({ "plan": plan }).to_string(),
+                created_at: sc_core::now(),
+            },
+        });
+    app.select_chat(chat.id);
+    size(1160, 900);
+    both("plan-card")?;
+    size(900, 640);
+    both("plan-card-narrow")?;
+    app.transcript(chat.id).approvals = Default::default();
+    app.select_chat(chat.id);
+
+    w.set_plan_strip(true);
+    both("plan-strip-narrow")?;
+    size(1160, 900);
+    both("plan-strip")?;
+    w.set_plan_strip(false);
+
+    app.request_delete_chat(chat.id);
+    ensure!(!w.get_deleting_chat().is_empty(), "delete should ask first");
+    w.set_deleting_chat_running(true);
+    both("delete-chat")?;
+    // Esc avbryter, Enter tar bort.
+    let press = |key: slint::platform::Key| {
+        let text: slint::SharedString = key.into();
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+    };
+    press(slint::platform::Key::Escape);
+    ensure!(w.get_deleting_chat().is_empty(), "Esc should cancel");
+    app.request_delete_chat(chat.id);
+    slint::platform::update_timers_and_animations();
+    let confirmed = Rc::new(std::cell::Cell::new(false));
+    let seen = confirmed.clone();
+    w.on_confirm_delete_chat(move |_| seen.set(true));
+    press(slint::platform::Key::Return);
+    ensure!(confirmed.get(), "Enter should delete");
+    w.set_deleting_chat("".into());
+
+    w.invoke_apply_zoom(1.5);
+    w.invoke_show_zoom("150 %".into());
+    w.invoke_set_input_text("Also remember the choice between visits.".into());
+    both("zoom-150")?;
+    size(900, 640);
+    w.invoke_show_zoom("150 %".into());
+    both("zoom-150-narrow")?;
+    w.invoke_set_input_text("".into());
+    both("zoom-150-empty-input-narrow")?;
+    w.invoke_apply_zoom(1.0);
+    w.invoke_show_zoom("".into());
+    size(1160, 900);
+    app.delete_project(project.id);
+    Ok(())
 }
 
 pub fn run(dir: &Path) -> Result<()> {
@@ -1170,6 +1289,9 @@ pub fn run(dir: &Path) -> Result<()> {
         app.delete_project(wf_project.id);
         app.select_chat(id);
     }
+
+    mode_and_plan_views(&mut app, &w, &save)?;
+    app.select_chat(id);
 
     w.invoke_set_dark(false);
     w.set_search_text("missing".into());
