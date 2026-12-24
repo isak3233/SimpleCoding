@@ -164,6 +164,76 @@ fn features(w: &Phone, dir: &Path) -> Result<()> {
             a.open(w, done);
             save(&format!("new-carry-out-{tag}"))?;
             a.list(w);
+
+            // En hjälpagents chat: skrivbar, och skrivskyddad när VM:en är äldre.
+            let mut task = sc_core::Task {
+                id: Uuid::new_v4(),
+                session_id: long.session_id,
+                provider: Provider::Claude,
+                model: Some("claude-sonnet-5-6".into()),
+                prompt: "Check keyboard navigation in the search panel".into(),
+                workdir: long.workdir.clone(),
+                worktree: None,
+                status: sc_core::RunStatus::Running,
+                result: String::new(),
+                log: "Text: Reading the panel.\nTool: Read src/search.rs\n".into(),
+                created_at: sc_core::now_millis() - 60_000,
+                updated_at: sc_core::now_millis(),
+            };
+            a.tasks.insert(long.session_id, vec![task.clone()]);
+            a.open_helper(w, &task.id.to_string());
+            for (seq, event) in [
+                E::User {
+                    during_work: false,
+                    text: task.prompt.clone(),
+                },
+                E::Text {
+                    text: "I'll read the panel and run the **search tests**.".into(),
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                a.event(
+                    w,
+                    ServerMsg::Event {
+                        at: sc_core::now(),
+                        session_id: task.id,
+                        seq: seq as u64 + 1,
+                        event,
+                    },
+                )?;
+            }
+            let c = a.chat.as_mut().context("helper chat")?;
+            c.approvals.apply(&E::ApprovalRequested {
+                request: sc_core::ApprovalRequest {
+                    id: "helper".into(),
+                    session_id: task.id,
+                    tool: "Bash".into(),
+                    summary: "cargo test search".into(),
+                    input_json: r#"{"command":"cargo test search"}"#.into(),
+                    created_at: sc_core::now(),
+                },
+            });
+            show_chat(w, c);
+            let mut queue = sc_core::queue::Queue::default();
+            queue.add("Also check Escape".into(), sc_core::queue::Source::User);
+            show_queue(w, &queue.0);
+            save(&format!("helper-open-{tag}"))?;
+            w.set_cfg_open(true);
+            save(&format!("helper-settings-{tag}"))?;
+            w.set_cfg_open(false);
+            a.list(w);
+
+            task.status = sc_core::RunStatus::Done;
+            task.result = "**Both tests passed.** Arrow keys keep the selection.".into();
+            task.log.push_str("Tool: Shell cargo test search\n");
+            task.updated_at += 1;
+            a.tasks.insert(long.session_id, vec![task.clone()]);
+            a.open_helper(w, &task.id.to_string());
+            a.helper_unanswered(w, task.id, true);
+            save(&format!("helper-readonly-{tag}"))?;
+            a.list(w);
         }
     }
     let _ = fs::remove_dir_all(data);
@@ -632,11 +702,6 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             &done_open_helpers,
         );
         save(1, &format!("helper-list-done-open{suffix}.png"))?;
-        // Helper detail opened on top of the chat list (page 1).
-        w.set_helper_live(true);
-        helpers::detail(&w, &tasks[0]);
-        save(1, &format!("helper-detail{suffix}.png"))?;
-        w.set_detail_open(false);
     }
 
     // Archive list ("Archived (2)"), long-press action sheet, refresh busy state & toast
@@ -1799,7 +1864,7 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
     w.set_page(1);
     w.set_bubbles(ModelRc::new(VecModel::default()));
 
-    // 1. Chat list helper grouping, expand/collapse, archived chat helpers, detail from list & back.
+    // 1. Chat list helper grouping, expand/collapse, archived chat helpers.
     let now = sc_core::now_millis();
     let mut main_chat = session("/home/alex/code/SimpleCoding", 0, "", false);
     main_chat.title = "Search refactor".into();
@@ -1991,38 +2056,6 @@ fn grouped_helpers_and_side_note_field() -> Result<()> {
         ]
     );
 
-    // Opening helper detail from the list (page 1) and pressing Back returns to page 1.
-    w.set_helper_live(true);
-    helpers::detail(&w, &tasks[3]);
-    pump(&w)?;
-    assert!(w.get_detail_open());
-    assert_eq!(w.get_page(), 1);
-    w.window()
-        .dispatch_event(slint::platform::WindowEvent::KeyPressed {
-            text: slint::platform::Key::Escape.into(),
-        });
-    pump(&w)?;
-    assert!(!w.get_detail_open());
-    assert_eq!(w.get_page(), 1);
-
-    // Ticking a running helper updates the open detail view's duration.
-    let mut ticking = make_task(
-        session_id,
-        sc_core::RunStatus::Running,
-        Provider::Claude,
-        "Ticking check",
-        125_000,
-    );
-    helpers::detail(&w, &ticking);
-    ticking.created_at = sc_core::now_millis() - 185_000;
-    helpers::tick_detail(&w, &ticking);
-    assert!(
-        w.get_helper().duration.starts_with("3m "),
-        "tick_detail should update open detail duration, got {}",
-        w.get_helper().duration
-    );
-    w.set_detail_open(false);
-
     // 2. Side agent note card: wrapping, growth, max height, shrink on empty, keyboard height.
     w.set_page(3);
     w.set_show_note(true);
@@ -2140,19 +2173,6 @@ fn mobile_helper_scrolling() -> Result<()> {
             "{label}: expected mobile chat at bottom ({bottom}), got y={y}"
         );
     };
-    let assert_detail_at_bottom = |w: &Phone, label: &str| {
-        let y = w.get_detail_content_y();
-        let bottom = (w.get_detail_visible_height() - w.get_detail_content_height()).min(0.0);
-        assert!(
-            bottom < -100.0,
-            "{label}: expected scrollable helper detail, got bottom={bottom}"
-        );
-        assert!(
-            (y - bottom).abs() <= 4.0,
-            "{label}: expected detail at bottom ({bottom}), got y={y}"
-        );
-    };
-
     slint::platform::set_platform(Box::new(Headless))?;
     let w = Phone::new()?;
     set_mono_font(&w);
@@ -2241,8 +2261,7 @@ fn mobile_helper_scrolling() -> Result<()> {
     };
     let mut tasks = vec![t1.clone(), t2.clone(), t_done];
 
-    // 1. Chat list: scroll down, refresh in place without jumping, open detail on top of list,
-    //    and press Back to return at the exact same scroll position.
+    // 1. Chat list: scroll down and refresh in place without jumping.
     let mut many_sessions: Vec<SessionInfo> = (0..12)
         .map(|i| {
             let mut s = session("/home/alex/code/SimpleCoding", (i % 3) as i32, "", false);
@@ -2302,99 +2321,7 @@ fn mobile_helper_scrolling() -> Result<()> {
         w.get_list_content_y()
     );
 
-    // 2. Helper detail opened from the list (page 1): starts at top, stays put on 20px upward
-    //    scroll while log grows, follows at bottom, and Back returns to list at same scroll pos.
-    w.set_helper_live(true);
-    helpers::detail(&w, &t1);
-    pump(&w)?;
-    assert!(w.get_detail_open());
-    assert_eq!(w.get_page(), 1);
-    assert!(
-        w.get_detail_content_y().abs() <= 1.0,
-        "newly opened helper detail must start at top, got {}",
-        w.get_detail_content_y()
-    );
-    assert!(!w.get_detail_follow());
-
-    // Appending while at top keeps position at top.
-    t1.log.push_str("Text: Appended while reading top.\n");
-    helpers::detail(&w, &t1);
-    pump(&w)?;
-    assert!(
-        w.get_detail_content_y().abs() <= 1.0,
-        "helper detail jumped from top on log growth: {}",
-        w.get_detail_content_y()
-    );
-
-    // At the bottom of detail, growing log follows.
-    w.invoke_detail_scroll_to_bottom();
-    pump(&w)?;
-    assert_detail_at_bottom(&w, "helper detail scrolled to bottom");
-    assert!(w.get_detail_follow());
-    t1.log
-        .push_str("Text: Appended while following.\nTool: Shell cargo test\n");
-    helpers::detail(&w, &t1);
-    pump(&w)?;
-    assert_detail_at_bottom(&w, "helper detail follows at bottom");
-
-    // Scroll up 20px from bottom -> follow turns off, stays put as log grows.
-    let detail_pos = slint::LogicalPosition::new(200.0, 450.0);
-    let detail_bottom = (w.get_detail_visible_height() - w.get_detail_content_height()).min(0.0);
-    w.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: detail_pos,
-        delta_x: 0.0,
-        delta_y: 20.0,
-    });
-    pump(&w)?;
-    let detail_scrolled = w.get_detail_content_y();
-    assert!(
-        !w.get_detail_follow(),
-        "20px upward scroll in helper detail must turn follow off"
-    );
-    assert!(
-        detail_scrolled > detail_bottom + 5.0 && detail_scrolled < detail_bottom + 48.0,
-        "expected small upward scroll in detail: y={detail_scrolled}, bottom={detail_bottom}"
-    );
-    for i in 0..3 {
-        t1.log
-            .push_str(&format!("Text: Detail log line {i} while scrolled up.\n"));
-        helpers::detail(&w, &t1);
-        pump(&w)?;
-        let y_now = w.get_detail_content_y();
-        assert!(
-            (y_now - detail_scrolled).abs() <= 2.0,
-            "helper detail jumped on log growth {i}: expected={detail_scrolled}, got={y_now}"
-        );
-    }
-
-    // Scroll back down to bottom -> follows again.
-    w.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: detail_pos,
-        delta_x: 0.0,
-        delta_y: -200.0,
-    });
-    pump(&w)?;
-    assert!(w.get_detail_follow());
-    t1.log
-        .push_str("Text: Final detail line while following.\n");
-    helpers::detail(&w, &t1);
-    pump(&w)?;
-    assert_detail_at_bottom(&w, "helper detail follows again at bottom");
-
-    // Back closes detail and returns to the chat list at the exact same scroll position.
-    w.window().dispatch_event(WindowEvent::KeyPressed {
-        text: slint::platform::Key::Back.into(),
-    });
-    pump(&w)?;
-    assert!(!w.get_detail_open());
-    assert_eq!(w.get_page(), 1);
-    assert!(
-        (w.get_list_content_y() - list_y).abs() <= 2.0,
-        "closing helper detail changed list scroll: expected={list_y}, got={}",
-        w.get_list_content_y()
-    );
-
-    // 3. Chat scrolling still pins at bottom, stays put on 20px upward scroll during streaming,
+    // 2. Chat scrolling still pins at bottom, stays put on 20px upward scroll during streaming,
     //    and resumes following when scrolled back down.
     show_chat(&w, &mut c);
     w.invoke_stick_to_bottom();

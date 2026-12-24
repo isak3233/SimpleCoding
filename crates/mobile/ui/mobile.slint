@@ -605,17 +605,6 @@ component MdBlockView inherits VerticalLayout {
     }
 }
 
-export struct Helper { id: string, agent: string, model: string, summary: string, started: string, status: string, duration: string }
-
-component StatusChip inherits Rectangle {
-    in property <string> status;
-    property <color> tint: status == "Running" ? (Theme.dark ? #90baff : #235bb3)
-        : status == "Done" ? Theme.success : status == "Failed" ? Theme.danger : Theme.muted;
-    height: 26px; width: 86px; border-radius: 13px;
-    background: tint.with-alpha(0.13);
-    Label { text: root.status; color: root.tint; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-}
-
 component Segments inherits Rectangle {
     in property <[string]> items;
     in property <int> current;
@@ -720,13 +709,8 @@ export component Phone inherits Window {
     callback toggle-chat-helpers(string);
     callback toggle-helper-group(string, string);
     callback open-helper(string);
-    in-out property <bool> detail-open;
-    in property <bool> helper-live: true;
-    in property <Helper> helper;
-    in property <[MdBlock]> helper-prompt;
-    in property <[Bubble]> helper-log;
-    in property <[MdBlock]> helper-result;
-    in property <string> worktree;
+    // Satt i en hjälpagents chat: rubriken, och det som inte går där döljs.
+    in property <string> helper-title;
     in property <bool> running;
     in property <string> computer;
     in property <string> agent;
@@ -894,23 +878,6 @@ export component Phone inherits Window {
     out property <length> chat-visible-height;
     out property <bool> chat-scroll-down-visible;
 
-    in-out property <bool> detail-follow: false;
-    in-out property <int> detail-top-seq: 0;
-    in-out property <int> detail-bottom-seq: 0;
-    out property <length> detail-content-y;
-    out property <length> detail-content-height;
-    out property <length> detail-visible-height;
-
-    public function detail-scroll-to-top() {
-        root.detail-follow = false;
-        root.detail-top-seq += 1;
-    }
-
-    public function detail-scroll-to-bottom() {
-        root.detail-follow = true;
-        root.detail-bottom-seq += 1;
-    }
-
     public function prepare-prepend() {
         root.chat-prepend-old-height = root.chat-content-height;
         root.chat-prepend-old-y = root.chat-content-y;
@@ -945,7 +912,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.confirm-delete { root.delete-cancelled(); } else if root.detail-open { root.detail-open = false; } else if root.summary-open { root.summary-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.confirm-delete { root.delete-cancelled(); } else if root.summary-open { root.summary-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -968,7 +935,7 @@ export component Phone inherits Window {
                             : root.page == 8 ? "Where?"
                             : root.page == 9 ? "Choose a project"
                             : root.page == 2 ? "Choose a folder"
-                            : root.page == 3 ? (root.draft-open ? "New chat" : root.project)
+                            : root.page == 3 ? (root.draft-open ? "New chat" : root.helper-title != "" ? root.helper-title : root.project)
                             : root.page == 7 ? "Usage"
                             : root.page == 4 ? "Settings"
                             : root.page == 5 ? "Browse folders"
@@ -1954,7 +1921,7 @@ export component Phone inherits Window {
             }
             if root.page == 3 && root.readonly == "": HorizontalLayout {
                 spacing: 8px; height: 76px;
-                if root.computer == "" && !root.draft-open: IconButton {
+                if root.computer == "" && !root.draft-open && root.helper-title == "": IconButton {
                     width: 50px; height: 76px;
                     icon: @image-url("icons/message-circle.svg");
                     active: root.show-note || root.side-working;
@@ -2668,161 +2635,6 @@ export component Phone inherits Window {
                 }
             }
         }
-        if root.detail-open: Rectangle {
-            background: Theme.bg;
-            TouchArea {}
-            VerticalLayout {
-                padding-left: 18px + root.safe-area-insets.left;
-                padding-right: 18px + root.safe-area-insets.right;
-                padding-top: 16px + root.safe-area-insets.top;
-                padding-bottom: 16px + root.safe-area-insets.bottom;
-                spacing: 16px;
-                HorizontalLayout {
-                    height: 54px; spacing: 10px;
-                    Action { caption: "‹"; width: 50px; tapped => { root.detail-open = false; } }
-                    VerticalLayout {
-                        Label { text: root.helper.agent + " helper"; font-size: 19px; font-weight: 700; }
-                        Hint { text: root.helper.model + "  ·  " + root.helper.duration; }
-                    }
-                    StatusChip { status: root.helper.status; y: (parent.height - self.height) / 2; }
-                }
-                Flickable {
-                    content-width: self.width;
-                    content-height: detail.height;
-                    property <int> top-seq: root.detail-top-seq;
-                    property <int> bottom-seq: root.detail-bottom-seq;
-                    property <length> prev-y: 0px;
-                    property <length> prev-bottom: 0px;
-                    function sync-metrics() {
-                        root.detail-content-y = self.content-y;
-                        root.detail-content-height = self.content-height;
-                        root.detail-visible-height = self.height;
-                    }
-                    function snap-bottom() {
-                        let bottom = min(0px, self.height - self.content-height);
-                        self.content-y = bottom;
-                        self.prev-y = bottom;
-                        self.prev-bottom = bottom;
-                        self.sync-metrics();
-                    }
-                    init => {
-                        self.content-y = 0px;
-                        self.prev-y = 0px;
-                        self.prev-bottom = min(0px, self.height - self.content-height);
-                        self.sync-metrics();
-                    }
-                    changed top-seq => {
-                        self.content-y = 0px;
-                        self.prev-y = 0px;
-                        self.prev-bottom = min(0px, self.height - self.content-height);
-                        self.sync-metrics();
-                    }
-                    changed bottom-seq => {
-                        self.snap-bottom();
-                    }
-                    flicked => {
-                        let bottom = min(0px, self.height - self.content-height);
-                        let overflows = self.content-height > self.height + 1px;
-                        let y = self.content-y;
-                        if y > self.prev-y {
-                            if overflows {
-                                root.detail-follow = false;
-                            }
-                        } else if y < self.prev-y {
-                            if overflows && y <= bottom + 4px {
-                                root.detail-follow = true;
-                            }
-                        }
-                        self.prev-y = y;
-                        self.prev-bottom = bottom;
-                        self.sync-metrics();
-                    }
-                    changed content-y => {
-                        let bottom = min(0px, self.height - self.content-height);
-                        let overflows = self.content-height > self.height + 1px;
-                        let y = self.content-y;
-                        if y > self.prev-y {
-                            let clamped = bottom > self.prev-bottom && y <= bottom + 1px;
-                            if !clamped && overflows {
-                                root.detail-follow = false;
-                            }
-                        } else if y < self.prev-y {
-                            if overflows && y <= bottom + 4px {
-                                root.detail-follow = true;
-                            }
-                        }
-                        self.prev-y = y;
-                        self.prev-bottom = bottom;
-                        self.sync-metrics();
-                    }
-                    changed content-height => {
-                        let bottom = min(0px, self.height - self.content-height);
-                        if root.detail-follow {
-                            self.snap-bottom();
-                        } else {
-                            if self.content-y < bottom {
-                                self.content-y = bottom;
-                                self.prev-y = bottom;
-                            }
-                            self.prev-bottom = bottom;
-                            self.sync-metrics();
-                        }
-                    }
-                    changed height => {
-                        let bottom = min(0px, self.height - self.content-height);
-                        if root.detail-follow {
-                            self.snap-bottom();
-                        } else {
-                            if self.content-y < bottom {
-                                self.content-y = bottom;
-                                self.prev-y = bottom;
-                            }
-                            self.prev-bottom = bottom;
-                            self.sync-metrics();
-                        }
-                    }
-                    detail := VerticalLayout {
-                        width: parent.width; height: self.preferred-height; spacing: 14px;
-                        Rectangle {
-                            background: Theme.accent-soft; border-radius: 14px;
-                            VerticalLayout {
-                                padding: 14px; spacing: 8px;
-                                Hint { text: "Task from the leader"; color: Theme.accent; font-weight: 700; }
-                                for b in root.helper-prompt: MdBlockView { block: b; }
-                            }
-                        }
-                        if root.worktree != "": Hint { text: "Worktree · " + root.worktree; wrap: char-wrap; }
-                        Hint { text: "Activity  ·  Started " + root.helper.started; font-weight: 600; }
-                        for entry in root.helper-log: VerticalLayout {
-                            spacing: 6px;
-                            if entry.tool: Rectangle {
-                                background: Theme.surface; border-radius: 10px; height: 40px;
-                                HorizontalLayout {
-                                    padding-left: 12px; padding-right: 12px;
-                                    Hint { text: "›  " + entry.body; font-family: Mono.family; font-size: 13px; }
-                                }
-                            }
-                            if entry.error: Label { text: entry.label + " · " + entry.body; color: Theme.danger; wrap: word-wrap; }
-                            if !entry.error && !entry.tool: VerticalLayout {
-                                spacing: 6px;
-                                for b in entry.blocks: MdBlockView { block: b; }
-                            }
-                        }
-                        if root.helper.status == "Running": Hint {
-                            text: root.online && root.helper-live ? "Updating live…" : "Waiting for connection…"; color: Theme.accent;
-                        }
-                        if root.helper-result.length > 0: Rectangle {
-                            background: Theme.card; border-radius: 14px;
-                            VerticalLayout {
-                                padding: 14px; spacing: 8px;
-                                Hint { text: "Result"; color: Theme.accent; font-weight: 700; }
-                                for b in root.helper-result: MdBlockView { block: b; }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if root.summary-open && root.page == 3: Rectangle {
             background: #0008;
             TouchArea { clicked => { root.summary-open = false; } }
@@ -2933,7 +2745,7 @@ export component Phone inherits Window {
                             current: root.cfg-mode;
                             picked(i) => { root.pick("mode", i); }
                         }
-                        Field {
+                        if root.helper-title == "": Field {
                             caption: "Workflow";
                             ComboBox {
                                 model: root.cfg-workflows;

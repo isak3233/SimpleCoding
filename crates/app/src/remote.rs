@@ -1392,11 +1392,18 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
     };
     let tx = c.tx.clone();
     let stored = app.store.session(id).ok().flatten();
-    let owned = app.store.owned_sessions().is_ok_and(|o| o.contains(&id));
-    let valid = relay::validate(
+    let owned = app.store.owned_sessions().unwrap_or_default();
+    let parent = stored.as_ref().and_then(|s| s.parent);
+    let leader = parent.and_then(|p| app.store.session(p).ok().flatten());
+    let valid = relay::validate_chat(
         stored.as_ref(),
-        owned,
+        owned.contains(&id),
         running_yolo,
+        parent.map(|p| relay::Leader {
+            session: leader.as_ref(),
+            owned: owned.contains(&p),
+            running_yolo: app.runs_with_full_access(p),
+        }),
         plan,
         &action,
         &app.config,

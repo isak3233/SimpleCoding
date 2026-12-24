@@ -18,6 +18,7 @@ const APPROVALS_OFF: &str = "Turn on 'Approve tools from the phone' on the compu
 pub const WORKFLOWS_OFF: &str = "Editing workflows from the phone is off on this computer";
 const NOT_OWNED: &str =
     "This chat was synced from another computer. Send a message in it on this computer first.";
+const NOT_IN_HELPER: &str = "Not available in a helper chat";
 /// Visas på datorn när telefonens köade meddelanden inte får skickas.
 pub const HELD: &str = "A message from the phone is waiting: the chat has Full access. Turn that off, or turn on 'Allow Full access from the phone'.";
 
@@ -494,8 +495,9 @@ pub fn validate(
         return Err(NOT_OWNED);
     }
     match action {
-        Action::Archive(_) | Action::Delete if session.parent.is_some() => {
-            Err("Not available in a helper chat")
+        Action::Archive(_) | Action::Delete if session.parent.is_some() => Err(NOT_IN_HELPER),
+        Action::Settings(s) if session.parent.is_some() && s.workflow.is_some() => {
+            Err(NOT_IN_HELPER)
         }
         Action::Send(text) if text.trim().is_empty() => Err("Empty message"),
         Action::Send(_) | Action::Enqueue(..) | Action::SendNow(_)
@@ -539,6 +541,52 @@ pub fn validate(
         }
         _ => Ok(()),
     }
+}
+/// Chatten som startade en hjälpagent, som datorn känner den.
+pub struct Leader<'a> {
+    pub session: Option<&'a Session>,
+    pub owned: bool,
+    pub running_yolo: bool,
+}
+
+/// Som `validate`, men en hjälpagents chat får aldrig mer än chatten som startade den:
+/// den måste också säga ja.
+pub fn validate_chat(
+    session: Option<&Session>,
+    owned: bool,
+    running_yolo: bool,
+    leader: Option<Leader>,
+    answers_plan: bool,
+    action: &Action,
+    config: &sc_core::config::Config,
+) -> Result<(), &'static str> {
+    validate(session, owned, running_yolo, answers_plan, action, config)?;
+    if session.is_none_or(|s| s.parent.is_none()) {
+        return Ok(());
+    }
+    let leader = leader.ok_or("Unknown local chat")?;
+    // Modell, nivå och läge hör till hjälpagentens egen agent. För ledaren räcker det att
+    // veta att något ändras.
+    let changed;
+    let action = match action {
+        Action::Settings(s) if *s != ONLY_YOLO_OFF => {
+            changed = Action::Settings(ChatSettings {
+                model: Some(String::new()),
+                yolo: s.yolo,
+                ..Default::default()
+            });
+            &changed
+        }
+        other => other,
+    };
+    validate(
+        leader.session,
+        leader.owned,
+        leader.running_yolo,
+        answers_plan,
+        action,
+        config,
+    )
 }
 const ONLY_YOLO_OFF: ChatSettings = ChatSettings {
     model: None,
@@ -974,6 +1022,91 @@ mod tests {
                 validate(Some(&s), true, false, false, action, &config),
                 Ok(())
             );
+        }
+    }
+
+    #[test]
+    fn a_helper_chat_never_gets_more_rights_than_its_leader() {
+        let project = Project::new(".", Target::Local);
+        let mut leader = Session::new(&project, Provider::Claude);
+        let mut helper = Session::new(&project, Provider::Codex);
+        helper.parent = Some(leader.id);
+        let mut config = sc_core::config::Config::default();
+        let check = |helper: &Session,
+                     leader: &Session,
+                     owned,
+                     running_yolo,
+                     plan,
+                     action: &Action,
+                     config: &sc_core::config::Config| {
+            let leader = Leader {
+                session: Some(leader),
+                owned,
+                running_yolo,
+            };
+            validate_chat(
+                Some(helper),
+                true,
+                false,
+                Some(leader),
+                plan,
+                action,
+                config,
+            )
+        };
+        let send = Action::Send("hello".into());
+        let open = Action::Open { helpers: false };
+        let model = Action::Settings(ChatSettings {
+            model: Some("gpt-5".into()),
+            ..Default::default()
+        });
+        let off = Action::Settings(ONLY_YOLO_OFF);
+        for action in [&send, &open, &model, &off, &Action::Cancel] {
+            let ok = check(&helper, &leader, true, false, false, action, &config);
+            assert_eq!(ok, Ok(()), "{action:?}");
+            // En synkad ledare: inget går, även om hjälpagentens rad är datorns egen.
+            let no = check(&helper, &leader, false, false, false, action, &config);
+            assert_eq!(no, Err(NOT_OWNED), "{action:?}");
+        }
+        // Utan ledaren går inget.
+        assert!(validate_chat(Some(&helper), true, false, None, false, &send, &config).is_err());
+        // Ledaren har eller kör med Full access: samma spärr för hjälpagenten.
+        for running_yolo in [false, true] {
+            leader.yolo = !running_yolo;
+            for action in [&send, &model] {
+                let no = check(&helper, &leader, true, running_yolo, false, action, &config);
+                assert_eq!(no, Err(YOLO_OFF), "{action:?}");
+            }
+            for action in [&open, &off, &Action::Cancel] {
+                let ok = check(&helper, &leader, true, running_yolo, false, action, &config);
+                assert_eq!(ok, Ok(()), "{action:?}");
+            }
+        }
+        leader.yolo = false;
+        // Hjälpagentens eget Full access gäller också.
+        helper.yolo = true;
+        let no = check(&helper, &leader, true, false, false, &send, &config);
+        assert_eq!(no, Err(YOLO_OFF));
+        helper.yolo = false;
+
+        let yes = Action::Answer(sc_core::ApprovalAnswer::new("p".into(), true, false));
+        let no = check(&helper, &leader, true, false, false, &yes, &config);
+        assert_eq!(no, Err(APPROVALS_OFF));
+        config.allow_phone_approvals = true;
+        leader.yolo = true;
+        let no = check(&helper, &leader, true, false, true, &yes, &config);
+        assert_eq!(no, Err(YOLO_OFF));
+
+        for action in [
+            Action::Archive(true),
+            Action::Delete,
+            Action::Settings(ChatSettings {
+                workflow: Some("leader".into()),
+                ..Default::default()
+            }),
+        ] {
+            let no = check(&helper, &leader, true, false, false, &action, &config);
+            assert_eq!(no, Err(NOT_IN_HELPER), "{action:?}");
         }
     }
 

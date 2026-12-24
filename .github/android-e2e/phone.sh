@@ -72,7 +72,7 @@ grep -F 'e2e: usage claude windows 2 input 1234' "$OUT/usage.log"
 adb shell input tap 150 220
 sleep 2
 # 3.5 pixels per logical pixel. Expand helpers under the seeded chat in the list,
-# open the running helper detail view, watch it finish, then return to the list and open the chat.
+# open the running helper's chat, watch it finish, then return to the list and open the chat.
 wait_helper() {
     for attempt in {1..20}; do
         adb logcat -d > "$OUT/helpers.log"
@@ -88,7 +88,7 @@ sleep 1
 adb exec-out screencap -p > "$OUT/helpers.png"
 # Single running helper row under the expanded "In progress (1)" group.
 adb shell input tap 720 1375
-wait_helper 'detail log 2'
+wait_helper 'rows 2'
 adb exec-out screencap -p > "$OUT/helper-running.png"
 sqlite3 "$E2E/data/daemon/simplecoding.db" <<SQL
 .timeout 5000
@@ -97,10 +97,10 @@ UPDATE tasks SET status='done', result='**All tests passed.**',
   WHERE id='ab817e32-113f-4ee9-8c77-a58196063500';
 SQL
 wait_helper 'card done'
-wait_helper 'detail log 3'
+wait_helper 'rows 3'
 sleep 1
 adb exec-out screencap -p > "$OUT/helper-done.png"
-# Close helper detail back to the chat list, collapse the helper fold, then open the seeded chat.
+# Go back from the helper chat to the list, collapse the helper fold, then open the seeded chat.
 adb shell input tap 150 220
 sleep 1
 adb shell input tap 720 990
