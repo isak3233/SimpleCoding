@@ -1,10 +1,12 @@
 use super::*;
-use sc_core::{Project, Session, Target};
+use sc_adapters::process::{Permissions, RunHandle, RunOutput};
+use sc_core::{AgentEvent, Project, Session, Target};
 
 /// En falsk `claude` som svarar i stream-json och skriver en fil i arbetsmappen.
 /// Prompten "SOV" gör att den väntar 2 s.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
-case "$*" in *SOV*) sleep 2;; esac
+read -r prompt
+case "$prompt" in *SOV*) sleep 2;; esac
 echo hej > hjalpagent.txt
 echo '{"type":"system","subtype":"init","session_id":"h1"}'
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"hjalpagent.txt"}}]},"parent_tool_use_id":null}'
@@ -41,7 +43,54 @@ fn setup() -> &'static PathBuf {
     })
 }
 
+/// Spelar appen eller daemonen: kör beställda hjälpagenter.
+fn host(db: PathBuf) {
+    std::thread::spawn(move || {
+        let store = Store::open(&db).unwrap();
+        let mut runs: Vec<(Uuid, RunHandle, Arc<Mutex<host::HelperTurn>>)> = Vec::new();
+        loop {
+            for r in store.claim_task_requests().unwrap_or_default() {
+                let id = r.task_id;
+                let turn = host::HelperTurn::delegated(&store, id, r.timeout).unwrap();
+                let turn = Arc::new(Mutex::new(turn));
+                let permissions = Permissions {
+                    trusted: r.trusted,
+                    ..Default::default()
+                };
+                let (t, path) = (turn.clone(), db.clone());
+                let handle = sc_adapters::spawn_turn(
+                    permissions,
+                    &host::run_spec(id, r.spec),
+                    None,
+                    move |out| {
+                        let store = Store::open(&path).unwrap();
+                        t.lock().unwrap().apply(&store, &out);
+                        if matches!(out, RunOutput::Exit(_)) {
+                            store.remove_task_request(id).unwrap();
+                        }
+                    },
+                )
+                .unwrap();
+                runs.push((id, handle, turn));
+            }
+            let cancelled = store.cancelled_task_requests().unwrap_or_default();
+            for (id, handle, turn) in &runs {
+                if turn.lock().unwrap().expired() || cancelled.contains(id) {
+                    handle.cancel();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+}
+
 fn server(workdir: &Path, depth: u32) -> (Server, Uuid) {
+    let (server, session) = hostless(workdir, depth);
+    host(server.ctx.db.clone());
+    (server, session)
+}
+
+fn hostless(workdir: &Path, depth: u32) -> (Server, Uuid) {
     setup();
     let db = tmp("db").join("data.db");
     let store = Store::open(&db).unwrap();
@@ -434,6 +483,81 @@ fn helpers_inherit_auto_but_never_plan() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_order_nobody_takes_fails_the_task() {
+    let (mut s, session) = hostless(&tmp("w"), 0);
+    s.claim_timeout = Duration::from_millis(200);
+    let (text, is_error) = call(
+        &s,
+        "delegate_to_claude",
+        json!({"task": "x", "readonly": true}),
+    );
+    assert!(is_error && text.contains("did not start"), "{text}");
+    let store = Store::open(&s.ctx.db).unwrap();
+    let task = &store.tasks(session).unwrap()[0];
+    assert_eq!(task.status, RunStatus::Error);
+    assert!(store.claim_task_requests().unwrap().is_empty());
+    // Platsen blir ledig igen.
+    for _ in 0..MAX_CONCURRENT {
+        assert!(
+            call(&s, "delegate_to_claude", json!({"task": "x"}))
+                .0
+                .contains("did not")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn helpers_are_cancelled_when_the_leader_ends() {
+    let (s, session) = server(&tmp("w"), 0);
+    let (text, _) = call(
+        &s,
+        "delegate_to_claude",
+        json!({"task": "SOV", "readonly": true, "wait_seconds": 0}),
+    );
+    assert!(text.contains("status: running"), "{text}");
+    s.shutdown();
+    let store = Store::open(&s.ctx.db).unwrap();
+    assert_eq!(
+        store.tasks(session).unwrap()[0].status,
+        RunStatus::Cancelled
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_follow_up_runs_the_task_again_and_updates_the_result() {
+    let (s, session) = server(&tmp("w"), 0);
+    let task_id = {
+        call(
+            &s,
+            "delegate_to_claude",
+            json!({"task": "first", "readonly": true}),
+        );
+        Store::open(&s.ctx.db).unwrap().tasks(session).unwrap()[0].id
+    };
+    let store = Store::open(&s.ctx.db).unwrap();
+    let mut turn = host::HelperTurn::follow_up(&store, task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.task(task_id).unwrap().unwrap().status,
+        RunStatus::Running
+    );
+    turn.apply(
+        &store,
+        &RunOutput::Event(AgentEvent::Text {
+            text: "second answer".into(),
+        }),
+    );
+    turn.apply(&store, &RunOutput::Exit(RunStatus::Done));
+    let (text, _) = call(&s, "get_task_result", json!({"task_id": task_id}));
+    assert!(text.contains("status: done"), "{text}");
+    assert!(text.contains("second answer"), "{text}");
+}
+
 #[test]
 fn helpers_cannot_delegate_further() {
     let (s, _) = server(&tmp("w"), 1);
@@ -486,6 +610,7 @@ fn real_leader_delegates_to_helper() {
         hidden: false,
         mode: Default::default(),
     };
+    host(db.clone());
     let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/simplecoding-mcp");
     let mcp = server_for(&run, false, &exe, &[], &db).unwrap();
     let (cmd, parser) = sc_adapters::prepare(&run, Some(mcp)).unwrap();

@@ -16,10 +16,7 @@ fn local_folder(store: &Store, path: &str) -> FolderTrust {
 
 impl App {
     fn workdir_of(&self, id: Uuid) -> Option<String> {
-        self.sessions()
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.workdir.clone())
+        self.session(id).map(|s| s.workdir.clone())
     }
 
     /// Hämtar läget för en VM-chat. Svaret kommer senare; `chat_folder_trust` och

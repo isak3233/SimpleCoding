@@ -2011,3 +2011,215 @@ fn a_message_queued_for_plan_mode_does_not_enter_a_running_turn() {
         }
     }
 }
+
+#[cfg(unix)]
+mod helper_chats {
+    use super::*;
+    use sc_core::Task;
+    use sc_store::Store;
+    use std::time::{Duration, Instant};
+
+    struct Setup {
+        daemon: Arc<Daemon>,
+        data: PathBuf,
+        work: String,
+        leader: Uuid,
+        addr: String,
+    }
+
+    fn setup() -> Setup {
+        fake_agents();
+        let data = tmp("helpers");
+        let work = tmp("helpers-work").display().to_string();
+        let daemon = Daemon::new(&data, Some(PathBuf::from("unused"))).unwrap();
+        let store = Store::open(&data.join("simplecoding.db")).unwrap();
+        let project = Project::new(&work, Target::Local);
+        store.upsert_project(&project).unwrap();
+        let session = Session::new(&project, Provider::Claude);
+        store.upsert_session(&session).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let served = daemon.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, router(served, "hemlig"))
+                    .await
+                    .unwrap();
+            });
+        });
+        Setup {
+            daemon,
+            data,
+            work,
+            leader: session.id,
+            addr,
+        }
+    }
+
+    impl Setup {
+        fn store(&self) -> Store {
+            Store::open(&self.data.join("simplecoding.db")).unwrap()
+        }
+
+        fn mcp(&self, timeout: Duration) -> sc_mcp::Server {
+            sc_mcp::Server::new(sc_mcp::Context {
+                db: self.data.join("simplecoding.db"),
+                session_id: self.leader,
+                workdir: self.work.clone(),
+                yolo: false,
+                mode: RunMode::Manual,
+                trusted: false,
+                depth: 0,
+                timeout,
+            })
+        }
+
+        /// Beställningar hämtas bara medan ledaren kör.
+        fn delegate(&self, mcp: &sc_mcp::Server, task: &str, wait: u64) -> Task {
+            let mut leader = spec("SOV");
+            leader.session_id = self.leader;
+            leader.workdir = self.work.clone();
+            // Kör ledaren redan händer inget.
+            let _ = self.daemon.start(leader);
+            let reply = mcp
+                .handle(
+                    &serde_json::json!({"id": 1, "method": "tools/call", "params": {
+                    "name": "delegate_to_claude",
+                    "arguments": {"task": task, "readonly": true, "wait_seconds": wait}}}),
+                )
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            self.store().tasks(self.leader).unwrap().pop().unwrap()
+        }
+
+        fn wait(&self, id: Uuid, status: RunStatus) -> Task {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let task = self.store().task(id).unwrap().unwrap();
+                if task.status == status {
+                    return task;
+                }
+                assert!(Instant::now() < end, "{task:?}");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+
+    fn users(events: &[(u64, AgentEvent)]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                AgentEvent::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_vm_helper_is_a_chat_that_can_be_continued_and_dies_with_its_parent() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(60));
+        let task = s.delegate(&mcp, "hello", 20);
+        assert_eq!(task.status, RunStatus::Done);
+        assert_eq!(task.result, "hej från VM");
+
+        let mut ws = connect(&s.addr, "hemlig").unwrap();
+        let attach = ClientMsg::Attach {
+            session_id: task.id,
+            after_seq: 0,
+        };
+        send(&mut ws, &attach);
+        let (events, status) = until_done(&mut ws);
+        assert_eq!(status, RunStatus::Done);
+        assert_eq!(users(&events), ["hello"]);
+
+        let ServerMsg::Sessions { sessions, .. } = s.daemon.sessions_msg() else {
+            panic!("no sessions");
+        };
+        assert!(sessions.iter().all(|i| i.session_id != task.id));
+
+        send(
+            &mut ws,
+            &ClientMsg::QueueAdd {
+                session_id: task.id,
+                text: "FOLLOW".into(),
+                source: sc_core::queue::Source::User,
+                id: None,
+            },
+        );
+        // Den falska agenten lyckas bara med `--resume=c1`.
+        let (events, status) = until_done(&mut ws);
+        assert_eq!(status, RunStatus::Done, "{events:?}");
+        assert_eq!(users(&events), ["FOLLOW"]);
+        assert_eq!(s.wait(task.id, RunStatus::Done).result, "hej från VM");
+
+        send(
+            &mut ws,
+            &ClientMsg::DeleteSession {
+                session_id: s.leader,
+            },
+        );
+        loop {
+            if let ServerMsg::Sessions { deleted, .. } = recv(&mut ws) {
+                assert!(deleted.contains(&task.id) && deleted.contains(&s.leader));
+                break;
+            }
+        }
+        assert!(s.daemon.log.lock().unwrap().after(task.id, 0).is_empty());
+    }
+
+    #[test]
+    fn the_leader_takes_its_own_helpers_but_not_the_users_turns() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(60));
+        let done = s.delegate(&mcp, "hello", 20);
+        let running = s.delegate(&mcp, "SOV", 0);
+        assert_eq!(running.status, RunStatus::Running);
+        let mut user = spec("SOV");
+        user.session_id = done.id;
+        user.resume = Some("c1".into());
+        s.daemon.start(user).unwrap();
+        s.wait(done.id, RunStatus::Running);
+
+        s.daemon.cancel(s.leader);
+        let cancelled = s.wait(running.id, RunStatus::Cancelled);
+        assert_eq!(cancelled.result, "Agent exited");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(s.wait(done.id, RunStatus::Running).id, done.id);
+        assert!(s.daemon.running().contains(&done.id));
+        s.daemon.cancel(done.id);
+        s.wait(done.id, RunStatus::Cancelled);
+    }
+
+    #[test]
+    fn a_vm_helper_has_a_time_limit_and_old_tasks_get_a_history() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(1));
+        let task = s.delegate(&mcp, "SOV", 20);
+        assert_eq!(task.status, RunStatus::Cancelled);
+        assert!(task.result.starts_with("Stopped after the time limit"));
+
+        let mut old = task.clone();
+        old.id = Uuid::new_v4();
+        old.status = RunStatus::Done;
+        old.prompt = "old task".into();
+        old.log = "Text: looking\nTool: Read a.rs\n".into();
+        old.result = "found it".into();
+        s.store().upsert_task(&old).unwrap();
+        let mut ws = connect(&s.addr, "hemlig").unwrap();
+        send(
+            &mut ws,
+            &ClientMsg::Attach {
+                session_id: old.id,
+                after_seq: 0,
+            },
+        );
+        let (events, status) = until_done(&mut ws);
+        assert_eq!(status, RunStatus::Done);
+        assert_eq!(users(&events), ["old task"]);
+        assert_eq!(events.len(), 4, "{events:?}");
+    }
+}

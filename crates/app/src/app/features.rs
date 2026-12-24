@@ -248,7 +248,7 @@ impl App {
     }
 
     pub(crate) fn load_queues(&mut self) {
-        for s in &self.sessions {
+        for s in self.sessions.iter().chain(self.helper_sessions.values()) {
             if s.target != Target::Local {
                 let outbox = crate::remote::outbox::load(&self.store, s.id);
                 if !outbox.is_empty() {
@@ -280,6 +280,7 @@ impl App {
             self.finish_compact(id, status);
         }
         self.detect_questions(id);
+        let helper = self.parent_of(id).is_some();
         if self.session(id).is_some_and(|s| s.target == Target::Local) {
             let forced = self.restart.remove(&id).is_some();
             if (forced || status != RunStatus::Cancelled)
@@ -295,7 +296,9 @@ impl App {
         if self.queued.get(&id).is_some_and(|q| !q.is_empty()) {
             self.status("Queued messages were kept. Send a message or type /queue to see them.");
         }
-        if let Some(s) = self.session(id).cloned() {
+        if let Some(s) = self.session(id).cloned()
+            && !helper
+        {
             crate::presence::check(self, &s);
         }
     }
@@ -328,6 +331,9 @@ impl App {
             return;
         };
         match name {
+            "/side" | "/workflow" | "/agent" | "/archive" if session.parent.is_some() => {
+                self.status("Not available in a helper chat.");
+            }
             "/clear" | "/compact" | "/agent" | "/model" | "/effort" if running => {
                 self.status("Stop the run first, or wait for it to finish.");
             }
@@ -821,6 +827,10 @@ impl App {
             self.status("Open a chat first.");
             return;
         };
+        if self.parent_of(id).is_some() {
+            self.status("Not available in a helper chat.");
+            return;
+        }
         self.info(id, &format!("Note for the side agent: {note}"));
         if self.side_runs.contains_key(&id) {
             self.side_notes.entry(id).or_default().push(note);
@@ -1007,6 +1017,10 @@ impl App {
     // ---- Arkiv och borttagning ----
 
     pub fn archive_chat(&mut self, id: Uuid, archived: bool) {
+        // Hjälpagenter följer chatten som startade dem.
+        if self.parent_of(id).is_some() {
+            return;
+        }
         let project = self.session(id).map(|s| s.project_id);
         let vm = self.vm_of(id);
         self.update_session(id, |s| s.archived = archived);
@@ -1061,6 +1075,7 @@ impl App {
             .filter_map(|id| Some((self.vm_of(*id)?, *id)))
             .collect();
         for chat in &chats {
+            self.forget_helpers(*chat);
             let _ = crate::remote::outbox::clear(&self.store, *chat);
             if let Some(run) = self.runs.remove(chat) {
                 run.ctl.cancel();

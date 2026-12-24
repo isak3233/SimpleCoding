@@ -51,9 +51,6 @@ export struct SideRow {
     expanded: bool,
 }
 
-// kind: text, tool, error, failed
-export struct AgentEntry { kind: string, text: string, blocks: [MdBlock] }
-
 export struct CommandHint { name: string, args: string, description: string }
 export struct QuestionOption { label: string, description: string, recommended: bool, picked: bool }
 export struct QuestionView {
@@ -803,7 +800,6 @@ export component MainWindow inherits Window {
     changed running => { Tip.message = ""; }
     changed switcher-open => { Tip.message = ""; }
     changed usage-open => { Tip.message = ""; }
-    changed agent-open => { Tip.message = ""; if !self.agent-open { root.agent-follow = false; } }
     changed summary-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
     changed deleting-chat => {
@@ -831,13 +827,9 @@ export component MainWindow inherits Window {
     callback toggle-chat-tasks(string);
     callback toggle-sidebar-group(string, string);
     callback select-task(string);
-    in-out property <bool> agent-open;
-    in property <string> agent-title;
-    in property <string> agent-subtitle;
-    in property <string> agent-status;
-    in property <[MdBlock]> agent-prompt;
-    in property <[AgentEntry]> agent-entries;
-    in property <[MdBlock]> agent-result;
+    // Titeln på chatten som startade hjälpagenten; tom i vanliga chattar.
+    in property <string> helper-parent;
+    callback back-to-parent();
     in-out property <bool> summary-open;
     in property <bool> summary-busy;
     in property <[MdBlock]> summary-blocks;
@@ -1108,36 +1100,6 @@ export component MainWindow inherits Window {
         && !root.chat-follow
         && chat-list.content-height > chat-list.visible-height + 4px
         && chat-list.content-y > chat-list.visible-height - chat-list.content-height + 48px;
-
-    private property <bool> agent-follow: false;
-    private property <int> agent-top-seq: 0;
-    private property <int> agent-bottom-seq: 0;
-    out property <bool> agent-following: root.agent-follow;
-    out property <length> agent-content-y;
-    out property <length> agent-content-height;
-    out property <length> agent-visible-height;
-
-    public function agent-scroll-to-top() {
-        root.agent-follow = false;
-        root.agent-top-seq += 1;
-    }
-
-    public function agent-scroll-to-bottom() {
-        root.agent-follow = true;
-        root.agent-bottom-seq += 1;
-    }
-
-    public function agent-scroll-pos() -> length {
-        return root.agent-content-y;
-    }
-
-    public function agent-scroll-height() -> length {
-        return root.agent-content-height;
-    }
-
-    public function agent-scroll-bottom() -> length {
-        return min(0px, root.agent-visible-height - root.agent-content-height);
-    }
 
     // Följer bara med när man redan är (nästan) längst ner.
     public function near-bottom() -> bool {
@@ -1464,9 +1426,8 @@ export component MainWindow inherits Window {
                 }
                 return reject;
             }
-            if root.confirming || root.trusting-folder-id != "" || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.agent-open || root.summary-open {
+            if root.confirming || root.trusting-folder-id != "" || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.summary-open {
                 if event.text == Key.Escape {
-                    root.agent-open = false;
                     root.summary-open = false;
                     root.confirming = false;
                     root.trusting-folder-id = "";
@@ -1478,6 +1439,10 @@ export component MainWindow inherits Window {
                     return accept;
                 }
                 return reject;
+            }
+            if event.text == Key.Escape && root.helper-parent != "" {
+                root.back-to-parent();
+                return accept;
             }
             if (event.modifiers.control || event.modifiers.meta) && (event.text == "u" || event.text == "U") {
                 root.open-usage();
@@ -1612,6 +1577,10 @@ export component MainWindow inherits Window {
                 spacing: Ui.sm;
                 if root.has-chat: HorizontalLayout {
                     spacing: Ui.sm;
+                    if root.helper-parent != "": VerticalLayout {
+                        alignment: center;
+                        Button { text: "← " + root.helper-parent; ghost: true; clicked => { root.back-to-parent(); } }
+                    }
                     VerticalLayout {
                         spacing: Ui.xs;
                         horizontal-stretch: 1;
@@ -1623,7 +1592,7 @@ export component MainWindow inherits Window {
                             if root.model-label != "": Text { text: " · " + root.model-label; color: Ui.muted; font-size: Type.help; }
                         }
                     }
-                    Button { text: "Summarize"; icon: @image-url("icons/message-circle.svg"); clicked => { root.summarize(); } }
+                    if root.helper-parent == "": Button { text: "Summarize"; icon: @image-url("icons/message-circle.svg"); clicked => { root.summarize(); } }
                     Tooltip {
                         width: 192px;
                         hint: root.running ? root.locked : "Allow commands, file deletion and pushes without approval. Trust this folder first. In-app approvals work only with Claude.";
@@ -1644,8 +1613,8 @@ export component MainWindow inherits Window {
                     height: Ui.control;
                     Tooltip {
                         min-width: 110px; preferred-width: 140px; horizontal-stretch: 0; hint: root.running ? root.locked : "";
-                        if root.running: LockedChoice { value: root.providers[root.leader-index]; }
-                        if !root.running: ComboBox {
+                        if root.running || root.helper-parent != "": LockedChoice { value: root.providers[root.leader-index]; }
+                        if !root.running && root.helper-parent == "": ComboBox {
                             min-width: 0px;
                             model: root.providers;
                             current-index <=> root.leader-index;
@@ -1684,7 +1653,7 @@ export component MainWindow inherits Window {
                             selected => { root.pick-mode(self.current-index); }
                         }
                     }
-                    VerticalLayout {
+                    if root.helper-parent == "": VerticalLayout {
                         min-width: 110px; preferred-width: 190px; horizontal-stretch: 0;
                         ComboBox {
                             min-width: 0px;
@@ -2281,8 +2250,8 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle {
-                    visible: root.has-chat;
-                    height: root.has-chat ? side-row.preferred-height : 0px;
+                    visible: root.has-chat && root.helper-parent == "";
+                    height: root.has-chat && root.helper-parent == "" ? side-row.preferred-height : 0px;
                     side-row := HorizontalLayout {
                         spacing: Ui.sm;
                         Rectangle {
@@ -2511,168 +2480,6 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                    }
-                }
-            }
-        }
-        if root.agent-open: Rectangle {
-            background: Ui.veil; TouchArea { clicked => { root.agent-open = false; } }
-            Panel {
-                width: min(root.width - 48px, 820px);
-                height: root.height - 48px;
-                VerticalLayout {
-                    padding: Ui.lg; spacing: Ui.sm;
-                    HorizontalLayout {
-                        spacing: Ui.sm;
-                        StatusDot { status: root.agent-status; y: (parent.height - self.height) / 2; }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            Text { text: root.agent-title; font-size: Type.title; font-weight: 600; overflow: elide; }
-                            Text { text: root.agent-subtitle; color: Ui.muted; font-size: Type.help; overflow: elide; }
-                        }
-                        Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.agent-open = false; } } }
-                    }
-                    Rule {}
-                    agent-scroll := ScrollView {
-                        vertical-stretch: 1;
-                        property <int> top-seq: root.agent-top-seq;
-                        property <int> bottom-seq: root.agent-bottom-seq;
-                        property <length> prev-y: 0px;
-                        property <length> prev-bottom: 0px;
-                        content-width: self.visible-width;
-                        content-height: agent-history.preferred-height;
-                        function sync-metrics() {
-                            root.agent-content-y = self.content-y;
-                            root.agent-content-height = self.content-height;
-                            root.agent-visible-height = self.visible-height;
-                        }
-                        function snap-bottom() {
-                            let bottom = min(0px, self.visible-height - self.content-height);
-                            self.content-y = bottom;
-                            self.prev-y = bottom;
-                            self.prev-bottom = bottom;
-                            self.sync-metrics();
-                        }
-                        init => {
-                            self.content-y = 0px;
-                            self.prev-y = 0px;
-                            self.prev-bottom = min(0px, self.visible-height - self.content-height);
-                            self.sync-metrics();
-                        }
-                        changed top-seq => {
-                            self.content-y = 0px;
-                            self.prev-y = 0px;
-                            self.prev-bottom = min(0px, self.visible-height - self.content-height);
-                            self.sync-metrics();
-                        }
-                        changed bottom-seq => {
-                            self.snap-bottom();
-                        }
-                        scrolled => {
-                            let bottom = min(0px, self.visible-height - self.content-height);
-                            let overflows = self.content-height > self.visible-height + 1px;
-                            let y = self.content-y;
-                            if y > self.prev-y {
-                                if overflows {
-                                    root.agent-follow = false;
-                                }
-                            } else if y < self.prev-y {
-                                if overflows && y <= bottom + 4px {
-                                    root.agent-follow = true;
-                                }
-                            }
-                            self.prev-y = y;
-                            self.prev-bottom = bottom;
-                            self.sync-metrics();
-                        }
-                        changed content-y => {
-                            let bottom = min(0px, self.visible-height - self.content-height);
-                            let overflows = self.content-height > self.visible-height + 1px;
-                            let y = self.content-y;
-                            if y > self.prev-y {
-                                let clamped = bottom > self.prev-bottom && y <= bottom + 1px;
-                                if !clamped && overflows {
-                                    root.agent-follow = false;
-                                }
-                            } else if y < self.prev-y {
-                                if overflows && y <= bottom + 4px {
-                                    root.agent-follow = true;
-                                }
-                            }
-                            self.prev-y = y;
-                            self.prev-bottom = bottom;
-                            self.sync-metrics();
-                        }
-                        changed content-height => {
-                            let bottom = min(0px, self.visible-height - self.content-height);
-                            if root.agent-follow {
-                                self.snap-bottom();
-                            } else {
-                                if self.content-y < bottom {
-                                    self.content-y = bottom;
-                                    self.prev-y = bottom;
-                                }
-                                self.prev-bottom = bottom;
-                                self.sync-metrics();
-                            }
-                        }
-                        changed visible-height => {
-                            let bottom = min(0px, self.visible-height - self.content-height);
-                            if root.agent-follow {
-                                self.snap-bottom();
-                            } else {
-                                if self.content-y < bottom {
-                                    self.content-y = bottom;
-                                    self.prev-y = bottom;
-                                }
-                                self.prev-bottom = bottom;
-                                self.sync-metrics();
-                            }
-                        }
-                        agent-history := VerticalLayout {
-                            width: agent-scroll.visible-width;
-                            alignment: start;
-                            padding-right: Ui.md;
-                            spacing: Ui.sm;
-                            Rectangle {
-                                background: Ui.info.with-alpha(Ui.dark ? 0.2 : 0.08);
-                                border-radius: Ui.round; border-width: 1px; border-color: Ui.info.with-alpha(0.4);
-                                VerticalLayout {
-                                    padding: Ui.md; spacing: Ui.xs;
-                                    Text { text: "Task from the leader"; font-size: Type.help; font-weight: 600; color: Ui.muted; }
-                                    for b in root.agent-prompt: Block { block: b; }
-                                }
-                            }
-                            for e in root.agent-entries: VerticalLayout {
-                                if e.kind == "text": VerticalLayout {
-                                    padding-left: Ui.md; padding-right: Ui.md; spacing: Ui.xs;
-                                    for b in e.blocks: Block { block: b; }
-                                }
-                                if e.kind == "tool": HorizontalLayout {
-                                    padding-left: Ui.md; spacing: Ui.sm;
-                                    Glyph { y: 1px; source: @image-url("icons/chevron-right.svg"); colorize: Ui.muted; }
-                                    Text { text: e.text; font-family: Mono.family; font-size: Type.help; color: Ui.muted; wrap: word-wrap; horizontal-stretch: 1; }
-                                }
-                                if e.kind == "error" || e.kind == "failed": HorizontalLayout {
-                                    padding-left: Ui.md; spacing: Ui.sm;
-                                    Glyph { y: 1px; source: @image-url("icons/triangle-alert.svg"); colorize: Ui.danger; }
-                                    Text { text: e.text; color: Ui.danger; font-size: Type.help; wrap: word-wrap; horizontal-stretch: 1; }
-                                }
-                            }
-                            if root.agent-status == "running": HorizontalLayout {
-                                padding-left: Ui.md; spacing: Ui.sm;
-                                StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
-                                Text { text: "Working…"; color: Ui.info; }
-                            }
-                            if root.agent-result.length > 0: Rectangle {
-                                background: Ui.card; border-radius: Ui.round; border-width: 1px; border-color: Ui.line;
-                                VerticalLayout {
-                                    padding: Ui.md; spacing: Ui.xs;
-                                    Text { text: "Result"; font-size: Type.help; font-weight: 600; color: Ui.muted; }
-                                    for b in root.agent-result: Block { block: b; }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -2928,7 +2735,7 @@ export component MainWindow inherits Window {
                                 Button { text: "Manage workflows…"; clicked => { root.open-workflows(); } }
                             }
 
-                            if root.has-chat: Tooltip {
+                            if root.has-chat && root.helper-parent == "": Tooltip {
                                 hint: root.running ? root.locked : "";
                                 Toggle {
                                     label: "Allow remote access";
@@ -2937,7 +2744,7 @@ export component MainWindow inherits Window {
                                     toggle => { root.remote-control-toggled(!root.remote-control); }
                                 }
                             }
-                            if root.has-chat: Help { text: "Lets other devices drive this chat."; }
+                            if root.has-chat && root.helper-parent == "": Help { text: "Lets other devices drive this chat."; }
                             Section { title: "Sync"; }
                             if root.sync-vm != "": Text { text: "Syncing through " + root.sync-vm; font-weight: 600; overflow: elide; }
                             if root.sync-status != "": Help { text: root.sync-status; }

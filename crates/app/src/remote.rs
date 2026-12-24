@@ -46,6 +46,10 @@ pub struct Connection {
     delete_sent: HashSet<Uuid>,
     /// Daemonen kan inte radera chattar.
     lacks_delete: bool,
+    /// Öppnade hjälpagenter vars historik inte kommit än: har något kommit?
+    helper_waiting: HashMap<Uuid, bool>,
+    /// Att agenttjänsten är för gammal har sagts.
+    told_helpers: bool,
 }
 
 impl Connection {
@@ -384,6 +388,8 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             resend: Default::default(),
             delete_sent: Default::default(),
             lacks_delete: false,
+            helper_waiting: Default::default(),
+            told_helpers: false,
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
@@ -410,8 +416,7 @@ pub(crate) fn connect_for_test(app: &mut App, name: &str) -> mpsc::Receiver<Clie
 }
 
 fn chats_on(app: &App, name: &str) -> Vec<Uuid> {
-    app.sessions()
-        .iter()
+    app.sessions_and_helpers()
         .filter(|s| matches!(&s.target, sc_core::Target::Remote { name: n } if n == name))
         .map(|s| s.id)
         .collect()
@@ -686,16 +691,67 @@ pub fn follow_current(app: &mut App) {
         return;
     };
     let session_id = s.id;
+    let parent = s.parent;
     let name = name.clone();
-    if !app.has_run(session_id)
-        && let Some(c) = app.remote.connections.get_mut(&name)
-        && c.following.insert(session_id)
-    {
-        let after_seq = stored_seq(&app.store, session_id).unwrap_or_default();
+    // En hjälpagents uppgiftsrad kommer med chatten som startade den.
+    for session_id in [Some(session_id), parent].into_iter().flatten() {
+        if !app.has_run(session_id)
+            && let Some(c) = app.remote.connections.get_mut(&name)
+            && c.following.insert(session_id)
+        {
+            let after_seq = stored_seq(&app.store, session_id).unwrap_or_default();
+            let _ = c.tx.send(ClientMsg::Attach {
+                session_id,
+                after_seq,
+            });
+        }
+    }
+}
+
+/// En hjälpagents chat på en VM har öppnats.
+pub fn open_helper(app: &mut App, name: &str, id: Uuid) {
+    if let Err(e) = connection(app, name) {
+        app.status(e);
+        return;
+    }
+    let after_seq = stored_seq(&app.store, id).unwrap_or_default();
+    let running = !app.has_run(id)
+        && matches!(app.store.task(id), Ok(Some(t)) if t.status == sc_core::RunStatus::Running);
+    let Some(c) = app.remote.connections.get_mut(name) else {
+        return;
+    };
+    if after_seq == 0 {
+        c.helper_waiting.insert(id, false);
+    }
+    // En körande hjälpagent följs som en körning, så att den går att stoppa.
+    if running {
+        let tx = c.tx.clone();
+        c.following.insert(id);
+        attach_run(app, id, tx);
+    } else {
+        // Skickas även om chatten redan följs: en äldre daemon känns igen på svaret.
+        c.following.insert(id);
         let _ = c.tx.send(ClientMsg::Attach {
-            session_id,
+            session_id: id,
             after_seq,
         });
+    }
+}
+
+/// Historiken för en hjälpagent ska ha kommit före kön. Kom ingen är daemonen för gammal:
+/// då visas uppgiftsraden, och det går inte att skriva.
+fn helper_replayed(app: &mut App, name: &str, id: Uuid) {
+    let Some(c) = app.remote.connections.get_mut(name) else {
+        return;
+    };
+    if c.helper_waiting.remove(&id) != Some(false) {
+        return;
+    }
+    let told = std::mem::replace(&mut c.told_helpers, true);
+    app.show_task_rows(id);
+    app.read_only_helpers.insert(id);
+    if !told {
+        app.status(crate::app::helpers::OLD_AGENT_SERVICE);
     }
 }
 
@@ -739,8 +795,7 @@ pub fn start(app: &mut App, name: &str, run: RunSpec) -> Result<RemoteRun, Strin
 }
 
 fn running_on(app: &App, name: &str) -> Vec<Uuid> {
-    app.sessions()
-        .iter()
+    app.sessions_and_helpers()
         .filter(|s| {
             !s.archived
                 && s.status == sc_core::RunStatus::Running
@@ -796,9 +851,8 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             {
                 crate::desktop::notify_pending(app, session_id, &known);
             }
-            if app.sessions().iter().any(|s| {
-                s.id == session_id && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
-            }) {
+            if app.vm_of(session_id).as_deref() == Some(name) {
+                helper_replayed(app, name, session_id);
                 app.remote
                     .connections
                     .get_mut(name)
@@ -928,9 +982,6 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 if app.sync_task_counts() {
                     app.refresh_sidebar();
                 }
-                if app.window.get_agent_open() {
-                    app.show_agent();
-                }
                 if task.status != sc_core::RunStatus::Running {
                     crate::sync::start_with(app, true);
                 }
@@ -1035,6 +1086,15 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
     if !import::belongs_to(&app.store, name, id, app.helper_run_owner(id))? {
         return Ok(());
     }
+    if let Some(got) = app
+        .remote
+        .connections
+        .get_mut(name)
+        .and_then(|c| c.helper_waiting.get_mut(&id))
+    {
+        *got = true;
+        app.read_only_helpers.remove(&id);
+    }
     // A user event following Done can start an unattended daemon turn. Give
     // it a live Stop handle, while keeping historical imports side-effect free.
     if !app.has_run(id)
@@ -1047,10 +1107,10 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         )
         && seq == stored_seq(&app.store, id)?.saturating_add(1)
         && app.remote.connections[name].following.contains(&id)
-        && app.sessions().iter().any(|s| {
-            s.id == id
-                && !s.archived
-                && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
+        // Uppspelad historik för en avslutad hjälpagent är ingen körning.
+        && !app.remote.connections[name].helper_waiting.contains_key(&id)
+        && app.session(id).is_some_and(|s| {
+            !s.archived && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
         })
     {
         app.attach_remote(
@@ -1092,6 +1152,7 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         {
             if let AgentEvent::ApprovalRequested { request } = e
                 && live
+                && app.may_notify(id)
                 && app.store.session(id)?.is_some_and(|s| {
                     !s.archived && matches!(&s.target,sc_core::Target::Remote{name:n} if n==name)
                 })
@@ -1118,6 +1179,7 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         // En körning som appen följer utan att ha startat den. Kön fortsätter direkt.
         if done
             && live
+            && app.may_notify(id)
             && let Some(status) = exit
             && app.queued.get(&id).is_none_or(|q| q.is_empty())
         {
@@ -1297,6 +1359,16 @@ fn handle_phone_workflow(
 fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) {
     let running_yolo = app.runs_with_full_access(id);
     let plan = matches!(&action, Action::Answer(a) if app.answers_plan(id, &a.id));
+    // En hjälpagent från före den här versionen får sin chat när telefonen öppnar den.
+    if app.store.session(id).ok().flatten().is_none()
+        && let Ok(Some(task)) = app.store.task(id)
+        && app
+            .store
+            .owned_sessions()
+            .is_ok_and(|o| o.contains(&task.session_id))
+    {
+        app.ensure_helper(id);
+    }
     let Some(c) = app
         .remote
         .connections
@@ -1327,10 +1399,10 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         c.relay.watch(id);
     }
     let Some(s) = stored else { return };
-    if !app.sessions().contains(&s) {
+    if app.session(id) != Some(&s) {
         app.reload();
     }
-    if !app.sessions().contains(&s) {
+    if app.session(id) != Some(&s) {
         let _ = tx.send(ClientMsg::ComputerError {
             request_id,
             message: "Chat changed".into(),
@@ -1361,9 +1433,8 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
 
 pub fn publish(app: &mut App, id: Uuid, out: &RunOutput) {
     if !app
-        .sessions()
-        .iter()
-        .any(|s| s.id == id && s.target == sc_core::Target::Local && !s.archived)
+        .session(id)
+        .is_some_and(|s| s.target == sc_core::Target::Local && !s.archived)
     {
         return;
     }

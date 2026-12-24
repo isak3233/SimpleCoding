@@ -222,7 +222,11 @@ impl Daemon {
         let mut runs = self.runs.lock().unwrap();
         let ids = self.log.lock().unwrap().queued_sessions();
         let resume = |runs: &mut HashMap<Uuid, Run>, id| -> anyhow::Result<()> {
-            if !runs.contains_key(&id) && self.unsend(id)? {
+            // En hjälpagents tur väcks inte efter en omstart; kön ligger kvar.
+            let helper = self
+                .store()
+                .is_some_and(|s| matches!(s.task(id), Ok(Some(_))));
+            if !runs.contains_key(&id) && self.unsend(id)? && !helper {
                 self.advance(runs, id, false)?;
             }
             Ok(())
@@ -332,7 +336,7 @@ impl Daemon {
         drop(log);
         spec.prompt = m.text;
         let provider = spec.provider;
-        match self.start_locked(spec, runs) {
+        match self.start_locked(spec, runs, None) {
             Ok(()) => {
                 self.save(id, q)?;
                 self.hand_over_queued(runs, id)

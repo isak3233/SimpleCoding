@@ -460,8 +460,18 @@ pub fn run(dir: &Path) -> Result<()> {
     w.set_update_state("available".into());
     save("helpers.png")?;
     app.select_task(task);
-    save("agent.png")?;
-    w.set_agent_open(false);
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        save(&format!("helper-chat-{theme}.png"))?;
+    }
+    w.window().set_size(PhysicalSize::new(960, 640));
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        save(&format!("helper-chat-narrow-{theme}.png"))?;
+    }
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.invoke_set_dark(false);
+    app.back_to_parent();
     w.set_summary_open(true);
     w.set_summary_time("Updated just now".into());
     w.set_summary_blocks(
@@ -2267,10 +2277,29 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
         ]
     );
 
-    // 2. Opening a helper from the sidebar shows the agent view.
+    // 2. Opening a helper from the sidebar shows its chat; Esc goes back.
     app.select_task(t_run.id);
-    assert!(w.get_agent_open());
-    w.set_agent_open(false);
+    pump(&w)?;
+    assert_eq!(w.get_helper_parent(), "Helper grouping");
+    assert_eq!(w.get_chat_title(), "Active helper");
+    let rows = side_rows(&w);
+    assert!(
+        rows.iter()
+            .any(|r| r.kind == "task" && r.title == "Active helper" && r.selected)
+    );
+    assert_eq!(rows.iter().filter(|r| r.kind == "chat").count(), 1);
+    let back = Rc::new(std::cell::Cell::new(false));
+    let pressed = back.clone();
+    w.on_back_to_parent(move || pressed.set(true));
+    w.invoke_focus_input();
+    pump(&w)?;
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    assert!(back.get(), "Esc must go back from a helper chat");
+    app.back_to_parent();
+    pump(&w)?;
+    assert_eq!(w.get_helper_parent(), "");
 
     // 3. Side agent field: one line, wraps a single very long word, Shift+Enter newline,
     //    caps at max height, scrolls, whitespace-only ignored, Enter sends & resets height.
@@ -2393,19 +2422,6 @@ fn desktop_helper_scrolling() -> Result<()> {
             "{label}: expected chat at bottom ({bottom}), got pos={pos}"
         );
     };
-    let assert_agent_at_bottom = |w: &MainWindow, label: &str| {
-        let pos = w.invoke_agent_scroll_pos();
-        let bottom = w.invoke_agent_scroll_bottom();
-        assert!(
-            bottom < -100.0,
-            "{label}: expected scrollable agent view, got bottom={bottom}"
-        );
-        assert!(
-            (pos - bottom).abs() <= 4.0,
-            "{label}: expected agent at bottom ({bottom}), got pos={pos}"
-        );
-    };
-
     slint::platform::set_platform(Box::new(Headless))?;
     let store = Store::in_memory()?;
     let project = Project::new("/demo/helper-scroll", Target::Local);
@@ -2560,87 +2576,14 @@ fn desktop_helper_scrolling() -> Result<()> {
     pump(&w)?;
     assert_chat_at_bottom(&w, "follows new stream at bottom");
 
-    // 4. Agent view: starts at top, stays put on 20px upward scroll while log grows, follows at bottom.
+    // 4. A helper opens in the normal chat view, and the back control returns.
     app.select_task(t1.id);
     pump(&w)?;
-    assert!(w.get_agent_open());
-    assert!(
-        w.invoke_agent_scroll_pos().abs() <= 1.0,
-        "newly opened agent view must start at top, got {}",
-        w.invoke_agent_scroll_pos()
-    );
-    assert!(!w.get_agent_following());
-
-    // Polling unchanged or growing log while at top keeps position at top.
-    app.poll_helpers();
+    assert_eq!(w.get_helper_parent(), "Helper scrolling");
+    assert!(w.get_messages().row_count() > 0);
+    app.back_to_parent();
     pump(&w)?;
-    t1.log
-        .push_str("Text: Another entry while reading from top.\n");
-    app.store.upsert_task(&t1)?;
-    app.poll_helpers();
-    pump(&w)?;
-    assert!(
-        w.invoke_agent_scroll_pos().abs() <= 1.0,
-        "agent view jumped away from top while log grew: {}",
-        w.invoke_agent_scroll_pos()
-    );
-
-    // At the bottom of agent view, growing log follows.
-    w.invoke_agent_scroll_to_bottom();
-    pump(&w)?;
-    assert_agent_at_bottom(&w, "agent view scrolled to bottom");
-    assert!(w.get_agent_following());
-    t1.log
-        .push_str("Text: Entry while following at bottom.\nTool: Bash cargo test\n");
-    app.store.upsert_task(&t1)?;
-    app.poll_helpers();
-    pump(&w)?;
-    assert_agent_at_bottom(&w, "agent view follows at bottom");
-
-    // Scroll up 20px from bottom in agent view -> follow turns off, stays put as log grows.
-    let agent_pos = slint::LogicalPosition::new(580.0, 360.0);
-    let agent_bottom = w.invoke_agent_scroll_bottom();
-    w.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: agent_pos,
-        delta_x: 0.0,
-        delta_y: 20.0,
-    });
-    pump(&w)?;
-    let agent_scrolled = w.invoke_agent_scroll_pos();
-    assert!(
-        !w.get_agent_following(),
-        "a 20px upward scroll in agent view must turn follow off"
-    );
-    assert!(
-        agent_scrolled > agent_bottom + 5.0 && agent_scrolled < agent_bottom + 48.0,
-        "expected small upward scroll in agent view: pos={agent_scrolled}, bottom={agent_bottom}"
-    );
-    for i in 0..3 {
-        t1.log
-            .push_str(&format!("Text: Growing log line {i} while scrolled up.\n"));
-        app.store.upsert_task(&t1)?;
-        app.poll_helpers();
-        pump(&w)?;
-        let now_pos = w.invoke_agent_scroll_pos();
-        assert!(
-            (now_pos - agent_scrolled).abs() <= 2.0,
-            "agent view jumped on log growth {i}: expected={agent_scrolled}, got={now_pos}"
-        );
-    }
-
-    // Scroll back down to very bottom -> follows again.
-    w.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: agent_pos,
-        delta_x: 0.0,
-        delta_y: -200.0,
-    });
-    pump(&w)?;
-    assert!(w.get_agent_following());
-    t1.log.push_str("Text: Final entry while following.\n");
-    app.store.upsert_task(&t1)?;
-    app.poll_helpers();
-    pump(&w)?;
-    assert_agent_at_bottom(&w, "agent view follows again after scrolling to bottom");
+    assert_eq!(w.get_helper_parent(), "");
 
     w.hide()?;
     Ok(())
@@ -3185,5 +3128,233 @@ fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
     assert!(saved.disable_plan_notifications && !saved.disable_notifications);
     assert!(!saved.disable_approval_notifications && !saved.disable_run_notifications);
     w.hide()?;
+    Ok(())
+}
+
+/// Beställning → värden tar den → vanlig chat → uppföljning, med en falsk `claude`.
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_hosts_helper_chats() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    if std::env::var_os("SC_HELPER_CHAT_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let fake = dir.path().join("claude");
+        // HOLD väntar på ett meddelande till i samma tur, SOV bara sover.
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+IFS= read -r prompt
+echo "$PWD $*" >> "$SIMPLECODING_DATA_DIR/calls"
+echo '{"type":"system","subtype":"init","session_id":"h1"}'
+case "$prompt" in
+  *HOLD*)
+    while IFS= read -r extra; do case "$extra" in *'"uuid"'*) break;; esac; done
+    u=${extra##*'"uuid":"'}; u=${u%%'"'*}
+    printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","content":"x"}}\n' "$u";;
+  *SOV*) sleep 30;;
+esac
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"answer"}]},"parent_tool_use_id":null}'
+echo '{"type":"result","is_error":false,"usage":{}}'
+"#,
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "screenshot::desktop_hosts_helper_chats"])
+            .env("SC_HELPER_CHAT_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .env("SIMPLECODING_CLAUDE_PATH", fake)
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let (tx, posts) = std::sync::mpsc::channel();
+    let _ = crate::app::TEST_POSTS.set(tx);
+    slint::platform::set_platform(Box::new(Headless))?;
+    let data = sc_core::data_dir();
+    let db = crate::delegation::db_path();
+    let store = Store::open(&db)?;
+    let project = Project::new(&data.display().to_string(), Target::Local);
+    store.upsert_project(&project)?;
+    let chat = Session::new(&project, Provider::Claude);
+    store.upsert_session(&chat)?;
+    let w = MainWindow::new()?;
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+
+    // Ledarens MCP-server beställer och väntar; appen är värd.
+    let server = std::sync::Arc::new(sc_mcp::Server::new(sc_mcp::Context {
+        db,
+        session_id: chat.id,
+        workdir: chat.workdir.clone(),
+        yolo: false,
+        mode: Default::default(),
+        trusted: false,
+        depth: 0,
+        timeout: Duration::from_secs(60),
+    }));
+    let delegate = |task: &str, wait: u64| {
+        let (server, task) = (server.clone(), task.to_string());
+        std::thread::spawn(move || {
+            let reply = server
+                .handle(
+                    &serde_json::json!({"id": 1, "method": "tools/call", "params": {
+                    "name": "delegate_to_claude",
+                    "arguments": {"task": task, "readonly": true, "wait_seconds": wait}}}),
+                )
+                .unwrap();
+            reply["result"]["content"][0]["text"].to_string()
+        })
+    };
+    let pump = |app: &mut App, done: &dyn Fn(&mut App) -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done(app) {
+            assert!(Instant::now() < end, "timed out");
+            app.host_helpers();
+            if let Ok(f) = posts.recv_timeout(Duration::from_millis(20)) {
+                f(app);
+            }
+        }
+    };
+
+    let call = delegate("first task", 30);
+    pump(&mut app, &|_| call.is_finished());
+    let reply = call.join().unwrap();
+    assert!(
+        reply.contains("status: done") && reply.contains("answer"),
+        "{reply}"
+    );
+    let helper = app.store.tasks(chat.id)?[0].id;
+    pump(&mut app, &|app| !app.has_run(helper));
+    let rows = |app: &App| -> Vec<(Role, String)> {
+        app.store
+            .messages(helper)
+            .unwrap()
+            .into_iter()
+            // Förbrukningen står som en egen rad, som i alla chattar.
+            .filter(|m| m.role != Role::Info)
+            .map(|m| (m.role, m.body))
+            .collect()
+    };
+    assert_eq!(
+        rows(&app),
+        [
+            (Role::User, "first task".into()),
+            (Role::Assistant, "answer".into())
+        ]
+    );
+    // Ingen egen rad i listorna, sökningen leder till ledaren och inget synkas.
+    assert!(app.sessions().iter().all(|s| s.id != helper));
+    assert!(app.store.sessions()?.iter().all(|s| s.id != helper));
+    assert_eq!(app.store.search("first task")?, [chat.id]);
+    assert!(
+        app.store
+            .pending_changes()?
+            .iter()
+            .all(|c| !(c.table == "sessions" && c.id == helper.to_string())
+                && c.data["session_id"] != helper.to_string())
+    );
+    crate::desktop::SENT.with(|sent| assert!(sent.borrow().is_empty()));
+
+    // Öppnad som en vanlig chat; en uppföljning återupptar konversationen.
+    app.select_task(helper);
+    assert_eq!(w.get_helper_parent(), "New chat");
+    app.send("and then?");
+    assert_eq!(app.store.task(helper)?.unwrap().status, RunStatus::Running);
+    pump(&mut app, &|app| !app.has_run(helper));
+    assert_eq!(app.store.task(helper)?.unwrap().status, RunStatus::Done);
+    assert_eq!(rows(&app).len(), 4);
+    let calls = std::fs::read_to_string(data.join("calls"))?;
+    assert!(
+        calls.lines().nth(1).unwrap().contains("--resume=h1"),
+        "{calls}"
+    );
+
+    // Ett meddelande till en körande hjälpagent läggs in i turen.
+    let call = delegate("HOLD", 30);
+    pump(&mut app, &|app| {
+        app.store.tasks(chat.id).unwrap().len() == 2
+            && app.has_run(app.store.tasks(chat.id).unwrap()[1].id)
+    });
+    let held = app.store.tasks(chat.id)?[1].id;
+    app.select_task(held);
+    app.send("more");
+    pump(&mut app, &|app| call.is_finished() && !app.has_run(held));
+    call.join().unwrap();
+    assert!(
+        app.store
+            .messages(held)?
+            .iter()
+            .any(|m| m.role == Role::User && m.body == "more")
+    );
+
+    // Ledaren tar sina egna hjälpagenter, men inte en tur som användaren startat.
+    app.select_task(helper);
+    app.send("SOV");
+    let call = delegate("SOV", 0);
+    pump(&mut app, &|app| {
+        app.store.tasks(chat.id).unwrap().len() == 3
+            && app.has_run(app.store.tasks(chat.id).unwrap()[2].id)
+    });
+    call.join().unwrap();
+    let third = app.store.tasks(chat.id)?[2].id;
+    app.on_output(
+        chat.id,
+        sc_adapters::process::RunOutput::Exit(RunStatus::Done),
+    );
+    pump(&mut app, &|app| !app.has_run(third));
+    let cancelled = app.store.task(third)?.unwrap();
+    assert_eq!(
+        (cancelled.status, cancelled.result.as_str()),
+        (RunStatus::Cancelled, "Agent exited")
+    );
+    assert!(app.has_run(helper));
+    assert_eq!(app.store.task(helper)?.unwrap().status, RunStatus::Running);
+
+    // Borttagning av ledaren tar hjälpagenterna med sig.
+    app.delete_chat(chat.id);
+    assert!(!app.has_run(helper));
+    for id in [helper, held, third] {
+        assert!(app.store.session(id)?.is_none());
+    }
+    Ok(())
+}
+
+/// En hjälpagent från före den här versionen: bara uppgiftsraden finns.
+#[cfg(all(test, unix))]
+#[test]
+fn desktop_opens_helpers_without_a_transcript() -> Result<()> {
+    if std::env::var_os("SC_OLD_HELPER_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::desktop_opens_helpers_without_a_transcript",
+            ])
+            .env("SC_OLD_HELPER_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let (chat, _) = seed(&store)?;
+    let w = MainWindow::new()?;
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    let task = app_store_task(&app, chat);
+    app.select_task(task);
+    assert!(!w.get_helper_parent().is_empty());
+    let messages = app.store.messages(task)?;
+    assert_eq!(messages[0].role, Role::User);
+    assert!(messages.iter().any(|m| m.role == Role::Tool));
+    assert_eq!(messages.last().unwrap().body, "Both tests passed.");
+    // Att öppna igen dubblerar ingenting.
+    app.back_to_parent();
+    app.select_task(task);
+    assert_eq!(app.store.messages(task)?.len(), messages.len());
     Ok(())
 }

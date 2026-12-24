@@ -464,6 +464,9 @@ pub fn validate(
         return Err(NOT_OWNED);
     }
     match action {
+        Action::Archive(_) | Action::Delete if session.parent.is_some() => {
+            Err("Not available in a helper chat")
+        }
         Action::Send(text) if text.trim().is_empty() => Err("Empty message"),
         Action::Send(_) | Action::Enqueue(..) | Action::SendNow(_)
             if (session.yolo || running_yolo) && !config.allow_phone_yolo =>
