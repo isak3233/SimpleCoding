@@ -404,5 +404,5 @@ SIMPLECODING_SCREENSHOT=/tmp/shots cargo run -p simplecoding
 git tag v0.1.1 && git push origin v0.1.1
 ```
 
-GitHub Actions bygger alla plattformar (ca 10 min). OBS: privata repon har
-begränsade Actions-minuter och Mac-byggen räknas dyrare.
+GitHub Actions bygger Windows, Linux, VM och Android (ca 10 min). Mac är valfritt och byggs för hand
+när släppet finns: `gh workflow run macos.yml -f tag=v0.1.1`. Utan det saknar släppet Mac-filer.
