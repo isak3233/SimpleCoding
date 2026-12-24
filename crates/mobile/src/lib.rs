@@ -525,7 +525,11 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     );
     w.set_project(basename(&c.info.workdir).into());
     w.set_chat_id(c.info.session_id.to_string().into());
-    w.set_chat_title(c.info.title.as_str().into());
+    w.set_chat_title(if c.info.title.is_empty() {
+        "Untitled chat".into()
+    } else {
+        c.info.title.as_str().into()
+    });
     w.set_agent(c.info.provider.label().into());
     w.set_quota(c.quota.as_str().into());
     w.set_context_use(usage::context(c.context.0, c.context.1).into());
@@ -1549,11 +1553,16 @@ impl App {
                 }
                 // Före övriga fel: daemonens svar räknar upp alla meddelanden.
                 Update::Data(ServerMsg::Error { message })
-                    if message.contains("unknown variant `computer_settings`") =>
+                    if message.contains("unknown variant `computer_settings`")
+                        || message.contains("unknown variant `start_plan`")
+                        || message.contains("unknown variant `set_mode`") =>
                 {
                     self.settings_pending = None;
                     self.send(ClientMsg::Sessions);
-                    w.set_problem("Update the VM's agent service to change chat settings".into());
+                    self.sending_state = None;
+                    w.set_sending(false);
+                    w.set_running(false);
+                    w.set_problem("Update the VM's agent service to use these settings".into());
                 }
                 // Först: felet för ett okänt meddelande räknar upp alla andra.
                 Update::Data(ServerMsg::Error { ref message })

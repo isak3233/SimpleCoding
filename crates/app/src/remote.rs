@@ -1162,7 +1162,15 @@ pub fn refresh_relay(app: &mut App) {
     let mut sessions = relay::sessions(app.sessions(), &owned);
     for s in &mut sessions {
         s.needs_approval = app.needs_approval(s.session_id);
-        (s.used_model, s.used_effort) = app.used_now(s.session_id);
+        // Bara för chatten telefonen har öppen: frågan går till databasen.
+        if app
+            .remote
+            .connections
+            .get(&t.name)
+            .is_some_and(|c| c.relay.watching(s.session_id))
+        {
+            (s.used_model, s.used_effort) = app.used_now(s.session_id);
+        }
         let (total, running) = app.task_counts_for(s.session_id);
         s.helper_total = total as u32;
         s.helper_running = running as u32;

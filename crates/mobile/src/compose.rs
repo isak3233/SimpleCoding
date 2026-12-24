@@ -736,6 +736,11 @@ impl App {
         w.set_problem("".into());
         if let Some(computer_id) = d.place.computer {
             anyhow::ensure!(self.place_ok(&d.place), "Computer offline");
+            let agents = self.options(Some(computer_id), &d.place, c.provider).agents;
+            anyhow::ensure!(
+                agents.contains(&c.provider),
+                "No agents installed on this computer"
+            );
             let project_id = d.place.project.context("Project unavailable")?;
             self.creating = Some(computer_id);
             self.creation_sent = Some(std::time::Instant::now());
@@ -813,5 +818,339 @@ impl App {
         }
         self.change(w, Change::Mode(RunMode::Manual))?;
         self.send_text(w, CARRY_OUT.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_core::protocol::{ComputerCapabilities, ComputerProject, ComputerProvider};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    fn sent(rx: &mut UnboundedReceiver<ClientMsg>) -> Vec<ClientMsg> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn setup() -> (Phone, App, UnboundedReceiver<ClientMsg>, tempfile::TempDir) {
+        slint::platform::set_platform(Box::new(crate::screenshot::Headless)).unwrap();
+        let w = Phone::new().unwrap();
+        w.set_online(true);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (link, rx) = network::Link::test(&runtime);
+        let path = dir.path().join("settings.json");
+        let mut a = App::new(Settings::default(), path, runtime);
+        a.link = Some(link);
+        (w, a, rx, dir)
+    }
+
+    fn computer(id: Uuid, can_configure: bool) -> ComputerInfo {
+        ComputerInfo {
+            computer_id: id,
+            name: "Studio".into(),
+            online: true,
+            last_seen: 0,
+            capabilities: ComputerCapabilities {
+                projects: vec![ComputerProject {
+                    project_id: id,
+                    name: "Demo".into(),
+                    path: "/demo".into(),
+                    workflows: vec![],
+                }],
+                providers: vec![ComputerProvider {
+                    provider: Provider::Claude,
+                    installed: true,
+                    models: vec!["claude-opus-5-6".into()],
+                    model_names: vec!["Opus 5.6".into()],
+                    default_model: Some("claude-opus-5-6".into()),
+                    default_effort: Some("high".into()),
+                }],
+                can_configure,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn vm_place() -> Place {
+        Place {
+            path: "/repo".into(),
+            name: "repo".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_new_chat_is_local_until_the_first_message_and_remembers_the_choices() {
+        let (w, mut a, mut rx, _dir) = setup();
+
+        // Första gången, utan datorer: direkt till mapparna.
+        a.new_chat(&w).unwrap();
+        assert_eq!(w.get_page(), 2);
+        a.place_chosen(&w, vm_place()).unwrap();
+        assert_eq!(w.get_page(), 3);
+        assert!(w.get_draft_open() && a.chat.is_none());
+        assert_eq!(w.get_cfg_line(), "Default · Manual");
+
+        // Claude, Opus 5.6, high, Plan och Full access.
+        let opus = sc_core::models::index(&a.vm_models.claude, "claude-opus-5-6");
+        a.pick(&w, "model", opus as i32).unwrap();
+        a.pick(&w, "effort", 3).unwrap();
+        a.pick(&w, "mode", 1).unwrap();
+        a.change(&w, Change::Full(true)).unwrap();
+        assert_eq!(w.get_cfg_line(), "Opus 5.6 · high · Plan");
+        assert!(w.get_cfg_full());
+        assert!(
+            !sent(&mut rx)
+                .iter()
+                .any(|m| matches!(m, ClientMsg::Start { .. } | ClientMsg::StartPlan { .. }))
+        );
+
+        // Utkastet finns kvar efter en omstart.
+        w.set_draft("Fix the bug".into());
+        a.keep_draft(&w);
+        let saved: Settings = serde_json::from_slice(&fs::read(&a.path).unwrap()).unwrap();
+        assert_eq!(saved.draft.unwrap().text, "Fix the bug");
+
+        a.send_draft(&w).unwrap();
+        let messages = sent(&mut rx);
+        let run = messages
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::StartPlan { run } => Some(run),
+                _ => None,
+            })
+            .expect("start_plan");
+        assert_eq!(run.workdir, "/repo");
+        assert_eq!(run.model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(run.effort.as_deref(), Some("high"));
+        assert!(run.yolo);
+        assert_eq!(run.prompt, "Fix the bug");
+        assert!(a.settings.draft.is_none() && !w.get_draft_open());
+
+        // Nästa: samma plats och val, men aldrig Full access.
+        a.list(&w);
+        a.new_chat(&w).unwrap();
+        assert_eq!(w.get_page(), 3);
+        assert_eq!(w.get_cfg_line(), "Opus 5.6 · high · Plan");
+        assert!(!w.get_cfg_full());
+        assert!(w.get_draft().is_empty());
+    }
+
+    #[test]
+    fn a_new_computer_chat_follows_what_the_computer_offers() {
+        let (w, mut a, mut rx, _dir) = setup();
+        let id = Uuid::new_v4();
+        a.computers.hosts = vec![computer(id, true)];
+        a.new_chat(&w).unwrap();
+        assert_eq!(w.get_page(), 8);
+        a.choose_host(&w, &id.to_string()).unwrap();
+        a.choose_project(&w, &id.to_string()).unwrap();
+        // Vad "Default" är på datorn syns redan.
+        assert_eq!(w.get_cfg_line(), "Opus 5.6 · high · Manual");
+        assert_eq!(
+            w.get_cfg_models().row_data(0).unwrap(),
+            "Opus 5.6 (default)"
+        );
+        assert!(!w.get_cfg_can_full());
+        a.change(&w, Change::Full(true)).unwrap();
+        a.pick(&w, "mode", 2).unwrap();
+        w.set_draft("Hello".into());
+        a.send_draft(&w).unwrap();
+        let messages = sent(&mut rx);
+        let chat = messages
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::ComputerNewChat { chat, .. } => Some(chat),
+                _ => None,
+            })
+            .expect("computer_new_chat");
+        assert_eq!(chat.mode, RunMode::Auto);
+        assert!(!chat.yolo);
+        assert_eq!((&chat.model, &chat.effort), (&None, &None));
+        assert!(w.get_starting() && a.settings.draft.is_some());
+
+        // En äldre dator: bara Manual, för den skulle strunta i läget.
+        w.set_starting(false);
+        a.computers.hosts = vec![computer(id, false)];
+        a.list(&w);
+        a.new_chat(&w).unwrap();
+        assert_eq!(
+            a.settings.draft.as_ref().unwrap().choice.mode,
+            RunMode::Manual
+        );
+        assert_eq!(w.get_cfg_modes().row_count(), 1);
+
+        // Platsen finns inte längre: fråga igen, texten behålls.
+        a.computers.hosts.clear();
+        a.list(&w);
+        a.new_chat(&w).unwrap();
+        assert_eq!(w.get_page(), 2);
+        a.place_chosen(&w, vm_place()).unwrap();
+        assert_eq!(w.get_draft(), "Hello");
+    }
+
+    #[test]
+    fn settings_in_a_chat_change_what_is_sent() {
+        let (w, mut a, mut rx, _dir) = setup();
+        let mut vm = session("/repo", 0, "", false);
+        vm.effort = Some("low".into());
+        a.daemon = vec![vm.clone()];
+        a.render(&w);
+        a.open(&w, Chat::new(vm.clone(), None, None));
+        assert_eq!(w.get_cfg_line(), "Default · low · Manual");
+        sent(&mut rx);
+
+        let sonnet = sc_core::models::index(&a.vm_models.claude, "claude-sonnet-5-6");
+        a.pick(&w, "model", sonnet as i32).unwrap();
+        a.pick(&w, "effort", 5).unwrap();
+        a.pick(&w, "mode", 2).unwrap();
+        assert_eq!(w.get_cfg_line(), "Sonnet 5.6 · max · Auto");
+        assert_eq!(
+            sent(&mut rx),
+            [ClientMsg::SetMode {
+                session_id: vm.session_id,
+                mode: RunMode::Auto
+            }]
+        );
+        a.send_text(&w, "go".into()).unwrap();
+        let messages = sent(&mut rx);
+        let [ClientMsg::Start { run }] = messages.as_slice() else {
+            panic!("{messages:?}")
+        };
+        assert_eq!(run.model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(run.effort.as_deref(), Some("max"));
+        assert_eq!(run.mode, RunMode::Auto);
+        assert!(a.settings.pending.is_empty());
+
+        // Det turen faktiskt körde på visas.
+        let c = a.chat.as_mut().unwrap();
+        c.apply(ServerMsg::Event {
+            at: 0,
+            session_id: vm.session_id,
+            seq: 1,
+            event: sc_core::AgentEvent::Model {
+                model: "claude-sonnet-5-6".into(),
+                effort: Some("high".into()),
+            },
+        });
+        a.show_config(&w);
+        assert_eq!(w.get_cfg_line(), "Sonnet 5.6 · high · Auto");
+
+        // En datorchat: bara det som ändrats skickas.
+        let id = Uuid::new_v4();
+        let pc = session("/demo", 0, "", false);
+        a.computers.hosts = vec![computer(id, true)];
+        a.computers.sessions.insert(id, vec![pc.clone()]);
+        a.list(&w);
+        a.open_computer(&w, pc.clone(), a.computers.hosts[0].clone());
+        w.set_readonly("".into());
+        sent(&mut rx);
+        a.pick(&w, "effort", 2).unwrap();
+        assert_eq!(
+            sent(&mut rx),
+            [ClientMsg::ComputerSettings {
+                computer_id: id,
+                session_id: pc.session_id,
+                settings: ChatSettings {
+                    effort: Some("medium".into()),
+                    ..Default::default()
+                },
+            }]
+        );
+        // Full access kräver att datorn tillåter det; att stänga av går alltid.
+        a.change(&w, Change::Full(true)).unwrap();
+        assert!(sent(&mut rx).is_empty());
+        a.chat.as_mut().unwrap().info.yolo = true;
+        a.change(&w, Change::Full(false)).unwrap();
+        assert!(matches!(
+            &sent(&mut rx)[..],
+            [ClientMsg::ComputerSettings { settings, .. }] if settings.yolo == Some(false)
+        ));
+
+        // En äldre dator: ingen rad alls.
+        a.computers.hosts[0].capabilities.can_configure = false;
+        a.show_config(&w);
+        assert!(w.get_cfg_line().is_empty());
+    }
+
+    #[test]
+    fn deletes_ask_once_and_antigravity_plans_can_be_carried_out() {
+        let (w, mut a, mut rx, _dir) = setup();
+        let first = session("/repo", 0, "", false);
+        let second = session("/repo", 0, "", false);
+        let mut agy = session("/repo", 2, "", false);
+        agy.mode = RunMode::Plan;
+        a.daemon = vec![first.clone(), second.clone(), agy.clone()];
+        a.render(&w);
+
+        a.request_delete(&w, first.session_id);
+        assert!(w.get_confirm_delete());
+        assert!(sent(&mut rx).is_empty());
+        a.confirm_delete(&w);
+        assert!(!w.get_confirm_delete());
+        // Inom fem sekunder: ingen ny fråga.
+        a.request_delete(&w, second.session_id);
+        assert!(!w.get_confirm_delete());
+        let deleted: Vec<_> = sent(&mut rx);
+        assert_eq!(
+            deleted,
+            [first.session_id, second.session_id]
+                .map(|session_id| ClientMsg::DeleteSession { session_id })
+        );
+
+        a.open(&w, Chat::new(agy.clone(), None, None));
+        assert!(w.get_chat_can_delete());
+        assert!(!w.get_plan_strip());
+        let c = a.chat.as_mut().unwrap();
+        c.apply(ServerMsg::Event {
+            at: 0,
+            session_id: agy.session_id,
+            seq: 1,
+            event: sc_core::AgentEvent::Text {
+                text: "1. Do it".into(),
+            },
+        });
+        c.apply(ServerMsg::Done {
+            at: 0,
+            session_id: agy.session_id,
+            seq: 2,
+            status: sc_core::RunStatus::Done,
+        });
+        show_chat(&w, c);
+        assert!(w.get_plan_strip());
+        sent(&mut rx);
+        a.carry_out_plan(&w).unwrap();
+        let messages = sent(&mut rx);
+        assert!(matches!(
+            &messages[..],
+            [ClientMsg::SetMode { mode: RunMode::Manual, .. }, ClientMsg::Start { run }]
+                if run.prompt == CARRY_OUT && run.mode == RunMode::Manual
+        ));
+        assert!(!w.get_plan_strip());
+    }
+
+    /// En öppen meny får inte hoppa till "Default" när listan byts under den.
+    #[test]
+    fn an_open_picker_keeps_its_value_when_the_list_changes() {
+        let (w, mut a, _rx, _dir) = setup();
+        w.show().unwrap();
+        w.window().set_size(slint::PhysicalSize::new(360, 720));
+        let render = || {
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot().unwrap();
+            }
+        };
+        a.place_chosen(&w, vm_place()).unwrap();
+        let opus = sc_core::models::index(&a.vm_models.claude, "claude-opus-5-6");
+        a.pick(&w, "model", opus as i32).unwrap();
+        a.pick(&w, "effort", 3).unwrap();
+        w.set_cfg_open(true);
+        render();
+        a.vm_models.claude.remove(0);
+        a.show_config(&w);
+        render();
+        assert_eq!(w.get_cfg_model(), opus as i32 - 1);
+        assert_eq!(w.get_cfg_effort(), 3);
     }
 }

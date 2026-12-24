@@ -1002,13 +1002,10 @@ export component Phone inherits Window {
                     }
                 }
                 if root.page == 1: IconButton { icon: @image-url("icons/gauge.svg"); label: "Usage"; tapped => { root.usage(); } }
-                if root.page == 1: Action {
-                    // Fast bredd så att titeln inte trycks ihop; spinnern visar att något händer
-                    // och statusraden under titeln säger "Connecting…".
-                    caption: "Refresh";
+                if root.page == 1: IconButton {
+                    icon: @image-url("icons/refresh.svg");
+                    label: "Refresh";
                     busy: root.refresh-state != 0;
-                    enabled: root.refresh-state == 0;
-                    width: 108px;
                     tapped => { root.refresh(); }
                 }
                 if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
@@ -2955,6 +2952,7 @@ export component Phone inherits Window {
                                 horizontal-stretch: 1;
                             }
                             Switch {
+                                height: 46px;
                                 accessible-label: "Full access";
                                 enabled: root.cfg-can-full;
                                 checked: root.cfg-full;
