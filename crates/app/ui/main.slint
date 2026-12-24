@@ -678,7 +678,7 @@ component SideItem inherits Rectangle {
         TouchArea {
             horizontal-stretch: 1;
             clicked => { root.clicked(); }
-            Text { text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; }
+            Text { x: 0; width: parent.width; text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; }
         }
         Text {
             text: entry.target;
@@ -748,7 +748,8 @@ export component MainWindow inherits Window {
     in property <[MdBlock]> plan-blocks;
     // Sätts i efterhand: fönsterhöjden direkt i layouten ger en bindningsslinga.
     private property <length> plan-max-height: 320px;
-    changed height => { self.plan-max-height = self.height * 0.45; }
+    // I ett lågt fönster ska textfältet under planen ändå få plats.
+    changed height => { self.plan-max-height = clamp(self.height - 480px, 120px, self.height * 0.45); }
     callback keep-planning(string);
     in property <bool> plan-strip;
     callback carry-out-plan();
@@ -1167,6 +1168,11 @@ export component MainWindow inherits Window {
 
     public function chat-scroll-pos() -> length {
         return chat-list.content-y;
+    }
+
+    // Avståndet från innehållets början till där chatten faktiskt ritas.
+    public function chat-top-offset() -> length {
+        return chat-zoom.absolute-position.y - chat-list.absolute-position.y - chat-list.content-y;
     }
 
     public function chat-scroll-height() -> length {
@@ -1809,6 +1815,8 @@ export component MainWindow inherits Window {
                             }
                         }
                         chat-zoom := TouchArea {
+                            // Annars centreras en kort chat i innehållet och toppen klipps bort.
+                            y: 0px;
                             height: max(chat-history.preferred-height, chat-list.visible-height);
                             width: chat-list.visible-width;
                             scroll-event(e) => {
@@ -2376,9 +2384,9 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if root.has-chat: HorizontalLayout {
+                if root.has-chat && (root.context-label != "" || root.limits-label != ""): HorizontalLayout {
                     spacing: Ui.sm;
-                    Text { text: root.agent + " · " + (root.custom-model ? root.model-text : root.model-names[root.model-index]) + " · " + root.target-label; overflow: elide; horizontal-stretch: 1; font-size: Type.caption; color: Ui.muted; }
+                    alignment: end;
                     if root.context-label != "": HorizontalLayout {
                         spacing: Ui.xs;
                         if root.context-percent > 0: Rectangle {
@@ -2513,7 +2521,7 @@ export component MainWindow inherits Window {
                 delete-form := VerticalLayout {
                     padding: Ui.xl; spacing: Ui.md;
                     Text { text: "Remove “" + root.deleting-project-name + "”?"; font-size: Type.title; font-weight: 600; overflow: elide; }
-                    Text { text: "Its chats are removed from SimpleCoding and running agents in it are stopped. The folder and its files are not touched."; wrap: word-wrap; }
+                    Text { text: "Its chats are deleted, also on the VM, and running agents in it are stopped. The folder and its files are not touched."; wrap: word-wrap; }
                     Rule {}
                     HorizontalLayout { alignment: end; spacing: Ui.sm;
                         Button { text: "Cancel"; clicked => { root.deleting-project = ""; } }
