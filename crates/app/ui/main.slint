@@ -2242,8 +2242,8 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle {
-                    visible: root.has-chat;
-                    height: root.has-chat ? side-row.preferred-height : 0px;
+                    visible: root.has-chat && root.helper-parent == "";
+                    height: root.has-chat && root.helper-parent == "" ? side-row.preferred-height : 0px;
                     side-row := HorizontalLayout {
                         spacing: Ui.sm;
                         Rectangle {

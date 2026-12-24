@@ -53,7 +53,8 @@ pub fn database(path: &Path) {
     if path == Path::new(":memory:") {
         return;
     }
-    let _ = options().truncate(false).open(path);
+    // Bara en ny fil öppnas: att stänga en befintlig släpper SQLites lås i hela processen.
+    let _ = options().create_new(true).open(path);
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);

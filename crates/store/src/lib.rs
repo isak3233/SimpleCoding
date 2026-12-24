@@ -246,9 +246,26 @@ impl Store {
         c.execute_batch("PRAGMA foreign_keys = ON;")?;
         let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version < 2 {
-            // Version 1 (skelettet) skrev aldrig riktig data; börja om.
-            c.execute_batch("DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS sessions;")?;
+            // Flera trådar kan öppna en ny databas samtidigt: bara en får tömma och skapa den,
+            // annars kastar den andra bort det som den första redan har skrivit.
+            let tx =
+                rusqlite::Transaction::new_unchecked(&c, rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if version < 2 {
+                // Version 1 (skelettet) skrev aldrig riktig data; börja om.
+                tx.execute_batch("DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS sessions;")?;
+            }
+            Self::migrate(&tx)?;
+            tx.commit()?;
+        } else {
+            Self::migrate(&c)?;
         }
+        let store = Store(c);
+        store.own_existing_rows()?;
+        Ok(store)
+    }
+
+    fn migrate(c: &Connection) -> Result<()> {
         c.execute_batch(SCHEMA)?;
         for (table, column, def) in ADDED_COLUMNS {
             let exists = c
@@ -258,10 +275,7 @@ impl Store {
                 c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"))?;
             }
         }
-        c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        let store = Store(c);
-        store.own_existing_rows()?;
-        Ok(store)
+        c.pragma_update(None, "user_version", SCHEMA_VERSION)
     }
 
     /// Engång per databas: allt lokalt som fanns före `owned` räknas som datorns eget.
@@ -998,6 +1012,36 @@ pub(crate) mod tests {
         let session = Session::new(&project, Provider::Claude);
         store.upsert_session(&session).unwrap();
         (project, session)
+    }
+
+    #[test]
+    fn opening_a_new_database_at_once_keeps_what_was_written() {
+        for _ in 0..5 {
+            let path = std::env::temp_dir().join(format!("sc-open-{}.db", Uuid::new_v4()));
+            let threads: Vec<_> = (0..4)
+                .map(|i| {
+                    let path = path.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(i));
+                        let store = Store::open(&path).unwrap();
+                        let project = Project::new(&format!("/p{i}"), Target::Local);
+                        store.upsert_project(&project).unwrap();
+                        let session = Session::new(&project, Provider::Claude);
+                        store.upsert_session(&session).unwrap();
+                        session.id
+                    })
+                })
+                .collect();
+            let ids: Vec<Uuid> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let store = Store::open(&path).unwrap();
+            for id in ids {
+                assert!(store.session(id).unwrap().is_some());
+            }
+            drop(store);
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        }
     }
 
     #[test]

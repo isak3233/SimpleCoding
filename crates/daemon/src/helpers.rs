@@ -12,8 +12,13 @@ pub(super) const AGENT_EXITED: &str = "Agent exited";
 /// Kör beställningarna tills daemonen släpps.
 pub(super) fn serve(daemon: std::sync::Weak<Daemon>) {
     std::thread::spawn(move || {
+        // Samma anslutning hela tiden, i stället för att öppna databasen vid varje varv.
+        let mut store = None;
         while let Some(d) = daemon.upgrade() {
-            d.host_helpers();
+            store = store.or_else(|| d.store());
+            if let Some(store) = &store {
+                d.host_helpers(store);
+            }
             drop(d);
             std::thread::sleep(POLL);
         }
@@ -36,14 +41,13 @@ impl Daemon {
             .flatten()
     }
 
-    pub(super) fn host_helpers(self: &Arc<Self>) {
+    pub(super) fn host_helpers(self: &Arc<Self>, store: &Store) {
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
-        let Some(store) = self.store() else { return };
         let mut runs = self.runs.lock().unwrap();
         for request in store.claim_task_requests().unwrap_or_default() {
-            self.start_helper(&store, request, &mut runs);
+            self.start_helper(store, request, &mut runs);
         }
         let cancelled = store.cancelled_task_requests().unwrap_or_default();
         let mut stop = Vec::new();
@@ -164,7 +168,7 @@ impl Daemon {
             return;
         }
         if matches!(store.task_request_state(id), Ok(Some(s)) if s == "new") {
-            self.host_helpers();
+            self.host_helpers(&store);
         }
         let known = {
             let log = self.log.lock().unwrap();
