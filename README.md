@@ -95,6 +95,8 @@ Binärerna är inte signerade:
   `~/.ssh/authorized_keys`. Nya rader slutar med datum, tid (UTC) och en kort kod, så att
   flera telefoner går att skilja åt. Telefonen känner också till daemonens token. Byt den om
   telefonen kommit bort.
+- **Push-notiser** när appen inte körs, för chattar på VM:en, genom ditt eget
+  Firebase-projekt. Se [docs/PUSH.md](docs/PUSH.md).
 
 ### Uppdatera
 

@@ -397,6 +397,37 @@ pub enum ClientMsg {
         id: String,
         content: String,
     },
+    /// Vilka publika Firebase-värden ska telefonen använda? Svaret är `ServerMsg::PushConfig`.
+    PushConfig,
+    /// Push-notiser till den här telefonen. Samma token igen ändrar bara valen.
+    PushRegister {
+        token: String,
+        #[serde(default)]
+        approval: bool,
+        #[serde(default)]
+        plan: bool,
+        #[serde(default)]
+        run: bool,
+        /// Telefonens förra token, som den nya ersätter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
+    },
+    PushUnregister {
+        token: String,
+    },
+    /// Skicka en testnotis. Svaret är `ServerMsg::PushTested`.
+    PushTest {
+        token: String,
+    },
+}
+
+/// Klientvärdena ur `google-services.json`. Inget av dem är hemligt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushClientConfig {
+    pub project_id: String,
+    pub app_id: String,
+    pub api_key: String,
+    pub sender_id: String,
 }
 
 impl ClientMsg {
@@ -617,6 +648,18 @@ pub enum ServerMsg {
     Error {
         message: String,
     },
+    /// Utan `config` är Firebase inte inställt på VM:en; `reason` säger varför.
+    PushConfig {
+        #[serde(default)]
+        config: Option<PushClientConfig>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Utan `error` tog Google emot testnotisen.
+    PushTested {
+        #[serde(default)]
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -830,6 +873,61 @@ mod tests {
             error.contains("unknown variant `from_the_future`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn push_messages_work_with_older_versions() {
+        let token = "t".to_string();
+        for (msg, tag) in [
+            (ClientMsg::PushConfig, "push_config"),
+            (
+                ClientMsg::PushRegister {
+                    token: token.clone(),
+                    approval: true,
+                    plan: false,
+                    run: true,
+                    replaces: None,
+                },
+                "push_register",
+            ),
+            (
+                ClientMsg::PushUnregister {
+                    token: token.clone(),
+                },
+                "push_unregister",
+            ),
+            (ClientMsg::PushTest { token }, "push_test"),
+        ] {
+            let wire = serde_json::to_value(&msg).unwrap();
+            assert_eq!(wire["type"], tag);
+            assert!(wire.get("replaces").is_none());
+            assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), msg);
+        }
+        let empty: ServerMsg = serde_json::from_str(r#"{"type":"push_config"}"#).unwrap();
+        assert_eq!(
+            empty,
+            ServerMsg::PushConfig {
+                config: None,
+                reason: None
+            }
+        );
+        for msg in [
+            ServerMsg::PushConfig {
+                config: Some(PushClientConfig {
+                    project_id: "p".into(),
+                    app_id: "a".into(),
+                    api_key: "k".into(),
+                    sender_id: "1".into(),
+                }),
+                reason: None,
+            },
+            ServerMsg::PushTested {
+                error: Some("no".into()),
+            },
+        ] {
+            let wire = serde_json::to_value(&msg).unwrap();
+            assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod installer;
 mod network;
 mod new_chat;
 mod outbox;
+mod push;
 #[cfg(any(test, target_os = "android"))]
 mod qr;
 mod render;
@@ -91,6 +92,8 @@ struct Settings {
     /// Vad "Default" betydde senast på VM:en: (modell, nivå).
     #[serde(default)]
     vm_defaults: HashMap<Provider, (Option<String>, Option<String>)>,
+    #[serde(default)]
+    push: push::Prefs,
 }
 impl Settings {
     /// Migrates legacy `leaders[id]` entries into `session_workflows`.
@@ -749,6 +752,7 @@ struct App {
     /// Chatten som dialogen frågar om.
     delete_asked: Option<Uuid>,
     draft_saved: std::time::Instant,
+    push: push::State,
 }
 impl App {
     fn new(settings: Settings, path: PathBuf, runtime: tokio::runtime::Runtime) -> Self {
@@ -792,6 +796,7 @@ impl App {
             delete_guard: Default::default(),
             delete_asked: None,
             draft_saved: std::time::Instant::now(),
+            push: Default::default(),
         }
     }
     fn cache_path(&self) -> PathBuf {
@@ -814,6 +819,7 @@ impl App {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         self.render(w);
+        self.push_reset();
         self.link = Some(Link::connect(&self.runtime, p, path));
     }
     fn render(&mut self, w: &Phone) {
@@ -1173,6 +1179,7 @@ impl App {
         if let Some(pending) = self.settings.pending.get(&c.info.session_id) {
             pending.apply(&mut c.info);
         }
+        self.push.platform.clear(c.info.session_id);
         if w.get_online() {
             self.send(c.attach());
             // Attach also brings the helpers, so the list need not attach again.
@@ -1224,6 +1231,7 @@ impl App {
                         }
                     }
                 }
+                self.push.platform.clear(s.session_id);
                 let archived = s.archived;
                 let mut ro = Chat::new(s, None, None);
                 ro.info.running = false;
@@ -1415,6 +1423,9 @@ impl App {
             }
         }
         self.wf_poll(w);
+        if let Err(e) = self.push_poll(w) {
+            w.set_problem(e.to_string().into());
+        }
         self.updater.poll(w);
         if self.draft_saved.elapsed() >= Duration::from_secs(1) {
             self.draft_saved = std::time::Instant::now();
@@ -1481,6 +1492,7 @@ impl App {
                         self.daemon_task_subs.insert(c.info.session_id);
                     }
                     self.subscribe_expanded_daemon(w);
+                    self.push_online(w);
                 }
                 Update::Offline(reason) => {
                     self.daemon_task_subs.clear();
@@ -1633,6 +1645,14 @@ impl App {
                         w.set_problem(e.to_string().into());
                     }
                 }
+                Update::Data(ServerMsg::PushConfig { config, .. }) => self.push_config(w, config),
+                Update::Data(ServerMsg::PushTested { error }) => self.push_tested(w, error),
+                // En äldre daemon; inget fel att visa.
+                Update::Data(ServerMsg::Error { message })
+                    if message.contains("unknown variant `push_") =>
+                {
+                    self.push_unknown(w);
+                }
                 // Före övriga fel: daemonens svar räknar upp alla meddelanden.
                 Update::Data(ServerMsg::Error { message })
                     if message.contains("unknown variant `set_settings`") =>
@@ -1736,6 +1756,7 @@ impl App {
                     if self.computers.current.is_none() && self.chat.is_some() {
                         self.show_config(w);
                     }
+                    self.push_listed(w);
                 }
                 Update::Data(ServerMsg::Running { sessions }) => {
                     for (id, side) in &mut self.settings.sides {
@@ -1876,6 +1897,7 @@ fn android_main(app: slint::android::AndroidApp) {
         .internal_data_path()
         .expect("Private storage unavailable");
     camera::init(app.clone());
+    push::init(app.clone());
     slint::android::init_with_event_listener(app, |event| {
         if matches!(event, PollEvent::Main(MainEvent::Resume { .. })) {
             RESUMED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1953,6 +1975,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
     #[cfg(not(target_os = "android"))]
     w.window().set_size(slint::LogicalSize::new(412., 915.));
     let mut app = App::new(settings, path, tokio::runtime::Runtime::new()?);
+    app.show_push(&w);
     if let Some(p) = app.settings.pairing.clone() {
         app.connect(&w, p);
         w.set_page(1);
@@ -1987,6 +2010,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_connect, |a, ui, code| {
         let p = Pairing::decode(&code)?;
+        if a.settings.pairing.as_ref().is_some_and(|old| *old != p) {
+            a.push_leave();
+        }
         a.settings.cache_id = Uuid::new_v4();
         a.settings.pairing = Some(p.clone());
         a.settings.save(&a.path)?;
@@ -2002,7 +2028,12 @@ pub fn run(dir: PathBuf) -> Result<()> {
     }
     callback!(on_forget, |a, ui| {
         let cache = a.cache_path();
-        a.settings = Settings::default();
+        a.push_leave();
+        // Valen för notiser följer telefonen, inte VM:en.
+        a.settings = Settings {
+            push: std::mem::take(&mut a.settings.push),
+            ..Default::default()
+        };
         a.tasks.clear();
         a.list_helpers.clear();
         a.daemon_task_subs.clear();
@@ -2049,6 +2080,15 @@ pub fn run(dir: PathBuf) -> Result<()> {
         ui.set_problem("".into());
         ui.set_vm("".into());
         ui.set_page(0);
+    });
+    callback!(on_push_toggle, |a, ui, on| {
+        a.push_toggle(ui, on)?;
+    });
+    callback!(on_push_kind, |a, ui, kind, on| {
+        a.push_kind(ui, kind, on)?;
+    });
+    callback!(on_push_test, |a, ui| {
+        a.push_test(ui);
     });
     callback!(on_toggle_chat_helpers, |a, ui, id| {
         if let Ok(id) = Uuid::parse_str(&id) {
@@ -2393,6 +2433,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 if RESUMED.swap(false, std::sync::atomic::Ordering::Relaxed)
                     && let Some(p) = a.settings.pairing.clone()
                 {
+                    a.push_resumed();
                     a.connect(w, p)
                 }
                 a.poll(w);

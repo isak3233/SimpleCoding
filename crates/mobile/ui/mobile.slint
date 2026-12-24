@@ -648,6 +648,27 @@ component Field inherits HorizontalLayout {
     @children
 }
 
+component PushSwitch inherits HorizontalLayout {
+    in property <string> caption;
+    in property <bool> bold;
+    in-out property <bool> checked <=> toggle.checked;
+    callback toggled();
+    height: 46px;
+    spacing: 8px;
+    Label {
+        text: root.caption;
+        font-size: 14px;
+        font-weight: root.bold ? 700 : 500;
+        horizontal-stretch: 1;
+        vertical-alignment: center;
+    }
+    toggle := Switch {
+        height: 46px;
+        accessible-label: root.caption;
+        toggled => { root.toggled(); }
+    }
+}
+
 component Scrim inherits Rectangle {
     callback dismissed();
     background: #0008;
@@ -843,6 +864,15 @@ export component Phone inherits Window {
     in property <bool> show-settings;
     callback scan(bool);
     callback camera-settings();
+    in property <bool> push-available;
+    in-out property <bool> push-on;
+    in-out property <bool> push-approval;
+    in-out property <bool> push-plan;
+    in-out property <bool> push-run;
+    in property <string> push-status;
+    callback push-toggle(bool);
+    callback push-kind(int, bool);
+    callback push-test();
     in property <string> readonly;
     in property <string> sync-issue;
     in property <string> notice;
@@ -1959,48 +1989,78 @@ export component Phone inherits Window {
             }
 
             // Page 4: Settings
-            if root.page == 4: VerticalLayout {
-                spacing: 16px;
-                Rectangle {
-                    height: 70px;
-                    border-radius: 15px;
-                    background: wf-nav-touch.pressed ? Theme.accent-soft : Theme.card;
-                    border-width: 1px;
-                    border-color: wf-nav-touch.pressed ? Theme.accent : Theme.border;
-                    animate background, border-color { duration: 100ms; }
-                    accessible-role: button;
-                    accessible-label: "Workflows";
-                    accessible-action-default => { root.open-workflows(); }
-                    HorizontalLayout {
-                        padding-left: 16px; padding-right: 14px; spacing: 12px;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            alignment: center;
-                            spacing: 2px;
-                            Label { text: "Workflows"; font-weight: 700; }
+            if root.page == 4: Flickable {
+                content-height: max(self.height, settings-column.preferred-height);
+                settings-column := VerticalLayout {
+                    width: parent.width;
+                    alignment: start;
+                    spacing: 16px;
+                    Rectangle {
+                        height: 70px;
+                        border-radius: 15px;
+                        background: wf-nav-touch.pressed ? Theme.accent-soft : Theme.card;
+                        border-width: 1px;
+                        border-color: wf-nav-touch.pressed ? Theme.accent : Theme.border;
+                        animate background, border-color { duration: 100ms; }
+                        accessible-role: button;
+                        accessible-label: "Workflows";
+                        accessible-action-default => { root.open-workflows(); }
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 14px; spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Label { text: "Workflows"; font-weight: 700; }
+                            }
+                            Image {
+                                width: 18px; height: 18px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("icons/chevron-right.svg");
+                                colorize: Theme.accent;
+                            }
                         }
-                        Image {
-                            width: 18px; height: 18px;
-                            y: (parent.height - self.height) / 2;
-                            source: @image-url("icons/chevron-right.svg");
-                            colorize: Theme.accent;
+                        wf-nav-touch := TouchArea {
+                            clicked => { root.open-workflows(); }
                         }
                     }
-                    wf-nav-touch := TouchArea {
-                        clicked => { root.open-workflows(); }
+                    if root.push-available: VerticalLayout {
+                        spacing: 4px;
+                        PushSwitch {
+                            caption: "Notifications";
+                            bold: true;
+                            checked <=> root.push-on;
+                            toggled => { root.push-toggle(root.push-on); }
+                        }
+                        PushSwitch {
+                            caption: "Permission requests";
+                            checked <=> root.push-approval;
+                            toggled => { root.push-kind(0, root.push-approval); }
+                        }
+                        PushSwitch {
+                            caption: "Plans";
+                            checked <=> root.push-plan;
+                            toggled => { root.push-kind(1, root.push-plan); }
+                        }
+                        PushSwitch {
+                            caption: "Finished runs";
+                            checked <=> root.push-run;
+                            toggled => { root.push-kind(2, root.push-run); }
+                        }
+                        if root.push-status != "": Hint { text: root.push-status; wrap: word-wrap; }
+                        Action { caption: "Send test"; enabled: root.push-on && root.online; tapped => { root.push-test(); } }
                     }
+                    Hint { text: "Paired VM"; }
+                    Label { text: root.vm; }
+                    Action { caption: root.confirming ? "Confirm forget pairing" : "Forget pairing"; danger: true; tapped => {
+                        if root.confirming { root.confirming = false; root.forget(); } else { root.confirming = true; }
+                    } }
+                    if root.confirming: Action { caption: "Cancel"; tapped => { root.confirming = false; } }
+                    Hint { text: "SimpleCoding " + root.version; }
+                    Action { caption: root.busy ? "Checking…" : "Check for updates"; busy: root.busy; enabled: !root.busy; tapped => { root.check-update(); } }
+                    if root.upgrade != "": Action { caption: root.upgrade; primary: true; busy: root.busy; enabled: !root.busy; tapped => { root.install(); } }
+                    Hint { text: root.notice; wrap: char-wrap; }
                 }
-                Hint { text: "Paired VM"; }
-                Label { text: root.vm; }
-                Action { caption: root.confirming ? "Confirm forget pairing" : "Forget pairing"; danger: true; tapped => {
-                    if root.confirming { root.confirming = false; root.forget(); } else { root.confirming = true; }
-                } }
-                if root.confirming: Action { caption: "Cancel"; tapped => { root.confirming = false; } }
-                Hint { text: "SimpleCoding " + root.version; }
-                Action { caption: root.busy ? "Checking…" : "Check for updates"; busy: root.busy; enabled: !root.busy; tapped => { root.check-update(); } }
-                if root.upgrade != "": Action { caption: root.upgrade; primary: true; busy: root.busy; enabled: !root.busy; tapped => { root.install(); } }
-                Hint { text: root.notice; wrap: char-wrap; }
-                Rectangle { vertical-stretch: 1; }
             }
 
             // Page 5: Full-screen folder browser (or fallback for old daemon)

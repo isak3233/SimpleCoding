@@ -5735,7 +5735,10 @@ version = "0.21.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
+ "ring",
  "rusqlite",
+ "rustls",
  "sc-adapters",
  "sc-core",
  "sc-store",
@@ -5743,6 +5746,7 @@ dependencies = [
  "simplecoding-mcp",
  "tokio",
  "tungstenite 0.27.0",
+ "ureq",
  "uuid",
 ]
 

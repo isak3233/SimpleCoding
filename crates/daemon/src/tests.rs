@@ -2484,3 +2484,6 @@ fn usage_streams_each_provider_and_skips_fresh_ones() {
     assert!(usage(&mut ws).1.is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 10);
 }
+
+#[cfg(unix)]
+mod push_tests;

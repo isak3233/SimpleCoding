@@ -14,6 +14,10 @@ sc-adapters.workspace = true
 sc-store.workspace = true
 sc-mcp.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
+ureq = { workspace = true, features = ["rustls-no-provider","rustls-webpki-roots"] }
 axum = { workspace = true, features = ["ws"] }
 rusqlite.workspace = true
 serde_json.workspace = true

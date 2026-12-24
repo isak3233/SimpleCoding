@@ -24,6 +24,7 @@ use uuid::Uuid;
 mod folders;
 mod helpers;
 mod models;
+mod push;
 mod queue;
 mod relay;
 mod usage;
@@ -97,6 +98,7 @@ impl EventLog {
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS received(id TEXT PRIMARY KEY, session_id TEXT NOT NULL)",
         )?;
+        c.execute_batch(push::TABLE)?;
         Ok(EventLog(c))
     }
 
@@ -360,6 +362,7 @@ pub struct Daemon {
     /// Programmet som startas som MCP-server (`<exe> mcp`). `None` = ingen delegering.
     mcp_exe: Option<PathBuf>,
     stopping: AtomicBool,
+    push: Arc<push::Push>,
 }
 
 impl Daemon {
@@ -386,6 +389,7 @@ impl Daemon {
             tx,
             mcp_exe,
             stopping: Default::default(),
+            push: Arc::new(push::Push::new(data_dir.join("firebase"))),
         });
         if delegates {
             helpers::serve(Arc::downgrade(&daemon));
@@ -486,6 +490,8 @@ impl Daemon {
         let compact = run.prompt.ends_with(sc_core::queue::COMPACT_PROMPT);
         let mut reply = String::new();
         let mut quota = false;
+        // Antigravity frågar inte om planen: en klar tur i plan-läge är en färdig plan.
+        let planning = run.provider == sc_core::Provider::Antigravity && run.mode == RunMode::Plan;
         let me = self.clone();
         // Processen kan svara direkt. Vänta på registrering och User före första utdata.
         let (ready, wait) = std::sync::mpsc::channel();
@@ -572,6 +578,18 @@ impl Daemon {
                         AgentEvent::Error { quota: true, .. } => quota = true,
                         _ => {}
                     }
+                    // Telefonens notis, för samma frågor som datorns.
+                    let ask = match &event {
+                        AgentEvent::ApprovalRequested { request } if main => Some((
+                            if request.is_plan() {
+                                push::Kind::Plan
+                            } else {
+                                push::Kind::Approval
+                            },
+                            request.id.clone(),
+                        )),
+                        _ => None,
+                    };
                     let event = match event {
                         AgentEvent::Error {
                             quota: true,
@@ -592,11 +610,21 @@ impl Daemon {
                         session_id: id,
                         seq,
                         event,
-                    })
+                    });
+                    if let Some((kind, request)) = ask {
+                        me.notify(id, kind, Some(&request));
+                    }
                 }
                 RunOutput::Exit(status) => {
                     let mut runs = me.runs.lock().unwrap();
                     let restart = runs.remove(&id).is_some_and(|r| r.restart.is_some());
+                    // Ledarens beställning ger ingen notis; läses innan turen glöms.
+                    let from_leader = me
+                        .helpers
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .is_some_and(|t| t.from_leader);
                     // När tjänsten stängs pausas inget: `resume` levererar efter omstarten
                     // det som turen inte hann läsa.
                     let stopping = me.stopping.load(Ordering::SeqCst);
@@ -635,7 +663,12 @@ impl Daemon {
                     {
                         eprintln!("Queue: {e}");
                     }
+                    // Börjar nästa köade meddelande direkt är arbetet inte klart än.
+                    let finished = main && !stopping && !from_leader && !runs.contains_key(&id);
                     drop(runs);
+                    if finished {
+                        me.notify_finished(id, status, planning, quota);
+                    }
                     if side && status == RunStatus::Done {
                         let reply = sc_core::side::split_reply(&reply);
                         if reply.has_message()
@@ -995,6 +1028,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
     // Högst en pågående kvotkontroll per anslutning.
     let mut usage_job: Option<tokio::sync::mpsc::UnboundedReceiver<ServerMsg>> = None;
     let mut model_jobs = tokio::task::JoinSet::new();
+    let mut push_jobs = tokio::task::JoinSet::new();
     let mut rx = daemon.tx.subscribe();
     // Sessioner som klienten följer, med senast skickade seq.
     let mut following: HashMap<Uuid, u64> = HashMap::new();
@@ -1015,6 +1049,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                 if !send(&mut socket, &reply).await { break; }
             }
             Some(reply) = model_jobs.join_next(), if !model_jobs.is_empty() => {
+                if let Ok(reply) = reply && !send(&mut socket, &reply).await { break; }
+            }
+            Some(reply) = push_jobs.join_next(), if !push_jobs.is_empty() => {
                 if let Ok(reply) = reply && !send(&mut socket, &reply).await { break; }
             }
             incoming = socket.recv() => {
@@ -1049,6 +1086,34 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     ClientMsg::Usage { stream, force, .. } => {
                         if usage_job.is_none() {
                             usage_job = Some(usage::request(daemon.clone(), stream, force));
+                        }
+                    }
+                    ClientMsg::PushConfig => {
+                        let push = daemon.push.clone();
+                        if push_jobs.len() < 4 {
+                            push_jobs.spawn_blocking(move || push.client_config());
+                        }
+                    }
+                    ClientMsg::PushTest { token } => {
+                        let push = daemon.push.clone();
+                        if push_jobs.len() < 4 {
+                            push_jobs.spawn_blocking(move || push.test(&token));
+                        }
+                    }
+                    ClientMsg::PushRegister { token, approval, plan, run, replaces } => {
+                        let result = daemon.log.lock().unwrap().register_device(
+                            &push::Device { token, approval, plan, run },
+                            replaces.as_deref(),
+                        );
+                        if let Err(e) = result {
+                            let message = format!("Cannot save the phone for notifications: {e}");
+                            if !send(&mut socket, &ServerMsg::Error { message }).await { break; }
+                        }
+                    }
+                    ClientMsg::PushUnregister { token } => {
+                        let result = daemon.log.lock().unwrap().remove_device(&token);
+                        if let Err(e) = result {
+                            eprintln!("Push: {e}");
                         }
                     }
                     ClientMsg::ListDir { .. } | ClientMsg::MakeDir { .. } => {
