@@ -523,6 +523,7 @@ mod tests {
     }
 
     /// Alla avsnitt, i leverantörsordning.
+    #[cfg(unix)]
     fn parse_remote_output(text: &str, now: i64) -> Vec<Reading> {
         let mut sections = Sections::default();
         let mut readings: Vec<_> = text
