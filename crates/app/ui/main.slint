@@ -2706,7 +2706,7 @@ export component MainWindow inherits Window {
                 delete-form := VerticalLayout {
                     padding: Ui.xl; spacing: Ui.md;
                     Text { text: "Remove “" + root.deleting-project-name + "”?"; font-size: Type.title; font-weight: 600; overflow: elide; }
-                    Text { text: "Its chats are removed from SimpleCoding and running agents in it are stopped. The folder and its files are not touched."; wrap: word-wrap; }
+                    Text { text: "Its chats are deleted, also on the VM, and running agents in it are stopped. The folder and its files are not touched."; wrap: word-wrap; }
                     Rule {}
                     HorizontalLayout { alignment: end; spacing: Ui.sm;
                         Button { text: "Cancel"; clicked => { root.deleting-project = ""; } }
