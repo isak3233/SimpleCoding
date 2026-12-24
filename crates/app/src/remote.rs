@@ -1382,6 +1382,9 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
     {
         app.ensure_helper(id);
     }
+    let stored = app.store.session(id).ok().flatten();
+    let parent = stored.as_ref().and_then(|s| s.parent);
+    let leader_yolo = parent.is_some_and(|p| app.runs_with_full_access(p));
     let Some(c) = app
         .remote
         .connections
@@ -1391,9 +1394,7 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         return;
     };
     let tx = c.tx.clone();
-    let stored = app.store.session(id).ok().flatten();
     let owned = app.store.owned_sessions().unwrap_or_default();
-    let parent = stored.as_ref().and_then(|s| s.parent);
     let leader = parent.and_then(|p| app.store.session(p).ok().flatten());
     let valid = relay::validate_chat(
         stored.as_ref(),
@@ -1402,7 +1403,7 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         parent.map(|p| relay::Leader {
             session: leader.as_ref(),
             owned: owned.contains(&p),
-            running_yolo: app.runs_with_full_access(p),
+            running_yolo: leader_yolo,
         }),
         plan,
         &action,
