@@ -693,9 +693,11 @@ mod tests {
     fn settings_from_the_phone_are_checked_like_messages() {
         let project = Project::new(".", Target::Local);
         let mut session = Session::new(&project, Provider::Claude);
-        let mut config = sc_core::config::Config::default();
-        config.allow_phone_yolo = false;
-        config.allow_phone_approvals = false;
+        let mut config = sc_core::config::Config {
+            allow_phone_yolo: false,
+            allow_phone_approvals: false,
+            ..Default::default()
+        };
         let check = |session: &Session, config: &sc_core::config::Config, s: ChatSettings| {
             let action = Action::Settings(s);
             validate(Some(session), true, false, false, &action, config)
