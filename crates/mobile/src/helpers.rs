@@ -603,7 +603,8 @@ mod tests {
     impl Test {
         /// En chat med en hjälpagent, ännu varken på VM:en eller en dator.
         fn new(status: RunStatus) -> Self {
-            slint::platform::set_platform(Box::new(crate::screenshot::Headless)).unwrap();
+            // Samma tråd kan göra flera.
+            let _ = slint::platform::set_platform(Box::new(crate::screenshot::Headless));
             let w = Phone::new().unwrap();
             w.set_online(true);
             let dir = tempfile::tempdir().unwrap();
