@@ -45,8 +45,7 @@ pub fn command(t: &RemoteTarget) -> Result<Command, String> {
 /// program i skriptet kan äta upp resten.
 const RUN_STDIN: &str = r#"/bin/sh -c 'eval "$(cat)"'"#;
 
-/// Kör ett POSIX-skript på VM:en, vilket inloggningsskal användaren än har.
-pub fn ssh(t: &RemoteTarget, script: &str) -> Result<String, String> {
+fn script_command(t: &RemoteTarget) -> Result<Command, String> {
     let mut cmd = command(t)?;
     cmd.args([
         "-o",
@@ -57,15 +56,75 @@ pub fn ssh(t: &RemoteTarget, script: &str) -> Result<String, String> {
         &t.ssh_host,
         RUN_STDIN,
     ]);
-    let out = with_stdin(cmd, script).map_err(|e| format!("Cannot start SSH: {e}"))?;
+    Ok(cmd)
+}
+
+fn ssh_failed(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    format!(
+        "SSH failed ({status}): {}",
+        String::from_utf8_lossy(stderr).trim()
+    )
+}
+
+const NOT_UTF8: &str = "Expected UTF-8 output from SSH.";
+
+/// Kör ett POSIX-skript på VM:en, vilket inloggningsskal användaren än har.
+pub fn ssh(t: &RemoteTarget, script: &str) -> Result<String, String> {
+    let out =
+        with_stdin(script_command(t)?, script).map_err(|e| format!("Cannot start SSH: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "SSH failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(ssh_failed(out.status, &out.stderr));
     }
-    String::from_utf8(out.stdout).map_err(|_| "Expected UTF-8 output from SSH.".into())
+    String::from_utf8(out.stdout).map_err(|_| NOT_UTF8.into())
+}
+
+/// Som [`ssh`], men lämnar varje rad så fort den kommer.
+pub fn ssh_lines(t: &RemoteTarget, script: &str, line: impl FnMut(&str)) -> Result<(), String> {
+    let (status, stderr, utf8) = stream_lines(script_command(t)?, script, line)
+        .map_err(|e| format!("Cannot start SSH: {e}"))?;
+    if !status.success() {
+        return Err(ssh_failed(status, &stderr));
+    }
+    if utf8 { Ok(()) } else { Err(NOT_UTF8.into()) }
+}
+
+/// Slutstatus, stderr och om all utdata var UTF-8.
+fn stream_lines(
+    mut cmd: Command,
+    text: &str,
+    mut line: impl FnMut(&str),
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, bool)> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdin = child.stdin.take();
+    let stderr = child.stderr.take();
+    let stdout = child.stdout.take();
+    let (errors, utf8) = std::thread::scope(|s| {
+        s.spawn(move || stdin.map(|mut p| p.write_all(text.as_bytes())));
+        let errors = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let mut utf8 = true;
+        if let Some(stdout) = stdout {
+            for bytes in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => line(text.strip_suffix('\r').unwrap_or(text)),
+                    Err(_) => utf8 = false,
+                }
+            }
+        }
+        (errors.join().unwrap_or_default(), utf8)
+    });
+    Ok((child.wait()?, errors, utf8))
 }
 
 fn with_stdin(mut cmd: Command, text: &str) -> std::io::Result<std::process::Output> {

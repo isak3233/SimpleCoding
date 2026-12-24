@@ -2,6 +2,7 @@
 //! unsaved-changes guard, and "Write with AI" / "Improve with AI" hidden runs.
 
 use super::*;
+use crate::remote::workflow_sync::{self, Step};
 use crate::{WorkflowRow, ui, workflow};
 use sc_core::workflows::{self as core_wf, Scope};
 use std::path::PathBuf;
@@ -34,6 +35,8 @@ pub(crate) struct WorkflowUi {
     pub(crate) new_display_name: String,
     pub(crate) pending: Option<PendingWfAction>,
     pub(crate) ai_run: Option<WorkflowAiRun>,
+    /// Vilken VM varje synkad ändring kom från.
+    pub(crate) pulled_from: HashMap<String, String>,
 }
 
 impl App {
@@ -283,6 +286,38 @@ impl App {
         w.set_wf_confirm_discard(false);
         self.wf_sync_ui();
         w.set_wf_open(true);
+        workflow_sync::sync_all(self);
+    }
+
+    /// Synken har ändrat globala workflows. En text som redigeras lämnas orörd.
+    pub(crate) fn wf_pulled(&mut self, from: &str, ids: Vec<String>) {
+        for id in ids {
+            self.wf.pulled_from.insert(id, from.into());
+        }
+        if !self.window.get_wf_open() {
+            return;
+        }
+        self.wf_reload_list();
+        if !self.wf.editing {
+            let found = self.wf.selected.as_ref().is_some_and(|(id, scope)| {
+                self.wf
+                    .list
+                    .iter()
+                    .any(|w| &w.id == id && w.scope == *scope)
+            });
+            if !found {
+                self.wf.selected = self.wf.list.first().map(|w| (w.id.clone(), w.scope));
+            }
+            self.wf_load_selected();
+        }
+        self.wf_sync_ui();
+    }
+
+    /// Filens text om den ändrats sedan den visades.
+    fn wf_changed_on_disk(&self, dir: &std::path::Path, id: &str) -> Option<String> {
+        let disk = core_wf::read(dir, id).ok()?;
+        (workflow_sync::normalize(&disk) != workflow_sync::normalize(&self.wf.saved_text))
+            .then_some(disk)
     }
 
     pub fn wf_close_request(&mut self) {
@@ -373,9 +408,36 @@ impl App {
             self.window.set_wf_message_error(true);
             return false;
         };
-        match core_wf::save(&dir, &id, &self.wf.draft, scope) {
+        // Har en synk ändrat filen sedan den öppnades gäller samma regler som där.
+        let mut content = self.wf.draft.clone();
+        if scope == Scope::Global
+            && let Some(disk) = self.wf_changed_on_disk(&dir, &id)
+        {
+            let step = workflow_sync::decide(
+                Some(&workflow_sync::normalize(&content)),
+                Some(&workflow_sync::normalize(&disk)),
+                Some(&workflow_sync::normalize(&self.wf.saved_text)),
+                None,
+            );
+            match step {
+                Step::Pull => content = disk,
+                Step::Conflict => {
+                    let from = self.wf.pulled_from.get(&id).map_or("copy", String::as_str);
+                    if workflow_sync::keep_copy(&dir, &id, &disk, from, &Default::default())
+                        .is_none()
+                    {
+                        self.window
+                            .set_wf_message("Could not keep the other version.".into());
+                        self.window.set_wf_message_error(true);
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match core_wf::save(&dir, &id, &content, scope) {
             Ok(saved) => {
-                self.wf.saved_text = self.wf.draft.clone();
+                self.wf.saved_text = content;
                 self.wf.editing = false;
                 self.wf.is_new = false;
                 self.wf.selected = Some((saved.id, saved.scope));
@@ -389,6 +451,7 @@ impl App {
                 self.window.set_wf_ai_status("".into());
                 self.window.set_wf_ai_error("".into());
                 self.wf_sync_ui();
+                workflow_sync::sync_all(self);
                 true
             }
             Err(e) => {
@@ -451,6 +514,13 @@ impl App {
         let Some(dir) = self.wf_dir_for(scope) else {
             return;
         };
+        // En ändring som användaren inte har sett vinner över raderingen.
+        if scope == Scope::Global && self.wf_changed_on_disk(&dir, &id).is_some() {
+            self.wf.editing = false;
+            self.wf_load_selected();
+            self.wf_sync_ui();
+            return;
+        }
         match core_wf::delete(&dir, &id) {
             Ok(()) => {
                 self.wf_cancel_ai();
@@ -470,6 +540,7 @@ impl App {
                 self.window.set_wf_message("Workflow deleted.".into());
                 self.window.set_wf_message_error(false);
                 self.wf_sync_ui();
+                workflow_sync::sync_all(self);
             }
             Err(e) => {
                 self.window.set_wf_message(e.into());

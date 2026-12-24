@@ -579,3 +579,155 @@ fn phone_turns_are_stricter_than_the_users_own() {
     app.load_queues();
     assert!(app.queued[&id].0[0].from_phone);
 }
+
+#[test]
+fn vm_workflow_sync() {
+    use crate::remote;
+    use sc_core::protocol::{ClientMsg, ServerMsg, WorkflowOp, WorkflowSummary};
+    use sc_core::workflows::{self as wf, Scope};
+    use std::path::Path;
+    if !in_child("vm_workflow_sync") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (here, there) = (root.path().join("pc"), root.path().join("vm"));
+    wf::ensure_defaults(&here);
+    wf::ensure_defaults(&there);
+    let put = |dir: &Path, id: &str, text: &str| {
+        wf::save(dir, id, text, Scope::Global).unwrap();
+    };
+    let get = |dir: &Path, id: &str| wf::read(dir, id).ok();
+    let config = Config {
+        targets: sc_core::config::targets_from_text("vm -").unwrap(),
+        ..Default::default()
+    };
+    let mut app = App::new(
+        MainWindow::new().unwrap(),
+        Store::in_memory().unwrap(),
+        config,
+    );
+    app.wf.global_dir_override = Some(here.clone());
+
+    // Svarar som daemonen och ger antalet skrivningar. `broken` går inte att läsa.
+    let serve = |app: &mut App, rx: &std::sync::mpsc::Receiver<ClientMsg>, broken: &str| {
+        let list = || ServerMsg::Workflows {
+            computer_id: None,
+            workflows: wf::list_dir(&there, Scope::Global)
+                .into_iter()
+                .map(|w| WorkflowSummary {
+                    id: w.id,
+                    name: w.name,
+                    builtin: false,
+                })
+                .collect(),
+        };
+        let mut writes = 0;
+        while let Ok(msg) = rx.try_recv() {
+            let reply = match msg {
+                ClientMsg::AllowedTools { session_id, .. } => ServerMsg::AllowedTools {
+                    session_id,
+                    tools: vec![],
+                },
+                ClientMsg::Workflow { op } => match op {
+                    WorkflowOp::List => list(),
+                    WorkflowOp::Read { id } if id == broken => ServerMsg::Error {
+                        message: "Could not read workflow".into(),
+                    },
+                    WorkflowOp::Read { id } => ServerMsg::WorkflowText {
+                        computer_id: None,
+                        content: wf::read(&there, &id).unwrap(),
+                        id,
+                    },
+                    WorkflowOp::Save { id, content, .. } => {
+                        writes += 1;
+                        put(&there, &id.unwrap(), &content);
+                        list()
+                    }
+                    WorkflowOp::Delete { id } => {
+                        writes += 1;
+                        wf::delete(&there, &id).unwrap();
+                        list()
+                    }
+                },
+                _ => continue,
+            };
+            remote::handle_for_test(app, "vm", reply);
+        }
+        writes
+    };
+
+    // Anslutningen skickar det som bara finns här och hämtar det som bara finns där.
+    put(&here, "mine", "# Mine\npc");
+    put(&there, "theirs", "# Theirs\r\nvm");
+    put(&there, "solo", "# Solo\nchanged on the VM");
+    let rx = remote::connect_for_test(&mut app, "vm");
+    assert_eq!(serve(&mut app, &rx, ""), 1);
+    assert_eq!(get(&there, "mine").unwrap(), "# Mine\npc");
+    assert_eq!(get(&here, "theirs").unwrap(), "# Theirs\r\nvm");
+    assert_eq!(get(&here, "solo").unwrap(), "# Solo\nchanged on the VM");
+
+    // I synk: inga fler skrivningar.
+    remote::workflow_sync::sync_all(&mut app);
+    assert_eq!(serve(&mut app, &rx, ""), 0);
+
+    // Ett fel mitt i varvet raderar ingenting.
+    wf::delete(&there, "mine").unwrap();
+    wf::delete(&here, "theirs").unwrap();
+    remote::workflow_sync::sync_all(&mut app);
+    assert_eq!(serve(&mut app, &rx, "solo"), 0);
+    assert!(get(&here, "mine").is_some() && get(&there, "theirs").is_some());
+    assert!(app.window.get_status_text().contains("Could not read"));
+
+    // Nästa varv för över raderingarna.
+    remote::workflow_sync::sync_all(&mut app);
+    assert_eq!(serve(&mut app, &rx, ""), 1);
+    assert!(get(&here, "mine").is_none() && get(&there, "theirs").is_none());
+
+    // Ändrad på båda sidor: båda texterna finns kvar på båda.
+    put(&here, "solo", "# Solo\nfrom pc");
+    put(&there, "solo", "# Solo\nfrom vm");
+    remote::workflow_sync::sync_all(&mut app);
+    assert_eq!(serve(&mut app, &rx, ""), 2);
+    for dir in [&here, &there] {
+        assert_eq!(get(dir, "solo").unwrap(), "# Solo\nfrom pc");
+        assert_eq!(get(dir, "solo-vm").unwrap(), "# Solo (vm)\nfrom vm");
+    }
+
+    // En hämtad ändring skriver inte över texten som redigeras, och försvinner inte när
+    // den sparas.
+    app.open_workflows();
+    app.wf_select("solo", "global");
+    serve(&mut app, &rx, "");
+    app.wf_start_edit();
+    app.wf_draft_edited("# Solo\ntyped");
+    put(&there, "solo", "# Solo\nnewer on the VM");
+    remote::workflow_sync::sync_all(&mut app);
+    serve(&mut app, &rx, "");
+    assert_eq!(app.wf.draft, "# Solo\ntyped");
+    assert!(app.wf_save());
+    serve(&mut app, &rx, "");
+    assert_eq!(get(&there, "solo").unwrap(), "# Solo\ntyped");
+    assert_eq!(
+        get(&there, "solo-vm-2").unwrap(),
+        "# Solo (vm)\nnewer on the VM"
+    );
+
+    // En mapp som skapats på nytt raderar ingenting på VM:en.
+    std::fs::remove_dir_all(&here).unwrap();
+    remote::workflow_sync::sync_all(&mut app);
+    assert_eq!(serve(&mut app, &rx, ""), 0);
+    assert!(get(&here, "solo-vm").is_some() && get(&there, "solo-vm").is_some());
+
+    // En daemon utan workflows får inga fler frågor.
+    app.status("");
+    remote::handle_for_test(
+        &mut app,
+        "vm",
+        ServerMsg::Error {
+            message: "invalid message: unknown variant `workflow`".into(),
+        },
+    );
+    remote::workflow_sync::sync_all(&mut app);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.window.get_status_text(), "");
+}

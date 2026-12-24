@@ -12,6 +12,11 @@ Filerna finns här:
 - `<projekt>/.simplecoding/workflows/*.md`, bara för lokala projekt. En projektfil med samma namn
   ersätter den globala.
 
+De globala filerna synkas mellan datorn och varje VM: när appen ansluter, efter varje ändring och
+när workflow-dialogen öppnas. Det gäller även borttagningar; en ändrad fil vinner över en
+borttagen. Har samma workflow ändrats på båda sidor behålls datorns text under namnet, och VM:ens
+sparas som *Namn (VM-namn)*. Projektens filer synkas inte.
+
 Du skapar, läser, redigerar, tar bort och återställer workflows direkt i desktopappen via
 *Edit workflows…* i chattens workflow-lista eller via *Settings → Workflows → Manage workflows…*
 (knappen *Open folder* i dialogen öppnar mappen på datorn). I redigeringsläget kan du även låta

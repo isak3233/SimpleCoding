@@ -6,6 +6,7 @@
 
 mod import;
 pub(crate) mod outbox;
+pub(crate) mod workflow_sync;
 use crate::app::{App, post};
 use crate::relay::{self, Action};
 use sc_adapters::process::RunOutput;
@@ -56,6 +57,7 @@ pub struct Connection {
     helper_waiting: HashMap<Uuid, bool>,
     /// Att agenttjänsten är för gammal har sagts.
     told_helpers: bool,
+    wf: workflow_sync::State,
 }
 
 impl Connection {
@@ -467,6 +469,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             lacks_delete: false,
             helper_waiting: Default::default(),
             told_helpers: false,
+            wf: Default::default(),
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
@@ -476,6 +479,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
     }
     prepare_resend(app, name);
     follow_current(app);
+    workflow_sync::start(app, name);
     if let Some(s) = app.current_session()
         && matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
     {
@@ -1198,6 +1202,11 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             }
             Ok(())
         }
+        ServerMsg::AllowedTools { session_id, .. }
+            if workflow_sync::marker(app, name, session_id) =>
+        {
+            Ok(())
+        }
         ServerMsg::AllowedTools { session_id, tools } => {
             if app.vm_of(session_id).as_deref() == Some(name) {
                 app.remote.allowed_tools.insert(session_id, tools);
@@ -1207,11 +1216,27 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             }
             Ok(())
         }
+        ServerMsg::Workflows {
+            computer_id: None,
+            workflows,
+        } => {
+            workflow_sync::listed(app, name, workflows);
+            Ok(())
+        }
+        ServerMsg::WorkflowText {
+            computer_id: None,
+            id,
+            content,
+        } => {
+            workflow_sync::text(app, name, id, content);
+            Ok(())
+        }
         ServerMsg::Running { .. }
         | ServerMsg::Dir { .. }
         | ServerMsg::Usage { .. }
         | ServerMsg::Workflows { .. }
         | ServerMsg::WorkflowText { .. } => Ok(()),
+        ServerMsg::Error { ref message } if workflow_sync::failed(app, name, message) => Ok(()),
         // Först: felet räknar upp alla meddelanden daemonen känner till.
         ServerMsg::Error { ref message } if message.contains("unknown variant `set_settings`") => {
             if let Some(c) = app.remote.connections.get_mut(name) {
@@ -1564,6 +1589,7 @@ fn handle_phone_workflow(
         app.refresh_workflows();
         app.show_toolbar();
         refresh_relay(app);
+        workflow_sync::sync_all(app);
     }
 }
 

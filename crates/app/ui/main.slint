@@ -2559,7 +2559,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: Ui.sm;
                         Text { text: "Usage"; font-size: Type.title; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                        ComboBox { enabled: !root.usage-busy; model: root.targets; current-index <=> root.usage-target; selected => { root.show-usage(); root.refresh-usage(); } }
+                        ComboBox { enabled: !root.usage-busy; model: root.targets; current-index <=> root.usage-target; selected => { root.show-usage(); } }
                         Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.usage-open = false; } } }
                     }
                     ScrollView {

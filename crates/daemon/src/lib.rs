@@ -349,6 +349,7 @@ pub struct Daemon {
     relay: Mutex<relay::Hub>,
     agy_models: Mutex<Option<(std::time::Instant, sc_core::models::Models)>>,
     log: Mutex<EventLog>,
+    usage: usage::State,
     /// Appens databasformat, så att MCP-servern kan spara uppgifter här.
     db_path: PathBuf,
     runs: Mutex<HashMap<Uuid, Run>>,
@@ -377,6 +378,7 @@ impl Daemon {
             relay: Default::default(),
             agy_models: Default::default(),
             log: Mutex::new(EventLog::open(&data_dir.join("events.db"))?),
+            usage: Default::default(),
             db_path,
             runs: Mutex::new(HashMap::new()),
             helpers: Default::default(),
@@ -990,7 +992,8 @@ async fn send_tasks(
 
 async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static str) {
     let (peer, mut inbox) = relay::connect(&daemon);
-    let mut usage_jobs = tokio::task::JoinSet::new();
+    // Högst en pågående kvotkontroll per anslutning.
+    let mut usage_job: Option<tokio::sync::mpsc::UnboundedReceiver<ServerMsg>> = None;
     let mut model_jobs = tokio::task::JoinSet::new();
     let mut rx = daemon.tx.subscribe();
     // Sessioner som klienten följer, med senast skickade seq.
@@ -1003,8 +1006,12 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                 let Some(reply) = reply else { break };
                 if !send(&mut socket, &reply).await { break; }
             }
-            Some(reply) = usage_jobs.join_next(), if !usage_jobs.is_empty() => {
-                let Ok(reply) = reply else { break };
+            reply = async { usage_job.as_mut()?.recv().await }, if usage_job.is_some() => {
+                let Some(reply) = reply else { break };
+                // Klienten får fråga igen så fort den har sett det sista svaret.
+                if !matches!(&reply, ServerMsg::Usage { pending, .. } if !pending.is_empty()) {
+                    usage_job = None;
+                }
                 if !send(&mut socket, &reply).await { break; }
             }
             Some(reply) = model_jobs.join_next(), if !model_jobs.is_empty() => {
@@ -1039,9 +1046,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             model_jobs.spawn(models::request(daemon.clone()));
                         }
                     }
-                    ClientMsg::Usage { .. } => {
-                        if usage_jobs.is_empty() {
-                            usage_jobs.spawn(usage::request(daemon.clone()));
+                    ClientMsg::Usage { stream, force, .. } => {
+                        if usage_job.is_none() {
+                            usage_job = Some(usage::request(daemon.clone(), stream, force));
                         }
                     }
                     ClientMsg::ListDir { .. } | ClientMsg::MakeDir { .. } => {

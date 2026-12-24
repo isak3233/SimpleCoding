@@ -1098,13 +1098,15 @@ impl App {
         };
         self.show_toast(w, text, "", true, Duration::from_secs(4), None);
     }
-    fn request_usage(&mut self, w: &Phone) {
+    fn request_usage(&mut self, w: &Phone, force: bool) {
         if self.usage_pending.is_none() && w.get_online() {
             self.usage_pending = Some(std::time::Instant::now());
             w.set_usage_status("".into());
             w.set_usage_busy(true);
             self.send(ClientMsg::Usage {
                 check_claude: false,
+                stream: true,
+                force,
             });
         }
     }
@@ -1406,7 +1408,7 @@ impl App {
         if let Some(start) = self.usage_pending {
             if start.elapsed() >= Duration::from_secs(27) {
                 self.usage_pending = None;
-                w.set_usage_busy(false);
+                usage::stop(w);
             }
             if start.elapsed() >= Duration::from_secs(5) && w.get_usage_cards().row_count() == 0 {
                 w.set_usage_status(usage::UPDATE.into());
@@ -1467,7 +1469,7 @@ impl App {
                         op: WorkflowOp::List,
                     });
                     if w.get_page() == 7 {
-                        self.request_usage(w);
+                        self.request_usage(w, false);
                     }
                     if w.get_page() == 10 {
                         self.wf_request_list(w, self.wf.source, true);
@@ -1487,7 +1489,7 @@ impl App {
                     self.summary_runs.clear();
                     w.set_summary_busy(false);
                     self.usage_pending = None;
-                    w.set_usage_busy(false);
+                    usage::stop(w);
                     self.sending_state = None;
                     w.set_sending(false);
                     self.archive_pending = None;
@@ -1764,21 +1766,32 @@ impl App {
                         }
                     }
                 }
-                Update::Data(ServerMsg::Usage { providers }) => {
-                    self.usage_pending = None;
-                    w.set_usage_busy(false);
+                Update::Data(ServerMsg::Usage {
+                    providers,
+                    mut pending,
+                }) => {
+                    if pending.is_empty() {
+                        self.usage_pending = None;
+                    }
+                    // Ett sent delsvar får inte visa "Checking…" när vi har slutat vänta.
+                    if self.usage_pending.is_none() {
+                        pending.clear();
+                    }
+                    w.set_usage_busy(!pending.is_empty());
                     w.set_usage_status("".into());
                     for p in &providers {
                         #[cfg(debug_assertions)]
-                        println!(
-                            "e2e: usage {} windows {} input {}",
-                            p.provider.id(),
-                            p.windows.len(),
-                            p.tokens_7d.input
-                        );
+                        if pending.is_empty() {
+                            println!(
+                                "e2e: usage {} windows {} input {}",
+                                p.provider.id(),
+                                p.windows.len(),
+                                p.tokens_7d.input
+                            );
+                        }
                         self.quotas.insert(p.provider, usage::short(&p.windows));
                     }
-                    usage::show(w, &providers);
+                    usage::show(w, &providers, &pending);
                     if self.computers.current.is_none()
                         && let Some(c) = &mut self.chat
                     {
@@ -1790,7 +1803,7 @@ impl App {
                     if self.usage_pending.is_some() && message.contains("usage") =>
                 {
                     self.usage_pending = None;
-                    w.set_usage_busy(false);
+                    usage::stop(w);
                     w.set_usage_status(
                         if message.contains("unknown") || message.contains("invalid message") {
                             usage::UPDATE.into()
@@ -2056,7 +2069,10 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_usage, |a, ui| {
         ui.set_page(7);
-        a.request_usage(ui);
+        a.request_usage(ui, false);
+    });
+    callback!(on_refresh_usage, |a, ui| {
+        a.request_usage(ui, true);
     });
     callback!(on_open_workflows, |a, ui| {
         let return_page = ui.get_page();

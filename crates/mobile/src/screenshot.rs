@@ -366,7 +366,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             error: None,
         })
         .collect::<Vec<_>>();
-    usage::show(&w, &providers);
+    usage::show(&w, &providers, &[]);
     save(7, "usage.png")?;
     save(2, "new-chat-folder.png")?;
 

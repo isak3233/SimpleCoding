@@ -507,26 +507,23 @@ fn usage_migrates_and_merges_across_restarts() {
         result,
     };
     let rows = log
-        .usage(
-            &[
-                reading(
-                    Provider::Claude,
-                    sc_core::now(),
-                    Err("Update Claude Code.".into()),
-                ),
-                reading(
-                    Provider::Codex,
-                    sc_core::now(),
-                    Err("Codex is not installed.".into()),
-                ),
-                reading(
-                    Provider::Antigravity,
-                    sc_core::now(),
-                    Err("Antigravity is not installed.".into()),
-                ),
-            ],
-            None,
-        )
+        .usage(&[
+            reading(
+                Provider::Claude,
+                sc_core::now(),
+                Err("Update Claude Code.".into()),
+            ),
+            reading(
+                Provider::Codex,
+                sc_core::now(),
+                Err("Codex is not installed.".into()),
+            ),
+            reading(
+                Provider::Antigravity,
+                sc_core::now(),
+                Err("Antigravity is not installed.".into()),
+            ),
+        ])
         .unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].windows, window(45.));
@@ -553,14 +550,11 @@ fn usage_migrates_and_merges_across_restarts() {
 
     // An older fallback reading must not replace a newer remembered value.
     let older = log
-        .usage(
-            &[reading(
-                Provider::Claude,
-                rows[0].checked_at - 60,
-                Ok(window(11.)),
-            )],
-            None,
-        )
+        .usage(&[reading(
+            Provider::Claude,
+            rows[0].checked_at - 60,
+            Ok(window(11.)),
+        )])
         .unwrap();
     assert_eq!(older[0].windows, window(45.));
     assert_eq!(older[0].checked_at, rows[0].checked_at);
@@ -569,21 +563,15 @@ fn usage_migrates_and_merges_across_restarts() {
     // A newer reading updates windows and uses reading.at.
     let reading_at = rows[0].checked_at + 123;
     let fresh = log
-        .usage(
-            &[reading(Provider::Claude, reading_at, Ok(window(72.)))],
-            None,
-        )
+        .usage(&[reading(Provider::Claude, reading_at, Ok(window(72.)))])
         .unwrap();
     assert_eq!(fresh[0].windows, window(72.));
     assert_eq!(fresh[0].checked_at, reading_at);
     assert!(fresh[0].error.is_none());
 
-    // Overall timeout sets an error for all providers while keeping remembered values.
-    let failed = log.usage(&[], Some("Quota check timed out.")).unwrap();
-    assert_eq!(failed[0].windows, rows[0].windows);
-    for row in &failed {
-        assert_eq!(row.error.as_deref(), Some("Quota check timed out."));
-    }
+    // Without a reading there is no error.
+    let stored = log.usage(&[]).unwrap();
+    assert!(stored.iter().all(|row| row.error.is_none()));
 }
 
 #[test]
@@ -2364,4 +2352,135 @@ mod helper_chats {
         assert_eq!(users(&events), ["old task"]);
         assert_eq!(events.len(), 4, "{events:?}");
     }
+}
+
+#[test]
+fn usage_streams_each_provider_and_skips_fresh_ones() {
+    use sc_core::LimitWindow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fake_agents();
+    let daemon = Daemon::new(&tmp("usage-stream"), None).unwrap();
+    // Varje leverantör väntar tills testet släpper den.
+    let open: Arc<[AtomicBool; 3]> = Default::default();
+    let calls: Arc<AtomicUsize> = Default::default();
+    let (gates, count) = (open.clone(), calls.clone());
+    let index = |p| Provider::ALL.iter().position(|x| *x == p).unwrap();
+    daemon
+        .usage
+        .probe
+        .set(Arc::new(move |provider| {
+            count.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..2000 {
+                if gates[index(provider)].load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            sc_adapters::usage::Reading {
+                provider,
+                at: sc_core::now(),
+                result: if provider == Provider::Codex {
+                    Err("Codex failed.".into())
+                } else {
+                    Ok(vec![LimitWindow {
+                        name: "Week".into(),
+                        used_percent: 5.,
+                        resets_at: None,
+                    }])
+                },
+            }
+        }))
+        .ok()
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    let served = daemon.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, router(served, "hemlig"))
+                .await
+                .unwrap();
+        });
+    });
+    let mut ws = connect(&addr, "hemlig").unwrap();
+    let ask = |ws: &mut _, stream, force| {
+        send(
+            ws,
+            &ClientMsg::Usage {
+                check_claude: false,
+                stream,
+                force,
+            },
+        )
+    };
+    let usage = |ws: &mut _| match recv(ws) {
+        ServerMsg::Usage { providers, pending } => (providers, pending),
+        other => panic!("{other:?}"),
+    };
+
+    ask(&mut ws, true, false);
+    let (rows, pending) = usage(&mut ws);
+    assert_eq!(pending, Provider::ALL);
+    assert!(rows.iter().all(|r| r.error.is_none() && r.checked_at == 0));
+    open[2].store(true, Ordering::SeqCst);
+    let (rows, pending) = usage(&mut ws);
+    assert_eq!(pending, [Provider::Claude, Provider::Codex]);
+    assert!(rows[2].checked_at > 0);
+    assert!(rows[0].error.is_none() && rows[1].error.is_none());
+    open[1].store(true, Ordering::SeqCst);
+    let (rows, pending) = usage(&mut ws);
+    assert_eq!(pending, [Provider::Claude]);
+    assert_eq!(rows[1].error.as_deref(), Some("Codex failed."));
+    open[0].store(true, Ordering::SeqCst);
+    let (rows, pending) = usage(&mut ws);
+    assert!(pending.is_empty());
+    assert!(rows[0].checked_at > 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Bara den misslyckade läses om, och utan `stream` kommer ett enda svar.
+    ask(&mut ws, false, false);
+    let (rows, pending) = usage(&mut ws);
+    assert!(pending.is_empty());
+    assert_eq!(rows[1].error.as_deref(), Some("Codex failed."));
+    assert!(rows[0].error.is_none() && rows[0].checked_at > 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    send(&mut ws, &ClientMsg::Sessions);
+    assert!(matches!(recv(&mut ws), ServerMsg::Sessions { .. }));
+
+    ask(&mut ws, false, true);
+    assert!(usage(&mut ws).1.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
+
+    // Efter en minut läses de igen.
+    for (done, _) in daemon.usage.latest.lock().unwrap().values_mut() {
+        *done = done
+            .checked_sub(std::time::Duration::from_secs(61))
+            .unwrap();
+    }
+    ask(&mut ws, false, false);
+    assert!(usage(&mut ws).1.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
+
+    // Allt färskt: ett enda svar även med `stream`.
+    let done = |p| {
+        let reading = sc_adapters::usage::Reading {
+            provider: p,
+            at: sc_core::now(),
+            result: Ok(vec![]),
+        };
+        (std::time::Instant::now(), reading)
+    };
+    daemon
+        .usage
+        .latest
+        .lock()
+        .unwrap()
+        .insert(Provider::Codex, done(Provider::Codex));
+    ask(&mut ws, true, false);
+    assert!(usage(&mut ws).1.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
 }

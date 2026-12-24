@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use sc_adapters::parse::unix_from_rfc3339;
-use sc_adapters::usage::probe_local;
+use sc_adapters::usage::{probe, probe_local, probe_one, probe_with};
 use sc_core::Provider;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
@@ -241,5 +241,66 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'"#,
             ("SIMPLECODING_CODEX_PATH", codex.as_os_str()),
             ("SIMPLECODING_AGY_PATH", agy.as_os_str()),
         ],
+    );
+}
+
+#[test]
+fn a_fast_reading_arrives_before_the_slowest_is_done() {
+    if std::env::var_os("SC_USAGE_CHILD").is_some() {
+        let go = std::path::PathBuf::from(std::env::var_os("SC_GO").unwrap());
+        let mut order = Vec::new();
+        probe(&[Provider::Claude, Provider::Antigravity], |reading| {
+            // Claude väntar på filen, så Antigravity måste ha kommit först.
+            if reading.provider == Provider::Antigravity {
+                fs::write(&go, "").unwrap();
+            }
+            assert!(reading.result.is_ok(), "{reading:?}");
+            order.push(reading.provider);
+        });
+        assert_eq!(order, [Provider::Antigravity, Provider::Claude]);
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let go = root.join("go");
+    let claude = write_fake(
+        root,
+        "claude",
+        r#"n=0; while [ ! -f "$SC_GO" ]; do [ $n -lt 200 ] || exit 1; sleep 0.05; n=$((n+1)); done
+printf '%s\n' '{"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"session","group":"session","percent":1,"resets_at":null,"scope":null}]}}}'"#,
+    );
+    let agy = write_fake(
+        root,
+        "agy",
+        r#"printf '%s\n' '{"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"weekly","remaining_fraction":0.5}]}]}}}'"#,
+    );
+    run_isolated(
+        "a_fast_reading_arrives_before_the_slowest_is_done",
+        &[
+            ("SC_GO", go.as_os_str()),
+            ("SIMPLECODING_CLAUDE_PATH", claude.as_os_str()),
+            ("SIMPLECODING_AGY_PATH", agy.as_os_str()),
+        ],
+    );
+}
+
+#[test]
+fn a_panicking_probe_still_gives_an_error_reading() {
+    let mut readings = Vec::new();
+    probe_with(
+        &[Provider::Codex],
+        |provider| {
+            if provider == Provider::Codex {
+                panic!("boom");
+            }
+            probe_one(provider)
+        },
+        |reading| readings.push(reading),
+    );
+    assert_eq!(readings.len(), 1);
+    assert_eq!(
+        readings[0].result.as_ref().unwrap_err(),
+        "Could not read quota from Codex."
     );
 }

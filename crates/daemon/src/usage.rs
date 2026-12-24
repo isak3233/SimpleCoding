@@ -1,10 +1,15 @@
 use super::{Daemon, EventLog};
-use sc_adapters::usage::Reading;
+use sc_adapters::usage::{self as adapter_usage, Reading};
 use sc_core::{
     AgentEvent, Provider,
     protocol::{ProviderUsage, ServerMsg},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
 
 impl EventLog {
     fn remembered(&self, provider: Provider) -> anyhow::Result<ProviderUsage> {
@@ -55,21 +60,14 @@ impl EventLog {
         Ok(usage)
     }
 
-    pub(super) fn usage(
-        &self,
-        readings: &[Reading],
-        failure: Option<&str>,
-    ) -> anyhow::Result<Vec<ProviderUsage>> {
+    /// Sparade värden, med nyare avläsningar ovanpå. En misslyckad avläsning ger ett fel.
+    pub(super) fn usage(&self, readings: &[Reading]) -> anyhow::Result<Vec<ProviderUsage>> {
         Provider::ALL
             .into_iter()
             .map(|provider| {
                 let mut item = self.remembered(provider)?;
-                if let Some(msg) = failure {
-                    item.error = Some(msg.into());
-                    return Ok(item);
-                }
-                match readings.iter().find(|r| r.provider == provider) {
-                    Some(reading) => match &reading.result {
+                for reading in readings.iter().filter(|r| r.provider == provider) {
+                    match &reading.result {
                         Ok(windows) if !windows.is_empty() => {
                             if item.checked_at == 0 || reading.at >= item.checked_at {
                                 item.windows.clone_from(windows);
@@ -78,8 +76,7 @@ impl EventLog {
                         }
                         Ok(_) => item.error = Some("Could not refresh quota.".into()),
                         Err(msg) => item.error = Some(msg.clone()),
-                    },
-                    None => item.error = Some("Could not refresh quota.".into()),
+                    }
                 }
                 Ok(item)
             })
@@ -87,18 +84,116 @@ impl EventLog {
     }
 }
 
-pub(super) async fn request(daemon: Arc<Daemon>) -> ServerMsg {
-    let probe = tokio::task::spawn_blocking(sc_adapters::usage::probe_local);
-    let (readings, failure) = match tokio::time::timeout(Duration::from_secs(25), probe).await {
-        Ok(Ok(data)) => (data, None),
-        Ok(Err(_)) => (vec![], Some("Quota check failed.")),
-        Err(_) => (vec![], Some("Quota check timed out.")),
-    };
-    let result =
-        tokio::task::spawn_blocking(move || daemon.log.lock().unwrap().usage(&readings, failure))
-            .await;
+/// Så länge räknas en lyckad avläsning som färsk.
+const FRESH: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_secs(25);
+
+pub(super) type Probe = Arc<dyn Fn(Provider) -> Reading + Send + Sync>;
+
+/// Delas av alla anslutningar. Avläsningarna sparas inte i händelseloggen.
+#[derive(Default)]
+pub(super) struct State {
+    /// Senaste lyckade avläsningen per leverantör, med när den blev klar.
+    pub(super) latest: Mutex<HashMap<Provider, (Instant, Reading)>>,
+    /// Sätts av tester i stället för CLI:erna.
+    pub(super) probe: OnceLock<Probe>,
+}
+
+impl State {
+    fn fresh(&self, provider: Provider) -> bool {
+        self.latest
+            .lock()
+            .unwrap()
+            .get(&provider)
+            .is_some_and(|(done, _)| done.elapsed() < FRESH)
+    }
+}
+
+/// Startar en kontroll. Sista svaret har tom `pending` (eller är ett fel).
+pub(super) fn request(
+    daemon: Arc<Daemon>,
+    stream: bool,
+    force: bool,
+) -> mpsc::UnboundedReceiver<ServerMsg> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(run(daemon, stream, force, tx));
+    rx
+}
+
+async fn run(daemon: Arc<Daemon>, stream: bool, force: bool, tx: mpsc::UnboundedSender<ServerMsg>) {
+    let mut pending: Vec<Provider> = Provider::ALL
+        .into_iter()
+        .filter(|p| force || !daemon.usage.fresh(*p))
+        .collect();
+    let (found_tx, mut found) = mpsc::unbounded_channel();
+    let (d, wanted) = (daemon.clone(), pending.clone());
+    tokio::task::spawn_blocking(move || {
+        let probe = d.usage.probe.get().cloned();
+        let read = |p| match &probe {
+            Some(probe) => probe(p),
+            None => adapter_usage::probe_one(p),
+        };
+        adapter_usage::probe_with(&wanted, read, |reading| {
+            // Sparas även om ingen längre väntar på svaret.
+            if matches!(&reading.result, Ok(w) if !w.is_empty()) {
+                let done = (Instant::now(), reading.clone());
+                d.usage
+                    .latest
+                    .lock()
+                    .unwrap()
+                    .insert(reading.provider, done);
+            }
+            let _ = found_tx.send(reading);
+        });
+    });
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let mut failed: Vec<Reading> = Vec::new();
+    loop {
+        if stream || pending.is_empty() {
+            let reply = reply(daemon.clone(), failed.clone(), pending.clone()).await;
+            let error = matches!(reply, ServerMsg::Error { .. });
+            if tx.send(reply).is_err() || error {
+                return;
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let gave_up = match tokio::time::timeout_at(deadline, found.recv()).await {
+            Ok(Some(reading)) => {
+                pending.retain(|p| *p != reading.provider);
+                if !matches!(&reading.result, Ok(w) if !w.is_empty()) {
+                    failed.push(reading);
+                }
+                continue;
+            }
+            Ok(None) => "Quota check failed.",
+            Err(_) => "Quota check timed out.",
+        };
+        failed.extend(pending.drain(..).map(|provider| Reading {
+            provider,
+            at: sc_core::now(),
+            result: Err(gave_up.into()),
+        }));
+    }
+}
+
+async fn reply(daemon: Arc<Daemon>, failed: Vec<Reading>, pending: Vec<Provider>) -> ServerMsg {
+    let result = tokio::task::spawn_blocking(move || {
+        let mut readings: Vec<Reading> = daemon
+            .usage
+            .latest
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, r)| r.clone())
+            .collect();
+        readings.extend(failed);
+        daemon.log.lock().unwrap().usage(&readings)
+    })
+    .await;
     match result {
-        Ok(Ok(providers)) => ServerMsg::Usage { providers },
+        Ok(Ok(providers)) => ServerMsg::Usage { providers, pending },
         _ => ServerMsg::Error {
             message: "Could not read usage history.".into(),
         },

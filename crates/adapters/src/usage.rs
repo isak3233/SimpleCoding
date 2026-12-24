@@ -1,6 +1,7 @@
 use crate::{discover, parse};
 use sc_core::{LimitWindow, Provider as P};
 use std::io::{BufRead, BufReader, Write};
+use std::panic::AssertUnwindSafe;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -81,19 +82,56 @@ pub fn codex_reading(app_server_out: &str, fallback_out: &str, now: i64) -> Read
 
 /// Läser kvot direkt från alla tre CLI:erna parallellt utan att förbruka kvot.
 pub fn probe_local() -> Vec<Reading> {
+    let mut readings = Vec::new();
+    probe(&P::ALL, |reading| readings.push(reading));
+    readings.sort_by_key(|r| P::ALL.iter().position(|p| *p == r.provider));
+    readings
+}
+
+/// Läser de önskade leverantörerna parallellt. `found` får varje svar så fort det är klart.
+pub fn probe(providers: &[P], found: impl FnMut(Reading)) {
+    probe_with(providers, probe_one, found);
+}
+
+pub fn probe_one(provider: P) -> Reading {
+    match provider {
+        P::Claude => probe_claude(),
+        P::Codex => probe_codex(),
+        P::Antigravity => probe_agy(),
+    }
+}
+
+/// Som [`probe`], med valfri läsare (för tester). En läsare som kraschar ger ett felsvar.
+pub fn probe_with(
+    providers: &[P],
+    read: impl Fn(P) -> Reading + Sync,
+    mut found: impl FnMut(Reading),
+) {
+    let (tx, rx) = mpsc::channel();
     std::thread::scope(|scope| {
-        let claude = scope.spawn(probe_claude);
-        let codex = scope.spawn(probe_codex);
-        let agy = probe_agy();
-        let join = |p: P, h: std::thread::ScopedJoinHandle<'_, Reading>| {
-            h.join().unwrap_or_else(|_| Reading {
-                provider: p,
-                at: sc_core::now(),
-                result: Err(format!("Could not read quota from {}.", p.label())),
-            })
-        };
-        vec![join(P::Claude, claude), join(P::Codex, codex), agy]
-    })
+        let read = &read;
+        for &provider in providers {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let reading = std::panic::catch_unwind(AssertUnwindSafe(|| read(provider)))
+                    .unwrap_or_else(|_| failed(provider, sc_core::now()));
+                let _ = tx.send(reading);
+            });
+        }
+        drop(tx);
+        for reading in rx {
+            found(reading);
+        }
+    });
+}
+
+/// Felsvaret när inget gick att läsa.
+pub fn failed(provider: P, now: i64) -> Reading {
+    Reading {
+        provider,
+        at: now,
+        result: Err(format!("Could not read quota from {}.", provider.label())),
+    }
 }
 
 fn probe_claude() -> Reading {

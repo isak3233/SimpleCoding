@@ -8,6 +8,9 @@ use sc_core::config::RemoteTarget;
 use sc_core::{LimitWindow, Provider as P, Target};
 use serde::{Deserialize, Serialize};
 use slint::{ModelRc, VecModel};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -224,23 +227,54 @@ pub fn open(app: &mut App) {
     app.window.set_usage_message("".into());
     app.window.set_usage_open(true);
     show(app);
-    refresh(app);
+    refresh(app, false);
 }
 
+/// En annan dator valdes i listan.
+pub fn switch(app: &mut App) {
+    show(app);
+    refresh(app, false);
+}
+
+/// Så länge räknas en lyckad avläsning som färsk.
+const FRESH: Duration = Duration::from_secs(60);
+
+/// När varje dators leverantör senast lästes utan fel.
+static PROBED: LazyLock<Mutex<HashMap<(String, P), Instant>>> = LazyLock::new(Default::default);
+
 const SECTION_PREFIX: &str = "__SIMPLECODING_USAGE_SECTION__:";
+const END_PREFIX: &str = "__SIMPLECODING_USAGE_END__:";
 const MISSING_MARKER: &str = "__SIMPLECODING_CLI_MISSING__";
 
-fn remote_script() -> String {
+/// Skriver en leverantör i taget, så fort den är klar.
+fn remote_script(providers: &[P]) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    format!(
+    // Avsnitten är större än PIPE_BUF, så ett lås håller dem isär.
+    let mut script = format!(
         r#"export PATH="$HOME/.local/bin:$HOME/.claude/local:$HOME/.npm-global/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
 sc_tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$sc_tmp"' EXIT INT TERM
-: > "$sc_tmp/claude.sec"
-: > "$sc_tmp/codex.sec"
-: > "$sc_tmp/codex_fb.sec"
-: > "$sc_tmp/agy.sec"
 
+sc_lock() {{
+  until mkdir "$sc_tmp/lock" 2>/dev/null; do
+    [ -d "$sc_tmp" ] || exit 1
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+}}
+sc_section() {{
+  printf '\n%s\n' "{SECTION_PREFIX}$1"
+  cat "$sc_tmp/$1.sec"
+}}
+sc_end() {{
+  printf '\n%s\n' "{END_PREFIX}$1"
+  rmdir "$sc_tmp/lock"
+}}
+"#
+    );
+    for provider in providers {
+        script.push_str(&match provider {
+            P::Claude => format!(
+                r#"
 (
   trap - EXIT INT TERM
   if command -v claude >/dev/null 2>&1; then
@@ -250,10 +284,17 @@ trap 'rm -rf "$sc_tmp"' EXIT INT TERM
   else
     printf '%s\n' '{MISSING_MARKER}' > "$sc_tmp/claude.sec"
   fi
+  sc_lock
+  sc_section claude
+  sc_end claude
 ) &
-
+"#
+            ),
+            P::Codex => format!(
+                r#"
 (
   trap - EXIT INT TERM
+  : > "$sc_tmp/codex_fallback.sec"
   if command -v codex >/dev/null 2>&1; then
     sc_out="$sc_tmp/codex.sec"
     sc_in="$sc_tmp/codex.in"
@@ -290,12 +331,19 @@ trap 'rm -rf "$sc_tmp"' EXIT INT TERM
           fi
         done
       fi
-    fi > "$sc_tmp/codex_fb.sec"
+    fi > "$sc_tmp/codex_fallback.sec"
   else
     printf '%s\n' '{MISSING_MARKER}' > "$sc_tmp/codex.sec"
   fi
+  sc_lock
+  sc_section codex
+  sc_section codex_fallback
+  sc_end codex
 ) &
-
+"#
+            ),
+            P::Antigravity => format!(
+                r#"
 (
   trap - EXIT INT TERM
   if command -v agy >/dev/null 2>&1; then
@@ -303,109 +351,157 @@ trap 'rm -rf "$sc_tmp"' EXIT INT TERM
   else
     printf '%s\n' '{MISSING_MARKER}' > "$sc_tmp/agy.sec"
   fi
+  sc_lock
+  sc_section agy
+  sc_end agy
 ) &
-
-wait
-printf '\n%s\n' '{SECTION_PREFIX}claude'
-cat "$sc_tmp/claude.sec"
-printf '\n%s\n' '{SECTION_PREFIX}codex'
-cat "$sc_tmp/codex.sec"
-printf '\n%s\n' '{SECTION_PREFIX}codex_fallback'
-cat "$sc_tmp/codex_fb.sec"
-printf '\n%s\n' '{SECTION_PREFIX}agy'
-cat "$sc_tmp/agy.sec"
-true"#
-    )
+"#
+            ),
+        });
+    }
+    script.push_str("\nwait\ntrue");
+    script
 }
 
-fn parse_remote_output(text: &str, now: i64) -> Vec<Reading> {
-    let mut section = "";
-    let mut parts: std::collections::HashMap<&str, String> = Default::default();
-    for line in text.lines() {
+/// Tolkar skriptets utdata rad för rad.
+#[derive(Default)]
+struct Sections {
+    current: Option<String>,
+    parts: HashMap<String, String>,
+}
+
+impl Sections {
+    /// Ger en avläsning när en leverantörs slutmarkör har kommit.
+    fn line(&mut self, line: &str, now: i64) -> Option<Reading> {
         if let Some(name) = line.strip_prefix(SECTION_PREFIX) {
-            section = match name {
-                "claude" => "claude",
-                "codex" => "codex",
-                "codex_fallback" => "codex_fallback",
-                "agy" => "agy",
-                _ => section,
+            self.current = Some(name.into());
+            self.parts.insert(name.into(), String::new());
+        } else if let Some(name) = line.strip_prefix(END_PREFIX) {
+            self.current = None;
+            let get = |k: &str| self.parts.get(k).map(String::as_str).unwrap_or_default();
+            let missing = |p: P, k: &str| {
+                get(k)
+                    .lines()
+                    .any(|l| l.trim() == MISSING_MARKER)
+                    .then(|| adapter_usage::not_installed(p, now))
             };
-            continue;
+            return match name {
+                "claude" => Some(
+                    missing(P::Claude, "claude")
+                        .unwrap_or_else(|| adapter_usage::claude_reading(get("claude"), now)),
+                ),
+                "codex" => Some(missing(P::Codex, "codex").unwrap_or_else(|| {
+                    adapter_usage::codex_reading(get("codex"), get("codex_fallback"), now)
+                })),
+                "agy" => Some(
+                    missing(P::Antigravity, "agy")
+                        .unwrap_or_else(|| adapter_usage::agy_reading(get("agy"), now)),
+                ),
+                _ => None,
+            };
+        } else if let Some(name) = &self.current {
+            let part = self.parts.entry(name.clone()).or_default();
+            part.push_str(line);
+            part.push('\n');
         }
-        if !section.is_empty() {
-            let entry = parts.entry(section).or_default();
-            entry.push_str(line);
-            entry.push('\n');
-        }
+        None
     }
-    let get = |k: &str| parts.get(k).map(String::as_str).unwrap_or_default();
-    let is_missing = |s: &str| s.lines().any(|l| l.trim() == MISSING_MARKER);
-
-    let claude = if is_missing(get("claude")) {
-        adapter_usage::not_installed(P::Claude, now)
-    } else {
-        adapter_usage::claude_reading(get("claude"), now)
-    };
-    let codex = if is_missing(get("codex")) {
-        adapter_usage::not_installed(P::Codex, now)
-    } else {
-        adapter_usage::codex_reading(get("codex"), get("codex_fallback"), now)
-    };
-    let agy = if is_missing(get("agy")) {
-        adapter_usage::not_installed(P::Antigravity, now)
-    } else {
-        adapter_usage::agy_reading(get("agy"), now)
-    };
-    vec![claude, codex, agy]
 }
 
-/// Läser kvoten direkt från alla tre CLI:erna (lokalt eller på VM via SSH).
-fn probe(t: Option<&RemoteTarget>) -> Result<Vec<Reading>, String> {
-    if let Some(t) = t {
-        let text = vm_setup::ssh(t, &remote_script())?;
-        return Ok(parse_remote_output(&text, sc_core::now()));
+/// Läser kvoten direkt från CLI:erna (lokalt eller på VM via SSH). `found` får varje svar så
+/// fort det är klart.
+fn probe(
+    t: Option<&RemoteTarget>,
+    providers: &[P],
+    mut found: impl FnMut(Reading),
+) -> Result<(), String> {
+    let Some(t) = t else {
+        adapter_usage::probe(providers, found);
+        return Ok(());
+    };
+    let mut sections = Sections::default();
+    let mut missing = providers.to_vec();
+    vm_setup::ssh_lines(t, &remote_script(providers), |line| {
+        if let Some(reading) = sections.line(line, sc_core::now()) {
+            missing.retain(|p| *p != reading.provider);
+            found(reading);
+        }
+    })?;
+    for provider in missing {
+        found(adapter_usage::failed(provider, sc_core::now()));
     }
-    Ok(adapter_usage::probe_local())
+    Ok(())
 }
 
-pub fn refresh(app: &mut App) {
+/// Sparar en avläsning under den dator den gällde, även om en annan visas nu.
+fn apply(app: &mut App, target: &Target, reading: Reading) {
+    if let Ok(windows) = reading.result {
+        PROBED
+            .lock()
+            .unwrap()
+            .insert((target.key(), reading.provider), Instant::now());
+        save_limits_at(
+            app,
+            reading.provider,
+            target,
+            windows,
+            reading.at.saturating_mul(1000),
+        );
+    }
+    if selected(app).0 == *target {
+        show(app);
+    }
+    app.show_footer();
+}
+
+/// Med `force` kontrolleras alla, annars bara de som inte lästs den senaste minuten.
+pub fn refresh(app: &mut App, force: bool) {
     if app.window.get_usage_busy() {
         return;
     }
     let (target, remote) = selected(app);
+    let wanted: Vec<P> = {
+        let probed = PROBED.lock().unwrap();
+        P::ALL
+            .into_iter()
+            .filter(|p| {
+                force
+                    || probed
+                        .get(&(target.key(), *p))
+                        .is_none_or(|at| at.elapsed() >= FRESH)
+            })
+            .collect()
+    };
+    if wanted.is_empty() {
+        app.window.set_usage_message("".into());
+        return;
+    }
     app.window.set_usage_busy(true);
     app.window.set_usage_message("Checking all agents…".into());
     std::thread::spawn(move || {
-        let result = probe(remote.as_ref());
+        let mut errors: Vec<(P, String)> = Vec::new();
+        let result = probe(remote.as_ref(), &wanted, |reading| {
+            if let Err(msg) = &reading.result {
+                errors.push((
+                    reading.provider,
+                    format!("{}: {msg}", reading.provider.label()),
+                ));
+            }
+            let target = target.clone();
+            post(move |a| apply(a, &target, reading));
+        });
+        errors.sort_by_key(|(p, _)| P::ALL.iter().position(|x| x == p));
+        let message = match result {
+            Ok(()) => errors
+                .into_iter()
+                .map(|e| e.1)
+                .collect::<Vec<_>>()
+                .join(" · "),
+            Err(e) => format!("Could not check: {e}"),
+        };
         post(move |a| {
             a.window.set_usage_busy(false);
-            match result {
-                Ok(readings) => {
-                    let mut errors = Vec::new();
-                    for reading in readings {
-                        match reading.result {
-                            Ok(windows) => save_limits_at(
-                                a,
-                                reading.provider,
-                                &target,
-                                windows,
-                                reading.at.saturating_mul(1000),
-                            ),
-                            Err(msg) => {
-                                errors.push(format!("{}: {msg}", reading.provider.label()));
-                            }
-                        }
-                    }
-                    a.window.set_usage_message(errors.join(" · ").into());
-                }
-                Err(e) => a
-                    .window
-                    .set_usage_message(format!("Could not check: {e}").into()),
-            }
-            if selected(a).0 == target {
-                show(a);
-            }
-            a.show_footer();
+            a.window.set_usage_message(message.into());
         });
     });
 }
@@ -416,11 +512,125 @@ mod tests {
 
     #[test]
     fn the_vm_probe_uses_direct_commands_without_model_prompt() {
-        let script = remote_script();
+        let script = remote_script(&P::ALL);
         assert!(script.contains("claude -p --setting-sources=user --strict-mcp-config --no-session-persistence --output-format stream-json --verbose /usage"));
         assert!(!script.contains("--model"));
         assert!(script.contains("codex app-server"));
         assert!(script.contains("agy usage --json"));
+        let only_agy = remote_script(&[P::Antigravity]);
+        assert!(only_agy.contains("agy usage --json"));
+        assert!(!only_agy.contains("claude -p") && !only_agy.contains("codex app-server"));
+    }
+
+    /// Alla avsnitt, i leverantörsordning.
+    fn parse_remote_output(text: &str, now: i64) -> Vec<Reading> {
+        let mut sections = Sections::default();
+        let mut readings: Vec<_> = text
+            .lines()
+            .filter_map(|line| sections.line(line, now))
+            .collect();
+        readings.sort_by_key(|r| P::ALL.iter().position(|p| *p == r.provider));
+        readings
+    }
+
+    #[test]
+    fn a_section_is_only_read_when_complete() {
+        let mut sections = Sections::default();
+        let start = format!("{SECTION_PREFIX}agy");
+        assert!(sections.line(&start, 1).is_none());
+        assert!(sections.line(MISSING_MARKER, 1).is_none());
+        let reading = sections.line(&format!("{END_PREFIX}agy"), 1).unwrap();
+        assert_eq!(reading, adapter_usage::not_installed(P::Antigravity, 1));
+    }
+
+    #[cfg(unix)]
+    fn fake_cli(bin: &std::path::Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_sections_arrive_as_they_finish_without_interleaving() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // Stora svar, långt över PIPE_BUF.
+        let noise = |c: char| {
+            format!(
+                "awk 'BEGIN {{ for (i = 0; i < 3000; i++) print \"{}\" }}'",
+                c.to_string().repeat(100)
+            )
+        };
+        // Claude blir klar först när testet har sett de två andra.
+        fake_cli(
+            &bin,
+            "claude",
+            &format!(
+                "n=0; while [ ! -f \"$HOME/go\" ]; do [ $n -lt 200 ] || exit 1; sleep 0.05; n=$((n+1)); done\n{}",
+                noise('C')
+            ),
+        );
+        fake_cli(
+            &bin,
+            "codex",
+            &format!(
+                "{}\nprintf '%s\\n' '{{\"id\":2,\"result\":{{\"rateLimits\":{{\"primary\":{{\"usedPercent\":15,\"windowDurationMins\":300}}}}}}}}'\ncat >/dev/null",
+                noise('X')
+            ),
+        );
+        fake_cli(&bin, "agy", &noise('A'));
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", r#"eval "$(cat)""#])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(remote_script(&P::ALL).as_bytes())
+            .unwrap();
+        let mut sections = Sections::default();
+        let mut order = Vec::new();
+        let mut current = None;
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if let Some(name) = line.strip_prefix(SECTION_PREFIX) {
+                current = Some(name.to_owned());
+            } else if line.starts_with(['A', 'C', 'X']) {
+                let expected = match current.as_deref() {
+                    Some("claude") => 'C',
+                    Some("codex") => 'X',
+                    Some("agy") => 'A',
+                    other => panic!("noise in {other:?}"),
+                };
+                assert_eq!(line, expected.to_string().repeat(100));
+            }
+            if let Some(reading) = sections.line(&line, 1) {
+                order.push(reading.provider);
+                if order.len() == 2 {
+                    std::fs::write(home.join("go"), "").unwrap();
+                }
+            }
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[2], P::Claude);
+        for name in ["claude", "codex", "agy"] {
+            assert!(sections.parts[name].lines().count() >= 3000, "{name}");
+        }
     }
 
     #[cfg(unix)]
@@ -497,7 +707,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(remote_script().as_bytes())
+                .write_all(remote_script(&P::ALL).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(

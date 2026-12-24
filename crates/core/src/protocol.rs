@@ -312,6 +312,13 @@ pub enum ClientMsg {
         /// New clients send `false` so older daemons do not run a Haiku prompt.
         #[serde(default)]
         check_claude: bool,
+        /// Svara direkt med sparade värden och sedan efter varje leverantör. Utan den kommer
+        /// ett enda, fullständigt svar.
+        #[serde(default)]
+        stream: bool,
+        /// Kontrollera även leverantörer som lästes nyligen.
+        #[serde(default)]
+        force: bool,
     },
     ListDir {
         #[serde(default)]
@@ -548,6 +555,9 @@ pub enum ServerMsg {
     Usage {
         #[serde(default)]
         providers: Vec<ProviderUsage>,
+        /// Leverantörer som fortfarande kontrolleras. Tom betyder att svaret är det sista.
+        #[serde(default)]
+        pending: Vec<Provider>,
     },
     Dir {
         #[serde(default)]
@@ -828,18 +838,51 @@ mod tests {
         assert_eq!(
             request,
             ClientMsg::Usage {
-                check_claude: false
+                check_claude: false,
+                stream: false,
+                force: false,
             }
         );
         let response: ServerMsg =
             serde_json::from_str(r#"{"type":"usage","providers":[{"provider":"claude"}]}"#)
                 .unwrap();
-        let ServerMsg::Usage { providers } = response else {
+        let ServerMsg::Usage { providers, pending } = response else {
             panic!()
         };
+        // En äldre daemon skickar ingen `pending`: svaret är slutgiltigt.
+        assert!(pending.is_empty());
         assert_eq!(providers[0].checked_at, 0);
         assert!(providers[0].windows.is_empty());
         assert_eq!(providers[0].tokens_7d, TokenTotals::default());
+    }
+
+    #[test]
+    fn usage_stays_compatible_with_older_peers() {
+        // En äldre daemon läser bara de fält den känner till.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldClientMsg {
+            Usage {
+                #[serde(default)]
+                check_claude: bool,
+            },
+        }
+        let new = ClientMsg::Usage {
+            check_claude: false,
+            stream: true,
+            force: true,
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        let OldClientMsg::Usage { check_claude } = serde_json::from_str(&json).unwrap();
+        assert!(!check_claude);
+        assert_eq!(serde_json::from_str::<ClientMsg>(&json).unwrap(), new);
+
+        let reply = ServerMsg::Usage {
+            providers: vec![],
+            pending: vec![Provider::Codex],
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), reply);
     }
 
     #[test]

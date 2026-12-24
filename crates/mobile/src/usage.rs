@@ -1,8 +1,10 @@
 use crate::{Phone, UsageBar, UsageCard};
-use sc_core::{LimitWindow, protocol::ProviderUsage};
-use slint::{ModelRc, VecModel};
+use sc_core::{LimitWindow, Provider, protocol::ProviderUsage};
+use slint::{Model, ModelRc, VecModel};
 
 pub const UPDATE: &str = "Update the VM's agent service to see usage";
+const CHECKING: &str = "Checking…";
+const NEVER: &str = "Never checked";
 
 fn tokens(n: u64) -> String {
     match n {
@@ -41,13 +43,28 @@ fn reset(at: Option<i64>, now: i64) -> String {
     }
 }
 
-pub fn show(w: &Phone, providers: &[ProviderUsage]) {
+/// Slutar vänta: korten står kvar, men inget kontrolleras längre.
+pub fn stop(w: &Phone) {
+    w.set_usage_busy(false);
+    let cards = w.get_usage_cards();
+    for i in 0..cards.row_count() {
+        if let Some(mut card) = cards.row_data(i)
+            && card.checked == CHECKING
+        {
+            card.checked = NEVER.into();
+            cards.set_row_data(i, card);
+        }
+    }
+}
+
+pub fn show(w: &Phone, providers: &[ProviderUsage], pending: &[Provider]) {
     let now = sc_core::now();
     let cards = providers
         .iter()
         .map(|p| {
             let age = match now - p.checked_at {
-                _ if p.checked_at == 0 => "Never checked".into(),
+                _ if p.checked_at == 0 && pending.contains(&p.provider) => CHECKING.into(),
+                _ if p.checked_at == 0 => NEVER.into(),
                 ..60 => "Checked just now".into(),
                 60..3600 => format!("Checked {} min ago", (now - p.checked_at) / 60),
                 3600..86400 => format!("Checked {} h ago", (now - p.checked_at) / 3600),

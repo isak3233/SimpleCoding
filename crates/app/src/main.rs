@@ -405,9 +405,9 @@ fn wire(w: &MainWindow) {
         with_app(usage::open);
     });
     w.on_show_usage(|| {
-        with_app(|a| usage::show(a));
+        with_app(usage::switch);
     });
     w.on_refresh_usage(|| {
-        with_app(usage::refresh);
+        with_app(|a| usage::refresh(a, true));
     });
 }
