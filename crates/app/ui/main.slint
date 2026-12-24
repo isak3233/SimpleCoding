@@ -1208,6 +1208,11 @@ export component MainWindow inherits Window {
         return chat-list.content-y;
     }
 
+    // Avståndet från innehållets början till där chatten faktiskt ritas.
+    public function chat-top-offset() -> length {
+        return chat-zoom.absolute-position.y - chat-list.absolute-position.y - chat-list.content-y;
+    }
+
     public function chat-scroll-height() -> length {
         return chat-list.content-height;
     }
@@ -1841,6 +1846,8 @@ export component MainWindow inherits Window {
                             }
                         }
                         chat-zoom := TouchArea {
+                            // Annars centreras en kort chat i innehållet och toppen klipps bort.
+                            y: 0px;
                             height: max(chat-history.preferred-height, chat-list.visible-height);
                             width: chat-list.visible-width;
                             scroll-event(e) => {

@@ -95,6 +95,8 @@ fn mode_and_plan_views(
                 (at - bottom).abs() < 1.0,
                 "{name}: chat at {at}, not at its end {bottom}"
             );
+            let top = w.invoke_chat_top_offset();
+            ensure!(top.abs() < 1.0, "{name}: chat drawn {top} px from its top");
             save(&format!("{name}-{theme}.png"))?;
         }
         Ok(())
