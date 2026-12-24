@@ -1224,7 +1224,7 @@ mod queues {
         let id = run.session_id;
         d.start(run.clone()).unwrap();
         add(&d, id, "later");
-        d.delete_session(id).unwrap();
+        d.delete_session(id, false).unwrap();
         let logged = events(&d, id).len();
         wait_for(|| d.running().is_empty());
         // Körningens slut och kön får inte väcka den.
@@ -1243,6 +1243,100 @@ mod queues {
         assert!(sessions.is_empty());
         assert_eq!(deleted, [id]);
     }
+    #[test]
+    fn a_delete_erases_the_history_unless_it_is_kept() {
+        fake_agents();
+        let d = Daemon::new(&tmp("erase"), None).unwrap();
+        let [erased, kept] = [spec("hej"), spec("hej")].map(|run| {
+            let id = run.session_id;
+            d.start(run).unwrap();
+            id
+        });
+        wait_for(|| d.running().is_empty());
+        let late = |id: Uuid| {
+            d.emit(id, Provider::Claude, |seq| ServerMsg::Done {
+                at: 0,
+                session_id: id,
+                seq,
+                status: RunStatus::Done,
+            })
+        };
+        let side = sc_core::side::side_id(erased);
+        let summary = sc_core::summary::summary_id(erased);
+        late(side);
+        late(summary);
+        assert!(!events(&d, side).is_empty() && !events(&d, summary).is_empty());
+
+        // En chat som en äldre app raderade: bara borta ur listan.
+        d.delete_session(kept, true).unwrap();
+        assert!(!events(&d, kept).is_empty());
+        d.delete_session(erased, false).unwrap();
+        for id in [erased, side, summary] {
+            assert!(events(&d, id).is_empty());
+            // Sena händelser väcker den inte.
+            late(id);
+            assert!(events(&d, id).is_empty());
+        }
+        let ServerMsg::Sessions { sessions, deleted } = d.sessions_msg() else {
+            panic!("no sessions")
+        };
+        assert!(sessions.is_empty());
+        assert!(deleted.len() == 2 && deleted.contains(&erased) && deleted.contains(&kept));
+    }
+    #[test]
+    fn turning_full_access_off_holds_the_queue_for_the_next_turn() {
+        fake_agents();
+        let d = Daemon::new(&tmp("yolo"), None).unwrap();
+        let mut run = spec("WAIT");
+        run.yolo = true;
+        let id = run.session_id;
+        d.start(run).unwrap();
+        let settings = sc_core::protocol::ChatSettings {
+            model: Some("other".into()),
+            effort: Some("high".into()),
+            yolo: Some(false),
+            ..Default::default()
+        };
+        d.set_settings(id, settings).unwrap();
+        add(&d, id, "next");
+        // Inte in i turen med Full access.
+        assert_eq!(queue(&d, id), owned(&[("next", false)]));
+        wait_for(|| d.running().is_empty() && queue(&d, id).is_empty());
+        assert_eq!(
+            story(&d, id),
+            ["WAIT", "reply", "Done", "next", "reply", "Done"]
+        );
+        let ServerMsg::Sessions { sessions, .. } = d.sessions_msg() else {
+            panic!("no sessions")
+        };
+        let s = &sessions[0];
+        assert!(!s.yolo);
+        assert_eq!(s.model.as_deref(), Some("other"));
+        assert_eq!(s.effort.as_deref(), Some("high"));
+
+        // Går workflowet inte att läsa gäller resten ändå.
+        let settings = sc_core::protocol::ChatSettings {
+            workflow: Some("missing".into()),
+            yolo: Some(true),
+            ..Default::default()
+        };
+        assert!(d.set_settings(id, settings).is_err());
+        assert!(d.log.lock().unwrap().template(id).unwrap().unwrap().yolo);
+
+        // Standardmodell och inget workflow.
+        let settings = sc_core::protocol::ChatSettings {
+            model: Some(String::new()),
+            workflow: Some(String::new()),
+            ..Default::default()
+        };
+        d.set_settings(id, settings).unwrap();
+        let t = d.log.lock().unwrap().template(id).unwrap().unwrap();
+        assert_eq!(t.model, None);
+        assert_eq!(
+            t.instructions.as_deref(),
+            Some(sc_core::workflows::format_instructions(None).as_str())
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1258,7 +1352,37 @@ fn delete_is_broadcast_and_refuses_a_new_start() {
     let id = run.session_id;
     send(&mut phone, &ClientMsg::Start { run: run.clone() });
     until_done(&mut phone);
-    send(&mut phone, &ClientMsg::DeleteSession { session_id: id });
+    // Bytet av inställningar bekräftas, så att klienten vet att det går att köa.
+    send(
+        &mut phone,
+        &ClientMsg::SetSettings {
+            session_id: id,
+            settings: sc_core::protocol::ChatSettings {
+                effort: Some("high".into()),
+                ..Default::default()
+            },
+        },
+    );
+    loop {
+        match recv(&mut phone) {
+            ServerMsg::SettingsSaved { session_id } => break assert_eq!(session_id, id),
+            ServerMsg::Sessions { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    for ws in [&mut phone, &mut desktop] {
+        let ServerMsg::Sessions { sessions, .. } = recv(ws) else {
+            panic!("expected Sessions")
+        };
+        assert_eq!(sessions[0].effort.as_deref(), Some("high"));
+    }
+    send(
+        &mut phone,
+        &ClientMsg::DeleteSession {
+            session_id: id,
+            keep_history: false,
+        },
+    );
     for ws in [&mut phone, &mut desktop] {
         let ServerMsg::Sessions { sessions, deleted } = recv(ws) else {
             panic!("expected Sessions")
@@ -2177,6 +2301,7 @@ mod helper_chats {
             &mut ws,
             &ClientMsg::DeleteSession {
                 session_id: s.leader,
+                keep_history: false,
             },
         );
         loop {

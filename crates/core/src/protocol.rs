@@ -346,6 +346,11 @@ pub enum ClientMsg {
         session_id: Uuid,
         mode: RunMode,
     },
+    /// Byter modell, nivå, workflow eller Full access för chattens köade meddelanden.
+    SetSettings {
+        session_id: Uuid,
+        settings: ChatSettings,
+    },
     Cancel {
         session_id: Uuid,
     },
@@ -364,6 +369,9 @@ pub enum ClientMsg {
     /// Stoppar chatten och tar bort den för alltid. Svaret är `Sessions` till alla.
     DeleteSession {
         session_id: Uuid,
+        /// Bara gravstenen: historiken finns kvar. För chattar raderade av äldre appar.
+        #[serde(default)]
+        keep_history: bool,
     },
     Workflow {
         op: WorkflowOp,
@@ -397,6 +405,10 @@ impl ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// Svar på `SetSettings`: daemonen har bytet. En äldre daemon svarar med ett fel.
+    SettingsSaved {
+        session_id: Uuid,
+    },
     ComputerApprovalAnswer {
         request_id: Uuid,
         session_id: Uuid,

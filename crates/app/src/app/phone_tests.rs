@@ -176,12 +176,16 @@ fn vm_queue_outbox_and_deletes() {
     let deletes = |rx: &std::sync::mpsc::Receiver<ClientMsg>| {
         rx.try_iter()
             .filter_map(|m| match m {
-                ClientMsg::DeleteSession { session_id } => Some(session_id),
+                ClientMsg::DeleteSession {
+                    session_id,
+                    keep_history,
+                } => Some((session_id, keep_history)),
                 _ => None,
             })
             .collect::<Vec<_>>()
     };
-    for expected in [vec![old], vec![]] {
+    // Raderad av en äldre version: bara gömd, historiken är kvar.
+    for expected in [vec![(old, true)], vec![]] {
         let msg = ServerMsg::Sessions {
             sessions: vec![info(old)],
             deleted: vec![],
@@ -226,7 +230,27 @@ fn vm_queue_outbox_and_deletes() {
     let other_id = other.id;
     app.insert_chat(other).unwrap();
     app.delete_chat(other_id);
-    assert_eq!(deletes(&rx), [other_id]);
+    assert_eq!(deletes(&rx), [(other_id, false)]);
+
+    // Raderad utan anslutning: historiken tas bort när det går, även om en annan dator
+    // hann gömma chatten först.
+    app.remote.forget("vm");
+    let offline = [(); 2].map(|_| {
+        let s = Session::new(&project, Provider::Claude);
+        let id = s.id;
+        app.insert_chat(s).unwrap();
+        app.delete_chat(id);
+        id
+    });
+    let rx = remote::connect_for_test(&mut app, "vm");
+    for expected in [vec![(offline[0], false), (offline[1], false)], vec![]] {
+        let msg = ServerMsg::Sessions {
+            sessions: vec![info(offline[0])],
+            deleted: vec![offline[1]],
+        };
+        remote::handle_for_test(&mut app, "vm", msg);
+        assert_eq!(deletes(&rx), expected);
+    }
 
     // Telefonen raderar en chat på datorn.
     let msg = ServerMsg::ComputerDelete {
@@ -236,6 +260,141 @@ fn vm_queue_outbox_and_deletes() {
     assert!(app.session(local.id).is_some());
     remote::handle_for_test(&mut app, "vm", msg);
     assert!(app.session(local.id).is_none());
+}
+
+#[test]
+fn vm_settings_and_old_daemons() {
+    use crate::remote::{self, outbox};
+    use sc_core::protocol::{ClientMsg, ServerMsg};
+    if !in_child("vm_settings_and_old_daemons") {
+        return;
+    }
+    let store = Store::in_memory().unwrap();
+    let project = Project::new("/srv/repo", Target::Remote { name: "vm".into() });
+    store.upsert_project(&project).unwrap();
+    let chat = || {
+        let mut s = Session::new(&project, Provider::Claude);
+        s.yolo = true;
+        store.upsert_session(&s).unwrap();
+        s.id
+    };
+    let (id, plan) = (chat(), chat());
+    let config = Config {
+        targets: sc_core::config::targets_from_text("vm -").unwrap(),
+        ..Default::default()
+    };
+    let mut app = App::new(MainWindow::new().unwrap(), store, config);
+    let rx = remote::connect_for_test(&mut app, "vm");
+    let sent = |rx: &std::sync::mpsc::Receiver<ClientMsg>| rx.try_iter().collect::<Vec<_>>();
+    let added = |msgs: &[ClientMsg]| {
+        msgs.iter()
+            .filter(|m| matches!(m, ClientMsg::QueueAdd { .. }))
+            .count()
+    };
+    let snapshot = |app: &mut App, session_id, received| {
+        let msg = ServerMsg::Queue {
+            session_id,
+            items: vec![],
+            received,
+        };
+        remote::handle_for_test(app, "vm", msg);
+    };
+    let error = |app: &mut App, variant: &str| {
+        let message = format!("invalid message: unknown variant `{variant}`, expected `archive`");
+        remote::handle_for_test(app, "vm", ServerMsg::Error { message });
+    };
+
+    // Full access stängs av under en körning: VM:en får veta det direkt, och det nya
+    // meddelandet väntar på svaret.
+    app.select_chat(id);
+    app.send("work");
+    assert!(app.runs.contains_key(&id));
+    snapshot(&mut app, id, Some(vec![]));
+    sent(&rx);
+    app.yolo_toggled(false);
+    assert!(matches!(
+        &sent(&rx)[..],
+        [ClientMsg::SetSettings { session_id, settings }]
+            if *session_id == id && settings.yolo == Some(false) && settings.workflow.is_none()
+    ));
+    app.send("next");
+    assert_eq!(added(&sent(&rx)), 0);
+    let saved = ServerMsg::SettingsSaved { session_id: id };
+    remote::handle_for_test(&mut app, "vm", saved);
+    snapshot(&mut app, id, Some(vec![]));
+    assert_eq!(added(&sent(&rx)), 1);
+
+    // Modell och nivå likaså.
+    app.model_edited("opus");
+    app.pick_effort(1);
+    let msgs = sent(&rx);
+    assert!(matches!(
+        &msgs[..],
+        [ClientMsg::SetSettings { .. }, ClientMsg::SetSettings { settings, .. }]
+            if settings.model.as_deref() == Some("opus") && settings.effort.is_some()
+    ));
+    // En äldre daemon: meddelandet köas inte, och bytet skickas igen efter en återanslutning.
+    error(&mut app, "set_settings");
+    assert_eq!(app.window.get_status_text(), remote::NO_SETTINGS);
+    app.send("never");
+    assert_eq!(added(&sent(&rx)), 0);
+    assert!(
+        !outbox::load(&app.store, id)
+            .0
+            .iter()
+            .any(|m| m.text == "never")
+    );
+    app.remote.forget("vm");
+    let rx = remote::connect_for_test(&mut app, "vm");
+    assert!(
+        sent(&rx)
+            .iter()
+            .any(|m| matches!(m, ClientMsg::SetSettings { .. }))
+    );
+
+    // Plan-läge: före VM:ens första kö köas inget, och en kö utan `received` säger att
+    // daemonen är för gammal.
+    app.set_mode(plan, RunMode::Plan);
+    app.enqueue(plan, "first".into(), Source::User);
+    assert_eq!(added(&sent(&rx)), 0);
+    snapshot(&mut app, plan, None);
+    assert_eq!(added(&sent(&rx)), 0);
+    assert!(remote::lacks_plan(&app, "vm"));
+    app.enqueue(plan, "second".into(), Source::User);
+    assert_eq!(added(&sent(&rx)), 0);
+    assert!(
+        !outbox::load(&app.store, plan)
+            .0
+            .iter()
+            .any(|m| m.text == "second")
+    );
+
+    // En körande hjälpagent på en äldre daemon får ingen körning som aldrig slutar.
+    let mut task = sc_core::Task {
+        id: Uuid::new_v4(),
+        session_id: id,
+        provider: Provider::Claude,
+        model: None,
+        prompt: "help".into(),
+        status: RunStatus::Running,
+        result: String::new(),
+        log: String::new(),
+        created_at: 0,
+        updated_at: 0,
+        workdir: "/srv/repo".into(),
+        worktree: None,
+    };
+    app.store.upsert_task(&task).unwrap();
+    app.select_task(task.id);
+    assert!(app.has_run(task.id));
+    snapshot(&mut app, task.id, None);
+    assert!(!app.has_run(task.id));
+    assert!(app.read_only_helpers.contains(&task.id));
+    assert_eq!(app.session(task.id).unwrap().status, RunStatus::Running);
+    task.status = RunStatus::Done;
+    task.updated_at = 1;
+    remote::handle_for_test(&mut app, "vm", ServerMsg::Task { task: task.clone() });
+    assert_eq!(app.session(task.id).unwrap().status, RunStatus::Done);
 }
 
 #[test]

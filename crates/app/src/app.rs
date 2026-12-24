@@ -893,6 +893,9 @@ impl App {
     pub fn model_edited(&mut self, text: &str) {
         let Some(id) = self.current else { return };
         let model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
+        if self.session(id).is_none_or(|s| s.model == model) {
+            return;
+        }
         if let Ok(s) = self.store.update_session(id, |s| s.model = model)
             && let Some(x) = self
                 .sessions
@@ -902,6 +905,14 @@ impl App {
         {
             *x = s;
             self.show_in_use();
+            self.send_settings(id, false);
+        }
+    }
+
+    /// VM:en behöver bytet för meddelanden som står i kö.
+    pub(crate) fn send_settings(&mut self, id: Uuid, workflow: bool) {
+        if let Some(vm) = self.vm_of(id) {
+            crate::remote::settings_changed(self, &vm, id, workflow);
         }
     }
 
@@ -933,6 +944,7 @@ impl App {
     pub fn yolo_toggled(&mut self, on: bool) {
         let Some(id) = self.current else { return };
         self.update_session(id, |s| s.yolo = on);
+        self.send_settings(id, false);
         self.info(
             id,
             if on {

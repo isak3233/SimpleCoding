@@ -28,6 +28,43 @@ impl EventLog {
         )?;
         Ok(())
     }
+    pub(super) fn set_settings(
+        &self,
+        id: Uuid,
+        s: &sc_core::protocol::ChatSettings,
+        instructions: Option<String>,
+    ) -> anyhow::Result<()> {
+        let Some(mut spec) = self.template(id)? else {
+            return Ok(());
+        };
+        // `""` är standardmodellen eller -nivån.
+        let or_default = |v: &String| Some(v.clone()).filter(|v| !v.is_empty());
+        if let Some(model) = &s.model {
+            spec.model = or_default(model);
+        }
+        if let Some(effort) = &s.effort {
+            spec.effort = or_default(effort);
+        }
+        if let Some(mode) = s.mode {
+            spec.mode = mode;
+        }
+        if let Some(yolo) = s.yolo {
+            spec.yolo = yolo;
+        }
+        if instructions.is_some() {
+            spec.instructions = instructions;
+        }
+        self.0.execute(
+            "UPDATE sessions SET template=?, model=?, yolo=? WHERE session_id=?",
+            params![
+                serde_json::to_string(&spec)?,
+                spec.model,
+                spec.yolo,
+                id.to_string()
+            ],
+        )?;
+        Ok(())
+    }
     pub(super) fn template(&self, id: Uuid) -> anyhow::Result<Option<RunSpec>> {
         let row = self
             .0
@@ -148,14 +185,12 @@ impl Daemon {
     /// turen bekräftat att den läst dem (`delivered`).
     fn hand_over(&self, id: Uuid, run: &Run, q: &mut Queue) -> anyhow::Result<bool> {
         // Valdes plan-läge efter att turen startade får texten inte in i den, för
-        // turen får ändra filer. Den väntar och startar en plan-tur.
-        let hold = run.mode != RunMode::Plan
-            && self
-                .log
-                .lock()
-                .unwrap()
-                .template(id)?
-                .is_some_and(|t| t.mode == RunMode::Plan);
+        // turen får ändra filer. Den väntar och startar en plan-tur. Samma sak när Full
+        // access stängts av under en tur med det.
+        let template = self.log.lock().unwrap().template(id)?;
+        let hold = template.is_some_and(|t| {
+            (run.mode != RunMode::Plan && t.mode == RunMode::Plan) || (run.yolo && !t.yolo)
+        });
         if run.provider != sc_core::Provider::Claude || run.compact || hold {
             return Ok(false);
         }

@@ -741,6 +741,10 @@ struct App {
     custom_model: bool,
     /// Ett byte som datorn kan säga nej till.
     settings_pending: Option<Uuid>,
+    /// Daemonen känner inte till `SetSettings`.
+    lacks_settings: bool,
+    /// Plan-turen som inte visat sig än: chatt, text och utkastet den kom från.
+    plan_sent: Option<(Uuid, String, Option<compose::Draft>)>,
     delete_guard: sc_core::DeleteGuard,
     /// Chatten som dialogen frågar om.
     delete_asked: Option<Uuid>,
@@ -783,6 +787,8 @@ impl App {
             creating: None,
             custom_model: false,
             settings_pending: None,
+            lacks_settings: false,
+            plan_sent: None,
             delete_guard: Default::default(),
             delete_asked: None,
             draft_saved: std::time::Instant::now(),
@@ -1267,6 +1273,9 @@ impl App {
             } => (*session_id, *seq),
             _ => return Ok(()),
         };
+        if self.plan_sent.as_ref().is_some_and(|p| p.0 == id) {
+            self.plan_sent = None;
+        }
         self.confirm_sent(&msg)?;
         if self.wf.is_ai_run(id) {
             self.wf_ai_event(w, msg);
@@ -1448,6 +1457,8 @@ impl App {
                     for msg in requests {
                         self.send(msg);
                     }
+                    // Före omsändningen av köade meddelanden.
+                    self.resend_settings();
                     self.prepare_resend();
                     self.send(ClientMsg::List);
                     self.send(ClientMsg::ModelCatalog);
@@ -1615,7 +1626,22 @@ impl App {
                     self.vm_models = catalog;
                     self.show_config(w);
                 }
+                Update::Data(ServerMsg::SettingsSaved { session_id }) => {
+                    if let Err(e) = self.settings_saved(session_id) {
+                        w.set_problem(e.to_string().into());
+                    }
+                }
                 // Före övriga fel: daemonens svar räknar upp alla meddelanden.
+                Update::Data(ServerMsg::Error { message })
+                    if message.contains("unknown variant `set_settings`") =>
+                {
+                    self.lacks_settings = true;
+                    // Utan körning går bytet med nästa meddelande ändå.
+                    let id = self.chat.as_ref().map(|c| c.info.session_id);
+                    if w.get_running() && id.is_some_and(|id| self.unsaved_settings(id)) {
+                        w.set_problem(compose::NO_SETTINGS.into());
+                    }
+                }
                 Update::Data(ServerMsg::Error { message })
                     if message.contains("unknown variant `computer_settings`")
                         || message.contains("unknown variant `start_plan`")
@@ -1626,6 +1652,11 @@ impl App {
                     self.sending_state = None;
                     w.set_sending(false);
                     w.set_running(false);
+                    if message.contains("unknown variant `start_plan`")
+                        && let Err(e) = self.restore_plan(w)
+                    {
+                        eprintln!("Cannot restore the draft: {e}");
+                    }
                     w.set_problem("Update the VM's agent service to use these settings".into());
                 }
                 // Först: felet för ett okänt meddelande räknar upp alla andra.
