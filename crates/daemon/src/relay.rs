@@ -179,6 +179,7 @@ impl Hub {
             | C::ComputerCancel { computer_id, .. }
             | C::ComputerArchive { computer_id, .. }
             | C::ComputerDelete { computer_id, .. }
+            | C::ComputerSettings { computer_id, .. }
             | C::ComputerWorkflow { computer_id, .. } => {
                 let Some(c) = self.computers.get(&computer_id).filter(|c| c.info.online) else {
                     self.send(
@@ -252,6 +253,15 @@ impl Hub {
                     C::ComputerDelete { session_id, .. } => S::ComputerDelete {
                         request_id,
                         session_id,
+                    },
+                    C::ComputerSettings {
+                        session_id,
+                        settings,
+                        ..
+                    } => S::ComputerSettings {
+                        request_id,
+                        session_id,
+                        settings,
                     },
                     C::ComputerWorkflow { op, .. } => S::ComputerWorkflow { request_id, op },
                     _ => {

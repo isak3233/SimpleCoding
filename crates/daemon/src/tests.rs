@@ -1712,6 +1712,23 @@ fn relay_routes_computer_archive_to_online_desktop() {
         recv(&mut desktop),
         ServerMsg::ComputerDelete { session_id: got, .. } if got == session_id
     ));
+    let settings = sc_core::protocol::ChatSettings {
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    send(
+        &mut phone,
+        &ClientMsg::ComputerSettings {
+            computer_id,
+            session_id,
+            settings: settings.clone(),
+        },
+    );
+    assert!(matches!(
+        recv(&mut desktop),
+        ServerMsg::ComputerSettings { session_id: got, settings: sent, .. }
+            if got == session_id && sent == settings
+    ));
 }
 
 fn seed_task(

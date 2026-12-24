@@ -168,6 +168,10 @@ fn vm_queue_outbox_and_deletes() {
         archived_at: None,
         helper_total: 0,
         helper_running: 0,
+        effort: None,
+        workflow: None,
+        used_model: None,
+        used_effort: None,
     };
     let deletes = |rx: &std::sync::mpsc::Receiver<ClientMsg>| {
         rx.try_iter()

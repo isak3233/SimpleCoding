@@ -77,14 +77,7 @@ fn codex_effort(effort: &str) -> String {
     }
 }
 
-/// Resonemangsnivåer som respektive CLI tar emot (utan "Default").
-pub fn efforts(provider: Provider) -> &'static [&'static str] {
-    match provider {
-        Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
-        Provider::Codex => &["minimal", "low", "medium", "high", "xhigh"],
-        Provider::Antigravity => &["low", "medium", "high", "xhigh", "max"],
-    }
-}
+pub use sc_core::models::efforts;
 
 /// Namnet på MCP-servern som ger ledaren delegeringsverktygen.
 pub const MCP_NAME: &str = "simplecoding";

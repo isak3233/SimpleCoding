@@ -1224,6 +1224,15 @@ pub fn refresh_relay(app: &mut App) {
     let mut sessions = relay::sessions(app.sessions(), &owned);
     for s in &mut sessions {
         s.needs_approval = app.needs_approval(s.session_id);
+        // Bara för chatten telefonen har öppen: frågan går till databasen.
+        if app
+            .remote
+            .connections
+            .get(&t.name)
+            .is_some_and(|c| c.relay.watching(s.session_id))
+        {
+            (s.used_model, s.used_effort) = app.used_now(s.session_id);
+        }
         let (total, running) = app.task_counts_for(s.session_id);
         s.helper_total = total as u32;
         s.helper_running = running as u32;
@@ -1242,13 +1251,17 @@ pub fn refresh_relay(app: &mut App) {
         let Ok(projects) = relay::own_projects(&app.store) else {
             return;
         };
-        let caps = relay::capabilities(
+        let mut caps = relay::capabilities(
             &projects,
             &app.catalog,
             app.config.allow_phone_yolo,
             app.config.allow_phone_approvals,
             app.config.allow_phone_workflows,
         );
+        for p in &mut caps.providers {
+            (p.default_model, p.default_effort) =
+                app.store.default_model(&sc_core::Target::Local, p.provider);
+        }
         if c.relay.capabilities.as_ref() != Some(&caps) {
             match relay::registration(&app.store, caps.clone()) {
                 Ok(msg) => {
@@ -1395,7 +1408,10 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         });
         return;
     }
-    if !matches!(action, Action::Archive(_) | Action::Delete) {
+    if !matches!(
+        action,
+        Action::Archive(_) | Action::Delete | Action::Settings(_)
+    ) {
         c.relay.watch(id);
     }
     let Some(s) = stored else { return };
@@ -1428,6 +1444,15 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
         Action::Cancel => app.stop_chat(id),
         Action::Archive(archived) => app.archive_chat(id, archived),
         Action::Delete => app.delete_chat(id),
+        Action::Settings(settings) => {
+            if let Err(message) = app.apply_phone_settings(id, settings) {
+                let _ = tx.send(ClientMsg::ComputerError {
+                    request_id,
+                    message: message.into(),
+                });
+            }
+            refresh_relay(app);
+        }
     }
 }
 

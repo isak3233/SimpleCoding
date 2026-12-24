@@ -13,6 +13,163 @@ impl Platform for Headless {
     }
 }
 
+/// Borttagning, ny chat, inställningsarket, kön och planen, smalt och normalt.
+fn features(w: &Phone, dir: &Path) -> Result<()> {
+    let data = dir.join("state");
+    fs::create_dir_all(&data)?;
+    let save = |name: &str| -> Result<()> {
+        // Två varv: listor och mått hinner sätta sig.
+        for _ in 0..2 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        let pixels = w.window().take_snapshot()?;
+        image::save_buffer(
+            dir.join(name),
+            pixels.as_bytes(),
+            pixels.width(),
+            pixels.height(),
+            image::ColorType::Rgba8,
+        )?;
+        Ok(())
+    };
+    for (width, height, size) in [(360, 720, "360"), (412, 915, "412")] {
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            w.window().set_size(slint::PhysicalSize::new(width, height));
+            let tag = format!("{size}-{theme}.png");
+            let mut a = App::new(
+                Settings::default(),
+                data.join("settings.json"),
+                tokio::runtime::Runtime::new()?,
+            );
+            w.set_online(true);
+            w.set_problem("".into());
+            w.set_toast_text("".into());
+            w.set_note("".into());
+            w.set_show_note(false);
+            let mut long = session("/home/alex/code/SimpleCoding", 0, "", false);
+            long.title = "Review the new search flow and tidy up the keyboard handling".into();
+            long.running = true;
+            let mut other = session("/home/alex/code/SimpleCoding", 2, "", false);
+            other.title = "Fix offline sync".into();
+            a.daemon = vec![long.clone(), other.clone()];
+            a.list(w);
+            a.render(w);
+            w.set_sheet_chat_id(long.session_id.to_string().into());
+            w.set_sheet_title(long.title.as_str().into());
+            w.set_sheet_archived(false);
+            w.set_sheet_can_delete(true);
+            w.set_sheet_open(true);
+            save(&format!("new-list-sheet-{tag}"))?;
+            w.set_sheet_open(false);
+            a.request_delete(w, long.session_id);
+            save(&format!("new-delete-dialog-{tag}"))?;
+            w.set_confirm_delete(false);
+
+            a.settings.draft = Some(compose::Draft {
+                place: compose::Place {
+                    path: "/home/alex/code/SimpleCoding".into(),
+                    name: "SimpleCoding".into(),
+                    ..Default::default()
+                },
+                choice: compose::Choice {
+                    model: Some("claude-opus-5-6".into()),
+                    effort: Some("high".into()),
+                    mode: sc_core::RunMode::Plan,
+                    ..Default::default()
+                },
+                text: String::new(),
+            });
+            a.open_draft(w);
+            save(&format!("new-empty-chat-{tag}"))?;
+            w.set_cfg_open(true);
+            save(&format!("new-settings-{tag}"))?;
+            a.change(w, compose::Change::Full(true))?;
+            save(&format!("new-settings-full-{tag}"))?;
+            w.set_cfg_open(false);
+            save(&format!("new-empty-chat-full-{tag}"))?;
+
+            let mut chat = Chat::new(long.clone(), Some("leader".into()), None);
+            chat.used = Some(("claude-opus-5-6".into(), Some("high".into())));
+            for (seq, event) in [
+                E::User {
+                    during_work: false,
+                    text: "Review the search panel.".into(),
+                },
+                E::Text {
+                    text: "Reading the files now.".into(),
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                chat.apply(ServerMsg::Event {
+                    at: sc_core::now(),
+                    session_id: long.session_id,
+                    seq: seq as u64 + 1,
+                    event,
+                });
+            }
+            a.open(w, chat);
+            let mut queue = sc_core::queue::Queue::default();
+            queue.add(
+                "Then fix keyboard navigation".into(),
+                sc_core::queue::Source::User,
+            );
+            queue.0[0].sent = true;
+            queue.add("Test empty searches".into(), sc_core::queue::Source::User);
+            show_queue(w, &queue.0);
+            save(&format!("new-running-queue-{tag}"))?;
+
+            show_queue(w, &[]);
+            let c = a.chat.as_mut().context("chat")?;
+            c.info.mode = sc_core::RunMode::Plan;
+            c.approvals.apply(&E::ApprovalRequested {
+                request: sc_core::ApprovalRequest {
+                    id: "plan".into(),
+                    session_id: long.session_id,
+                    tool: "ExitPlanMode".into(),
+                    summary: "Plan".into(),
+                    input_json: serde_json::json!({ "plan":
+                        "# Search panel\n\n1. Keep the selection when the list changes.\n2. Add arrow key navigation.\n3. Test empty searches.\n4. Update the guide." })
+                    .to_string(),
+                    created_at: sc_core::now(),
+                },
+            });
+            show_chat(w, c);
+            a.show_config(w);
+            save(&format!("new-plan-card-{tag}"))?;
+
+            let mut done = Chat::new(other.clone(), None, None);
+            done.info.mode = sc_core::RunMode::Plan;
+            done.apply(ServerMsg::Event {
+                at: sc_core::now(),
+                session_id: other.session_id,
+                seq: 1,
+                event: E::Text {
+                    text: "1. Retry the queue.\n2. Add a test.".into(),
+                },
+            });
+            done.apply(ServerMsg::Done {
+                at: sc_core::now(),
+                session_id: other.session_id,
+                seq: 2,
+                status: sc_core::RunStatus::Done,
+            });
+            a.open(w, done);
+            save(&format!("new-carry-out-{tag}"))?;
+            a.list(w);
+        }
+    }
+    let _ = fs::remove_dir_all(data);
+    Ok(())
+}
+
 pub fn screenshots(dir: &Path) -> Result<()> {
     slint::platform::set_platform(Box::new(Headless))?;
     fs::create_dir_all(dir)?;
@@ -141,7 +298,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         .collect::<Vec<_>>();
     usage::show(&w, &providers);
     save(7, "usage.png")?;
-    save(2, "new-chat-step1.png")?;
+    save(2, "new-chat-folder.png")?;
 
     // Folder browser screenshot (dark + light)
     let entries = vec![
@@ -179,57 +336,19 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     );
     save(5, "folder-browser.png")?;
 
-    // New chat step 2 (VM with workflow picker)
-    let vm_wf_list = vec![
-        WorkflowSummary {
-            id: "code-review".into(),
-            name: "Code Review".into(),
-            builtin: false,
-        },
-        WorkflowSummary {
-            id: "leader".into(),
-            name: "Leader".into(),
-            builtin: true,
-        },
-        WorkflowSummary {
-            id: "second-opinion".into(),
-            name: "Second opinion".into(),
-            builtin: true,
-        },
-        WorkflowSummary {
-            id: "solo".into(),
-            name: "Solo".into(),
-            builtin: true,
-        },
-    ];
-    w.set_host_id("".into());
-    w.set_selected_folder("/home/alex/code/SimpleCoding".into());
-    w.set_selected_folder_name("SimpleCoding".into());
-    new_chat::vm_agent(&w, &Default::default(), 0);
-    new_chat::vm_workflows(&w, &vm_wf_list, false);
-    w.set_new_full(false);
-    w.set_new_prompt("Add markdown rendering and folder browser tests.".into());
-    save(6, "new-chat-step2.png")?;
-    save(6, "mobile-new-chat-workflow-dark.png")?;
-    w.invoke_preview_light();
-    save(6, "mobile-new-chat-workflow-light.png")?;
-    w.invoke_preview_dark();
-    w.set_model_index(8);
-    save(6, "new-chat-version.png")?;
-    use slint::platform::{Key, PointerEventButton, WindowEvent};
-    let position = slint::LogicalPosition::new(200., 283.);
-    let button = PointerEventButton::Left;
-    w.window()
-        .dispatch_event(WindowEvent::PointerPressed { position, button });
-    w.window()
-        .dispatch_event(WindowEvent::PointerReleased { position, button });
-    save(6, "new-chat-picker.png")?;
-    w.window().dispatch_event(WindowEvent::KeyPressed {
-        text: Key::Escape.into(),
-    });
-    w.set_model_index(w.get_models().row_count() as i32 - 1);
-    w.set_new_model("my-model".into());
-    save(6, "new-chat-custom.png")?;
+    let vm_wf_list: Vec<_> = [
+        ("code-review", "Code Review", false),
+        ("leader", "Leader", true),
+        ("second-opinion", "Second opinion", true),
+        ("solo", "Solo", true),
+    ]
+    .into_iter()
+    .map(|(id, name, builtin)| WorkflowSummary {
+        id: id.into(),
+        name: name.into(),
+        builtin,
+    })
+    .collect();
 
     // Markdown-heavy chat + collapsed tool call + Side agent reply card
     let mut c = Chat::new(
@@ -628,6 +747,8 @@ pub fn screenshots(dir: &Path) -> Result<()> {
                     installed: true,
                     models,
                     model_names,
+                    default_model: None,
+                    default_effort: None,
                 }
             })
             .collect(),
@@ -639,6 +760,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         allow_approvals: true,
         allow_workflows: false,
         can_delete: true,
+        can_configure: true,
     };
     let hosts = [
         studio,
@@ -652,7 +774,6 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     ];
     new_chat::destinations(&w, &hosts);
     w.set_host_id(computer_id.to_string().into());
-    w.set_new_prompt("Review the changes to the search panel.".into());
     for suffix in ["dark", "light"] {
         if suffix == "dark" {
             w.invoke_preview_dark()
@@ -662,18 +783,9 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         save(8, &format!("where-{suffix}.png"))?;
         new_chat::projects(&w, &hosts, "")?;
         save(9, &format!("projects-{suffix}.png"))?;
-        new_chat::select(
-            &w,
-            &hosts,
-            hosts[0].capabilities.projects[0]
-                .project_id
-                .to_string()
-                .into(),
-        )?;
-        w.set_model_index(1);
-        save(6, &format!("computer-new-{suffix}.png"))?;
     }
     save(5, "folder-browser-light.png")?;
+    features(&w, dir)?;
 
     // Compact tool rows & scrolled-up down-arrow button screenshots (light and dark).
     {
@@ -845,6 +957,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         toggle_tool_run(&w, &mut mc, run_start);
 
         // Scrolled up with round down-arrow button above composer.
+        use slint::platform::WindowEvent;
         w.invoke_stick_to_bottom();
         for _ in 0..2 {
             slint::platform::update_timers_and_animations();

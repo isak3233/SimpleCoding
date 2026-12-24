@@ -202,6 +202,10 @@ impl EventLog {
             let session_id = Uuid::parse_str(&row.get::<_, String>(0)?)?;
             let provider = sc_core::Provider::from_id(&row.get::<_, String>(2)?)
                 .ok_or_else(|| anyhow::anyhow!("Unknown provider for {session_id}"))?;
+            let template = row
+                .get::<_, Option<String>>(11)?
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let field = |name| template.as_ref().and_then(|t| t[name].as_str());
             sessions.push(SessionInfo {
                 needs_approval: runs
                     .get(&session_id)
@@ -212,11 +216,11 @@ impl EventLog {
                 model: row.get(3)?,
                 title: row.get(4)?,
                 yolo: row.get(5)?,
-                mode: row
-                    .get::<_, Option<String>>(11)?
-                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                    .and_then(|t| Some(RunMode::from_id(t["mode"].as_str()?)))
-                    .unwrap_or_default(),
+                mode: field("mode").map(RunMode::from_id).unwrap_or_default(),
+                effort: field("effort").map(Into::into),
+                workflow: None,
+                used_model: None,
+                used_effort: None,
                 updated_at: row.get(6)?,
                 conversation_id: row.get(7)?,
                 archived: row.get(8)?,
