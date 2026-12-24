@@ -254,7 +254,7 @@ mörka/ljusa tema.
   `/model <id>`, `/effort <nivå>`, `/workflow <namn|none>`, `/agent <claude|codex|antigravity>`,
   `/side <anteckning>`, `/usage`, `/context`, `/queue` (`/queue clear`) och `/help`.
   Okända `/kommandon` skickas vidare till agenten (t.ex. Claude-skills).
-- **Lägen** per chat: **Manual** frågar innan verktyg körs, **Plan** låter Claude läsa och skriva en
+- **Lägen** per chat: **Manual** frågar innan verktyg körs, **Plan** låter agenten läsa och skriva en
   plan som du godkänner innan något ändras, och **Auto** arbetar utan att fråga om filändringar.
   Codex saknar Plan.
 - **Zooma chattexten** med Ctrl/Cmd och + eller -, eller Ctrl/Cmd och scrollhjulet. Ctrl/Cmd+0 återställer.
