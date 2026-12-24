@@ -395,6 +395,13 @@ fn vm_settings_and_old_daemons() {
     task.updated_at = 1;
     remote::handle_for_test(&mut app, "vm", ServerMsg::Task { task: task.clone() });
     assert_eq!(app.session(task.id).unwrap().status, RunStatus::Done);
+
+    // En daemon utan aktivitetsrapporter: tyst, och sedan skickas inga fler.
+    app.status("");
+    assert!(remote::reports_activity(&app, "vm"));
+    error(&mut app, "desktop_activity");
+    assert!(!remote::reports_activity(&app, "vm"));
+    assert_eq!(app.window.get_status_text(), "");
 }
 
 #[test]

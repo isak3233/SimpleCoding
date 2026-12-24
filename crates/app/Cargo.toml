@@ -28,6 +28,9 @@ notify-rust = "4"
 global-hotkey = "0.7"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
+
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.21"
 

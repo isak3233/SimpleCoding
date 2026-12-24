@@ -11,9 +11,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ring::signature::RsaKeyPair;
 use sc_core::protocol::PushClientConfig;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
-use std::sync::OnceLock;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Condvar, OnceLock};
 use std::time::{Duration, Instant};
 
 const PACKAGE: &str = "io.github.isak3233.simplecoding";
@@ -23,6 +22,10 @@ const SEND_URL: &str = "https://fcm.googleapis.com";
 const SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 const MAX_DEVICES: usize = 20;
 const TITLE_LIMIT: usize = 100;
+/// Så länge efter senaste tangenttrycket eller musrörelsen vid en dator hålls notiser inne.
+const HOLD: Duration = Duration::from_secs(5 * 60);
+/// Tak för både det som hålls inne och det som väntar på att skickas.
+const MAX_WAITING: usize = 64;
 
 pub(super) const TABLE: &str = "CREATE TABLE IF NOT EXISTS push_devices(
     token TEXT PRIMARY KEY, approval INTEGER NOT NULL, plan INTEGER NOT NULL,
@@ -280,6 +283,94 @@ struct Job {
     kind: Kind,
     session: Uuid,
     title: String,
+    /// Frågans id. Utan är det en avslutad tur.
+    request: Option<String>,
+    at: Instant,
+    /// Har hållits inne, så att chatten måste kontrolleras igen.
+    held: bool,
+}
+
+/// Notiser på väg till telefonen. Tiden ges utifrån, så att testerna slipper vänta.
+struct Outbox {
+    hold: Duration,
+    /// Senaste aktiviteten vid någon dator plus `hold`; dit hålls allt inne.
+    until: Option<Instant>,
+    held: Vec<Job>,
+    ready: VecDeque<Job>,
+}
+
+impl Outbox {
+    fn new(hold: Duration) -> Outbox {
+        Outbox {
+            hold,
+            until: None,
+            held: Vec::new(),
+            ready: VecDeque::new(),
+        }
+    }
+
+    fn holding(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| until > now)
+    }
+
+    fn active(&mut self, now: Instant, idle_secs: u64) {
+        self.flush(now);
+        let idle = Duration::from_secs(idle_secs);
+        if idle >= self.hold {
+            return;
+        }
+        let (hold, until) = (self.hold, now + (self.hold - idle));
+        // En tur som blev klar före den här aktiviteten har användaren sett vid datorn.
+        self.held
+            .retain(|j| j.request.is_some() || until <= j.at + hold);
+        self.until = self.until.max(Some(until));
+    }
+
+    fn add(&mut self, now: Instant, mut job: Job) {
+        self.flush(now);
+        if !self.holding(now) {
+            return self.send(job);
+        }
+        job.held = true;
+        if self.held.len() >= MAX_WAITING {
+            self.held.remove(0);
+        }
+        self.held.push(job);
+    }
+
+    fn send(&mut self, job: Job) {
+        if self.ready.len() >= MAX_WAITING {
+            eprintln!("Push: too many notifications are waiting");
+        } else {
+            self.ready.push_back(job);
+        }
+    }
+
+    fn resolved(&mut self, session: Uuid, request: &str) {
+        self.held
+            .retain(|j| j.session != session || j.request.as_deref() != Some(request));
+    }
+
+    fn run_ended(&mut self, session: Uuid) {
+        self.held
+            .retain(|j| j.session != session || j.request.is_none());
+    }
+
+    /// När tiden gått ut: en per chat, en obesvarad fråga före en klar tur, annars den nyaste.
+    fn flush(&mut self, now: Instant) {
+        if self.holding(now) || self.held.is_empty() {
+            return;
+        }
+        let mut held = std::mem::take(&mut self.held);
+        held.sort_by_key(|j| (j.request.is_some(), j.at));
+        let mut chats = HashSet::new();
+        held.reverse();
+        held.retain(|j| chats.insert(j.session));
+        held.sort_by_key(|j| j.at);
+        for job in held {
+            self.send(job);
+        }
+    }
 }
 
 pub(super) struct Push {
@@ -287,7 +378,9 @@ pub(super) struct Push {
     /// Byts bara av testerna.
     urls: Mutex<(String, String)>,
     access: Mutex<Option<Access>>,
-    queue: OnceLock<SyncSender<Job>>,
+    outbox: Mutex<Outbox>,
+    wake: Condvar,
+    sender: OnceLock<()>,
     /// Frågor som redan gett en notis.
     asked: Mutex<VecDeque<(Uuid, String)>>,
 }
@@ -298,7 +391,9 @@ impl Push {
             dir,
             urls: Mutex::new((TOKEN_URL.into(), SEND_URL.into())),
             access: Default::default(),
-            queue: Default::default(),
+            outbox: Mutex::new(Outbox::new(HOLD)),
+            wake: Condvar::new(),
+            sender: Default::default(),
             asked: Default::default(),
         }
     }
@@ -306,6 +401,47 @@ impl Push {
     #[cfg(test)]
     pub(super) fn set_base(&self, base: &str) {
         *self.urls.lock().unwrap() = (format!("{base}/token"), base.into());
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_hold(&self, hold: Duration) {
+        self.outbox.lock().unwrap().hold = hold;
+    }
+
+    /// En dator hade senast tangent eller mus för `idle_secs` sekunder sedan.
+    pub(super) fn active(&self, idle_secs: u64) {
+        self.outbox
+            .lock()
+            .unwrap()
+            .active(Instant::now(), idle_secs);
+    }
+
+    /// Frågan är besvarad eller övergiven och ska inte längre notisas.
+    pub(super) fn resolved(&self, session: Uuid, request: &str) {
+        self.outbox.lock().unwrap().resolved(session, request);
+    }
+
+    pub(super) fn run_ended(&self, session: Uuid) {
+        self.outbox.lock().unwrap().run_ended(session);
+    }
+
+    /// Sover tills något ska skickas. Inget lås hålls medan det väntar eller skickar.
+    fn next(&self) -> Job {
+        let mut outbox = self.outbox.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            outbox.flush(now);
+            if let Some(job) = outbox.ready.pop_front() {
+                return job;
+            }
+            outbox = match outbox.until.filter(|_| !outbox.held.is_empty()) {
+                Some(until) => {
+                    let wait = until.saturating_duration_since(now);
+                    self.wake.wait_timeout(outbox, wait).unwrap().0
+                }
+                None => self.wake.wait(outbox).unwrap(),
+            };
+        }
     }
 
     pub(super) fn client_config(&self) -> ServerMsg {
@@ -433,7 +569,18 @@ impl Push {
     }
 
     /// Skickar till alla telefoner som vill ha den här sorten.
-    fn deliver(&self, daemon: &std::sync::Weak<Daemon>, job: Job) {
+    fn deliver(&self, daemon: &std::sync::Weak<Daemon>, mut job: Job) {
+        if job.held {
+            let Some(d) = daemon.upgrade() else { return };
+            // Kör chatten igen är den inte klar längre.
+            if job.request.is_none() && d.runs.lock().unwrap().contains_key(&job.session) {
+                return;
+            }
+            let Some(title) = d.log.lock().unwrap().title(job.session) else {
+                return;
+            };
+            job.title = title;
+        }
         let Some(devices) = daemon
             .upgrade()
             .and_then(|d| d.log.lock().unwrap().devices().ok())
@@ -489,25 +636,27 @@ impl Daemon {
         let Some(title) = self.log.lock().unwrap().title(session) else {
             return;
         };
-        let queue = self.push.queue.get_or_init(|| {
-            let (queue, jobs) = sync_channel(64);
+        self.push.sender.get_or_init(|| {
             let push = self.push.clone();
             let daemon = Arc::downgrade(self);
             std::thread::spawn(move || {
-                for job in jobs {
+                loop {
+                    let job = push.next();
                     push.deliver(&daemon, job);
                 }
             });
-            queue
         });
+        let now = Instant::now();
         let job = Job {
             kind,
             session,
             title,
+            request: request.map(Into::into),
+            at: now,
+            held: false,
         };
-        if queue.try_send(job).is_err() {
-            eprintln!("Push: too many notifications are waiting");
-        }
+        self.push.outbox.lock().unwrap().add(now, job);
+        self.push.wake.notify_one();
     }
 
     /// En tur är slut och ingen ny har börjat. En avbruten har användaren själv stoppat.
@@ -537,5 +686,125 @@ impl Daemon {
             Kind::Done
         };
         self.notify(session, kind, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    fn job(session: u128, kind: Kind, request: Option<&str>, at: Instant) -> Job {
+        Job {
+            kind,
+            session: Uuid::from_u128(session),
+            title: String::new(),
+            request: request.map(Into::into),
+            at,
+            held: false,
+        }
+    }
+
+    fn sent(outbox: &mut Outbox) -> Vec<(u128, Kind)> {
+        let jobs = outbox.ready.drain(..);
+        jobs.map(|j| (j.session.as_u128(), j.kind)).collect()
+    }
+
+    #[test]
+    fn nothing_is_held_without_a_recently_used_computer() {
+        let t = Instant::now();
+        let mut o = Outbox::new(HOLD);
+        o.add(t, job(1, Kind::Done, None, t));
+        // Ett svar från en dator som stått orörd länge håller inget inne.
+        o.active(t, 300);
+        o.active(t, u64::MAX);
+        o.add(t, job(2, Kind::Done, None, t));
+        assert_eq!(sent(&mut o), [(1, Kind::Done), (2, Kind::Done)]);
+        o.active(t, 0);
+        o.add(t + 5 * MIN, job(3, Kind::Failed, None, t + 5 * MIN));
+        assert_eq!(sent(&mut o), [(3, Kind::Failed)]);
+    }
+
+    #[test]
+    fn held_until_five_minutes_after_the_last_input() {
+        let t = Instant::now();
+        let mut o = Outbox::new(HOLD);
+        o.active(t, 60);
+        o.add(t, job(1, Kind::Done, None, t));
+        o.flush(t + 4 * MIN - Duration::from_secs(1));
+        assert_eq!(sent(&mut o), []);
+        o.flush(t + 4 * MIN);
+        assert_eq!(sent(&mut o), [(1, Kind::Done)]);
+    }
+
+    #[test]
+    fn activity_moves_the_limit_and_drops_seen_runs_but_not_questions() {
+        let t = Instant::now();
+        let mut o = Outbox::new(HOLD);
+        o.active(t, 0);
+        o.add(t + MIN, job(1, Kind::Done, None, t + MIN));
+        o.add(t + MIN, job(2, Kind::Approval, Some("a"), t + MIN));
+        o.add(t + MIN, job(3, Kind::Plan, None, t + MIN));
+        // Senaste inmatningen var före turen: den har ingen sett.
+        o.active(t + 2 * MIN, 90);
+        assert_eq!(o.held.len(), 3);
+        o.active(t + 2 * MIN, 0);
+        o.flush(t + 6 * MIN);
+        assert_eq!(sent(&mut o), []);
+        o.flush(t + 7 * MIN);
+        assert_eq!(sent(&mut o), [(2, Kind::Approval)]);
+    }
+
+    #[test]
+    fn answered_and_abandoned_questions_are_dropped() {
+        let t = Instant::now();
+        let mut o = Outbox::new(HOLD);
+        o.active(t, 0);
+        o.add(t, job(1, Kind::Approval, Some("a"), t));
+        o.add(t, job(2, Kind::Plan, Some("b"), t));
+        o.add(t, job(2, Kind::Plan, None, t));
+        o.resolved(Uuid::from_u128(1), "a");
+        o.run_ended(Uuid::from_u128(2));
+        o.flush(t + HOLD);
+        assert_eq!(sent(&mut o), [(2, Kind::Plan)]);
+    }
+
+    #[test]
+    fn one_per_chat_a_question_first_and_otherwise_the_newest() {
+        let t = Instant::now();
+        let s = Duration::from_secs(1);
+        let mut o = Outbox::new(HOLD);
+        o.active(t, 0);
+        o.add(t, job(1, Kind::Approval, Some("a"), t));
+        o.add(t + s, job(1, Kind::Done, None, t + s));
+        o.add(t + 2 * s, job(2, Kind::Done, None, t + 2 * s));
+        o.add(t + 3 * s, job(2, Kind::Failed, None, t + 3 * s));
+        o.flush(t + HOLD);
+        assert_eq!(sent(&mut o), [(1, Kind::Approval), (2, Kind::Failed)]);
+    }
+
+    #[test]
+    fn the_most_recently_used_computer_counts() {
+        let t = Instant::now();
+        let mut o = Outbox::new(HOLD);
+        o.active(t, 0);
+        o.active(t, 200);
+        o.add(t, job(1, Kind::Done, None, t));
+        o.flush(t + 4 * MIN);
+        assert_eq!(sent(&mut o), []);
+        o.flush(t + 5 * MIN);
+        assert_eq!(sent(&mut o), [(1, Kind::Done)]);
+    }
+
+    #[test]
+    fn what_is_held_has_a_limit() {
+        let t = Instant::now();
+        let mut o = Outbox::new(HOLD);
+        o.active(t, 0);
+        for i in 0..100 {
+            o.add(t, job(i, Kind::Done, None, t));
+        }
+        assert_eq!(o.held.len(), MAX_WAITING);
     }
 }

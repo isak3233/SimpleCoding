@@ -484,3 +484,38 @@ fn phones_are_capped_and_a_new_token_replaces_the_old() {
     assert_eq!(tokens.len(), 20);
     assert!(tokens.contains(&"new".to_string()) && !tokens.contains(&"t24".to_string()));
 }
+
+#[test]
+fn an_active_computer_holds_the_notification_until_it_has_been_idle() {
+    let s = setup();
+    s.register(&device("phone"));
+    s.daemon.push.set_hold(Duration::from_secs(3));
+    let started = Instant::now();
+    s.daemon.push.active(0);
+    s.run(spec("APPROVAL ALLOW"));
+    // Frågan besvarades, så bara den klara turen är kvar.
+    assert_eq!(s.google.kinds(1), ["done"]);
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(s.google.count("messages:send"), 1);
+}
+
+#[test]
+fn a_chat_that_runs_again_is_not_reported_as_finished() {
+    let s = setup();
+    s.register(&device("phone"));
+    s.daemon.push.set_hold(Duration::from_secs(3));
+    s.daemon.push.active(0);
+    let first = spec("one");
+    let id = first.session_id;
+    s.run(first);
+    let mut again = spec("SOV");
+    again.session_id = id;
+    s.daemon.start(again).unwrap();
+    // En annan chats tur visar när väntan är slut.
+    s.run(spec("QUOTA"));
+    assert_eq!(s.google.kinds(1), ["failed"]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(s.google.count("messages:send"), 1);
+    s.daemon.cancel(id);
+}

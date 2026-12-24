@@ -545,6 +545,9 @@ impl Daemon {
                     }
                 }
                 RunOutput::Event(event) => {
+                    if let AgentEvent::ApprovalResolved { request, .. } = &event {
+                        me.push.resolved(id, &request.id);
+                    }
                     if let AgentEvent::ApprovalResolved {
                         answer, request, ..
                     } = &event
@@ -618,6 +621,7 @@ impl Daemon {
                 RunOutput::Exit(status) => {
                     let mut runs = me.runs.lock().unwrap();
                     let restart = runs.remove(&id).is_some_and(|r| r.restart.is_some());
+                    me.push.run_ended(id);
                     // Ledarens beställning ger ingen notis; läses innan turen glöms.
                     let from_leader = me
                         .helpers
@@ -1110,6 +1114,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             if !send(&mut socket, &ServerMsg::Error { message }).await { break; }
                         }
                     }
+                    ClientMsg::DesktopActivity { idle_secs } => daemon.push.active(idle_secs),
                     ClientMsg::PushUnregister { token } => {
                         let result = daemon.log.lock().unwrap().remove_device(&token);
                         if let Err(e) = result {

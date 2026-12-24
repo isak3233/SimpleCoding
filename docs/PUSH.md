@@ -6,6 +6,16 @@ Messaging i ditt eget Firebase-projekt.
 
 Bara chattar som körs **på VM:en** ger push. Chattar på en ansluten dator gör det inte.
 
+## När du sitter vid datorn
+
+Medan du använder tangentbordet eller musen på en dator där skrivbordsappen är ansluten till VM:en
+väntar telefonens notiser. Efter fem minuters stillhet skickas det som hänt under tiden, högst en
+notis per chat, och sedan skickas allt direkt. En klar eller misslyckad tur släpps om du varit
+aktiv efter att den slutade; en obesvarad fråga ligger kvar tills den besvaras. Testnotisen
+skickas alltid direkt. Appen talar bara om för din egen VM hur många sekunder datorn stått orörd;
+inget om det går till Google. På Linux utan X11 (till exempel Wayland) räknas bara inmatning i
+appens fönster.
+
 ## Ställ in
 
 1. Öppna [Firebase-konsolen](https://console.firebase.google.com/) och skapa ett projekt.

@@ -5727,6 +5727,7 @@ dependencies = [
  "ureq",
  "uuid",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]

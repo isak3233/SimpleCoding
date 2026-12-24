@@ -419,6 +419,11 @@ pub enum ClientMsg {
     PushTest {
         token: String,
     },
+    /// Sekunder sedan tangentbordet eller musen senast användes på datorn, så att telefonens
+    /// notiser kan vänta medan användaren sitter vid den. Inget svar.
+    DesktopActivity {
+        idle_secs: u64,
+    },
 }
 
 /// Klientvärdena ur `google-services.json`. Inget av dem är hemligt.
@@ -873,6 +878,14 @@ mod tests {
             error.contains("unknown variant `from_the_future`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn desktop_activity_is_only_the_idle_seconds() {
+        let msg = ClientMsg::DesktopActivity { idle_secs: 7 };
+        let wire = serde_json::json!({"type":"desktop_activity","idle_secs":7});
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), msg);
     }
 
     #[test]

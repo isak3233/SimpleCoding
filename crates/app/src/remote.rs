@@ -7,6 +7,7 @@
 mod import;
 pub(crate) mod outbox;
 pub(crate) mod workflow_sync;
+use crate::activity;
 use crate::app::{App, post};
 use crate::relay::{self, Action};
 use sc_adapters::process::RunOutput;
@@ -53,6 +54,8 @@ pub struct Connection {
     delete_sent: HashSet<Uuid>,
     /// Daemonen kan inte radera chattar.
     lacks_delete: bool,
+    /// Rapporterna om hur länge datorn stått orörd.
+    activity: activity::Reporter,
     /// Öppnade hjälpagenter vars historik inte kommit än: har något kommit?
     helper_waiting: HashMap<Uuid, bool>,
     /// Att agenttjänsten är för gammal har sagts.
@@ -467,6 +470,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             resend: Default::default(),
             delete_sent: Default::default(),
             lacks_delete: false,
+            activity: Default::default(),
             helper_waiting: Default::default(),
             told_helpers: false,
             wf: Default::default(),
@@ -795,6 +799,7 @@ pub fn poll(app: &mut App) {
             let _ = c.tx.send(ClientMsg::Sessions);
         }
     }
+    report_activity(app);
     let retry: Vec<_> = app
         .remote
         .reconnect
@@ -805,6 +810,34 @@ pub fn poll(app: &mut App) {
     for t in retry {
         ensure_connected(app, t);
     }
+}
+
+/// Talar om för VM:arna hur länge datorn stått orörd, så att telefonen får vänta.
+fn report_activity(app: &mut App) {
+    let now = Instant::now();
+    let due: Vec<_> = app
+        .remote
+        .connections
+        .iter_mut()
+        .filter_map(|(name, c)| c.activity.due(now).then(|| (name.clone(), c.id)))
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    // Att fråga systemet får aldrig hålla upp fönstret.
+    std::thread::spawn(move || {
+        let idle = activity::idle();
+        post(move |app| {
+            for (name, id) in due {
+                if let Some(c) = app.remote.connections.get_mut(&name)
+                    && c.id == id
+                    && let Some(idle_secs) = c.activity.report(Instant::now(), idle)
+                {
+                    let _ = c.tx.send(ClientMsg::DesktopActivity { idle_secs });
+                }
+            }
+        });
+    });
 }
 
 /// Hämtar (eller öppnar) anslutningen till en VM.
@@ -996,6 +1029,11 @@ pub fn stored_seq(store: &sc_store::Store, id: Uuid) -> sc_store::Result<u64> {
         .meta(&seq_key(id))?
         .and_then(|v| v.parse().ok())
         .unwrap_or_default())
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn reports_activity(app: &App, name: &str) -> bool {
+    !app.remote.connections[name].activity.is_off()
 }
 
 #[cfg(all(test, unix))]
@@ -1236,6 +1274,15 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
         | ServerMsg::Usage { .. }
         | ServerMsg::Workflows { .. }
         | ServerMsg::WorkflowText { .. } => Ok(()),
+        // En äldre daemon: sluta rapportera på den här anslutningen.
+        ServerMsg::Error { ref message }
+            if message.contains("unknown variant `desktop_activity`") =>
+        {
+            if let Some(c) = app.remote.connections.get_mut(name) {
+                c.activity.unsupported();
+            }
+            Ok(())
+        }
         ServerMsg::Error { ref message } if workflow_sync::failed(app, name, message) => Ok(()),
         // Först: felet räknar upp alla meddelanden daemonen känner till.
         ServerMsg::Error { ref message } if message.contains("unknown variant `set_settings`") => {

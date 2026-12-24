@@ -3,7 +3,8 @@ use crate::app::{App, post, with_app};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use sc_core::config::Config;
 use sc_core::{ApprovalRequest, RunStatus, Session};
-use slint::{ComponentHandle, Timer, TimerMode, winit_030::WinitWindowAccessor};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use slint::{ComponentHandle, Timer, TimerMode};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -185,6 +186,25 @@ pub fn apply_hotkey(app: &mut App) {
     }
 }
 
+/// Inmatning i appens fönster, för system där hela datorns inte går att läsa.
+fn watch_input(app: &App) {
+    app.window.window().on_winit_window_event(|_, event| {
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::Focused(true)
+        ) {
+            crate::activity::app_input();
+        }
+        EventResult::Propagate
+    });
+}
+
 pub fn init() -> Timer {
     Timer::single_shot(Duration::ZERO, || {
         with_app(|app| {
@@ -194,6 +214,7 @@ pub fn init() -> Timer {
                 Err(e) => app.status(format!("Could not create tray icon: {e}")),
             }
             apply_hotkey(app);
+            watch_input(app);
         });
     });
     let timer = Timer::default();
