@@ -224,7 +224,8 @@ impl App {
         let target = match self.computers.current {
             Some(computer_id) => {
                 let host = self.host(computer_id)?;
-                if !host.online || !host.capabilities.can_configure {
+                // Telefonen vet inte vad en hjälpagent på en dator körs med.
+                if !host.online || !host.capabilities.can_configure || c.helper.is_some() {
                     return None;
                 }
                 choice.workflow.clone_from(&s.workflow);
@@ -1042,7 +1043,11 @@ mod tests {
         a.computers.hosts = vec![computer(id, true)];
         a.computers.sessions.insert(id, vec![pc.clone()]);
         a.list(&w);
-        a.open_computer(&w, pc.clone(), a.computers.hosts[0].clone());
+        a.open_computer(
+            &w,
+            Chat::new(pc.clone(), None, None),
+            a.computers.hosts[0].clone(),
+        );
         w.set_readonly("".into());
         sent(&mut rx);
         a.pick(&w, "effort", 2).unwrap();

@@ -1,6 +1,10 @@
 use super::*;
-use sc_core::{RunStatus, Task};
+use chat::HelperChat;
+use sc_core::{RunMode, RunStatus, Task};
 use std::collections::HashSet;
+
+/// Visas i stället för textfältet tills VM:en har svarat.
+pub(super) const LOADING: &str = "Loading…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Group {
@@ -189,120 +193,58 @@ pub(super) fn row_detail(task: &Task) -> String {
     }
 }
 
-fn duration(task: &Task, now: i64) -> SharedString {
-    let end = if task.status == RunStatus::Running {
-        now
-    } else {
-        task.updated_at
-    };
-    let seconds = end.saturating_sub(task.created_at).max(0) / 1000;
-    match seconds {
-        ..60 => format!("{seconds}s"),
-        60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {}m", seconds / 3600, seconds / 60 % 60),
+/// En hjälpagent finns inte i någon chattlista, så telefonen bygger chatten ur uppgiften.
+/// `leader`: chatten på VM:en som startade den.
+fn helper_info(task: &Task, leader: Option<&SessionInfo>) -> SessionInfo {
+    let model = task.model.as_deref().unwrap_or_default();
+    let agent = task.provider.index() as i32;
+    let mut s = session(&task.workdir, agent, model, false);
+    s.session_id = task.id;
+    s.title = task.short_prompt();
+    if s.title.is_empty() {
+        s.title = "Helper".into();
     }
-    .into()
-}
-
-fn card(task: &Task, now: i64) -> Helper {
-    Helper {
-        id: task.id.to_string().into(),
-        agent: task.provider.label().into(),
-        model: task.model.as_deref().unwrap_or("default model").into(),
-        status: status_label(task.status).into(),
-        summary: task.short_prompt().into(),
-        started: sc_core::message_time::label(task.created_at / 1000).into(),
-        duration: duration(task, now),
-    }
-}
-
-fn blocks_equal(existing: &ModelRc<MdBlock>, next: &[MdBlock]) -> bool {
-    existing.row_count() == next.len()
-        && next.iter().enumerate().all(|(i, b)| {
-            existing.row_data(i).is_some_and(|a| {
-                a.kind == b.kind && a.marker == b.marker && a.text == b.text && a.nowrap == b.nowrap
-            })
-        })
-}
-
-fn log_entry_equal(a: &Bubble, b: &Bubble) -> bool {
-    a.label == b.label && a.body == b.body && a.error == b.error && a.tool == b.tool
-}
-
-pub(super) fn detail(w: &Phone, task: &Task) {
-    let task_id = task.id.to_string();
-    let same_task = w.get_detail_open() && w.get_helper().id.as_str() == task_id;
-
-    let next_card = card(task, sc_core::now_millis());
-    if !same_task || w.get_helper() != next_card {
-        w.set_helper(next_card);
-    }
-
-    let next_prompt = render::blocks(&task.prompt);
-    if !same_task || !blocks_equal(&w.get_helper_prompt(), &next_prompt) {
-        w.set_helper_prompt(ModelRc::new(VecModel::from(next_prompt)));
-    }
-
-    let next_worktree: SharedString = task.worktree.as_deref().unwrap_or_default().into();
-    if !same_task || w.get_worktree() != next_worktree {
-        w.set_worktree(next_worktree);
-    }
-
-    let entries: Vec<_> = sc_core::summary::log_entries(&task.log)
-        .into_iter()
-        .map(|(kind, text)| {
-            let tool = kind == "Tool";
-            let error = matches!(kind.as_str(), "Error" | "Failed");
-            render::bubble(&kind, &text, error, tool, 0)
-        })
-        .collect();
-    let entries_len = entries.len();
-    let log_rc = w.get_helper_log();
-    if let Some(model) = log_rc.as_any().downcast_ref::<VecModel<Bubble>>() {
-        if !same_task {
-            model.set_vec(entries);
-        } else {
-            for (i, entry) in entries.into_iter().enumerate() {
-                if i < model.row_count() {
-                    if !log_entry_equal(&model.row_data(i).unwrap(), &entry) {
-                        model.set_row_data(i, entry);
-                    }
-                } else {
-                    model.push(entry);
-                }
-            }
-            while model.row_count() > entries_len {
-                model.remove(model.row_count() - 1);
-            }
+    s.updated_at = task.updated_at / 1000;
+    s.running = task.status == RunStatus::Running;
+    // Det ledaren hade, hade också hjälpagenten.
+    if let Some(leader) = leader {
+        s.yolo = leader.yolo;
+        if leader.mode == RunMode::Auto {
+            s.mode = RunMode::Auto;
         }
-    } else {
-        w.set_helper_log(ModelRc::new(VecModel::from(entries)));
     }
-
-    let next_result = if task.status == RunStatus::Running {
-        Vec::new()
-    } else {
-        render::blocks(&task.result)
-    };
-    if !same_task || !blocks_equal(&w.get_helper_result(), &next_result) {
-        w.set_helper_result(ModelRc::new(VecModel::from(next_result)));
-    }
-
-    if !same_task {
-        w.set_detail_open(true);
-        w.invoke_detail_scroll_to_top();
-    }
-    #[cfg(debug_assertions)]
-    println!("e2e: helper detail log {}", w.get_helper_log().row_count());
+    s
 }
 
-pub(super) fn tick_detail(w: &Phone, task: &Task) {
-    let mut row = w.get_helper();
-    let next = duration(task, sc_core::now_millis());
-    if row.duration != next {
-        row.duration = next;
-        w.set_helper(row);
+/// Uppdrag, logg och resultat som rader, för en hjälpagent utan chat att skriva i.
+fn fill(c: &mut Chat, task: &Task) {
+    let session_id = c.info.session_id;
+    let mut seq = 0;
+    for event in sc_core::summary::replay(task) {
+        seq += 1;
+        c.apply(ServerMsg::Event {
+            session_id,
+            seq,
+            at: task.created_at / 1000,
+            event,
+        });
     }
+    if task.status != RunStatus::Running {
+        c.apply(ServerMsg::Done {
+            session_id,
+            seq: seq + 1,
+            at: task.updated_at / 1000,
+            status: task.status,
+        });
+    }
+    // Loggens anrop är redan klara.
+    c.items.iter_mut().for_each(|i| i.open = false);
+    c.info.running = task.status == RunStatus::Running;
+    #[cfg(debug_assertions)]
+    println!(
+        "e2e: helper rows {}",
+        sc_core::summary::log_entries(&task.log).len()
+    );
 }
 
 impl App {
@@ -315,26 +257,167 @@ impl App {
         newest(live, self.cache.task_by_id(id))
     }
 
-    pub(super) fn is_session_live(&self, session_id: Uuid) -> bool {
-        self.daemon.iter().any(|s| s.session_id == session_id)
-            || self.computers.owner(session_id).is_some_and(|h| h.online)
+    /// Chatten på skärmen, skrivbar eller inte.
+    pub(super) fn shown_chat(&self) -> Option<&Chat> {
+        self.chat.as_ref().or(self.readonly_chat.as_ref())
     }
 
-    pub(super) fn open_helper(&self, w: &Phone, id: &str) {
-        if let Some(task) = self.task_by_id(id) {
-            w.set_helper_live(self.is_session_live(task.session_id));
-            detail(w, &task);
-        }
-    }
-
-    pub(super) fn tick_open_detail(&self, w: &Phone) {
-        if !w.get_detail_open() {
+    /// Öppnar hjälpagentens chat, där det går att skriva som i andra.
+    pub(super) fn open_helper(&mut self, w: &Phone, id: &str) {
+        let Some(task) = self.task_by_id(id) else {
             return;
+        };
+        let from = self
+            .shown_chat()
+            .filter(|c| c.helper.is_none())
+            .map(|c| c.info.session_id);
+        if self.shown_chat().is_some() {
+            self.list(w);
         }
-        let id = w.get_helper().id;
-        if let Some(task) = self.task_by_id(id.as_str()) {
-            tick_detail(w, &task);
+        let parent = task.session_id;
+        let vm = self.daemon.iter().find(|s| s.session_id == parent);
+        let host = self.computers.owner(parent).filter(|_| vm.is_none());
+        let host = host.cloned();
+        let online = w.get_online();
+        let on_vm = vm.is_some();
+        let mut chat = Chat::new(helper_info(&task, vm), None, None);
+        chat.helper = Some(HelperChat {
+            parent,
+            status: task.status,
+            from,
+        });
+        match host {
+            _ if online && on_vm => {
+                self.open(w, chat);
+                w.set_readonly(LOADING.into());
+            }
+            Some(host) if online && host.online => {
+                self.open_computer(w, chat, host);
+                // Uppgiftens status kommer med chatten som startade den.
+                self.computer_task_subs.remove(&parent);
+                self.subscribe_chat_tasks(w, parent);
+            }
+            host => {
+                let note = match &host {
+                    _ if !online => "Offline · read-only",
+                    Some(_) => "Computer offline · read-only",
+                    None => "Read-only",
+                };
+                if let Some(host) = host {
+                    w.set_computer(host.name.into());
+                }
+                self.show_task_chat(w, chat, &task, note);
+            }
         }
+    }
+
+    /// Hjälpagenten när den inte går att skriva till: offline, synkad eller en äldre värd.
+    fn show_task_chat(&mut self, w: &Phone, mut c: Chat, task: &Task, note: &str) {
+        self.chat = None;
+        if let Some(computer_id) = self.computers.current.take() {
+            self.send(ClientMsg::ComputerClose {
+                computer_id,
+                session_id: task.id,
+            });
+        }
+        fill(&mut c, task);
+        self.sending_state = None;
+        w.set_sending(false);
+        w.set_readonly(note.into());
+        w.set_cfg_line("".into());
+        w.set_cfg_open(false);
+        w.set_chat_can_archive(false);
+        w.set_chat_can_delete(false);
+        w.set_bubbles(ModelRc::new(VecModel::default()));
+        show_queue(w, &[]);
+        show_rights(w, &self.computers);
+        show_chat(w, &mut c);
+        self.readonly_chat = Some(c);
+        w.invoke_stick_to_bottom();
+        w.set_page(3);
+    }
+
+    /// VM:ens kö kom utan någon historia: den kan inte öppna hjälpagenten.
+    pub(super) fn helper_unanswered(&mut self, w: &Phone, id: Uuid, old: bool) {
+        let empty = |c: &Chat| c.info.session_id == id && c.helper.is_some() && c.seq == 0;
+        if self.computers.current.is_none()
+            && self.chat.as_ref().is_some_and(empty)
+            && let Some(task) = self.task_by_id(&id.to_string())
+            && let Some(c) = self.chat.take()
+        {
+            let note = if old {
+                "Update the VM's agent service to write here"
+            } else {
+                "Read-only"
+            };
+            self.show_task_chat(w, c, &task, note);
+        }
+    }
+
+    /// Datorn sa nej till att öppna hjälpagenten. `false` om felet gäller något annat.
+    pub(super) fn helper_refused(&mut self, w: &Phone, message: &str) -> bool {
+        let refused = matches!(message, "Unknown local chat" | "Chat changed")
+            || message.contains("synced from another computer");
+        let loading = |c: &Chat| c.helper.is_some() && c.items.is_empty();
+        if !refused || self.computers.current.is_none() || !self.chat.as_ref().is_some_and(loading)
+        {
+            return false;
+        }
+        let Some(id) = self.chat.as_ref().map(|c| c.info.session_id) else {
+            return false;
+        };
+        let Some(task) = self.task_by_id(&id.to_string()) else {
+            return false;
+        };
+        let note = if message == "Unknown local chat" {
+            "Update SimpleCoding on the computer to write here"
+        } else {
+            message
+        };
+        if let Some(c) = self.chat.take() {
+            self.show_task_chat(w, c, &task, note);
+        }
+        true
+    }
+
+    /// Uppgiften har nytt innehåll: den öppna hjälpagentens chat följer med.
+    pub(super) fn helper_changed(&mut self, w: &Phone) {
+        let Some(id) = self
+            .shown_chat()
+            .filter(|c| c.helper.is_some())
+            .map(|c| c.info.session_id)
+        else {
+            return;
+        };
+        let Some(task) = self.task_by_id(&id.to_string()) else {
+            return;
+        };
+        if let Some(c) = &mut self.chat {
+            if let Some(h) = &mut c.helper
+                && h.status != task.status
+            {
+                h.status = task.status;
+                c.info.running = task.status == RunStatus::Running;
+                show_chat(w, c);
+            }
+        } else if let Some(c) = &mut self.readonly_chat {
+            c.items.clear();
+            c.seq = 0;
+            c.dirty_from = 0;
+            fill(c, &task);
+            show_chat(w, c);
+        }
+    }
+
+    /// Tillbaka till chatten man kom från. `false`: till listan som vanligt.
+    pub(super) fn leave_helper(&mut self, w: &Phone) -> bool {
+        let from = self.shown_chat().and_then(|c| c.helper?.from);
+        let Some(from) = from.filter(|_| w.get_page() == 3) else {
+            return false;
+        };
+        self.list(w);
+        self.open_chat(w, from);
+        true
     }
 
     /// Returns true if the list must be drawn again, once for a whole batch of helpers.
@@ -356,13 +439,12 @@ impl App {
             changed = true;
         }
         let after_counts = (tasks.len(), running(tasks));
-        let updated = tasks.iter().find(|t| t.id == id).unwrap().clone();
         #[cfg(debug_assertions)]
-        if changed {
+        if changed && let Some(updated) = tasks.iter().find(|t| t.id == id) {
             println!("e2e: helper card {}", updated.status.id());
         }
-        if w.get_detail_open() && w.get_helper().id == id.to_string() {
-            self.open_helper(w, &id.to_string());
+        if changed && self.shown_chat().is_some_and(|c| c.info.session_id == id) {
+            self.helper_changed(w);
         }
         changed && (before_counts != after_counts || self.list_helpers.is_chat_open(session))
     }
@@ -387,17 +469,10 @@ fn sample_task(status: RunStatus, created_at: i64, updated_at: i64) -> Task {
 }
 
 #[test]
-fn helper_cards_follow_live_time_then_freeze_at_completion() {
+fn helper_rows_name_the_status_and_model() {
     let mut task = sample_task(RunStatus::Running, 1000, 3000);
-    let row = card(&task, 62000);
-    assert_eq!(row.summary, "Test search");
-    assert_eq!(row.duration, "1m 1s");
-    assert_eq!(row.status, "Running");
     assert_eq!(row_detail(&task), "Running · GPT-5");
     task.status = RunStatus::Error;
-    let row = card(&task, 90000);
-    assert_eq!(row.duration, "2s");
-    assert_eq!(row.status, "Failed");
     assert_eq!(row_detail(&task), "Failed · GPT-5");
     assert_eq!(running(&[task]), 0);
 }
@@ -506,4 +581,322 @@ fn unfollowed_chats_show_the_counts_they_were_sent() {
     assert_eq!(shown_counts(&s, true, (1, 1)), (3, 0));
     assert_eq!(shown_counts(&s, false, (1, 1)), (1, 1));
     assert_eq!(shown_counts(&s, false, (0, 0)), (3, 0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_core::{AgentEvent as E, protocol::ComputerInfo};
+    use std::sync::mpsc::Sender;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    struct Test {
+        w: Phone,
+        a: App,
+        sent: UnboundedReceiver<ClientMsg>,
+        updates: Sender<Update>,
+        parent: SessionInfo,
+        task: Task,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Test {
+        /// En chat med en hjälpagent, ännu varken på VM:en eller en dator.
+        fn new(status: RunStatus) -> Self {
+            // Samma tråd kan göra flera.
+            let _ = slint::platform::set_platform(Box::new(crate::screenshot::Headless));
+            let w = Phone::new().unwrap();
+            w.set_online(true);
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (mut link, sent) = network::Link::test(&runtime);
+            let (updates, inbox) = std::sync::mpsc::channel();
+            link.updates = inbox;
+            let path = dir.path().join("settings.json");
+            let mut a = App::new(Settings::default(), path, runtime);
+            a.link = Some(link);
+            a.updater.postpone();
+            let parent = session("/repo", 0, "", false);
+            let mut task = sample_task(status, 1000, 2000);
+            task.session_id = parent.session_id;
+            task.log = "Text: Looking.\n".into();
+            a.tasks.insert(parent.session_id, vec![task.clone()]);
+            Self {
+                w,
+                a,
+                sent,
+                updates,
+                parent,
+                task,
+                _dir: dir,
+            }
+        }
+
+        fn on_vm(status: RunStatus) -> Self {
+            let mut t = Self::new(status);
+            t.a.daemon = vec![t.parent.clone()];
+            t.a.render(&t.w);
+            t
+        }
+
+        fn open(&mut self) {
+            let id = self.task.id.to_string();
+            self.a.open_helper(&self.w, &id);
+        }
+
+        fn get(&mut self, msg: ServerMsg) {
+            self.updates.send(Update::Data(msg)).unwrap();
+            self.a.poll(&self.w);
+        }
+
+        fn event(&mut self, seq: u64, event: E) {
+            self.get(ServerMsg::Event {
+                session_id: self.task.id,
+                seq,
+                at: 1,
+                event,
+            });
+        }
+
+        fn update_task(&mut self, status: RunStatus) {
+            self.task.status = status;
+            self.task.updated_at += 1;
+            self.get(ServerMsg::Task {
+                task: self.task.clone(),
+            });
+        }
+
+        fn sent(&mut self) -> Vec<ClientMsg> {
+            std::iter::from_fn(|| self.sent.try_recv().ok()).collect()
+        }
+
+        fn send(&mut self, text: &str) -> Vec<ClientMsg> {
+            self.sent();
+            self.a.sending_state = None;
+            self.a.send_text(&self.w, text.into()).unwrap();
+            self.sent()
+        }
+
+        fn open_id(&self) -> Option<Uuid> {
+            self.a.shown_chat().map(|c| c.info.session_id)
+        }
+    }
+
+    fn said(text: &str) -> E {
+        E::User {
+            during_work: false,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_vm_helper_is_a_chat_to_write_in_that_list_updates_keep_open() {
+        let mut t = Test::on_vm(RunStatus::Done);
+        t.open();
+        assert_eq!(t.w.get_page(), 3);
+        assert_eq!(t.w.get_helper_title(), "Test search");
+        assert_eq!(t.w.get_readonly(), LOADING);
+        assert!(!t.w.get_chat_can_archive() && !t.w.get_chat_can_delete());
+        let id = t.task.id;
+        assert_eq!(
+            t.sent(),
+            [ClientMsg::Attach {
+                session_id: id,
+                after_seq: 0
+            }]
+        );
+        t.event(1, said("Test search"));
+        t.event(
+            2,
+            E::Started {
+                conversation_id: "abc".into(),
+            },
+        );
+        t.get(ServerMsg::Done {
+            session_id: id,
+            seq: 3,
+            status: RunStatus::Done,
+            at: 1,
+        });
+        assert_eq!(t.w.get_readonly(), "");
+
+        // Listan har bara ledaren, och säger inget om hjälpagenten.
+        let list = ServerMsg::Sessions {
+            sessions: vec![t.parent.clone()],
+            deleted: vec![],
+        };
+        t.get(list.clone());
+        assert_eq!((t.w.get_page(), t.open_id()), (3, Some(id)));
+        assert_eq!(t.w.get_rows().row_count(), 1);
+
+        let messages = t.send("go on");
+        let [ClientMsg::Start { run }] = messages.as_slice() else {
+            panic!("{messages:?}")
+        };
+        assert_eq!((run.session_id, run.prompt.as_str()), (id, "go on"));
+        assert_eq!(run.resume.as_deref(), Some("abc"));
+
+        t.event(4, said("go on"));
+        t.get(list);
+        assert!(t.w.get_running());
+        assert!(matches!(
+            &t.send("and this")[..],
+            [ClientMsg::QueueAdd { session_id, text, .. }] if *session_id == id && text == "and this"
+        ));
+        t.sent();
+        t.a.chat.as_mut().unwrap().seq = 4;
+        t.update_task(RunStatus::Running);
+        t.update_task(RunStatus::Cancelled);
+        assert!(!t.w.get_running());
+    }
+
+    #[test]
+    fn back_goes_where_the_helper_was_opened_from() {
+        let mut t = Test::on_vm(RunStatus::Done);
+        let parent = t.parent.session_id;
+        t.open();
+        // Från listan: vanlig tillbaka.
+        assert!(!t.a.leave_helper(&t.w));
+        t.a.list(&t.w);
+        assert_eq!((t.w.get_page(), t.w.get_helper_title().as_str()), (1, ""));
+
+        t.a.open_chat(&t.w, parent);
+        t.open();
+        assert_eq!(t.open_id(), Some(t.task.id));
+        assert!(t.a.leave_helper(&t.w));
+        assert_eq!((t.w.get_page(), t.open_id()), (3, Some(parent)));
+        assert_eq!(t.w.get_helper_title(), "");
+        assert!(!t.a.leave_helper(&t.w));
+
+        // En borttagen ledare tar hjälpagentens chat med sig.
+        t.a.list(&t.w);
+        t.open();
+        t.get(ServerMsg::Sessions {
+            sessions: vec![],
+            deleted: vec![parent],
+        });
+        assert_eq!((t.w.get_page(), t.open_id()), (1, None));
+    }
+
+    #[test]
+    fn an_older_vm_shows_the_task_read_only() {
+        let mut t = Test::on_vm(RunStatus::Running);
+        t.open();
+        let id = t.task.id;
+        t.get(ServerMsg::Queue {
+            session_id: id,
+            items: vec![],
+            received: None,
+        });
+        assert!(t.a.chat.is_none());
+        assert_eq!(
+            t.w.get_readonly(),
+            "Update the VM's agent service to write here"
+        );
+        assert_eq!((t.w.get_page(), t.open_id()), (3, Some(id)));
+        // Uppdraget och loggen.
+        assert_eq!(t.w.get_bubbles().row_count(), 2);
+        assert!(t.send("hello").is_empty());
+
+        t.task.log.push_str("Text: Still looking.\n");
+        t.update_task(RunStatus::Running);
+        assert_eq!(t.w.get_bubbles().row_count(), 3);
+        t.task.result = "All good.".into();
+        t.update_task(RunStatus::Done);
+        // Resultatet och "Completed".
+        assert_eq!(t.w.get_bubbles().row_count(), 5);
+        assert!(!t.w.get_running());
+    }
+
+    #[test]
+    fn a_helper_without_its_host_is_read_only() {
+        let mut t = Test::new(RunStatus::Done);
+        t.open();
+        assert_eq!(t.w.get_readonly(), "Read-only");
+        assert!(t.w.get_bubbles().row_count() >= 2);
+
+        let mut t = Test::on_vm(RunStatus::Done);
+        t.w.set_online(false);
+        t.open();
+        assert_eq!(t.w.get_readonly(), "Offline · read-only");
+        assert!(t.sent().is_empty());
+    }
+
+    #[test]
+    fn a_computer_helper_is_opened_and_written_to_with_its_own_id() {
+        let mut t = Test::new(RunStatus::Running);
+        let (computer_id, parent, id) = (Uuid::new_v4(), t.parent.session_id, t.task.id);
+        t.a.computers.hosts = vec![ComputerInfo {
+            computer_id,
+            name: "Studio".into(),
+            online: true,
+            last_seen: 0,
+            capabilities: sc_core::protocol::ComputerCapabilities {
+                can_configure: true,
+                ..Default::default()
+            },
+        }];
+        t.a.computers
+            .sessions
+            .insert(computer_id, vec![t.parent.clone()]);
+        t.a.render(&t.w);
+        t.open();
+        let open = |session_id| ClientMsg::ComputerOpen {
+            computer_id,
+            session_id,
+        };
+        assert_eq!(t.sent(), [open(id), open(parent)]);
+        assert_eq!(t.w.get_cfg_line(), "");
+        assert!(!t.w.get_chat_can_archive());
+        t.get(ServerMsg::ComputerHistory {
+            approvals: Default::default(),
+            computer_id,
+            request_id: Uuid::nil(),
+            session_id: id,
+            items: vec![],
+        });
+        assert_eq!(t.w.get_readonly(), "");
+        assert!(t.w.get_running());
+        assert!(matches!(
+            &t.send("also this")[..],
+            [ClientMsg::ComputerQueueAdd { session_id, .. }] if *session_id == id
+        ));
+        t.task.status = RunStatus::Done;
+        t.task.updated_at += 1;
+        t.get(ServerMsg::ComputerTask {
+            computer_id,
+            task: t.task.clone(),
+        });
+        assert!(!t.w.get_running());
+        assert_eq!(
+            t.send("go on"),
+            [ClientMsg::ComputerSend {
+                computer_id,
+                session_id: id,
+                text: "go on".into()
+            }]
+        );
+        t.sent();
+        t.a.list(&t.w);
+        assert!(t.sent().contains(&ClientMsg::ComputerClose {
+            computer_id,
+            session_id: id
+        }));
+
+        // En äldre dator känner inte till hjälpagentens chat.
+        t.open();
+        t.get(ServerMsg::Error {
+            message: "Unknown local chat".into(),
+        });
+        assert!(t.a.chat.is_none() && t.a.computers.current.is_none());
+        assert_eq!(
+            t.w.get_readonly(),
+            "Update SimpleCoding on the computer to write here"
+        );
+
+        t.a.computers.hosts[0].online = false;
+        t.a.list(&t.w);
+        t.open();
+        assert_eq!(t.w.get_readonly(), "Computer offline · read-only");
+    }
 }

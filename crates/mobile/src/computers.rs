@@ -141,6 +141,12 @@ impl App {
                 println!("e2e: computer history {} messages", items.len());
                 c.approvals = *approvals;
                 c.history(items);
+                // Hjälpagenten finns inte i datorns lista, som annars säger att den kör.
+                if c.helper
+                    .is_some_and(|h| h.status == sc_core::RunStatus::Running)
+                {
+                    c.info.running = true;
+                }
                 w.set_bubbles(ModelRc::new(VecModel::default()));
                 w.set_readonly("".into());
                 w.set_problem("".into());
@@ -186,7 +192,7 @@ impl App {
             println!("e2e: computer reply");
         }
     }
-    pub(super) fn open_computer(&mut self, w: &Phone, s: SessionInfo, host: ComputerInfo) {
+    pub(super) fn open_computer(&mut self, w: &Phone, mut c: Chat, host: ComputerInfo) {
         self.keep_draft(w);
         self.drafting = false;
         self.custom_model = false;
@@ -196,10 +202,9 @@ impl App {
         self.computers.current = Some(computer_id);
         show_rights(w, &self.computers);
         w.set_computer(host.name.into());
-        w.set_chat_archived(s.archived);
-        w.set_chat_can_archive(host.online);
-        let session_id = s.session_id;
-        let mut c = Chat::new(s, None, None);
+        w.set_chat_archived(c.info.archived);
+        w.set_chat_can_archive(host.online && c.helper.is_none());
+        let session_id = c.info.session_id;
         w.set_bubbles(ModelRc::new(VecModel::default()));
         show_queue(w, &c.queue);
         if host.online && w.get_online() {

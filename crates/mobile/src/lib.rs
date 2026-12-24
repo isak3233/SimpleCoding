@@ -530,6 +530,8 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     } else {
         c.info.title.as_str().into()
     });
+    let helper_title = c.helper.map(|_| c.info.title.as_str().into());
+    w.set_helper_title(helper_title.unwrap_or_default());
     w.set_agent(c.info.provider.label().into());
     w.set_quota(c.quota.as_str().into());
     w.set_context_use(usage::context(c.context.0, c.context.1).into());
@@ -1121,6 +1123,7 @@ impl App {
         w.set_cfg_line("".into());
         w.set_plan_strip(false);
         w.set_chat_id("".into());
+        w.set_helper_title("".into());
         w.set_chat_can_delete(false);
         if let Some(computer_id) = self.computers.current.take()
             && let Some(chat) = &self.chat
@@ -1134,7 +1137,6 @@ impl App {
         self.chat = None;
         self.readonly_chat = None;
         show_rights(w, &self.computers);
-        w.set_detail_open(false);
         w.set_computer("".into());
         w.set_chat_archived(false);
         w.set_chat_can_archive(false);
@@ -1175,7 +1177,7 @@ impl App {
         }
         c.set_quota(self.quotas.get(&c.info.provider));
         w.set_chat_archived(c.info.archived);
-        w.set_chat_can_archive(true);
+        w.set_chat_can_archive(c.helper.is_none());
         w.set_sending(false);
         self.sending_state = None;
         if let Some(o) = self.settings.outbox.get(&c.info.session_id) {
@@ -1189,6 +1191,60 @@ impl App {
         self.show_config(w);
         w.invoke_stick_to_bottom();
         w.set_page(3);
+    }
+    /// Öppnar en chat ur listan.
+    fn open_chat(&mut self, w: &Phone, id: Uuid) {
+        if let Some(s) = self.sessions.iter().find(|s| s.session_id == id).cloned() {
+            if !self.daemon.iter().any(|d| d.session_id == s.session_id) {
+                if let Some(host) = self.computers.owner(s.session_id).cloned() {
+                    self.open_computer(w, Chat::new(s, None, None), host);
+                    return;
+                }
+                let (note, items) = self.cache.history_items(s.session_id);
+                #[cfg(debug_assertions)]
+                println!(
+                    "e2e: opened synced chat {} with {} messages",
+                    s.session_id,
+                    items.len()
+                );
+                #[cfg(debug_assertions)]
+                for item in &items {
+                    if item.tool.is_none() {
+                        let sent = sc_core::message_time::label(item.at);
+                        if !sent.is_empty() {
+                            println!("e2e: synced bubble time {sent}");
+                        }
+                    }
+                }
+                let archived = s.archived;
+                let mut ro = Chat::new(s, None, None);
+                ro.info.running = false;
+                ro.items = items;
+                ro.dirty_from = 0;
+                w.set_chat_archived(archived);
+                w.set_chat_can_archive(false);
+                w.set_cfg_line("".into());
+                w.set_chat_can_delete(false);
+                w.set_plan_strip(false);
+                w.set_readonly(note.into());
+                w.set_bubbles(ModelRc::new(VecModel::default()));
+                show_chat(w, &mut ro);
+                self.readonly_chat = Some(ro);
+                w.invoke_stick_to_bottom();
+                w.set_page(3);
+                return;
+            }
+            let wf_id = self.settings.workflow_for(s.session_id);
+            let wf_text = self.settings.workflow_text(wf_id.as_deref());
+            if let Some(ref id) = wf_id
+                && w.get_online()
+            {
+                self.send(ClientMsg::Workflow {
+                    op: WorkflowOp::Read { id: id.clone() },
+                });
+            }
+            self.open(w, Chat::new(s, wf_id, wf_text));
+        }
     }
     fn browse(&mut self, w: &Phone, msg: ClientMsg) {
         self.browsing = Some(std::time::Instant::now());
@@ -1251,6 +1307,9 @@ impl App {
                 save = true;
             }
             c.apply(msg);
+            if c.helper.is_some() && c.seq > 0 && w.get_readonly() == helpers::LOADING {
+                w.set_readonly("".into());
+            }
             if live_limits {
                 self.quotas.insert(c.info.provider, c.quota.clone());
             }
@@ -1357,14 +1416,14 @@ impl App {
                 Update::Synced(cache) => {
                     self.cache = cache;
                     w.set_sync_issue("".into());
-                    let open = self.chat.as_ref().or(self.readonly_chat.as_ref());
-                    if open.is_some_and(|c| self.cache.is_deleted(c.info.session_id)) {
+                    if self.shown_chat().is_some_and(|c| {
+                        self.cache.is_deleted(c.info.session_id)
+                            || c.helper.is_some_and(|h| self.cache.is_deleted(h.parent))
+                    }) {
                         self.list(w);
                     }
                     self.render(w);
-                    if w.get_detail_open() {
-                        self.open_helper(w, &w.get_helper().id);
-                    }
+                    self.helper_changed(w);
                 }
                 Update::SyncIssue(reason) => {
                     w.set_sync_issue(reason.into());
@@ -1459,7 +1518,7 @@ impl App {
                         if let Err(e) = self.draft_sent(w) {
                             w.set_problem(e.to_string().into());
                         }
-                        self.open_computer(w, session, host);
+                        self.open_computer(w, Chat::new(session, None, None), host);
                     }
                 }
                 Update::Data(ServerMsg::Queue {
@@ -1467,6 +1526,7 @@ impl App {
                     items,
                     received,
                 }) => {
+                    self.helper_unanswered(w, session_id, received.is_none());
                     if let Err(e) = self.vm_queue(w, session_id, items, received) {
                         w.set_problem(e.to_string().into());
                     }
@@ -1525,10 +1585,14 @@ impl App {
                     | ServerMsg::ComputerEvent { .. }
                     | ServerMsg::ComputerDone { .. }),
                 ) => {
-                    if matches!(
-                        &msg,
-                        ServerMsg::ComputerEvent { .. } | ServerMsg::ComputerDone { .. }
-                    ) && let Some(s) = &mut self.sending_state
+                    // Även den öppna hjälpagentens ledare skickar händelser.
+                    if let ServerMsg::ComputerEvent { session_id, .. }
+                    | ServerMsg::ComputerDone { session_id, .. } = &msg
+                        && self
+                            .chat
+                            .as_ref()
+                            .is_some_and(|c| c.info.session_id == *session_id)
+                        && let Some(s) = &mut self.sending_state
                     {
                         s.acked = true;
                     }
@@ -1614,7 +1678,7 @@ impl App {
                                 pending.apply(&mut c.info);
                             }
                             w.set_chat_archived(c.info.archived);
-                        } else {
+                        } else if c.helper.is_none() {
                             c.info.running = false;
                         }
                         changed = true;
@@ -1707,6 +1771,8 @@ impl App {
                 Update::Data(ServerMsg::Error { .. }) if self.browsing.is_some() => {
                     self.fallback(w)
                 }
+                Update::Data(ServerMsg::Error { ref message })
+                    if self.helper_refused(w, message) => {}
                 Update::Data(ServerMsg::Error { message })
                     if self.computers.current.is_some()
                         && matches!(message.as_str(), "Unknown local chat" | "Chat changed") =>
@@ -1924,7 +1990,6 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.clear_toast(ui);
         ui.set_refresh_state(0);
         ui.set_sending(false);
-        ui.set_detail_open(false);
         ui.set_sheet_open(false);
         ui.set_show_archived(false);
         a.sessions = show_sessions(
@@ -2027,59 +2092,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.clear_toast(ui);
     });
     callback!(on_open_chat, |a, ui, id| {
-        let Ok(id) = Uuid::parse_str(&id) else {
-            return Ok(());
-        };
-        if let Some(s) = a.sessions.iter().find(|s| s.session_id == id).cloned() {
-            if !a.daemon.iter().any(|d| d.session_id == s.session_id) {
-                if let Some(host) = a.computers.owner(s.session_id).cloned() {
-                    a.open_computer(ui, s, host);
-                    return Ok(());
-                }
-                let (note, items) = a.cache.history_items(s.session_id);
-                #[cfg(debug_assertions)]
-                println!(
-                    "e2e: opened synced chat {} with {} messages",
-                    s.session_id,
-                    items.len()
-                );
-                #[cfg(debug_assertions)]
-                for item in &items {
-                    if item.tool.is_none() {
-                        let sent = sc_core::message_time::label(item.at);
-                        if !sent.is_empty() {
-                            println!("e2e: synced bubble time {sent}");
-                        }
-                    }
-                }
-                let archived = s.archived;
-                let mut ro = Chat::new(s, None, None);
-                ro.info.running = false;
-                ro.items = items;
-                ro.dirty_from = 0;
-                ui.set_chat_archived(archived);
-                ui.set_chat_can_archive(false);
-                ui.set_cfg_line("".into());
-                ui.set_chat_can_delete(false);
-                ui.set_plan_strip(false);
-                ui.set_readonly(note.into());
-                ui.set_bubbles(ModelRc::new(VecModel::default()));
-                show_chat(ui, &mut ro);
-                a.readonly_chat = Some(ro);
-                ui.invoke_stick_to_bottom();
-                ui.set_page(3);
-                return Ok(());
-            }
-            let wf_id = a.settings.workflow_for(s.session_id);
-            let wf_text = a.settings.workflow_text(wf_id.as_deref());
-            if let Some(ref id) = wf_id
-                && ui.get_online()
-            {
-                a.send(ClientMsg::Workflow {
-                    op: WorkflowOp::Read { id: id.clone() },
-                });
-            }
-            a.open(ui, Chat::new(s, wf_id, wf_text));
+        if let Ok(id) = Uuid::parse_str(&id) {
+            a.open_chat(ui, id);
         }
     });
     callback!(on_browse, |a, ui, path| {
@@ -2314,13 +2328,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
         } else if ui.get_page() == 5 {
             a.browsing = None;
             ui.set_page(2);
+        } else if a.leave_helper(ui) {
         } else if ui.get_page() > 1 {
             a.list(ui)
         } else {
             slint::quit_event_loop()?
         }
     });
-    let mut last_second = 0;
     let mut last_list_refresh = std::time::Instant::now();
     let timer = slint::Timer::default();
     timer.start(
@@ -2341,13 +2355,6 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 {
                     last_list_refresh = std::time::Instant::now();
                     a.send(ClientMsg::Sessions);
-                }
-                if w.get_detail_open() && w.get_helper().status == "Running" {
-                    let now = sc_core::now();
-                    if now != last_second {
-                        last_second = now;
-                        a.tick_open_detail(w);
-                    }
                 }
                 Ok(())
             })

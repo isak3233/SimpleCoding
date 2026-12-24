@@ -5,6 +5,7 @@ use sc_core::{
     workflows::format_instructions,
 };
 use std::collections::HashSet;
+use uuid::Uuid;
 
 pub struct Item {
     pub at: i64,
@@ -15,7 +16,17 @@ pub struct Item {
     pub error: bool,
     pub tool: Option<String>,
 }
+/// En hjälpagents chat: samma vy som andra, men inte med i chattlistan.
+#[derive(Clone, Copy)]
+pub struct HelperChat {
+    /// Chatten som startade hjälpagenten.
+    pub parent: Uuid,
+    pub status: RunStatus,
+    /// Chatten man kom från; `None` är listan.
+    pub from: Option<Uuid>,
+}
 pub struct Chat {
+    pub helper: Option<HelperChat>,
     pub approvals: sc_core::Approvals,
     pub queue: Vec<sc_core::queue::QueuedMessage>,
     pub info: SessionInfo,
@@ -60,6 +71,7 @@ fn summary(text: &str) -> String {
 impl Chat {
     pub fn new(info: SessionInfo, workflow: Option<String>, workflow_text: Option<String>) -> Self {
         Self {
+            helper: None,
             approvals: Default::default(),
             queue: vec![],
             info,
@@ -440,7 +452,6 @@ fn computer_history_can_resume_a_partial_reply() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
     #[test]
     fn a_plan_chat_starts_with_start_plan_until_the_plan_is_approved() {
         let mut chat = Chat::new(crate::session("/repo", 0, "", false), None, None);

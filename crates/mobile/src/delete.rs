@@ -82,13 +82,16 @@ impl App {
     }
 
     fn open_chat_id(&self) -> Option<Uuid> {
-        let chat = self.chat.as_ref().or(self.readonly_chat.as_ref());
-        chat.map(|c| c.info.session_id)
+        self.shown_chat().map(|c| c.info.session_id)
     }
 
     /// Tar bort chatten ur alla listor och allt som sparats om den.
     pub(super) fn forget_chat(&mut self, w: &Phone, id: Uuid) {
-        if self.open_chat_id() == Some(id) {
+        // En borttagen chat tar med sig sina hjälpagenter.
+        if self
+            .shown_chat()
+            .is_some_and(|c| c.info.session_id == id || c.helper.is_some_and(|h| h.parent == id))
+        {
             self.list(w);
         }
         self.daemon.retain(|s| s.session_id != id);

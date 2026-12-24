@@ -94,6 +94,11 @@ impl Updater {
             job: None,
         }
     }
+    /// I tester: ingen sökning på nätet.
+    #[cfg(test)]
+    pub fn postpone(&mut self) {
+        self.next = Instant::now() + Duration::from_secs(3600);
+    }
     pub fn start(&mut self, w: &Phone, install: bool) {
         if self.job.is_some() {
             return;
