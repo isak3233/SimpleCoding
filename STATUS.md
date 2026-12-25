@@ -1,3 +1,14 @@
+# SimpleCoding v0.24.0: svar under arbetet och en sidoagent som svarar själv
+
+Senast uppdaterad 2026-12-25. Kod, granskning och sammanslagning: Opus.
+- **Frågor under arbetet:** Claude svarar kort direkt och ger detaljerna i slutrapporten. Längre text mellan två
+  verktygsanrop visas nu i chatten; förut försvann den.
+- **Sidoagenten** ser den senaste delen av konversationen, läser kod och git-historik och svarar själv. Bara det
+  användaren vill ha gjort skickas till huvudagenten.
+Provat mot riktiga Claude utanför appen. Ej verifierat: i appen och på telefon. På VM:en krävs daemon v0.24.0.
+
+---
+
 # SimpleCoding v0.23.0: CLI:erna uppdateras själva och tydligare sidolist
 
 Senast uppdaterad 2026-12-25. Kod, granskning och sammanslagning: Opus.
