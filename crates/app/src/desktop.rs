@@ -120,7 +120,13 @@ pub fn notify_background(app: &App) {
     }
     send(
         "SimpleCoding is still running".into(),
-        "It closes when the local agents are done. Open the app again to see them.".into(),
+        // På macOS startar ett klick i Dock ingen ny process, så där är det menyn som gäller.
+        if cfg!(target_os = "macos") {
+            "It closes when the local agents are done. Choose Show in the menu bar to see them."
+        } else {
+            "It closes when the local agents are done. Open the app again to see them."
+        }
+        .into(),
     );
 }
 

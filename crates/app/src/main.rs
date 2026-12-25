@@ -136,7 +136,8 @@ fn main() -> anyhow::Result<()> {
 fn wire(w: &MainWindow) {
     settings::wire(w);
     w.window().on_close_requested(|| {
-        with_app(App::on_close_requested).unwrap_or(slint::CloseRequestResponse::HideWindow)
+        // Är appen upptagen just nu ligger fönstret kvar, annars kunde den bli osynlig men igång.
+        with_app(App::on_close_requested).unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
     });
     w.on_search_changed(|t| {
         with_app(|a| a.search(&t));
