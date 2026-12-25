@@ -239,7 +239,8 @@ mörka/ljusa tema.
   chattens mapp (kräver att du en gång kört `claude remote-control` i en terminal och
   svarat y). Codex och agy startar maskinens remote-control. Obs: appens egen chatt
   syns inte i telefonen. Telefonen kan starta och styra sessioner i samma mapp.
-- **Projekt och chattar i sidopanelen:** projekten står i bokstavsordning och flyttar sig inte
+- **Projekt och chattar i sidopanelen:** projekten ligger under rubriker: **Local** först, sedan en
+  rubrik per VM (i bokstavsordning). Inom en rubrik står projekten i bokstavsordning och flyttar sig inte
   när chattar skapas eller tas bort. Papperskorgen på ett projekt (syns när musen är över det)
   tar bort projektet och dess chattar ur appen efter en bekräftelse. Mappen rörs inte.
   Arkivknappen på en chat döljer den. **Archived (n)** längst ned visar arkiverade chattar

@@ -24,6 +24,16 @@ impl Platform for Headless {
 fn seed(store: &Store) -> Result<(Uuid, Uuid)> {
     let project = Project::new("/demo/SimpleCoding", Target::Local);
     store.upsert_project(&project)?;
+    let vm_project = Project::new(
+        "/home/dev/api-server",
+        Target::Remote {
+            name: "dev-vm".into(),
+        },
+    );
+    store.upsert_project(&vm_project)?;
+    let mut vm_chat = Session::new(&vm_project, Provider::Claude);
+    vm_chat.title = "Fix the login timeout".into();
+    store.upsert_session(&vm_chat)?;
     let mut other = Session::new(&project, Provider::Claude);
     other.title = "Plan search".into();
     other.model = Some("claude-opus-5-5".into());
@@ -1396,8 +1406,10 @@ pub fn run(dir: &Path) -> Result<()> {
     save("empty-chat.png")?;
     w.set_has_chat(false);
     w.set_has_chats(false);
-    let project = w.get_side_rows().row_data(0).unwrap();
-    w.set_side_rows([project].as_slice().into());
+    let rows = w.get_side_rows();
+    let section = rows.row_data(0).unwrap();
+    let project = rows.row_data(1).unwrap();
+    w.set_side_rows([section, project].as_slice().into());
     save("no-chats.png")?;
     w.set_has_projects(false);
     w.set_side_rows(Default::default());
@@ -2318,7 +2330,7 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
     let rows = side_rows(&w);
     let summary: Vec<_> = rows
         .iter()
-        .skip(1)
+        .skip(2)
         .map(|r| (r.kind.as_str(), r.title.as_str(), r.expanded))
         .collect();
     assert_eq!(
@@ -2336,7 +2348,7 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
     let rows2 = side_rows(&w);
     let summary2: Vec<_> = rows2
         .iter()
-        .skip(1)
+        .skip(2)
         .map(|r| (r.kind.as_str(), r.title.as_str(), r.status.as_str()))
         .collect();
     assert_eq!(

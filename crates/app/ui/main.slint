@@ -34,7 +34,7 @@ export struct ChatItem {
     expanded: bool,
 }
 
-// kind: project, chat, group eller task. status: idle, running, done, error, cancelled
+// kind: section (rubrik Local eller VM-namn), project, chat, group eller task. status: idle, running, done, error, cancelled
 export struct SideRow {
     kind: string,
     id: string,
@@ -635,20 +635,35 @@ component SideItem inherits Rectangle {
 
     in property <bool> switching;
     in property <bool> active: entry.kind != "group" && entry.selected;
-    height: switching ? 44px : entry.kind == "project" ? Ui.control : entry.kind == "group" ? 28px : entry.kind == "task" ? 36px : 40px;
+    height: switching ? 44px : entry.kind == "section" ? 34px : entry.kind == "project" ? Ui.control : entry.kind == "group" ? 28px : entry.kind == "task" ? 36px : 40px;
     // Everything under a project is indented along a guide line.
-    property <bool> nested: !switching && entry.kind != "project";
+    property <bool> nested: !switching && entry.kind != "project" && entry.kind != "section";
     if nested: Rectangle { x: 8px; width: 1px; background: Ui.line; }
     Rectangle {
         x: nested ? Ui.lg : 0px;
         width: parent.width - self.x;
-        background: active ? Ui.info.with-alpha(0.14) : area.has-hover ? Ui.hover : transparent;
+        background: active ? Ui.info.with-alpha(0.14) : area.has-hover && entry.kind != "section" ? Ui.hover : transparent;
         border-radius: Ui.radius;
         if active: Rectangle { x: 0; width: 2px; background: Ui.info; }
     }
     area := TouchArea {
         mouse-cursor: entry.kind == "group" ? pointer : default;
+        enabled: entry.kind != "section";
         clicked => { root.clicked(); }
+    }
+    if entry.kind == "section": HorizontalLayout {
+        padding-left: Ui.xs;
+        padding-right: Ui.xs;
+        padding-bottom: Ui.xs;
+        Text {
+            text: entry.title;
+            font-size: Type.help;
+            font-weight: 600;
+            color: Ui.muted;
+            overflow: elide;
+            vertical-alignment: bottom;
+            horizontal-stretch: 1;
+        }
     }
     if entry.kind == "group": Rectangle {
         accessible-role: button;
@@ -692,18 +707,7 @@ component SideItem inherits Rectangle {
         property <bool> hovered: area.has-hover || delp.has-hover || add.has-hover;
         spacing: Ui.xs;
         Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/chevron-down.svg"); }
-        // The name takes the width it needs; the target gets what is left.
-        Text { text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; horizontal-stretch: 0; }
-        Text {
-            text: entry.target;
-            font-size: Type.caption;
-            vertical-alignment: center;
-            color: Ui.muted;
-            overflow: elide;
-            min-width: 0px;
-            preferred-width: 0px;
-            horizontal-stretch: 1;
-        }
+        Text { text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
 
         Rectangle {
             width: hovered && !switching ? 32px : 0px;
@@ -1571,7 +1575,7 @@ export component MainWindow inherits Window {
                                 if row.kind == "chat" { root.select-chat(row.id); input.focus(); }
                                 else if row.kind == "group" { root.toggle-sidebar-group(row.id, row.status); }
                                 else if row.kind == "task" { root.select-task(row.id); }
-                                else { root.select-project(row.id); }
+                                else if row.kind == "project" { root.select-project(row.id); }
                             }
                             new-chat => { root.new-chat(row.id); input.focus(); }
                             toggle-tasks => { root.toggle-chat-tasks(row.id); }
