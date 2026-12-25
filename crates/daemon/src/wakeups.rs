@@ -98,6 +98,8 @@ impl Daemon {
             store.auto_quota_streak(id)
         };
         if streak >= MAX_CONSECUTIVE_AUTO_QUOTA {
+            // Även en väckning som agenten själv lagt, så att meddelandet i chatten stämmer.
+            let _ = store.cancel_wakeup(id);
             return QuotaResumeOutcome::LoopLimitReached;
         }
         let existing = store.wakeup(id).ok().flatten();

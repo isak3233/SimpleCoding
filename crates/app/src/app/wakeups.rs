@@ -225,6 +225,8 @@ impl App {
             self.store.auto_quota_streak(id)
         };
         let outcome = if streak >= MAX_CONSECUTIVE_AUTO_QUOTA {
+            // Även en väckning som agenten själv lagt, så att meddelandet i chatten stämmer.
+            let _ = self.store.cancel_wakeup(id);
             QuotaResumeOutcome::LoopLimitReached
         } else {
             let existing = self.store.wakeup(id).ok().flatten();
