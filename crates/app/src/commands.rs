@@ -28,7 +28,11 @@ pub const COMMANDS: [(&str, &str, &str); 15] = [
         "<claude|codex|antigravity>",
         "Change the agent for this chat",
     ),
-    ("/side", "<note>", "Send a note to the side agent"),
+    (
+        "/side",
+        "<question or note>",
+        "Ask the side agent, or note a bug or an idea",
+    ),
     ("/usage", "", "Show usage limits for all agents"),
     ("/context", "", "Show how much context the chat uses"),
     ("/queue", "", "Show or clear queued messages: /queue clear"),

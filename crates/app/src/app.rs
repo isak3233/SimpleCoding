@@ -83,6 +83,8 @@ pub(crate) struct SideRun {
     text: String,
     /// Fick inte skriva FIXES.md/ROADMAP.md (t.ex. en gammal daemon utan skrivläge).
     denied: bool,
+    /// Senaste verktyget var ett kommando. Ett nekat sådant gäller inte filerna.
+    command: bool,
 }
 
 pub struct App {

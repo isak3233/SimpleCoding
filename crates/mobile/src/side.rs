@@ -15,10 +15,16 @@ pub struct Reply(pub u64, pub String, #[serde(default)] pub i64);
 #[derive(Default, Serialize, Deserialize)]
 pub struct Side {
     pub working: bool,
-    resume: Option<String>,
+    /// Anteckningen som besvaras nu, och de senaste med sina svar.
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    earlier: VecDeque<(String, String)>,
     seq: u64,
     text: String,
     denied: bool,
+    #[serde(default)]
+    command: bool,
     pub replies: Vec<Reply>,
     #[serde(default)]
     first_at: Option<i64>,
@@ -32,47 +38,37 @@ pub struct Side {
 impl Side {
     pub fn start(&mut self, c: &Chat, note: &str) -> ClientMsg {
         let s = &c.info;
-        let mut recent: Vec<_> = c
-            .items
+        let chat = c.items.iter().filter(|i| i.tool.is_none()).filter_map(|i| {
+            if i.label.starts_with("You") {
+                Some((side::USER, i.text.as_str()))
+            } else {
+                (i.label == s.provider.label()).then_some((side::MAIN_AGENT, i.text.as_str()))
+            }
+        });
+        let earlier = self
+            .earlier
             .iter()
-            .rev()
-            .filter(|i| {
-                i.tool.is_none() && (i.label.starts_with("You") || i.label == s.provider.label())
-            })
-            .take(6)
-            .map(|i| {
-                let who = if i.label.starts_with("You") {
-                    "User"
-                } else {
-                    "Main agent"
-                };
-                let body: String = i.text.chars().take(400).collect();
-                format!("{who}: {}", body.trim())
-            })
-            .collect();
-        recent.reverse();
+            .flat_map(|(note, reply)| [(side::TO_SIDE, note.as_str()), (side::SIDE, reply)]);
+        let lines: Vec<_> = chat.chain(earlier).collect();
+        let context = side::context(s.provider, lines.into_iter());
+        self.note = note.trim().into();
         self.working = true;
         self.main_seq = self.main_seq.max(c.seq);
         self.text.clear();
         self.first_at = None;
         self.denied = false;
+        self.command = false;
         ClientMsg::Start {
             run: RunSpec {
                 session_id: side_id(s.session_id),
                 provider: s.provider,
                 model: side::model(s.provider),
                 workdir: s.workdir.clone(),
-                prompt: side::project_prompt(
-                    &s.workdir,
-                    &s.title,
-                    &recent.join("\n"),
-                    note,
-                    self.resume.is_none(),
-                ),
-                resume: self.resume.clone(),
+                prompt: side::prompt(&s.workdir, &s.title, &context, note),
+                resume: None,
                 yolo: false,
                 delegation: false,
-                effort: Some("low".into()),
+                effort: Some(side::EFFORT.into()),
                 instructions: None,
                 edits_only: true,
                 hidden: true,
@@ -153,9 +149,6 @@ impl Side {
         self.seq = seq;
         match msg {
             ServerMsg::Event { event, at, .. } => match event {
-                E::Started { conversation_id } if !conversation_id.is_empty() => {
-                    self.resume = Some(conversation_id.clone())
-                }
                 E::TextDelta { text } => {
                     self.first_at.get_or_insert(*at);
                     self.text.push_str(text)
@@ -164,7 +157,8 @@ impl Side {
                     self.first_at.get_or_insert(*at);
                     self.text.clone_from(text)
                 }
-                E::ToolCall { .. } => {
+                E::ToolCall { name, .. } => {
+                    self.command = name == "Bash";
                     self.first_at = None;
                     self.text.clear()
                 }
@@ -172,7 +166,7 @@ impl Side {
                     is_error: true,
                     output,
                     ..
-                } if side::permission_denied(output) => self.denied = true,
+                } if side::permission_denied(output) && !self.command => self.denied = true,
                 E::Error { message, .. } => {
                     self.first_at = Some(*at);
                     self.text = format!("Side agent error: {message}")
@@ -198,6 +192,11 @@ impl Side {
                         "\n\nThe side agent could not write {}.",
                         side::FILES
                     ));
+                }
+                self.earlier
+                    .push_back((std::mem::take(&mut self.note), shown.clone()));
+                if self.earlier.len() > 10 {
+                    self.earlier.pop_front();
                 }
                 self.replies.push(Reply(self.main_seq, shown, at));
                 return true;
@@ -282,8 +281,8 @@ mod tests {
         let ClientMsg::Start { run } = side.start(&c, "more") else {
             panic!()
         };
-        assert_eq!(run.resume.as_deref(), Some("next"));
-        assert!(!run.prompt.contains("You are the side agent"));
+        assert_eq!(run.resume, None);
+        assert!(run.prompt.contains("User to you: note\n\nYou: Saved."));
     }
 
     #[test]

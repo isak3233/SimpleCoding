@@ -2373,7 +2373,7 @@ export component MainWindow inherits Window {
                                             wrap: word-wrap;
                                             color: Palette.foreground;
                                             page-height: side-scroll.visible-height;
-                                            accessible-label: "Note for the side agent: a bug or a roadmap idea… (Enter)";
+                                            accessible-label: "Ask the side agent, or note a bug or an idea… (Enter)";
                                             cursor-position-changed(cpos) => {
                                                 if (cpos.y + side-scroll.content-y < 0px) {
                                                     side-scroll.content-y = min(
@@ -2396,7 +2396,7 @@ export component MainWindow inherits Window {
                                     y: 0px;
                                     width: parent.width - 2 * Ui.md;
                                     height: Ui.control;
-                                    text: "Note for the side agent: a bug or a roadmap idea… (Enter)";
+                                    text: "Ask the side agent, or note a bug or an idea… (Enter)";
                                     overflow: elide;
                                     color: Palette.foreground.with-alpha(Ui.dark ? 0.48 : 0.62);
                                     vertical-alignment: center;

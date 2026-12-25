@@ -1855,11 +1855,11 @@ export component Phone inherits Window {
                             source: @image-url("icons/message-circle.svg");
                             colorize: Theme.accent;
                         }
-                        Hint { text: "Note for the side agent"; color: Theme.accent; font-weight: 600; horizontal-stretch: 1; }
+                        Hint { text: "Side agent: ask, or note a bug or an idea"; color: Theme.accent; font-weight: 600; horizontal-stretch: 1; }
                         IconButton {
                             width: 36px; height: 36px;
                             icon: @image-url("icons/x.svg");
-                            label: "Close side agent note";
+                            label: "Close side agent";
                             tapped => { root.show-note = false; }
                         }
                     }
@@ -1969,7 +1969,7 @@ export component Phone inherits Window {
                     width: 50px; height: 76px;
                     icon: @image-url("icons/message-circle.svg");
                     active: root.show-note || root.side-working;
-                    label: "Note for the side agent";
+                    label: "Side agent";
                     tapped => { root.show-note = !root.show-note; }
                 }
                 FocusScope {

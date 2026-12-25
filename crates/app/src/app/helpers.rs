@@ -567,6 +567,7 @@ impl App {
                         ctl,
                         text: String::new(),
                         denied: false,
+                        command: false,
                     },
                 );
             }

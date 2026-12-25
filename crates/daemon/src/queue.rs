@@ -196,7 +196,7 @@ impl Daemon {
         }
         let mut changed = false;
         for m in q.0.iter_mut().filter(|m| !m.sent) {
-            if !run.handle.inject_queued(m.id, &m.text) {
+            if !run.handle.inject_queued(m.id, &m.text_during_work()) {
                 break;
             }
             m.sent = true;

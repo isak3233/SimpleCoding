@@ -36,6 +36,14 @@ impl QueuedMessage {
     pub fn time(&self) -> String {
         crate::message_time::label(self.created_at)
     }
+    /// Texten till en agent som redan arbetar. Chatten visar `text`.
+    pub fn text_during_work(&self) -> String {
+        // Ett CLI-kommando fungerar bara om det är hela texten.
+        if self.source == Source::Side || self.text.trim_start().starts_with('/') {
+            return self.text.clone();
+        }
+        format!("{}\n\n{ANSWER_FIRST}", self.text)
+    }
     pub fn preview(&self) -> String {
         let body = if self.source == Source::Side {
             self.text
@@ -55,6 +63,15 @@ impl QueuedMessage {
             .collect()
     }
 }
+/// Läggs efter användarens text när den når agenten mitt i en tur. Utan det kvitterar
+/// agenten ofta bara ("I'll look into it") och svarar först när hela uppgiften är klar.
+const ANSWER_FIRST: &str = "[SimpleCoding: the user sent this while you were working and is \
+waiting for a reply. If it contains a question, answer the question itself now, in plain text, \
+before you continue with your task. If you must look something up first, do only that and then \
+write the answer straight away. Do not just acknowledge it or save the answer for your final \
+message. If it asks for a change, say briefly how and when you will do it. Then continue your \
+task, unless the user asked you to stop or do something else.]";
+
 pub const DURING_WORK: &str = "You · sent during work";
 
 /// Prompten för `/compact`. En sådan tur får inga köade meddelanden.
@@ -166,6 +183,18 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_users_own_text_asks_for_an_answer_during_work() {
+        let mut q = Queue::default();
+        q.add("Why SQLite?".into(), Source::User);
+        q.add("/context".into(), Source::User);
+        q.add("[From the side agent]".into(), Source::Side);
+        let sent: Vec<_> = q.0.iter().map(QueuedMessage::text_during_work).collect();
+        assert!(sent[0].starts_with("Why SQLite?\n\n[SimpleCoding: "));
+        assert_eq!(sent[1..], ["/context", "[From the side agent]"]);
+        assert_eq!(q.0[0].text, "Why SQLite?");
+    }
+
     #[test]
     fn phone_messages_can_be_held_back() {
         let mut q = Queue::default();

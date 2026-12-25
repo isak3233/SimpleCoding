@@ -418,6 +418,33 @@ pub fn spawn_turn(
     .map_err(|e| format!("Could not start {}: {e}", run.provider.program()))
 }
 
+/// En lång prompt får inte rum på kommandoraden (Windows: 32 767 tecken). Claude och Codex
+/// läser den då från stdin; agy kan inte det. `true` om argumentet togs bort.
+fn prompt_from_stdin(provider: Provider, spec: &mut CommandSpec, prompt: &str) -> bool {
+    const LONG: usize = 16_000;
+    if prompt.len() <= LONG || spec.args.last().is_none_or(|a| a != prompt) {
+        return false;
+    }
+    match provider {
+        // Utan argument efter `--` läser `claude -p` stdin.
+        Provider::Claude => {
+            spec.args.pop();
+        }
+        Provider::Codex => *spec.args.last_mut().unwrap() = "-".into(),
+        Provider::Antigravity => return false,
+    }
+    true
+}
+
+/// En fil i stället för ett rör, som kunde bli fullt innan CLI:t läser.
+fn prompt_file(prompt: &str) -> std::io::Result<std::fs::File> {
+    use std::io::{Seek, Write};
+    let mut file = tempfile::tempfile()?;
+    file.write_all(prompt.as_bytes())?;
+    file.rewind()?;
+    Ok(file)
+}
+
 struct Prepared {
     cmd: Command,
     parser: Box<dyn EventParser>,
@@ -481,11 +508,15 @@ fn prepare_inner(
         spec.args
             .insert(0, format!("--log-file={}", path.display()));
     }
-    let cmd = if own_group {
+    let piped = !stream && prompt_from_stdin(run.provider, &mut spec, &run.prompt);
+    let mut cmd = if own_group {
         process::command(&program, &spec, workdir)
     } else {
         process::command_in_parent_group(&program, &spec, workdir)
     };
+    if piped {
+        cmd.stdin(prompt_file(&run.prompt).map_err(|e| format!("Could not pass the prompt: {e}"))?);
+    }
     let effort = clean(&run.effort).map(str::to_string);
     let parser: Box<dyn EventParser> = match run.provider {
         Provider::Claude if stream => Box::new(parse::ClaudeParser::for_session(run.session_id)),
@@ -543,6 +574,30 @@ mod tests {
                 assert_eq!(has_skip_flag(&adapter(p).run_command(&r)), yolo, "{p:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_long_prompt_leaves_the_command_line() {
+        for (p, last) in [
+            (Provider::Claude, "--"),
+            (Provider::Codex, "-"),
+            (Provider::Antigravity, "long"),
+        ] {
+            for prompt in ["short".to_string(), "long ".repeat(5000)] {
+                let r = RunRequest {
+                    prompt: prompt.clone(),
+                    ..Default::default()
+                };
+                let mut spec = adapter(p).run_command(&r);
+                let moved = prompt_from_stdin(p, &mut spec, &prompt);
+                assert_eq!(moved, prompt.len() > 100 && last != "long", "{p:?}");
+                let end = spec.args.last().unwrap();
+                assert_eq!(end, if moved { last } else { &prompt }, "{p:?}");
+            }
+        }
+        let mut read = String::new();
+        std::io::Read::read_to_string(&mut prompt_file("åäö").unwrap(), &mut read).unwrap();
+        assert_eq!(read, "åäö");
     }
 
     #[test]

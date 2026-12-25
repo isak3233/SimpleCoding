@@ -270,13 +270,14 @@ mörka/ljusa tema.
   arbetet och en ny tur startar med meddelandet i samma chatt. **Stop** och förbrukad kvot
   lämnar kön kvar. VM-kön finns på VM:en och fortsätter även med appen stängd. Datorn
   sköter kön för lokala chattar, även när du styr dem från telefonen.
-- **Sidoagent** (fältet *Note for the side agent* under chattfältet): skriv en bugg eller en idé
-  medan huvudagenten arbetar. Sidoagenten (samma leverantör som chatten, Claude med Sonnet,
-  låg effort) skriver buggar i `FIXES.md` och idéer i `ROADMAP.md` i projektmappen. Den får
-  ändra filer men inte köra godtyckliga kommandon. Om huvudagenten behöver veta något skickas
-  meddelandet automatiskt. Claude tar emot det under arbetet. Hos Codex och Antigravity
-  väntar det i kön tills pågående tur är klar. Sidoagenten minns tidigare
-  anteckningar i samma chat.
+- **Sidoagent** (fältet *Ask the side agent…* under chattfältet): fråga om projektet eller chatten
+  medan huvudagenten arbetar, t.ex. varför ett visst alternativ valdes. Sidoagenten (samma
+  leverantör som chatten, Claude med Sonnet) ser den senaste delen av konversationen, läser filer
+  och git-historik och svarar själv. Frågor skickas aldrig till huvudagenten. Buggar skriver den
+  i `FIXES.md` och idéer i `ROADMAP.md`. Det du vill ha gjort nu skickas till huvudagenten: Claude
+  tar emot det under arbetet, Codex och Antigravity när pågående tur är klar.
+- **Frågor till huvudagenten under arbetet:** Claude läser dem mellan två steg och ska svara innan
+  den fortsätter. Ett långt kommando måste bli klart först.
 - **Summarize** (uppe till höger i chatten): en snabb modell (Claude: Haiku) läser chattens
   senaste inlägg, verktygsanrop och hjälpagenter och sammanfattar under *Goal*, *Done*, *Now*,
   *Helper agents* och *Next / blocked*. Fungerar också medan agenten arbetar. Per chat.

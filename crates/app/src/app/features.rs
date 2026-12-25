@@ -107,7 +107,7 @@ impl App {
             if m.sent || (m.from_phone && !phone) {
                 continue;
             }
-            if !handle.inject_queued(m.id, &m.text) {
+            if !handle.inject_queued(m.id, &m.text_during_work()) {
                 break;
             }
             m.sent = true;
@@ -359,7 +359,7 @@ impl App {
                 self.start_turn(id, COMPACT_PROMPT, "/compact");
             }
             "/archive" => self.archive_chat(id, true),
-            "/side" if arg.is_empty() => self.status("Write the note after /side."),
+            "/side" if arg.is_empty() => self.status("Write the question or note after /side."),
             "/side" => self.side_note(arg),
             "/context" => {
                 let text = usage::context(self, id)
@@ -847,7 +847,7 @@ impl App {
             self.status("Not available in a helper chat.");
             return;
         }
-        self.info(id, &format!("Note for the side agent: {note}"));
+        self.info(id, &format!("{}{note}", side::NOTE_PREFIX));
         if self.side_runs.contains_key(&id) {
             self.side_notes.entry(id).or_default().push(note);
             self.show_extras();
@@ -860,43 +860,39 @@ impl App {
         let Some(session) = self.session(id).cloned() else {
             return;
         };
-        let recent: Vec<String> = self
-            .transcript(id)
+        let transcript = self.transcript(id);
+        // Anteckningen står redan i chatten och kommer sist i prompten.
+        let own = format!("{}{note}", side::NOTE_PREFIX);
+        let own = transcript.items.iter().rposition(|i| i.msg.body == own);
+        let lines: Vec<_> = transcript
             .items
             .iter()
-            .rev()
-            .filter(|i| matches!(i.msg.role, Role::User | Role::Assistant))
-            .take(6)
-            .map(|i| {
-                let who = if i.msg.role == Role::User {
-                    "User"
-                } else {
-                    "Main agent"
-                };
-                let body: String = i.msg.body.chars().take(400).collect();
-                format!("{who}: {}", body.trim())
+            .enumerate()
+            .filter(|(at, _)| Some(*at) != own)
+            .filter_map(|(_, i)| {
+                let body = i.msg.body.as_str();
+                match i.msg.role {
+                    Role::User => Some((side::USER, body)),
+                    Role::Assistant => Some((side::MAIN_AGENT, body)),
+                    Role::Info => body
+                        .strip_prefix(side::NOTE_PREFIX)
+                        .map(|b| (side::TO_SIDE, b))
+                        .or_else(|| body.strip_prefix(side::PREFIX).map(|b| (side::SIDE, b))),
+                    _ => None,
+                }
             })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
             .collect();
-        let key = format!("side_conv:{id}");
-        let resume = self
-            .store
-            .meta(&key)
-            .ok()
-            .flatten()
-            .filter(|c| !c.is_empty());
+        let context = side::context(session.leader, lines.into_iter());
         let spec = RunSpec {
             session_id: side::side_id(id),
             provider: session.leader,
             model: side::model(session.leader),
             workdir: session.workdir.clone(),
-            prompt: side::prompt(&session, &recent.join("\n"), note, resume.is_none()),
-            resume,
+            prompt: side::prompt(&session.workdir, &session.title, &context, note),
+            resume: None,
             yolo: false,
             delegation: false,
-            effort: Some("low".into()),
+            effort: Some(side::EFFORT.into()),
             instructions: None,
             edits_only: true,
             hidden: true,
@@ -910,6 +906,7 @@ impl App {
                         ctl,
                         text: String::new(),
                         denied: false,
+                        command: false,
                     },
                 );
             }
@@ -920,13 +917,6 @@ impl App {
 
     pub(crate) fn on_side_output(&mut self, main: Uuid, out: RunOutput) {
         match out {
-            RunOutput::Event(AgentEvent::Started { conversation_id }) => {
-                if !conversation_id.is_empty() {
-                    let _ = self
-                        .store
-                        .set_meta(&format!("side_conv:{main}"), &conversation_id);
-                }
-            }
             RunOutput::Event(AgentEvent::TextDelta { text }) => {
                 if let Some(r) = self.side_runs.get_mut(&main) {
                     r.text.push_str(&text);
@@ -937,8 +927,9 @@ impl App {
                     r.text = text;
                 }
             }
-            RunOutput::Event(AgentEvent::ToolCall { .. }) => {
+            RunOutput::Event(AgentEvent::ToolCall { name, .. }) => {
                 if let Some(r) = self.side_runs.get_mut(&main) {
+                    r.command = name == "Bash";
                     r.text.clear();
                 }
             }
@@ -948,7 +939,7 @@ impl App {
                 ..
             }) if side::permission_denied(&output) => {
                 if let Some(r) = self.side_runs.get_mut(&main) {
-                    r.denied = true;
+                    r.denied |= !r.command;
                 }
             }
             RunOutput::Event(AgentEvent::Error { message, quota }) => {
