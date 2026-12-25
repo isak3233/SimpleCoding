@@ -22,19 +22,21 @@ pub fn instructions(workflow: Option<&Workflow>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sc_core::workflow_text::{LEADER, OLD_LEADER};
+    use sc_core::workflow_text::{LEADER, OLD_LEADERS};
 
     #[test]
     fn unchanged_old_leader_is_upgraded_but_edited_is_kept() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("wf");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("leader.md"), OLD_LEADER.replace('\n', "\r\n")).unwrap();
-        ensure_defaults(&dir);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("leader.md")).unwrap(),
-            LEADER
-        );
+        for old in OLD_LEADERS {
+            std::fs::write(dir.join("leader.md"), old.replace('\n', "\r\n")).unwrap();
+            ensure_defaults(&dir);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("leader.md")).unwrap(),
+                LEADER
+            );
+        }
         std::fs::write(dir.join("leader.md"), "# Leader\nmine").unwrap();
         ensure_defaults(&dir);
         assert_eq!(

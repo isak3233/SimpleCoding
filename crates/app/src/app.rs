@@ -18,6 +18,7 @@ pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
 pub(crate) mod view;
+mod wakeups;
 mod workflows;
 
 thread_local! {
@@ -74,6 +75,8 @@ struct Running {
     mode: RunMode,
     /// (modell, nivå) valdes inte i en ny konversation, så turen visar vad standard är.
     learns: (bool, bool),
+    /// Startades turen automatiskt av en schemalagd väckning?
+    auto_resume: bool,
 }
 
 /// En pågående sidoagentkörning för en chat.
@@ -153,6 +156,10 @@ pub struct App {
     plan_done: HashSet<Uuid>,
     /// Godkännandet vars plan visas i plankortet.
     shown_plan: String,
+    /// Kvotfönster från den pågående lokala turen, för kvotsäkerhetsnätet.
+    turn_limits: HashMap<Uuid, Vec<sc_core::LimitWindow>>,
+    /// Ökas vid användaringripande/stopp så att en pågående kvotläsning inte skriver över det.
+    wakeup_gen: HashMap<Uuid, u64>,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -236,7 +243,10 @@ impl App {
             delete_guard: Default::default(),
             plan_done: HashSet::new(),
             shown_plan: String::new(),
+            turn_limits: HashMap::new(),
+            wakeup_gen: HashMap::new(),
         };
+        let _ = app.store.release_claimed_wakeups(wakeups::HOST);
         app.restore_zoom();
         app.task_counts = app.store.task_counts().unwrap_or_default();
         if let Some(dir) = crate::workflow::global_dir() {
@@ -518,6 +528,8 @@ impl App {
         }
         self.restart.remove(&id);
         self.side_notes.remove(&id);
+        self.turn_limits.remove(&id);
+        self.bump_wakeup_gen(id);
         if let Err(e) = crate::remote::outbox::clear(&self.store, id) {
             self.status(e.to_string());
         }
@@ -1013,6 +1025,9 @@ impl App {
             return;
         }
         let helper = session.parent.is_some();
+        if session.target == Target::Local && !helper {
+            self.user_intervened_local(id);
+        }
         if !phone && let Err(e) = self.store.adopt_session(id) {
             self.status(e.to_string());
             return;
@@ -1110,6 +1125,7 @@ impl App {
                         yolo: session.yolo,
                         mode,
                         learns,
+                        auto_resume: false,
                     },
                 );
                 self.hand_over(id);
@@ -1274,6 +1290,9 @@ impl App {
                 }
             }
             RunOutput::Event(AgentEvent::Limits { windows }) => {
+                if seq.is_none() && !windows.is_empty() {
+                    self.turn_limits.insert(id, windows.clone());
+                }
                 if let Some(s) = self.session(id) {
                     crate::usage::save_limits(self, s.leader, &s.target, windows);
                 }
@@ -1357,9 +1376,21 @@ impl App {
                 let notify = self.may_notify(id);
                 self.user_turns.remove(&id);
                 self.note_plan_done(id, status);
-                self.runs.remove(&id);
+                let auto_resume = self.runs.remove(&id).is_some_and(|r| r.auto_resume);
+                let turn_limits = self.turn_limits.remove(&id).unwrap_or_default();
                 self.unsend(id);
                 self.update_session(id, |s| s.status = status);
+                if seq.is_none()
+                    && self
+                        .session(id)
+                        .is_some_and(|s| s.target == Target::Local && s.parent.is_none())
+                {
+                    if self.transcript(id).quota_hit {
+                        self.handle_local_quota_exit(id, turn_limits, auto_resume);
+                    } else if status == RunStatus::Done {
+                        let _ = self.store.set_auto_quota_streak(id, 0);
+                    }
+                }
                 self.refresh_sidebar();
                 self.after_run(id, status);
                 // Tar kön vid, här eller på VM:en (`seq`), är arbetet inte klart än.
@@ -1433,6 +1464,9 @@ impl App {
     }
     pub(crate) fn stop_chat(&mut self, id: Uuid) {
         self.restart.remove(&id);
+        if self.vm_of(id).is_none() {
+            self.cancel_local_wakeup(id);
+        }
         if let Some(run) = self.runs.get(&id) {
             run.ctl.cancel();
             self.status("Stopping...");
@@ -1556,9 +1590,10 @@ impl App {
         crate::sync::start(self);
     }
 
-    /// Polls helper counts, the open agent view, and relayed computer tasks.
+    /// Polls helper counts, local wake-ups, the open agent view, and relayed computer tasks.
     pub fn poll_tasks(&mut self) {
         self.poll_helpers();
+        self.poll_wakeups();
         crate::remote::poll_helpers(self);
     }
 
@@ -1606,6 +1641,7 @@ impl App {
                 yolo: false,
                 mode,
                 learns: (false, false),
+                auto_resume: false,
             },
         );
         if self.current == Some(id) {

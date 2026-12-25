@@ -12,7 +12,7 @@ use std::{
 use tokio::sync::mpsc;
 
 impl EventLog {
-    fn remembered(&self, provider: Provider) -> anyhow::Result<ProviderUsage> {
+    pub(super) fn remembered(&self, provider: Provider) -> anyhow::Result<ProviderUsage> {
         let mut usage = ProviderUsage {
             provider,
             windows: vec![],
@@ -106,6 +106,31 @@ impl State {
             .unwrap()
             .get(&provider)
             .is_some_and(|(done, _)| done.elapsed() < FRESH)
+    }
+
+    /// Kör en färsk kvotavläsning (eller testets injicerade läsare) utan att hålla några
+    /// daemon-lås under körningen.
+    pub(super) fn probe_one(&self, provider: Provider) -> Reading {
+        let probe = self.probe.get().cloned();
+        let reading = match probe {
+            Some(probe) => probe(provider),
+            None => adapter_usage::probe_one(provider),
+        };
+        if matches!(&reading.result, Ok(w) if !w.is_empty()) {
+            self.latest
+                .lock()
+                .unwrap()
+                .insert(provider, (Instant::now(), reading.clone()));
+        }
+        reading
+    }
+
+    pub(super) fn latest_windows(&self, provider: Provider) -> Option<Vec<sc_core::LimitWindow>> {
+        self.latest
+            .lock()
+            .unwrap()
+            .get(&provider)
+            .and_then(|(_, r)| r.result.as_ref().ok().cloned())
     }
 }
 

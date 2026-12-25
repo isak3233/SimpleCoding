@@ -3267,6 +3267,7 @@ echo '{"type":"result","is_error":false,"usage":{}}'
         trusted: false,
         depth: 0,
         timeout: Duration::from_secs(60),
+        provider: Some(Provider::Claude),
     }));
     let delegate = |task: &str, wait: u64| {
         let (server, task) = (server.clone(), task.to_string());

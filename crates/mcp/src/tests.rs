@@ -107,6 +107,7 @@ fn hostless(workdir: &Path, depth: u32) -> (Server, Uuid) {
         trusted: false,
         depth,
         timeout: Duration::from_secs(60),
+        provider: Some(Provider::Claude),
     };
     (Server::new(ctx), session.id)
 }
@@ -479,6 +480,7 @@ fn helpers_inherit_auto_but_never_plan() {
         let server = server_for(&run, false, Path::new("mcp"), &[], &s.ctx.db).unwrap();
         let env: HashMap<_, _> = server.env.into_iter().collect();
         assert_eq!(env[ENV_MODE], expected);
+        assert_eq!(env[ENV_PROVIDER], "claude");
         std::fs::remove_file(server.config_file.unwrap()).unwrap();
     }
 }
@@ -670,4 +672,240 @@ fn time_limit_is_explained_and_names_the_worktree() {
         with_time_limit(Duration::from_secs(7200), None, "halfway"),
         "Stopped after the time limit of 120 minutes.\n\nLast message:\nhalfway"
     );
+}
+
+#[test]
+fn list_agents_shows_quota_unknown_leader_mark_cache_and_wakeup() {
+    use sc_adapters::usage::Reading;
+    use sc_core::LimitWindow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let now = 1_798_220_760; // 2026-12-25 18:46 +01:00
+    let (base, session) = hostless(&tmp("list"), 0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    let probe: AgentProbe = Arc::new(move |providers| {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        providers
+            .iter()
+            .map(|&p| match p {
+                Provider::Claude => AgentStatus {
+                    installed: true,
+                    logged_in: Some(true),
+                    reading: Reading {
+                        provider: p,
+                        at: now,
+                        result: Ok(vec![
+                            LimitWindow {
+                                name: "5 hours".into(),
+                                used_percent: 35.0,
+                                resets_at: Some(now + 4 * 3600),
+                            },
+                            LimitWindow {
+                                name: "Week".into(),
+                                used_percent: 20.0,
+                                resets_at: Some(now + 3 * 86_400),
+                            },
+                        ]),
+                    },
+                },
+                Provider::Codex => AgentStatus {
+                    installed: true,
+                    logged_in: Some(false),
+                    reading: Reading {
+                        provider: p,
+                        at: now,
+                        result: Err("Not logged in.".into()),
+                    },
+                },
+                Provider::Antigravity => AgentStatus {
+                    installed: false,
+                    logged_in: None,
+                    reading: sc_adapters::usage::not_installed(p, now),
+                },
+            })
+            .collect()
+    });
+    let s = base
+        .with_probe(probe.clone())
+        .with_clock(Arc::new(move || now));
+
+    // Verktygslistan innehåller `resume_later` och uppdaterad beskrivning för `list_agents`.
+    let listed = s.handle(&json!({"id": 1, "method": "tools/list"})).unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let list_tool = tools.iter().find(|t| t["name"] == "list_agents").unwrap();
+    assert!(list_tool["description"].as_str().unwrap().contains("quota"));
+    assert!(tools.iter().any(|t| t["name"] == "resume_later"));
+
+    let (text, is_error) = call(&s, "list_agents", json!({}));
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Current time: "), "{text}");
+    assert!(
+        text.contains("Claude Code (delegate_to_claude) [you]: installed, signed in | 5 hours: 35% used (65% left, resets "),
+        "{text}"
+    );
+    assert!(text.contains(", in 4h 0m)"), "{text}");
+    assert!(text.contains("Week: 20% used (80% left, resets "), "{text}");
+    assert!(
+        text.contains(
+            "Codex (delegate_to_codex): installed, not signed in | quota unknown: Not logged in."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Antigravity (delegate_to_antigravity): missing"),
+        "{text}"
+    );
+    assert!(text.contains("Pending wake-up: none"), "{text}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Lyckad avläsning (Claude) cachas; bara Codex och Antigravity hämtas igen.
+    let probed_second = Arc::new(Mutex::new(Vec::<Provider>::new()));
+    let probed_ref = probed_second.clone();
+    let (mut s2, _) = hostless(&tmp("list2"), 0);
+    s2.ctx.provider = None; // Saknad SIMPLECODING_PROVIDER fungerar utan "[you]".
+    let s2 = s2
+        .with_probe(Arc::new(move |providers| {
+            probed_ref.lock().unwrap().extend_from_slice(providers);
+            probe(providers)
+        }))
+        .with_clock(Arc::new(move || now));
+    let (no_leader, is_error) = call(&s2, "list_agents", json!({}));
+    assert!(!is_error, "{no_leader}");
+    assert!(!no_leader.contains("[you]"), "{no_leader}");
+    probed_second.lock().unwrap().clear();
+    let _ = call(&s2, "list_agents", json!({}));
+    let second = probed_second.lock().unwrap().clone();
+    assert!(!second.contains(&Provider::Claude), "{second:?}");
+    assert!(second.contains(&Provider::Codex), "{second:?}");
+    assert!(second.contains(&Provider::Antigravity), "{second:?}");
+
+    // En schemalagd väckning syns i `list_agents`.
+    Store::open(&s.ctx.db)
+        .unwrap()
+        .set_wakeup(
+            session,
+            now + 3600,
+            "finish tests\nmore details",
+            "agent",
+            now,
+        )
+        .unwrap();
+    let (with_wake, _) = call(&s, "list_agents", json!({}));
+    assert!(with_wake.contains("Pending wake-up: "), "{with_wake}");
+    assert!(
+        with_wake.contains("(in 1h 0m) — finish tests"),
+        "{with_wake}"
+    );
+}
+
+#[test]
+fn resume_later_validates_arguments_replaces_and_cancels() {
+    let now = 1_798_220_760; // 2026-12-25 18:46 +01:00
+    let (base, session) = hostless(&tmp("resume"), 0);
+    let s = base.with_clock(Arc::new(move || now));
+
+    // Ogiltiga kombinationer och värden ger tydliga fel.
+    let invalid_cases = [
+        (json!({}), "either `at`"),
+        (
+            json!({"at": now + 600, "delay_minutes": 10, "note": "x"}),
+            "not both",
+        ),
+        (json!({"delay_minutes": 10}), "Missing `note`"),
+        (
+            json!({"delay_minutes": 10, "note": "   "}),
+            "Missing `note`",
+        ),
+        (json!({"delay_minutes": 0, "note": "x"}), "greater than 0"),
+        (json!({"delay_minutes": -5, "note": "x"}), "greater than 0"),
+        (
+            json!({"delay_minutes": 8 * 24 * 60 + 1, "note": "x"}),
+            "8 days",
+        ),
+        (json!({"at": now, "note": "x"}), "past"),
+        (json!({"at": now - 60, "note": "x"}), "past"),
+        (
+            json!({"at": now + sc_core::wakeup::MAX_WAKEUP_SECS + 1, "note": "x"}),
+            "8 days",
+        ),
+        (
+            json!({"at": "not-a-timestamp", "note": "x"}),
+            "Invalid `at`",
+        ),
+        (json!({"at": "", "note": "x"}), "empty"),
+        (json!({"cancel": true, "delay_minutes": 5}), "Do not pass"),
+        (json!({"cancel": "yes"}), "boolean"),
+    ];
+    for (args, needle) in invalid_cases {
+        let (text, is_error) = call(&s, "resume_later", args.clone());
+        assert!(is_error, "expected error for {args}: got {text}");
+        assert!(
+            text.contains(needle),
+            "expected {needle:?} in error for {args}, got {text:?}"
+        );
+    }
+
+    // Schemalägg med RFC3339.
+    let (text, is_error) = call(
+        &s,
+        "resume_later",
+        json!({"at": "2026-12-25T22:46:00+01:00", "note": "step 1"}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("End your turn now"), "{text}");
+    assert!(text.contains("do not sleep"), "{text}");
+    let store = Store::open(&s.ctx.db).unwrap();
+    let w = store.wakeup(session).unwrap().unwrap();
+    assert_eq!(w.wake_at, now + 4 * 3600);
+    assert_eq!(w.note, "step 1");
+    assert_eq!(w.source, "agent");
+
+    // Nytt anrop med `delay_minutes` ersätter föregående väckning.
+    let (text, is_error) = call(
+        &s,
+        "resume_later",
+        json!({"delay_minutes": 30, "note": "step 2"}),
+    );
+    assert!(!is_error, "{text}");
+    let w = store.wakeup(session).unwrap().unwrap();
+    assert_eq!(w.wake_at, now + 30 * 60);
+    assert_eq!(w.note, "step 2");
+
+    // Unix-sekunder som heltal och sträng accepteras också.
+    let (_, is_error) = call(
+        &s,
+        "resume_later",
+        json!({"at": now + 120, "note": "unix int"}),
+    );
+    assert!(!is_error);
+    assert_eq!(store.wakeup(session).unwrap().unwrap().wake_at, now + 120);
+    let (_, is_error) = call(
+        &s,
+        "resume_later",
+        json!({"at": (now + 240).to_string(), "note": "unix str"}),
+    );
+    assert!(!is_error);
+    assert_eq!(store.wakeup(session).unwrap().unwrap().wake_at, now + 240);
+
+    // Avbokning tar bort väckningen.
+    let (text, is_error) = call(&s, "resume_later", json!({"cancel": true}));
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Cancelled"), "{text}");
+    assert!(store.wakeup(session).unwrap().is_none());
+
+    // Avbokning utan väckning lyckas med tydligt svar.
+    let (text, is_error) = call(&s, "resume_later", json!({"cancel": true}));
+    assert!(!is_error, "{text}");
+    assert!(text.contains("No pending wake-up"), "{text}");
+
+    // Hjälpagenter (depth > 0) får inte schemalägga väckningar.
+    let (helper_srv, _) = hostless(&tmp("helper-resume"), 1);
+    let (text, is_error) = call(
+        &helper_srv,
+        "resume_later",
+        json!({"delay_minutes": 10, "note": "nope"}),
+    );
+    assert!(is_error);
+    assert!(text.contains("Helpers cannot"), "{text}");
 }

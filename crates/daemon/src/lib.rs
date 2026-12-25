@@ -28,6 +28,7 @@ mod push;
 mod queue;
 mod relay;
 mod usage;
+mod wakeups;
 mod workflows;
 
 /// Jämför utan att avbryta vid första avvikande byte.
@@ -153,6 +154,16 @@ impl EventLog {
         self.0
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=? AND deleted_at IS NOT NULL)",
+                [session_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    fn is_helper(&self, session_id: Uuid) -> bool {
+        self.0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=? AND parent IS NOT NULL)",
                 [session_id.to_string()],
                 |r| r.get(0),
             )
@@ -345,6 +356,8 @@ struct Run {
     yolo: bool,
     /// `/compact`: det som lades in i turen skulle försvinna med den.
     compact: bool,
+    /// Startades turen automatiskt av en schemalagd väckning?
+    auto_resume: bool,
 }
 
 pub struct Daemon {
@@ -358,6 +371,8 @@ pub struct Daemon {
     /// Hjälpagenternas pågående turer. Låses efter `runs`.
     helpers: Mutex<HashMap<Uuid, sc_mcp::host::HelperTurn>>,
     seqs: Mutex<HashMap<Uuid, u64>>,
+    /// Ökas vid användaringripande/stopp så att en pågående kvotläsning inte skriver över det.
+    wakeup_gen: Mutex<HashMap<Uuid, u64>>,
     tx: broadcast::Sender<ServerMsg>,
     /// Programmet som startas som MCP-server (`<exe> mcp`). `None` = ingen delegering.
     mcp_exe: Option<PathBuf>,
@@ -374,6 +389,7 @@ impl Daemon {
         {
             let _ = store.fail_all_running_tasks("The VM service restarted");
             let _ = store.remove_task_requests(None);
+            let _ = store.release_claimed_wakeups(wakeups::HOST);
         }
         let (tx, _) = broadcast::channel(4096);
         let delegates = mcp_exe.is_some();
@@ -386,14 +402,13 @@ impl Daemon {
             runs: Mutex::new(HashMap::new()),
             helpers: Default::default(),
             seqs: Mutex::new(HashMap::new()),
+            wakeup_gen: Default::default(),
             tx,
             mcp_exe,
             stopping: Default::default(),
             push: Arc::new(push::Push::new(data_dir.join("firebase"))),
         });
-        if delegates {
-            helpers::serve(Arc::downgrade(&daemon));
-        }
+        helpers::serve(Arc::downgrade(&daemon), delegates);
         Ok(daemon)
     }
 
@@ -443,7 +458,11 @@ impl Daemon {
 
     pub fn start(self: &Arc<Self>, run: RunSpec) -> Result<(), String> {
         let id = run.session_id;
+        let is_user_main = !run.edits_only && !run.hidden;
         let mut runs = self.runs.lock().unwrap();
+        if is_user_main {
+            self.user_intervened(id);
+        }
         self.start_locked(run, &mut runs, None)?;
         if let Err(e) = self.hand_over_queued(&runs, id) {
             eprintln!("Queue: {e}");
@@ -453,9 +472,19 @@ impl Daemon {
     /// `ordered`: ledarens beställning av en hjälpagent, med ledarens förtroende för mappen.
     fn start_locked(
         self: &Arc<Self>,
+        run: RunSpec,
+        runs: &mut HashMap<Uuid, Run>,
+        ordered: Option<bool>,
+    ) -> Result<(), String> {
+        self.start_locked_inner(run, runs, ordered, false)
+    }
+
+    fn start_locked_inner(
+        self: &Arc<Self>,
         mut run: RunSpec,
         runs: &mut HashMap<Uuid, Run>,
         ordered: Option<bool>,
+        auto_resume: bool,
     ) -> Result<(), String> {
         let id = run.session_id;
         if runs.contains_key(&id) {
@@ -487,9 +516,12 @@ impl Daemon {
         let yolo = run.yolo;
         let side = run.edits_only;
         let main = !run.edits_only && !run.hidden;
+        let main_chat = main && parent.is_none();
         let compact = run.prompt.ends_with(sc_core::queue::COMPACT_PROMPT);
         let mut reply = String::new();
         let mut quota = false;
+        let mut pending_quota_error: Option<String> = None;
+        let mut turn_limits: Vec<sc_core::LimitWindow> = Vec::new();
         // Antigravity frågar inte om planen: en klar tur i plan-läge är en färdig plan.
         let planning = run.provider == sc_core::Provider::Antigravity && run.mode == RunMode::Plan;
         let me = self.clone();
@@ -578,6 +610,9 @@ impl Daemon {
                         AgentEvent::TextDelta { text } if side => reply.push_str(text),
                         AgentEvent::Text { text } if side => reply.clone_from(text),
                         AgentEvent::ToolCall { .. } if side => reply.clear(),
+                        AgentEvent::Limits { windows } if !windows.is_empty() => {
+                            turn_limits.clone_from(windows);
+                        }
                         AgentEvent::Error { quota: true, .. } => quota = true,
                         _ => {}
                     }
@@ -593,6 +628,17 @@ impl Daemon {
                         )),
                         _ => None,
                     };
+                    // För en huvudchatt sparar vi kvotfelet till Exit så att det kan ange
+                    // exakt när (eller om) chatten fortsätter automatiskt.
+                    if main_chat
+                        && let AgentEvent::Error {
+                            quota: true,
+                            message,
+                        } = event
+                    {
+                        pending_quota_error = Some(message);
+                        return;
+                    }
                     let event = match event {
                         AgentEvent::Error {
                             quota: true,
@@ -619,8 +665,18 @@ impl Daemon {
                     }
                 }
                 RunOutput::Exit(status) => {
+                    let exit_gen = me.wakeup_gen_of(id);
+                    let stopping_before_probe = me.stopping.load(Ordering::SeqCst);
+                    // Hämta kvot utanför alla lås (och på lästråden, inte asynkront).
+                    let safety_windows = if quota && main_chat && !stopping_before_probe {
+                        Some(me.find_quota_windows(provider, &turn_limits, sc_core::now()))
+                    } else {
+                        None
+                    };
                     let mut runs = me.runs.lock().unwrap();
-                    let restart = runs.remove(&id).is_some_and(|r| r.restart.is_some());
+                    let removed = runs.remove(&id);
+                    let restart = removed.as_ref().is_some_and(|r| r.restart.is_some());
+                    let was_auto_resume = removed.as_ref().is_some_and(|r| r.auto_resume);
                     me.push.run_ended(id);
                     // Ledarens beställning ger ingen notis; läses innan turen glöms.
                     let from_leader = me
@@ -643,6 +699,52 @@ impl Daemon {
                     }
                     if !stopping && let Err(e) = me.unsend(id) {
                         eprintln!("Queue: {e}");
+                    }
+                    if main_chat && !stopping {
+                        if let Some(windows) = safety_windows {
+                            let deleted = me.log.lock().unwrap().is_deleted(id);
+                            let intervened = me.wakeup_gen_of(id) != exit_gen;
+                            let now = sc_core::now();
+                            let outcome = if !deleted && !intervened {
+                                Some(me.apply_quota_safety_net(id, was_auto_resume, &windows, now))
+                            } else {
+                                None
+                            };
+                            if let Some(mut message) = pending_quota_error.take() {
+                                message.push_str(
+                                    " Automatic queue delivery paused. Queued messages are kept.",
+                                );
+                                if let Some(outcome) = outcome {
+                                    message.push(' ');
+                                    message.push_str(&sc_core::wakeup::quota_notice(outcome, now));
+                                }
+                                me.emit(id, provider, |seq| ServerMsg::Event {
+                                    at: now,
+                                    session_id: id,
+                                    seq,
+                                    event: AgentEvent::Error {
+                                        quota: true,
+                                        message,
+                                    },
+                                });
+                            }
+                        } else if !quota && status == RunStatus::Done {
+                            me.reset_quota_streak(id);
+                        }
+                    }
+                    if let Some(mut message) = pending_quota_error.take() {
+                        message.push_str(
+                            " Automatic queue delivery paused. Queued messages are kept.",
+                        );
+                        me.emit(id, provider, |seq| ServerMsg::Event {
+                            at: sc_core::now(),
+                            session_id: id,
+                            seq,
+                            event: AgentEvent::Error {
+                                quota: true,
+                                message,
+                            },
+                        });
                     }
                     let pause = quota || (status == RunStatus::Cancelled && !restart && !stopping);
                     if main {
@@ -725,6 +827,7 @@ impl Daemon {
                 mode,
                 yolo,
                 compact,
+                auto_resume,
             },
         );
         let _ = ready.send(());
@@ -797,6 +900,7 @@ impl Daemon {
     /// gravstenen, så att chatten försvinner ur listorna men historiken finns kvar.
     fn delete_session(&self, session: Uuid, keep_history: bool) -> anyhow::Result<()> {
         let mut runs = self.runs.lock().unwrap();
+        self.cancel_wakeup_only(session);
         let store = self.store().filter(|_| !keep_history);
         let helpers: Vec<Uuid> = match &store {
             Some(store) => store.tasks(session)?.iter().map(|t| t.id).collect(),
@@ -848,6 +952,7 @@ impl Daemon {
     }
 
     pub fn cancel(&self, session: Uuid) {
+        self.cancel_wakeup_only(session);
         if let Some(run) = self.runs.lock().unwrap().get_mut(&session) {
             run.restart = None;
             run.handle.cancel();

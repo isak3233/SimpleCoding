@@ -69,6 +69,8 @@ fn main() -> anyhow::Result<()> {
     agents::fetch_models();
     sc_adapters::update::keep_current(agents::fetch_models);
     with_app(remote::reattach);
+    // Förfallna lokala väckningar körs direkt vid start.
+    with_app(App::poll_wakeups);
 
     let tasks_timer = slint::Timer::default();
     tasks_timer.start(

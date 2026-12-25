@@ -401,6 +401,7 @@ impl App {
                         yolo: spec.yolo,
                         mode: spec.mode,
                         learns: (false, false),
+                        auto_resume: false,
                     },
                 );
             }

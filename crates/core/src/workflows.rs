@@ -6,7 +6,7 @@
 //! (`id`) is used.
 
 use crate::protocol::RunSpec;
-use crate::workflow_text::{LEADER, OLD_LEADER, QUESTION_PROTOCOL};
+use crate::workflow_text::{LEADER, OLD_LEADERS, QUESTION_PROTOCOL};
 use crate::{AgentEvent, Provider};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -223,7 +223,10 @@ pub fn exists(dir: &Path, id: &str) -> bool {
 pub fn ensure_defaults(dir: &Path) {
     if dir.exists() {
         let leader = dir.join("leader.md");
-        if std::fs::read_to_string(&leader).is_ok_and(|t| t.replace("\r\n", "\n") == OLD_LEADER) {
+        if std::fs::read_to_string(&leader).is_ok_and(|t| {
+            let normalized = t.replace("\r\n", "\n");
+            OLD_LEADERS.contains(&normalized.as_str())
+        }) {
             let _ = std::fs::write(&leader, LEADER);
         }
         return;
@@ -360,7 +363,7 @@ pub fn ai_prompt(description: &str, current: Option<&str>) -> String {
          - The rest is concise, actionable instructions for the leader agent.\n\
          - Available delegation tools (use only if relevant to the requested workflow): \
            `delegate_to_codex`, `delegate_to_antigravity`, `delegate_to_claude` (each takes optional `model` and `effort`), \
-           `list_agents`, and `get_task_result`.\n\n\
+           `list_agents`, `get_task_result`, and `resume_later`.\n\n\
          Example (the built-in Leader workflow):\n\
          ---\n",
     );
@@ -688,6 +691,28 @@ mod tests {
         assert_eq!(default_content("custom"), None);
         assert!(is_default("leader"));
         assert!(!is_default("custom"));
+    }
+
+    #[test]
+    fn ensure_defaults_upgrades_all_unmodified_old_leaders_and_keeps_edited() {
+        assert!(OLD_LEADERS.len() >= 2);
+        let root = TempDir::new("leader-upgrade");
+        let dir = root.path();
+        for old in OLD_LEADERS {
+            std::fs::write(dir.join("leader.md"), old.replace('\n', "\r\n")).unwrap();
+            ensure_defaults(dir);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("leader.md")).unwrap(),
+                LEADER
+            );
+        }
+        let edited = format!("{}\n- Custom note\n", OLD_LEADERS[1]);
+        std::fs::write(dir.join("leader.md"), &edited).unwrap();
+        ensure_defaults(dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("leader.md")).unwrap(),
+            edited
+        );
     }
 
     #[test]

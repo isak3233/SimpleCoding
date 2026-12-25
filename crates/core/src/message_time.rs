@@ -13,7 +13,7 @@ pub fn label(at: i64) -> String {
 }
 
 #[cfg(not(target_os = "android"))]
-fn local(seconds: i64) -> Option<DateTime<FixedOffset>> {
+pub(crate) fn local(seconds: i64) -> Option<DateTime<FixedOffset>> {
     Some(
         DateTime::<Utc>::from_timestamp_secs(seconds)?
             .with_timezone(&chrono::Local)
@@ -24,7 +24,7 @@ fn local(seconds: i64) -> Option<DateTime<FixedOffset>> {
 // Android keeps its timezone data in a packed system file. Ask Bionic for
 // the offset at each instant so a DST transition doesn't shift older times.
 #[cfg(target_os = "android")]
-fn local(seconds: i64) -> Option<DateTime<FixedOffset>> {
+pub(crate) fn local(seconds: i64) -> Option<DateTime<FixedOffset>> {
     let time: libc::time_t = seconds.try_into().ok()?;
     let mut tm = std::mem::MaybeUninit::uninit();
     // SAFETY: localtime_r writes a complete tm on success, using caller storage.

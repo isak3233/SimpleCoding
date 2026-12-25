@@ -251,9 +251,10 @@ impl Daemon {
         }
         Ok(changed)
     }
-    /// Anropas när tjänsten har startat. En tur som dog med den kan ha haft meddelanden
-    /// som den aldrig läste.
+    /// Anropas när tjänsten har startat. Förfallna väckningar körs först, sedan meddelanden
+    /// som en död tur inte hann läsa.
     pub fn resume(self: &Arc<Self>) {
+        self.poll_wakeups();
         let mut runs = self.runs.lock().unwrap();
         let ids = self.log.lock().unwrap().queued_sessions();
         let resume = |runs: &mut HashMap<Uuid, Run>, id| -> anyhow::Result<()> {
@@ -309,9 +310,16 @@ impl Daemon {
                 if chosen.is_some() {
                     self.log.lock().unwrap().accept(id, key, &q)?;
                 }
+                if source == Source::User {
+                    // Användarmeddelande avbokar väntande väckning och nollställer kvoträknaren.
+                    self.user_intervened(id);
+                }
                 (source == Source::Side).then_some(key)
             }
-            ClientMsg::QueueSendNow { id: key, .. } => Some(key),
+            ClientMsg::QueueSendNow { id: key, .. } => {
+                self.user_intervened(id);
+                Some(key)
+            }
             _ => return Ok(()),
         };
         if let Some(r) = runs.get_mut(&id) {

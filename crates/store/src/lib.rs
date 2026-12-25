@@ -87,6 +87,18 @@ CREATE TABLE IF NOT EXISTS task_requests (
     timeout INTEGER NOT NULL,
     state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wakeups (
+    session_id TEXT PRIMARY KEY,
+    wake_at INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'agent',
+    state TEXT NOT NULL DEFAULT 'pending',
+    claimed_by TEXT,
+    claimed_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_after INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
 ";
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
@@ -138,6 +150,44 @@ pub struct TaskRequest {
     pub spec: sc_core::protocol::RunSpec,
     pub trusted: bool,
     pub timeout: std::time::Duration,
+}
+
+/// En schemalagd väckning för en chat (`resume_later` eller kvotsäkerhetsnätet). Synkas aldrig.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wakeup {
+    pub session_id: Uuid,
+    /// Unix-sekunder då chatten ska väckas.
+    pub wake_at: i64,
+    /// Överlämning: vad agenten ska göra när chatten fortsätter.
+    pub note: String,
+    /// `"agent"` eller `"quota"`.
+    pub source: String,
+    /// `"pending"` eller `"claimed"`.
+    pub state: String,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<i64>,
+    pub attempts: u32,
+    /// Unix-sekunder: vänta minst tills detta efter ett misslyckat startförsök.
+    pub retry_after: i64,
+    pub created_at: i64,
+}
+
+const WAKEUP_COLS: &str = "session_id, wake_at, note, source, state, claimed_by, claimed_at, \
+     attempts, retry_after, created_at";
+
+fn wakeup_row(row: &Row) -> Result<Wakeup> {
+    Ok(Wakeup {
+        session_id: uuid_col(row, 0)?,
+        wake_at: row.get(1)?,
+        note: row.get(2)?,
+        source: row.get(3)?,
+        state: row.get(4)?,
+        claimed_by: row.get(5)?,
+        claimed_at: row.get(6)?,
+        attempts: row.get::<_, i64>(7)?.max(0) as u32,
+        retry_after: row.get(8)?,
+        created_at: row.get(9)?,
+    })
 }
 
 fn uuid_col(row: &Row, i: usize) -> Result<Uuid> {
@@ -399,6 +449,10 @@ impl Store {
             params![id.to_string(), now],
         )?;
         self.0.execute(
+            "DELETE FROM wakeups WHERE session_id IN (SELECT id FROM sessions WHERE project_id=?1)",
+            [id.to_string()],
+        )?;
+        self.0.execute(
             "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE project_id=?1",
             params![id.to_string(), now],
         )?;
@@ -522,6 +576,14 @@ impl Store {
     }
 
     pub fn delete_session(&self, id: Uuid) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM wakeups WHERE session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent=?1)",
+            [id.to_string()],
+        )?;
+        self.0.execute(
+            "DELETE FROM meta WHERE key=?1",
+            [format!("auto-quota-streak:{id}")],
+        )?;
         self.0.execute(
             "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE id=?1 OR parent=?1",
             params![id.to_string(), sc_core::now_millis()],
@@ -817,6 +879,145 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE session_id=?1 AND status='running')",
             [session_id.to_string()],
             |r| r.get(0),
+        )
+    }
+
+    // ---- Schemalagda väckningar ----
+    // En väckning per chat. Delas mellan MCP-servern, appen och daemonen. Synkas aldrig.
+
+    /// Skapar eller ersätter chattens schemalagda väckning.
+    pub fn set_wakeup(
+        &self,
+        session_id: Uuid,
+        wake_at: i64,
+        note: &str,
+        source: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO wakeups (session_id, wake_at, note, source, state, claimed_by,
+                 claimed_at, attempts, retry_after, created_at)
+             VALUES (?1,?2,?3,?4,'pending',NULL,NULL,0,0,?5)
+             ON CONFLICT(session_id) DO UPDATE SET
+                 wake_at=excluded.wake_at,
+                 note=excluded.note,
+                 source=excluded.source,
+                 state='pending',
+                 claimed_by=NULL,
+                 claimed_at=NULL,
+                 attempts=0,
+                 retry_after=0,
+                 created_at=excluded.created_at",
+            params![session_id.to_string(), wake_at, note, source, now],
+        )?;
+        Ok(())
+    }
+
+    /// Returnerar chattens väckning, om det finns någon.
+    pub fn wakeup(&self, session_id: Uuid) -> Result<Option<Wakeup>> {
+        self.0
+            .query_row(
+                &format!("SELECT {WAKEUP_COLS} FROM wakeups WHERE session_id=?1"),
+                [session_id.to_string()],
+                wakeup_row,
+            )
+            .optional()
+    }
+
+    /// Avbokar chattens väckning. Returnerar `true` om en rad togs bort.
+    pub fn cancel_wakeup(&self, session_id: Uuid) -> Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM wakeups WHERE session_id=?1",
+            [session_id.to_string()],
+        )? > 0)
+    }
+
+    /// Alla väckningar som förfallit vid `now` och inte väntar på omförsök.
+    pub fn due_wakeups(&self, now: i64) -> Result<Vec<Wakeup>> {
+        let mut q = self.0.prepare(&format!(
+            "SELECT {WAKEUP_COLS} FROM wakeups
+             WHERE state='pending' AND wake_at<=?1 AND retry_after<=?1
+             ORDER BY wake_at ASC"
+        ))?;
+        q.query_map([now], wakeup_row)?.collect()
+    }
+
+    /// Tar över en förfallen väckning atomärt. Högst en värd får `Some(...)`.
+    pub fn claim_wakeup(&self, session_id: Uuid, host: &str, now: i64) -> Result<Option<Wakeup>> {
+        self.0
+            .query_row(
+                &format!(
+                    "UPDATE wakeups
+                     SET state='claimed', claimed_by=?2, claimed_at=?3
+                     WHERE session_id=?1 AND state='pending' AND wake_at<=?3 AND retry_after<=?3
+                     RETURNING {WAKEUP_COLS}"
+                ),
+                params![session_id.to_string(), host, now],
+                wakeup_row,
+            )
+            .optional()
+    }
+
+    /// Tar bort väckningen när den nya turen har startat. Rör inte en nyare väckning.
+    pub fn complete_wakeup(&self, session_id: Uuid, host: &str) -> Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM wakeups WHERE session_id=?1 AND state='claimed' AND claimed_by=?2",
+            params![session_id.to_string(), host],
+        )? > 0)
+    }
+
+    /// Lägger tillbaka en väckning efter ett misslyckat startförsök med väntetid till `retry_after`.
+    /// Returnerar det nya antalet försök, eller `None` om raden ändrats/avbokats.
+    pub fn fail_wakeup(
+        &self,
+        session_id: Uuid,
+        host: &str,
+        retry_after: i64,
+    ) -> Result<Option<u32>> {
+        self.0
+            .query_row(
+                "UPDATE wakeups
+                 SET state='pending', claimed_by=NULL, claimed_at=NULL,
+                     attempts=attempts+1, retry_after=?3
+                 WHERE session_id=?1 AND state='claimed' AND claimed_by=?2
+                 RETURNING attempts",
+                params![session_id.to_string(), host, retry_after],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u32),
+            )
+            .optional()
+    }
+
+    /// Släpper väckningar som den här värden tog över före en omstart.
+    pub fn release_claimed_wakeups(&self, host: &str) -> Result<usize> {
+        self.0.execute(
+            "UPDATE wakeups SET state='pending', claimed_by=NULL, claimed_at=NULL
+             WHERE state='claimed' AND claimed_by=?1",
+            [host],
+        )
+    }
+
+    /// Släpper gamla övertaganden (`claimed_at <= stale_before`) efter krasch.
+    pub fn release_stale_wakeups(&self, stale_before: i64) -> Result<usize> {
+        self.0.execute(
+            "UPDATE wakeups SET state='pending', claimed_by=NULL, claimed_at=NULL
+             WHERE state='claimed' AND claimed_at<=?1",
+            [stale_before],
+        )
+    }
+
+    /// Antal på varandra följande automatiska återupptagningar som slutat i kvotfel.
+    pub fn auto_quota_streak(&self, session_id: Uuid) -> u32 {
+        self.meta(&format!("auto-quota-streak:{session_id}"))
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn set_auto_quota_streak(&self, session_id: Uuid, count: u32) -> Result<()> {
+        self.set_meta(
+            &format!("auto-quota-streak:{session_id}"),
+            &count.to_string(),
         )
     }
 
@@ -1504,6 +1705,107 @@ pub(crate) mod tests {
         };
         let store = Store::open(&path).unwrap();
         assert!(store.session(id).unwrap().is_some());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wakeups_migrate_safely_and_never_sync() {
+        let dir = std::env::temp_dir().join(format!("sc-wakeup-mig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.db");
+        let id = {
+            // Skapa en befintlig version 3-databas utan `wakeups`-tabellen.
+            let store = Store::open(&path).unwrap();
+            let (_, s) = sample(&store);
+            store.0.execute_batch("DROP TABLE wakeups;").unwrap();
+            s.id
+        };
+        let store = Store::open(&path).unwrap();
+        assert!(store.session(id).unwrap().is_some());
+        store
+            .set_wakeup(id, 2000, "continue work", "agent", 1000)
+            .unwrap();
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.wake_at, 2000);
+        assert_eq!(w.note, "continue work");
+        assert_eq!(w.source, "agent");
+        assert_eq!(w.state, "pending");
+        // Ersätter befintlig väckning (högst en per chat).
+        store
+            .set_wakeup(id, 3000, "updated note", "quota", 1500)
+            .unwrap();
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.wake_at, 3000);
+        assert_eq!(w.note, "updated note");
+        assert_eq!(w.source, "quota");
+        // Väckningar och kvoträknare synkas aldrig.
+        store.set_auto_quota_streak(id, 2).unwrap();
+        assert_eq!(store.auto_quota_streak(id), 2);
+        let changes = serde_json::to_string(&store.pending_changes().unwrap()).unwrap();
+        assert!(!changes.contains("updated note"), "{changes}");
+        assert!(!changes.contains("auto-quota-streak"), "{changes}");
+        // Radering av sessionen städar bort väckningen och räknaren.
+        store.delete_session(id).unwrap();
+        assert!(store.wakeup(id).unwrap().is_none());
+        assert_eq!(store.auto_quota_streak(id), 0);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wakeup_claim_is_atomic_and_handles_retry_and_recovery() {
+        let dir = std::env::temp_dir().join(format!("sc-wakeup-claim-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.db");
+        let id = Uuid::new_v4();
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .set_wakeup(id, 1000, "resume here", "agent", 900)
+                .unwrap();
+        }
+        // Flera trådar/värdar försöker ta över samma väckning samtidigt: exakt en vinner.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let p = path.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&p).unwrap();
+                    let host = format!("host-{i}");
+                    b.wait();
+                    store.claim_wakeup(id, &host, 1000).unwrap().is_some()
+                })
+            })
+            .collect();
+        let winners: usize = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&won| won)
+            .count();
+        assert_eq!(winners, 1);
+
+        // Misslyckat startförsök -> backoff via retry_after, ingen snabb loop.
+        let store = Store::open(&path).unwrap();
+        let w = store.wakeup(id).unwrap().unwrap();
+        let owner = w.claimed_by.unwrap();
+        assert_eq!(store.fail_wakeup(id, &owner, 1060).unwrap(), Some(1));
+        assert!(store.due_wakeups(1059).unwrap().is_empty());
+        assert!(store.claim_wakeup(id, "daemon", 1059).unwrap().is_none());
+        let claimed = store.claim_wakeup(id, "daemon", 1060).unwrap().unwrap();
+        assert_eq!(claimed.attempts, 1);
+        assert_eq!(claimed.state, "claimed");
+
+        // Krasch/omstart av värden släpper övertagandet så att väckningen körs vid start.
+        assert_eq!(store.release_claimed_wakeups("app").unwrap(), 0);
+        assert_eq!(store.release_claimed_wakeups("daemon").unwrap(), 1);
+        let claimed = store.claim_wakeup(id, "daemon", 1060).unwrap().unwrap();
+        assert_eq!(claimed.claimed_by.as_deref(), Some("daemon"));
+        // Slutförd väckning tas bort.
+        assert!(store.complete_wakeup(id, "daemon").unwrap());
+        assert!(store.wakeup(id).unwrap().is_none());
+
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

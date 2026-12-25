@@ -52,6 +52,9 @@ impl App {
             self.show_extras();
             return;
         }
+        if source == sc_core::queue::Source::User && self.parent_of(id).is_none() {
+            self.user_intervened_local(id);
+        }
         let q = self.queued.entry(id).or_default();
         let key = q.add(text, source);
         if phone {

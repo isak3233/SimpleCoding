@@ -2203,6 +2203,7 @@ mod helper_chats {
                 trusted: false,
                 depth: 0,
                 timeout,
+                provider: Some(Provider::Claude),
             })
         }
 
@@ -2487,3 +2488,548 @@ fn usage_streams_each_provider_and_skips_fresh_ones() {
 
 #[cfg(unix)]
 mod push_tests;
+
+#[cfg(unix)]
+mod wakeup_tests {
+    use super::*;
+    use sc_adapters::usage::Reading;
+    use sc_core::LimitWindow;
+    use sc_store::Store;
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready() {
+            assert!(std::time::Instant::now() < end, "timed out");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn events(d: &Daemon, id: Uuid) -> Vec<ServerMsg> {
+        d.log.lock().unwrap().after(id, 0)
+    }
+
+    fn set_probe(d: &Daemon, windows: Vec<LimitWindow>) {
+        let _ = d.usage.probe.set(Arc::new(move |provider| Reading {
+            provider,
+            at: sc_core::now(),
+            result: Ok(windows.clone()),
+        }));
+    }
+
+    fn set_failing_probe(d: &Daemon) {
+        let _ = d.usage.probe.set(Arc::new(|provider| Reading {
+            provider,
+            at: sc_core::now(),
+            result: Err("probe unavailable".into()),
+        }));
+    }
+
+    #[test]
+    fn wakeup_fires_when_due_with_current_settings_and_survives_restart() {
+        fake_agents();
+        let dir = tmp("wake-due");
+        let d = Daemon::new(&dir, None).unwrap();
+        let mut run = spec("hej");
+        run.mode = RunMode::Plan;
+        let id = run.session_id;
+        d.start(run).unwrap();
+        wait_for(|| d.running().is_empty());
+
+        // Ändra chattens inställningar efter att första turen gick klart.
+        d.set_settings(
+            id,
+            sc_core::protocol::ChatSettings {
+                model: Some("claude-sonnet-5".into()),
+                effort: None,
+                workflow: None,
+                mode: Some(RunMode::Manual),
+                yolo: Some(false),
+            },
+        )
+        .unwrap();
+
+        let now = sc_core::now();
+        let store = Store::open(&d.db_path).unwrap();
+        // Framtida väckning ska inte starta före sin tid.
+        store
+            .set_wakeup(id, now + 600, "continue after reset", "agent", now)
+            .unwrap();
+        d.poll_wakeups_at(now + 599);
+        assert!(d.running().is_empty());
+        assert!(store.wakeup(id).unwrap().is_some());
+
+        // När tiden är inne startar turen med chattens aktuella inställningar och handover.
+        d.poll_wakeups_at(now + 600);
+        wait_for(|| d.running().is_empty());
+        assert!(store.wakeup(id).unwrap().is_none());
+        let log = events(&d, id);
+        let resumed = log.iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::Event {
+                    event: AgentEvent::User { text, during_work: false },
+                    ..
+                } if text.contains("[Automatic resume]") && text.contains("continue after reset")
+            )
+        });
+        assert!(resumed, "expected automatic resume prompt in {log:?}");
+        // Aktuell sparad inställning (inte gamla Plan-läget) användes.
+        let tmpl = d.log.lock().unwrap().template(id).unwrap().unwrap();
+        assert_eq!(tmpl.mode, RunMode::Manual);
+        assert_eq!(tmpl.model.as_deref(), Some("claude-sonnet-5"));
+
+        // Överlev daemon-omstart och kör förfallen väckning direkt vid start.
+        store
+            .set_wakeup(id, now - 30, "overdue after restart", "agent", now - 60)
+            .unwrap();
+        drop(store);
+        drop(d);
+        let d2 = Daemon::new(&dir, None).unwrap();
+        d2.resume();
+        wait_for(|| {
+            d2.running().is_empty()
+                && Store::open(&d2.db_path)
+                    .unwrap()
+                    .wakeup(id)
+                    .unwrap()
+                    .is_none()
+        });
+        let log2 = events(&d2, id);
+        assert!(log2.iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::Event {
+                    event: AgentEvent::User { text, .. },
+                    ..
+                } if text.contains("overdue after restart")
+            )
+        }));
+    }
+
+    #[test]
+    fn busy_chat_waits_until_idle_before_firing_wakeup() {
+        fake_agents();
+        let dir = tmp("wake-busy");
+        let d = Daemon::new(&dir, None).unwrap();
+        let run = spec("WAIT");
+        let id = run.session_id;
+        d.start(run).unwrap();
+
+        let now = sc_core::now();
+        let store = Store::open(&d.db_path).unwrap();
+        store
+            .set_wakeup(id, now - 10, "after busy turn", "agent", now - 20)
+            .unwrap();
+        // Medan chatten kör ligger väckningen kvar.
+        d.poll_wakeups_at(now);
+        assert!(store.wakeup(id).unwrap().is_some());
+
+        // När chatten blivit ledig körs väckningen.
+        wait_for(|| d.running().is_empty());
+        d.poll_wakeups_at(now);
+        wait_for(|| d.running().is_empty());
+        assert!(store.wakeup(id).unwrap().is_none());
+        let log = events(&d, id);
+        assert!(log.iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::Event {
+                    event: AgentEvent::User { text, .. },
+                    ..
+                } if text.contains("after busy turn")
+            )
+        }));
+    }
+
+    #[test]
+    fn user_message_and_stop_cancel_pending_wakeup() {
+        fake_agents();
+        let dir = tmp("wake-cancel");
+        let d = Daemon::new(&dir, None).unwrap();
+        let run = spec("hej");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        wait_for(|| d.running().is_empty());
+
+        let now = sc_core::now();
+        let store = Store::open(&d.db_path).unwrap();
+        store
+            .set_wakeup(id, now + 3600, "wake 1", "agent", now)
+            .unwrap();
+        // Användaren startar en ny tur -> väckningen avbokas.
+        let mut r2 = spec("hej igen");
+        r2.session_id = id;
+        d.start(r2).unwrap();
+        assert!(store.wakeup(id).unwrap().is_none());
+        wait_for(|| d.running().is_empty());
+
+        // Användaren stoppar chatten -> väckningen avbokas.
+        store
+            .set_wakeup(id, now + 3600, "wake 2", "agent", now)
+            .unwrap();
+        d.cancel(id);
+        assert!(store.wakeup(id).unwrap().is_none());
+
+        // Användarmeddelande via kö (under pågående tur) avbokar också väckningen.
+        let mut r3 = spec("WAIT");
+        r3.session_id = id;
+        d.start(r3).unwrap();
+        store
+            .set_wakeup(id, now + 3600, "wake 3", "agent", now)
+            .unwrap();
+        d.change(ClientMsg::QueueAdd {
+            session_id: id,
+            text: "user follow-up".into(),
+            source: sc_core::queue::Source::User,
+            id: None,
+        })
+        .unwrap();
+        assert!(store.wakeup(id).unwrap().is_none());
+        wait_for(|| d.running().is_empty());
+    }
+
+    #[test]
+    fn deleted_helper_and_side_chats_are_dropped_never_woken() {
+        fake_agents();
+        let dir = tmp("wake-drop");
+        let d = Daemon::new(&dir, None).unwrap();
+        let run = spec("hej");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        wait_for(|| d.running().is_empty());
+
+        let now = sc_core::now();
+        let store = Store::open(&d.db_path).unwrap();
+        store
+            .set_wakeup(id, now - 10, "deleted chat", "agent", now - 20)
+            .unwrap();
+        d.delete_session(id, false).unwrap();
+        assert!(store.wakeup(id).unwrap().is_none());
+        // Även om en gammal rad hamnar i databasen för en raderad chat släpps den.
+        store
+            .set_wakeup(id, now - 10, "stale deleted", "agent", now - 20)
+            .unwrap();
+        d.poll_wakeups_at(now);
+        assert!(store.wakeup(id).unwrap().is_none());
+        assert!(d.running().is_empty());
+
+        // Hjälpagentens uppgift väcks aldrig.
+        let helper_id = Uuid::new_v4();
+        let project = sc_core::Project::new("/tmp", sc_core::Target::Local);
+        store.upsert_project(&project).unwrap();
+        let parent_sess = sc_core::Session::new(&project, Provider::Claude);
+        store.upsert_session(&parent_sess).unwrap();
+        store
+            .upsert_task(&sc_core::Task {
+                id: helper_id,
+                session_id: parent_sess.id,
+                provider: Provider::Claude,
+                model: None,
+                prompt: "helper".into(),
+                workdir: "/tmp".into(),
+                worktree: None,
+                status: RunStatus::Done,
+                result: "done".into(),
+                log: String::new(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .set_wakeup(helper_id, now - 10, "helper wake", "agent", now - 20)
+            .unwrap();
+        d.poll_wakeups_at(now);
+        assert!(store.wakeup(helper_id).unwrap().is_none());
+
+        // Sidoagent väcks aldrig.
+        let mut side = spec("SIDE_TASK");
+        side.edits_only = true;
+        side.hidden = true;
+        let side_id = side.session_id;
+        d.log.lock().unwrap().record_start(&side).unwrap();
+        store
+            .set_wakeup(side_id, now - 10, "side wake", "agent", now - 20)
+            .unwrap();
+        d.poll_wakeups_at(now);
+        assert!(store.wakeup(side_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_wakeup_start_backs_off_and_reports_after_max_attempts() {
+        fake_agents();
+        let dir = tmp("wake-fail");
+        let d = Daemon::new(&dir, None).unwrap();
+        let mut run = spec("hej");
+        let id = run.session_id;
+        // Registrera chatten med en ogiltig arbetsmapp så att `spawn_turn` misslyckas.
+        run.workdir = dir.join("does-not-exist").display().to_string();
+        d.log.lock().unwrap().record_start(&run).unwrap();
+
+        let now = sc_core::now();
+        let store = Store::open(&d.db_path).unwrap();
+        store
+            .set_wakeup(id, now - 10, "retry me", "agent", now - 20)
+            .unwrap();
+
+        // Försök 1 misslyckas -> tappas inte bort och loopar inte direkt.
+        d.poll_wakeups_at(now);
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.state, "pending");
+        assert_eq!(w.attempts, 1);
+        assert!(w.retry_after >= now + 60);
+
+        // Före retry_after görs inget nytt försök.
+        d.poll_wakeups_at(w.retry_after - 1);
+        assert_eq!(store.wakeup(id).unwrap().unwrap().attempts, 1);
+
+        // Fortsätt misslyckas upp till MAX_START_ATTEMPTS -> synligt fel, väckning borttagen.
+        let mut t = w.retry_after;
+        for _ in 1..sc_core::wakeup::MAX_START_ATTEMPTS {
+            d.poll_wakeups_at(t);
+            if let Some(next) = store.wakeup(id).unwrap() {
+                t = next.retry_after;
+            }
+        }
+        assert!(store.wakeup(id).unwrap().is_none());
+        let log = events(&d, id);
+        assert!(log.iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::Event {
+                    event: AgentEvent::Error { message, .. },
+                    ..
+                } if message.contains("Automatic resume failed")
+            )
+        }));
+    }
+
+    #[test]
+    fn quota_safety_net_schedules_and_delivers_resume_before_queue() {
+        fake_agents();
+        let dir = tmp("quota-net");
+        let d = Daemon::new(&dir, None).unwrap();
+        let reset = sc_core::now() + 3600;
+        let week_reset = sc_core::now() + 2 * 86_400;
+        set_probe(
+            &d,
+            vec![
+                LimitWindow {
+                    name: "5 hours".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(reset),
+                },
+                LimitWindow {
+                    name: "Week".into(),
+                    used_percent: 40.0,
+                    resets_at: Some(week_reset),
+                },
+            ],
+        );
+
+        let run = spec("QUOTA");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        // Köa ett meddelande som ska levereras EFTER den automatiska återupptagningen.
+        d.change(ClientMsg::QueueAdd {
+            session_id: id,
+            text: "queued follow-up".into(),
+            source: sc_core::queue::Source::User,
+            id: None,
+        })
+        .unwrap();
+        wait_for(|| d.running().is_empty());
+
+        let store = Store::open(&d.db_path).unwrap();
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.wake_at, reset + 60);
+        assert_eq!(w.source, "quota");
+
+        // Användarsynligt kvotmeddelande anger när chatten fortsätter automatiskt.
+        let log = events(&d, id);
+        assert!(
+            log.iter().any(|m| matches!(
+                m,
+                ServerMsg::Event {
+                    event: AgentEvent::Error { quota: true, message },
+                    ..
+                } if message.contains("Will continue automatically at ")
+            )),
+            "expected auto-resume notice in {log:?}"
+        );
+        // Kön är pausad tills väckningen körs.
+        assert_eq!(d.log.lock().unwrap().queue(id).unwrap().0.len(), 1);
+
+        // Väckningen körs: återupptagningen går FÖRST, därefter det köade meddelandet.
+        d.poll_wakeups_at(reset + 60);
+        wait_for(|| d.running().is_empty());
+        assert!(store.wakeup(id).unwrap().is_none());
+        assert!(d.log.lock().unwrap().queue(id).unwrap().is_empty());
+
+        let users: Vec<String> = events(&d, id)
+            .into_iter()
+            .filter_map(|m| match m {
+                ServerMsg::Event {
+                    event: AgentEvent::User { text, .. },
+                    ..
+                } => Some(text),
+                _ => None,
+            })
+            .collect();
+        let resume_idx = users
+            .iter()
+            .position(|t| t.contains("[Automatic resume]"))
+            .expect("resume prompt missing");
+        let queued_idx = users
+            .iter()
+            .position(|t| t == "queued follow-up")
+            .expect("queued prompt missing");
+        assert!(
+            resume_idx < queued_idx,
+            "automatic resume must run before queued message: {users:?}"
+        );
+    }
+
+    #[test]
+    fn quota_safety_net_keeps_later_agent_wakeup_and_handles_no_reset_time() {
+        fake_agents();
+        // Fall 1: Agenten har redan satt en väckning EFTER återställningen -> den behålls.
+        let dir = tmp("quota-keep");
+        let d = Daemon::new(&dir, None).unwrap();
+        let reset = sc_core::now() + 3600;
+        set_probe(
+            &d,
+            vec![LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 99.0,
+                resets_at: Some(reset),
+            }],
+        );
+        let run = spec("QUOTA");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        let store = Store::open(&d.db_path).unwrap();
+        store
+            .set_wakeup(id, reset + 600, "agent handover", "agent", sc_core::now())
+            .unwrap();
+        wait_for(|| d.running().is_empty());
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.wake_at, reset + 600);
+        assert_eq!(w.note, "agent handover");
+        assert_eq!(w.source, "agent");
+
+        // Fall 2: Ingen återställningstid känd -> schemalägg inget, säg att chatten inte fortsätter.
+        let dir2 = tmp("quota-noreset");
+        let d2 = Daemon::new(&dir2, None).unwrap();
+        set_failing_probe(&d2);
+        let run2 = spec("QUOTA");
+        let id2 = run2.session_id;
+        d2.start(run2).unwrap();
+        wait_for(|| d2.running().is_empty());
+        assert!(
+            Store::open(&d2.db_path)
+                .unwrap()
+                .wakeup(id2)
+                .unwrap()
+                .is_none()
+        );
+        let log2 = events(&d2, id2);
+        assert!(log2.iter().any(|m| matches!(
+            m,
+            ServerMsg::Event {
+                event: AgentEvent::Error { quota: true, message },
+                ..
+            } if message.contains("Will not continue automatically")
+        )));
+
+        // Fall 3: Återställning mer än 8 dygn bort -> schemalägg inget.
+        let dir3 = tmp("quota-8d");
+        let d3 = Daemon::new(&dir3, None).unwrap();
+        set_probe(
+            &d3,
+            vec![LimitWindow {
+                name: "Week".into(),
+                used_percent: 100.0,
+                resets_at: Some(sc_core::now() + 9 * 86_400),
+            }],
+        );
+        let run3 = spec("QUOTA");
+        let id3 = run3.session_id;
+        d3.start(run3).unwrap();
+        wait_for(|| d3.running().is_empty());
+        assert!(
+            Store::open(&d3.db_path)
+                .unwrap()
+                .wakeup(id3)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quota_safety_net_stops_after_three_consecutive_auto_resumes_and_resets_on_user() {
+        fake_agents();
+        let dir = tmp("quota-loop");
+        let d = Daemon::new(&dir, None).unwrap();
+        let reset = sc_core::now() + 3600;
+        set_probe(
+            &d,
+            vec![LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 100.0,
+                resets_at: Some(reset),
+            }],
+        );
+        // Lägg in en session vars väcknings-handover innehåller "QUOTA" så att FAKE_CLAUDE
+        // slutar i kvotfel varje gång.
+        let run = spec("QUOTA");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        wait_for(|| d.running().is_empty());
+
+        let store = Store::open(&d.db_path).unwrap();
+        assert_eq!(store.auto_quota_streak(id), 0);
+        assert!(store.wakeup(id).unwrap().is_some());
+
+        // Automatisk återupptagning #1 och #2 slutar i kvotfel -> schemalägger nästa.
+        for expected_streak in [1u32, 2] {
+            store
+                .set_wakeup(id, reset + 60, "QUOTA again", "quota", sc_core::now())
+                .unwrap();
+            d.poll_wakeups_at(reset + 60);
+            wait_for(|| d.running().is_empty());
+            assert_eq!(store.auto_quota_streak(id), expected_streak);
+            assert!(
+                store.wakeup(id).unwrap().is_some(),
+                "streak {expected_streak} should still schedule"
+            );
+        }
+
+        // Automatisk återupptagning #3 slutar i kvotfel -> nu är taket (3) nått, inget mer!
+        store
+            .set_wakeup(id, reset + 60, "QUOTA third", "quota", sc_core::now())
+            .unwrap();
+        d.poll_wakeups_at(reset + 60);
+        wait_for(|| d.running().is_empty());
+        assert_eq!(store.auto_quota_streak(id), 3);
+        assert!(
+            store.wakeup(id).unwrap().is_none(),
+            "must not schedule after 3 consecutive auto-resumes ending in quota error"
+        );
+        let log = events(&d, id);
+        assert!(log.iter().any(|m| matches!(
+            m,
+            ServerMsg::Event {
+                event: AgentEvent::Error { quota: true, message },
+                ..
+            } if message.contains("stopped after 3 consecutive quota errors")
+        )));
+
+        // Ett användarmeddelande nollställer räknaren så att säkerhetsnätet fungerar igen.
+        let mut user_turn = spec("QUOTA");
+        user_turn.session_id = id;
+        d.start(user_turn).unwrap();
+        wait_for(|| d.running().is_empty());
+        assert_eq!(store.auto_quota_streak(id), 0);
+        assert!(store.wakeup(id).unwrap().is_some());
+    }
+}

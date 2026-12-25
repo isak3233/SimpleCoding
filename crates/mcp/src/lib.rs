@@ -26,6 +26,7 @@ pub const ENV_YOLO: &str = "SIMPLECODING_YOLO";
 pub const ENV_MODE: &str = "SIMPLECODING_MODE";
 pub const ENV_TRUSTED: &str = "SIMPLECODING_TRUSTED";
 pub const ENV_DEPTH: &str = "SIMPLECODING_DEPTH";
+pub const ENV_PROVIDER: &str = "SIMPLECODING_PROVIDER";
 
 /// Högst så många hjälpagenter samtidigt per ledare.
 pub const MAX_CONCURRENT: usize = 3;
@@ -35,6 +36,22 @@ const MAX_WAIT_SECS: u64 = 50;
 /// Så länge får appen eller daemonen dröja innan den tar en beställning.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 const STEP: Duration = Duration::from_millis(100);
+/// Så länge återanvänds en lyckad kvotavläsning i `list_agents`.
+const QUOTA_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Kort timeout för inloggningskontroll så att `list_agents` håller sig långt under 50 s.
+const LOGIN_CHECK_TIMEOUT_SECS: u64 = 5;
+
+/// Status för en leverantör i `list_agents`.
+#[derive(Debug, Clone)]
+pub struct AgentStatus {
+    pub installed: bool,
+    /// `Some(true)` = inloggad, `Some(false)` = inte inloggad, `None` = okänd.
+    pub logged_in: Option<bool>,
+    pub reading: sc_adapters::usage::Reading,
+}
+
+pub type AgentProbe = Arc<dyn Fn(&[Provider]) -> Vec<AgentStatus> + Send + Sync>;
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// Sessionen som MCP-servern arbetar åt.
 #[derive(Debug, Clone)]
@@ -53,6 +70,8 @@ pub struct Context {
     pub depth: u32,
     /// Längsta tid en hjälpagent får köra.
     pub timeout: Duration,
+    /// Ledarens egen leverantör (för att markera "you" i `list_agents`).
+    pub provider: Option<Provider>,
 }
 
 impl Context {
@@ -77,12 +96,15 @@ impl Context {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(2 * 60 * 60),
             ),
+            provider: std::env::var(ENV_PROVIDER)
+                .ok()
+                .and_then(|v| Provider::from_id(&v)),
         })
     }
 
     /// Miljön som ledaren ska ge MCP-servern.
     pub fn env(&self) -> Vec<(String, String)> {
-        vec![
+        let mut env = vec![
             (ENV_DB.into(), self.db.display().to_string()),
             (ENV_SESSION.into(), self.session_id.to_string()),
             (ENV_WORKDIR.into(), self.workdir.clone()),
@@ -93,7 +115,11 @@ impl Context {
                 if self.trusted { "1" } else { "0" }.into(),
             ),
             (ENV_DEPTH.into(), self.depth.to_string()),
-        ]
+        ];
+        if let Some(p) = self.provider {
+            env.push((ENV_PROVIDER.into(), p.id().into()));
+        }
+        env
     }
 }
 
@@ -122,6 +148,7 @@ pub fn server_for(
         trusted,
         depth: 0,
         timeout: Duration::ZERO,
+        provider: Some(run.provider),
     };
     let mut server = McpServer {
         command: exe.display().to_string(),
@@ -144,6 +171,12 @@ pub struct Server {
     /// Den här serverns hjälpagenter: id → beställningen är lagd.
     mine: Mutex<HashMap<Uuid, bool>>,
     claim_timeout: Duration,
+    /// Kvot- och inloggningsläsare (utbytbar i tester så att riktiga CLI:er aldrig körs).
+    probe: AgentProbe,
+    /// Senaste lyckade kvotavläsning per leverantör.
+    quota_cache: Mutex<HashMap<Provider, (Instant, AgentStatus)>>,
+    /// Klocka i Unix-sekunder (utbytbar i tester).
+    clock: Clock,
 }
 
 fn text_result(text: impl Into<String>, is_error: bool) -> Value {
@@ -179,7 +212,9 @@ fn tools() -> Value {
         .collect();
     tools.push(json!({
         "name": "list_agents",
-        "description": "List available agents and your active tasks",
+        "description": "List available agents with login state, current quota usage and reset times \
+            (marking your own provider as \"you\"), current local time, any pending wake-up for this chat, \
+            and your active tasks.",
         "inputSchema": {"type": "object", "properties": {}}
     }));
     tools.push(json!({
@@ -192,6 +227,33 @@ fn tools() -> Value {
                 "wait_seconds": {"type": "integer"}
             },
             "required": ["task_id"]
+        }
+    }));
+    tools.push(json!({
+        "name": "resume_later",
+        "description": "Schedule SimpleCoding to automatically start a new turn in this chat at a future time \
+            (up to 8 days ahead), or cancel a pending wake-up with `cancel: true`. After scheduling, end your \
+            turn immediately instead of sleeping or polling. A new call replaces any previous wake-up for this chat.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "at": {
+                    "type": "string",
+                    "description": "When to resume: RFC3339 timestamp with timezone/Z (e.g. 2026-12-25T22:47:00+01:00) or Unix seconds. Provide either `at` or `delay_minutes`, not both."
+                },
+                "delay_minutes": {
+                    "type": "number",
+                    "description": "Minutes from now to resume (> 0, max 8 days). Provide either `at` or `delay_minutes`, not both."
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Required when scheduling: handover note describing current state and what to do next when resumed."
+                },
+                "cancel": {
+                    "type": "boolean",
+                    "description": "Set to true to cancel any pending wake-up for this chat."
+                }
+            }
         }
     }));
     json!({ "tools": tools })
@@ -332,13 +394,123 @@ fn describe(t: &Task) -> String {
     s
 }
 
+/// Snabb inloggningskontroll med kort timeout (motsvarar `discover::status`).
+fn check_login(provider: Provider, program: &sc_adapters::discover::Program) -> Option<bool> {
+    match provider {
+        Provider::Claude => {
+            let out = sc_adapters::discover::output(
+                program,
+                &["auth", "status"],
+                LOGIN_CHECK_TIMEOUT_SECS,
+            )?;
+            Some(out.contains("\"loggedIn\": true") || out.contains("\"loggedIn\":true"))
+        }
+        Provider::Codex => {
+            let out = sc_adapters::discover::output(
+                program,
+                &["login", "status"],
+                LOGIN_CHECK_TIMEOUT_SECS,
+            )?
+            .to_lowercase();
+            if out.contains("not logged in") {
+                Some(false)
+            } else if out.contains("logged in") {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        Provider::Antigravity => None,
+    }
+}
+
+/// Läser kvot parallellt via `sc_adapters::usage::probe` samt billig inloggningsstatus.
+fn default_probe(providers: &[Provider]) -> Vec<AgentStatus> {
+    let now = sc_core::now();
+    let mut found: Vec<(Provider, sc_adapters::discover::Program)> = Vec::new();
+    let mut statuses: HashMap<Provider, AgentStatus> = HashMap::new();
+    for &p in providers {
+        match sc_adapters::discover::find(p.program()) {
+            Some(program) => found.push((p, program)),
+            None => {
+                statuses.insert(
+                    p,
+                    AgentStatus {
+                        installed: false,
+                        logged_in: None,
+                        reading: sc_adapters::usage::not_installed(p, now),
+                    },
+                );
+            }
+        }
+    }
+    if !found.is_empty() {
+        let installed_providers: Vec<Provider> = found.iter().map(|(p, _)| *p).collect();
+        let readings: Mutex<HashMap<Provider, sc_adapters::usage::Reading>> = Default::default();
+        let logins: Mutex<HashMap<Provider, Option<bool>>> = Default::default();
+        std::thread::scope(|scope| {
+            let readings = &readings;
+            let logins = &logins;
+            scope.spawn(|| {
+                sc_adapters::usage::probe(&installed_providers, |reading| {
+                    readings.lock().unwrap().insert(reading.provider, reading);
+                });
+            });
+            for (p, prog) in &found {
+                let p = *p;
+                scope.spawn(move || {
+                    let state = check_login(p, prog);
+                    logins.lock().unwrap().insert(p, state);
+                });
+            }
+        });
+        let mut readings = readings.into_inner().unwrap();
+        let mut logins = logins.into_inner().unwrap();
+        for (p, _) in found {
+            let reading = readings
+                .remove(&p)
+                .unwrap_or_else(|| sc_adapters::usage::failed(p, sc_core::now()));
+            let logged_in = logins.remove(&p).flatten();
+            statuses.insert(
+                p,
+                AgentStatus {
+                    installed: true,
+                    logged_in,
+                    reading,
+                },
+            );
+        }
+    }
+    providers
+        .iter()
+        .filter_map(|p| statuses.remove(p))
+        .collect()
+}
+
 impl Server {
     pub fn new(ctx: Context) -> Server {
         Server {
             ctx,
             mine: Default::default(),
             claim_timeout: CLAIM_TIMEOUT,
+            probe: Arc::new(default_probe),
+            quota_cache: Default::default(),
+            clock: Arc::new(sc_core::now),
         }
+    }
+
+    pub fn with_probe(mut self, probe: AgentProbe) -> Server {
+        self.probe = probe;
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Clock) -> Server {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> i64 {
+        (self.clock)()
     }
 
     fn store(&self) -> Result<Store> {
@@ -379,6 +551,7 @@ impl Server {
             match name {
                 "list_agents" => self.list_agents(),
                 "get_task_result" => self.get_task_result(args),
+                "resume_later" => self.resume_later(args),
                 _ => Err(anyhow::anyhow!("unknown tool {name}")),
             }
         };
@@ -388,18 +561,99 @@ impl Server {
         }
     }
 
-    fn list_agents(&self) -> Result<String> {
-        let mut lines = Vec::new();
-        for p in Provider::ALL {
-            let found = sc_adapters::discover::find(p.program()).is_some();
-            lines.push(format!(
-                "{} (delegate_to_{}): {}",
-                p.label(),
-                p.id(),
-                if found { "installed" } else { "missing" }
-            ));
+    fn agent_statuses(&self) -> HashMap<Provider, AgentStatus> {
+        let mut statuses = HashMap::new();
+        let mut needed = Vec::new();
+        {
+            let cache = self.quota_cache.lock().unwrap();
+            for p in Provider::ALL {
+                if let Some((at, status)) = cache.get(&p)
+                    && at.elapsed() < QUOTA_CACHE_TTL
+                {
+                    statuses.insert(p, status.clone());
+                } else {
+                    needed.push(p);
+                }
+            }
         }
-        let tasks = self.store()?.tasks(self.ctx.session_id)?;
+        if !needed.is_empty() {
+            let fresh = (self.probe)(&needed);
+            let mut cache = self.quota_cache.lock().unwrap();
+            for status in fresh {
+                let p = status.reading.provider;
+                let cacheable = status.installed
+                    && status.logged_in != Some(false)
+                    && matches!(&status.reading.result, Ok(w) if !w.is_empty());
+                if cacheable {
+                    cache.insert(p, (Instant::now(), status.clone()));
+                }
+                statuses.insert(p, status);
+            }
+        }
+        statuses
+    }
+
+    fn list_agents(&self) -> Result<String> {
+        let now = self.now();
+        let mut lines = vec![format!(
+            "Current time: {}",
+            sc_core::wakeup::format_local_datetime(now)
+        )];
+        let statuses = self.agent_statuses();
+        for p in Provider::ALL {
+            let you = if self.ctx.provider == Some(p) {
+                " [you]"
+            } else {
+                ""
+            };
+            let line = match statuses.get(&p) {
+                Some(status) if status.installed => {
+                    let login = match status.logged_in {
+                        Some(true) => ", signed in",
+                        Some(false) => ", not signed in",
+                        None => "",
+                    };
+                    let quota = match &status.reading.result {
+                        Ok(windows) if !windows.is_empty() => windows
+                            .iter()
+                            .map(|w| {
+                                let used = w.used_percent.clamp(0.0, 100.0).round() as u32;
+                                let left = 100u32.saturating_sub(used);
+                                match w.resets_at {
+                                    Some(ts) => format!(
+                                        "{}: {used}% used ({left}% left, {})",
+                                        w.name,
+                                        sc_core::wakeup::format_reset(ts, now)
+                                    ),
+                                    None => format!("{}: {used}% used ({left}% left)", w.name),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                        Ok(_) => "quota unknown: no quota data returned".into(),
+                        Err(err) => format!("quota unknown: {err}"),
+                    };
+                    format!(
+                        "{} (delegate_to_{}){you}: installed{login} | {quota}",
+                        p.label(),
+                        p.id()
+                    )
+                }
+                _ => format!("{} (delegate_to_{}){you}: missing", p.label(), p.id()),
+            };
+            lines.push(line);
+        }
+        let store = self.store()?;
+        match store.wakeup(self.ctx.session_id)? {
+            Some(w) => lines.push(format!(
+                "\nPending wake-up: {} ({}) — {}",
+                sc_core::wakeup::format_local_datetime(w.wake_at),
+                sc_core::wakeup::format_relative(w.wake_at, now),
+                first_line(&w.note)
+            )),
+            None => lines.push("\nPending wake-up: none".into()),
+        }
+        let tasks = store.tasks(self.ctx.session_id)?;
         let running: Vec<_> = tasks
             .iter()
             .filter(|t| t.status == RunStatus::Running)
@@ -422,6 +676,78 @@ impl Server {
             }
         ));
         Ok(lines.join("\n"))
+    }
+
+    fn resume_later(&self, args: &Value) -> Result<String> {
+        if self.ctx.depth > 0 {
+            anyhow::bail!("Helpers cannot schedule wake-ups.");
+        }
+        let cancel = match args.get("cancel") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => anyhow::bail!("`cancel` must be a boolean."),
+        };
+        let has_at = args.get("at").is_some_and(|v| !v.is_null());
+        let has_delay = args.get("delay_minutes").is_some_and(|v| !v.is_null());
+        if cancel {
+            if has_at || has_delay {
+                anyhow::bail!("Do not pass `at` or `delay_minutes` when cancelling a wake-up.");
+            }
+            let removed = self.store()?.cancel_wakeup(self.ctx.session_id)?;
+            return Ok(if removed {
+                "Cancelled the pending wake-up for this chat.".into()
+            } else {
+                "No pending wake-up was scheduled for this chat.".into()
+            });
+        }
+        let now = self.now();
+        let wake_at = match (has_at, has_delay) {
+            (false, false) => anyhow::bail!(
+                "Provide either `at` (RFC3339 or Unix seconds) or `delay_minutes` (or `cancel: true`)."
+            ),
+            (true, true) => {
+                anyhow::bail!("Provide either `at` or `delay_minutes`, not both.")
+            }
+            (true, false) => parse_at_arg(&args["at"])?,
+            (false, true) => {
+                let Some(mins) = args["delay_minutes"].as_f64() else {
+                    anyhow::bail!("`delay_minutes` must be a positive number.");
+                };
+                if !mins.is_finite() || mins <= 0.0 {
+                    anyhow::bail!("`delay_minutes` must be greater than 0.");
+                }
+                let max_mins = sc_core::wakeup::MAX_WAKEUP_SECS as f64 / 60.0;
+                if mins > max_mins {
+                    anyhow::bail!("Wake-up time cannot be more than 8 days ahead.");
+                }
+                let secs = (mins * 60.0).round().max(1.0) as i64;
+                now.saturating_add(secs)
+            }
+        };
+        let note = args["note"].as_str().unwrap_or_default().trim();
+        if note.is_empty() {
+            anyhow::bail!(
+                "Missing `note`: include a handover explaining the state of the work and what to do next."
+            );
+        }
+        if wake_at <= now {
+            anyhow::bail!(
+                "Wake-up time {} is in the past (current time: {}).",
+                sc_core::wakeup::format_local_datetime(wake_at),
+                sc_core::wakeup::format_local_datetime(now)
+            );
+        }
+        if wake_at > now.saturating_add(sc_core::wakeup::MAX_WAKEUP_SECS) {
+            anyhow::bail!("Wake-up time cannot be more than 8 days ahead.");
+        }
+        self.store()?
+            .set_wakeup(self.ctx.session_id, wake_at, note, "agent", now)?;
+        Ok(format!(
+            "Wake-up scheduled for {} ({}). End your turn now — do not sleep, poll, or wait for the timer. \
+             SimpleCoding will automatically start a new turn in this chat with your handover note when it is due.",
+            sc_core::wakeup::format_local_datetime(wake_at),
+            sc_core::wakeup::format_relative(wake_at, now)
+        ))
     }
 
     /// Mappen för en hjälpagent. Utan Full access måste den ligga i chattens mapp eller
@@ -667,6 +993,27 @@ pub fn push_log(log: &mut String, kind: &str, text: &str) {
         let start = log[cut..].find("\n").map(|i| cut + i + 1).unwrap_or(cut);
         log.replace_range(..start, "");
     }
+}
+
+fn parse_at_arg(v: &Value) -> Result<i64> {
+    if let Some(ts) = v.as_i64() {
+        return Ok(ts);
+    }
+    if let Some(s) = v.as_str() {
+        let s = s.trim();
+        if s.is_empty() {
+            anyhow::bail!("`at` cannot be empty.");
+        }
+        if let Ok(ts) = s.parse::<i64>() {
+            return Ok(ts);
+        }
+        return sc_core::wakeup::parse_rfc3339(s).map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid `at` value {s:?}: use an RFC3339 timestamp (e.g. 2026-12-25T22:47:00+01:00) or Unix seconds."
+            )
+        });
+    }
+    anyhow::bail!("`at` must be an RFC3339 timestamp or integer Unix seconds.")
 }
 
 fn first_line(s: &str) -> String {

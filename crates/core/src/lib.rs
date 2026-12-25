@@ -17,6 +17,7 @@ pub mod queue;
 pub mod side;
 pub mod summary;
 pub mod tools;
+pub mod wakeup;
 pub mod workflow_text;
 pub mod workflows;
 

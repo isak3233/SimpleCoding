@@ -7,20 +7,28 @@ use sc_mcp::host::{self, HelperTurn};
 use sc_store::{Store, TaskRequest};
 
 const POLL: std::time::Duration = std::time::Duration::from_millis(300);
+const WAKEUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const AGENT_EXITED: &str = "Agent exited";
 
-/// Kör beställningarna tills daemonen släpps.
-pub(super) fn serve(daemon: std::sync::Weak<Daemon>) {
+/// Kör beställningar av hjälpagenter och schemalagda väckningar tills daemonen släpps.
+pub(super) fn serve(daemon: std::sync::Weak<Daemon>, delegates: bool) {
     std::thread::spawn(move || {
         // Samma anslutning hela tiden, i stället för att öppna databasen vid varje varv.
         let mut store = None;
+        let mut last_wakeup = std::time::Instant::now()
+            .checked_sub(WAKEUP_POLL)
+            .unwrap_or_else(std::time::Instant::now);
         while let Some(d) = daemon.upgrade() {
             // Beställningar och avbrott kommer bara från en körande ledare.
-            if !d.runs.lock().unwrap().is_empty() {
+            if delegates && !d.runs.lock().unwrap().is_empty() {
                 store = store.or_else(|| d.store());
                 if let Some(store) = &store {
                     d.host_helpers(store);
                 }
+            }
+            if last_wakeup.elapsed() >= WAKEUP_POLL {
+                d.poll_wakeups();
+                last_wakeup = std::time::Instant::now();
             }
             drop(d);
             std::thread::sleep(POLL);
