@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uuid::Uuid;
 
+mod background;
+#[cfg(all(test, unix))]
+mod background_tests;
 mod features;
 pub(crate) mod helpers;
 #[cfg(all(test, unix))]
@@ -34,6 +37,12 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 pub fn install(app: App) {
     APP.with(|a| *a.borrow_mut() = Some(app));
+}
+
+pub fn uninstall() {
+    APP.with(|a| {
+        let _ = a.borrow_mut().take();
+    });
 }
 
 /// Testfönstret har ingen händelseslinga, så testet tar emot anropen själv.
@@ -167,6 +176,12 @@ pub struct App {
     turn_limits: HashMap<Uuid, Vec<sc_core::LimitWindow>>,
     /// Ökas vid användaringripande/stopp så att en pågående kvotläsning inte skriver över det.
     wakeup_gen: HashMap<Uuid, u64>,
+    /// Antal pågående bakgrundstrådar som läser kvot för lokala chattars säkerhetsnät.
+    pub(crate) quota_probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Tillstånd för gömt fönster medan lokala agenter arbetar.
+    pub(crate) background: background::Background,
+    /// `true` när appen håller på att avslutas; visningsbegäran från ny start ska då inte förbrukas.
+    pub(crate) quitting: bool,
     #[cfg(test)]
     pub(crate) quota_probe: Option<TestQuotaProbe>,
 }
@@ -254,6 +269,9 @@ impl App {
             shown_plan: String::new(),
             turn_limits: HashMap::new(),
             wakeup_gen: HashMap::new(),
+            quota_probes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            background: Default::default(),
+            quitting: false,
             #[cfg(test)]
             quota_probe: None,
         };
@@ -1674,6 +1692,12 @@ impl App {
         if self.current == Some(id) {
             self.show_chat();
         }
+    }
+
+    /// Markerar att appen avslutas och stoppar händelseslingan direkt.
+    pub fn quit_now(&mut self) {
+        self.quitting = true;
+        let _ = slint::quit_event_loop();
     }
 
     /// Kör någon agent på den här datorn (som dör om appen startas om)?

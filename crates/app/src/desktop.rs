@@ -18,16 +18,20 @@ pub struct Desktop {
 }
 
 pub fn window_focused(app: &App) -> bool {
+    if app.background.is_active() {
+        return false;
+    }
     let w = app.window.window();
     // Slint 1.19 exponerar fokus via winit. På andra backends används synlighet.
     w.is_visible() && !w.is_minimized() && w.with_winit_window(|w| w.has_focus()).unwrap_or(true)
 }
 
-fn show(app: &App) {
+pub fn show(app: &mut App) {
     if let Err(e) = app.window.show() {
         app.status(e.to_string());
         return;
     }
+    app.background.leave();
     let w = app.window.window();
     w.set_minimized(false);
     w.with_winit_window(|w| w.focus_window());
@@ -107,6 +111,17 @@ pub fn notify_pending(app: &App, chat: Uuid, known: &[String]) {
     {
         notify_approval(app, chat, request);
     }
+}
+
+/// En engångsnotis när fönstret göms medan lokala agenter fortfarande arbetar.
+pub fn notify_background(app: &App) {
+    if app.config.disable_notifications {
+        return;
+    }
+    send(
+        "SimpleCoding is still running".into(),
+        "It closes when the local agents are done. Open the app again to see them.".into(),
+    );
 }
 
 fn show_notification(title: &str, body: &str) -> Result<(), String> {
@@ -205,7 +220,7 @@ fn watch_input(app: &App) {
     });
 }
 
-pub fn init() -> Timer {
+pub fn init(data_dir: &std::path::Path) -> Timer {
     Timer::single_shot(Duration::ZERO, || {
         with_app(|app| {
             #[cfg(any(windows, target_os = "macos"))]
@@ -217,9 +232,13 @@ pub fn init() -> Timer {
             watch_input(app);
         });
     });
+    let show_request = crate::instance::request_path(data_dir);
     let timer = Timer::default();
-    timer.start(TimerMode::Repeated, Duration::from_millis(100), || {
+    timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
         with_app(|app| {
+            if !app.quitting && crate::instance::take_request(&show_request) {
+                show(app);
+            }
             for event in GlobalHotKeyEvent::receiver().try_iter() {
                 if event.state == HotKeyState::Pressed
                     && app
@@ -240,7 +259,7 @@ pub fn init() -> Timer {
                         app.new_chat(None);
                     }
                     "quit" => {
-                        let _ = slint::quit_event_loop();
+                        app.quit_now();
                     }
                     _ => {}
                 }

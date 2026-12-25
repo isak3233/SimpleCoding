@@ -955,6 +955,14 @@ impl Store {
         q.query_map([now], wakeup_row)?.collect()
     }
 
+    /// Alla väntande väckningar (även framtida).
+    pub fn pending_wakeups(&self) -> Result<Vec<Wakeup>> {
+        let mut q = self.0.prepare(&format!(
+            "SELECT {WAKEUP_COLS} FROM wakeups WHERE state='pending' ORDER BY wake_at ASC"
+        ))?;
+        q.query_map([], wakeup_row)?.collect()
+    }
+
     /// Tar över en förfallen väckning atomärt. Högst en värd får `Some(...)`.
     pub fn claim_wakeup(&self, session_id: Uuid, host: &str, now: i64) -> Result<Option<Wakeup>> {
         self.0

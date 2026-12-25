@@ -299,7 +299,7 @@ mörka/ljusa tema.
   `agy login --status`), lokalt och på VM:en. Tidigare räckte det att en fil fanns, vilket gav fel
   svar för agy på Windows/macOS (token i nyckelringen) och för utloggade konton.
 - **Snabbåtkomst:** global genväg (*Global shortcut*, standard Ctrl/Cmd+Shift+Space, ändras
-  med **Record**), notiser när agenten ber om lov, när en plan är klar och när en körning är klar, tray-meny på Windows/macOS.
+  med **Record**), notiser när agenten ber om lov, när en plan är klar och när en körning är klar, tray-meny på Windows/macOS. Stänger du fönstret medan lokala agenter arbetar (eller har schemalagda väckningar) göms fönstret i stället för att avbryta dem, och appen avslutas av sig själv när arbetet är klart. Öppna appen igen (eller använd genvägen/tray-menyn) för att visa fönstret; bara en instans åt gången körs per datamapp. **Quit** i tray-menyn avslutar direkt.
 
 ## Godkänn verktyg på datorn och Android
 

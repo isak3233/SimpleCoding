@@ -8,6 +8,7 @@ mod chat;
 mod commands;
 mod delegation;
 mod desktop;
+mod instance;
 use sc_core::markdown;
 mod pair_phone;
 mod permissions;
@@ -44,7 +45,11 @@ fn main() -> anyhow::Result<()> {
     if let Some(dir) = std::env::var_os("SIMPLECODING_SCREENSHOT") {
         return screenshot::run(std::path::Path::new(&dir));
     }
-    sc_core::private::own_dir(&sc_core::data_dir())?;
+    let data_dir = sc_core::data_dir();
+    sc_core::private::own_dir(&data_dir)?;
+    let Some(_instance_lock) = instance::acquire(&data_dir)? else {
+        return Ok(());
+    };
     let store_path = delegation::db_path();
     let store = sc_store::Store::open(&store_path)
         .map_err(|e| anyhow::anyhow!("could not open {}: {e}", store_path.display()))?;
@@ -79,6 +84,7 @@ fn main() -> anyhow::Result<()> {
         || {
             with_app(App::poll_tasks);
             with_app(remote::poll);
+            with_app(App::poll_background);
         },
     );
 
@@ -115,9 +121,13 @@ fn main() -> anyhow::Result<()> {
     );
 
     window.invoke_focus_input();
-    let _desktop_timer = desktop::init();
-    let result = window.run();
+    let _desktop_timer = desktop::init(&data_dir);
+    let result = window
+        .show()
+        .and_then(|()| slint::run_event_loop_until_quit());
     with_app(App::stop_all);
+    app::uninstall();
+    drop(_instance_lock);
     result?;
     Ok(())
 }
@@ -125,6 +135,9 @@ fn main() -> anyhow::Result<()> {
 /// Kopplar UI:ts callbacks till appen.
 fn wire(w: &MainWindow) {
     settings::wire(w);
+    w.window().on_close_requested(|| {
+        with_app(App::on_close_requested).unwrap_or(slint::CloseRequestResponse::HideWindow)
+    });
     w.on_search_changed(|t| {
         with_app(|a| a.search(&t));
     });

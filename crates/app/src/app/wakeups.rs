@@ -7,8 +7,26 @@ use sc_core::wakeup::{
     retry_backoff_secs,
 };
 use sc_store::Wakeup;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const HOST: &str = "app";
+
+/// Håller räknaren över pågående kvotavläsningar uppe tills UI-tråden har sparat resultatet.
+struct QuotaProbeGuard(Arc<AtomicUsize>);
+
+impl QuotaProbeGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for QuotaProbeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 impl App {
     pub(crate) fn wakeup_gen_of(&self, id: Uuid) -> u64 {
@@ -50,6 +68,26 @@ impl App {
     /// Kör förfallna väckningar för lokala huvudchattar som ägs av appen.
     pub fn poll_wakeups(&mut self) {
         self.poll_wakeups_at(sc_core::now());
+    }
+
+    /// Finns det någon väntande väckning i databasen som den här appen kommer att köra?
+    pub(crate) fn has_pending_local_wakeup(&self) -> bool {
+        let Ok(wakeups) = self.store.pending_wakeups() else {
+            return false;
+        };
+        wakeups.into_iter().any(|w| {
+            let id = w.session_id;
+            if self.store.session_deleted(id).unwrap_or(false) {
+                return false;
+            }
+            if self.parent_of(id).is_some() || self.store.task(id).ok().flatten().is_some() {
+                return false;
+            }
+            let Some(session) = self.session(id) else {
+                return false;
+            };
+            session.parent.is_none() && session.target == Target::Local
+        })
     }
 
     pub(crate) fn poll_wakeups_at(&mut self, now: i64) {
@@ -218,11 +256,13 @@ impl App {
             return;
         }
         // Kör färsk kvotavläsning på en bakgrundstråd så att UI-tråden aldrig blockeras.
+        let guard = QuotaProbeGuard::new(&self.quota_probes);
         std::thread::spawn(move || {
             let reading = sc_adapters::usage::probe_one(provider);
             let windows = reading.result.ok().filter(|w| !w.is_empty());
             post(move |app| {
                 app.finish_local_quota_safety_net(id, epoch, provider, windows, auto_resume);
+                drop(guard);
             });
         });
     }

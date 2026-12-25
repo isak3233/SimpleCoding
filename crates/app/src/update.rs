@@ -226,7 +226,7 @@ pub fn restart(app: &mut App) {
     match std::env::current_exe().and_then(|exe| Command::new(exe).spawn()) {
         Ok(_) => {
             app.stop_all();
-            let _ = slint::quit_event_loop();
+            app.quit_now();
         }
         Err(e) => app
             .window
