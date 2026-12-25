@@ -2728,6 +2728,7 @@ export component MainWindow inherits Window {
                                 Text { text: cli.name; font-weight: 600; width: 110px; vertical-alignment: center; }
                                 Text { text: cli.detail; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
                                 if cli.missing: Button { width: 128px; text: "Install"; clicked => { root.install-agent(i); } }
+                                if cli.ok: Button { width: 128px; text: "Update"; enabled: !root.agent-busy; clicked => { root.install-agent(i); } }
                                 if cli.login: Button { width: 96px; text: "Log in"; clicked => { root.agent-login(i,false); } }
                                 if cli.login: Button { width: 128px; text: "Copy command"; clicked => { root.agent-login(i,true); } }
                             }

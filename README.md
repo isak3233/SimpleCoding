@@ -181,6 +181,9 @@ mörka/ljusa tema.
   Codex hämtar listan från CLI:ns `models_cache.json` och Antigravity från `agy models`.
   Om det inte går visas en inbyggd lista. Med **Custom…** skriver du ett eget modell-id.
   Både agent och modell är låsta medan agenten kör.
+- **Uppdaterade CLI:er:** appen och VM:ens daemon kör `claude update`, `codex update` och `agy update`
+  strax efter start och sedan var sjätte timme, men bara när ingen agent kör. **Settings → Agents → Update** gör det direkt.
+  Stäng av det med miljövariabeln `SIMPLECODING_NO_CLI_UPDATE=1`.
 - **Full access (YOLO)** slås på per chat. Agenten får köra kommandon, ta bort filer och
   pusha utan godkännande. Först visas en bekräftelse (*Enable full access?*, med
   *Don’t ask again this session*) och en röd banderoll visas när det är på. **Turn off**

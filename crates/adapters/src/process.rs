@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -32,6 +32,28 @@ pub enum RunOutput {
 struct Input {
     pipe: Option<ChildStdin>,
     unconfirmed: HashSet<Uuid>,
+}
+
+/// Körningar som pågår i den här processen.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+struct Counted;
+
+impl Counted {
+    fn new() -> Counted {
+        RUNNING.fetch_add(1, Ordering::SeqCst);
+        Counted
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn any_running() -> bool {
+    RUNNING.load(Ordering::SeqCst) > 0
 }
 
 /// Stoppar processen (och alla dess barn) när `cancel` anropas.
@@ -177,7 +199,7 @@ pub fn hide_console(cmd: &mut Command) {
 }
 
 /// Egen processgrupp så att hela trädet kan dödas.
-fn own_process_group(cmd: &mut Command) {
+pub(crate) fn own_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -263,6 +285,7 @@ pub(crate) fn spawn_input(
     if stream {
         cmd.stdin(Stdio::piped());
     }
+    let counted = Counted::new();
     let mut child = cmd.spawn()?;
     let input = Arc::new(Mutex::new(Input {
         pipe: child.stdin.take(),
@@ -325,6 +348,7 @@ pub(crate) fn spawn_input(
     let h = handle.clone();
     let mut sink = sink;
     std::thread::spawn(move || {
+        let _counted = counted;
         let mut finished: Option<bool> = None;
         // Satt efter `result` medan ett överlämnat meddelande är obekräftat.
         let mut close_at: Option<Instant> = None;

@@ -5,6 +5,7 @@ pub mod discover;
 pub mod parse;
 pub mod process;
 mod project;
+pub mod update;
 pub mod usage;
 
 pub use project::{agy_customizations, git_root, has_agent_settings, has_claude_settings};

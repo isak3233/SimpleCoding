@@ -20,15 +20,26 @@ fn installer(p: P, windows: bool) -> String {
         format!("curl -fsSL {base}.sh | bash")
     }
 }
+
+/// Installerar, eller uppdaterar om CLI:t redan finns.
 fn install(p: P, t: Option<&RemoteTarget>) -> Result<String, String> {
     let script = installer(p, t.is_none() && cfg!(windows));
     if let Some(t) = t {
+        let cli = p.program();
         let check = if p == P::Codex {
             format!("command -v node && command -v npm || {{ echo '{NODE}' >&2; exit 1; }}; ")
         } else {
             String::new()
         };
-        return vm_setup::ssh(t, &format!("{PATH}{check}bash -o pipefail -c '{script}'"));
+        return vm_setup::ssh(
+            t,
+            &format!(
+                "{PATH}if command -v {cli} >/dev/null; then {cli} update; else {check}bash -o pipefail -c '{script}'; fi"
+            ),
+        );
+    }
+    if let Some(program) = discover::find(p.program()) {
+        return sc_adapters::update::update(&program).map(|()| String::new());
     }
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("powershell");
@@ -159,18 +170,18 @@ pub fn refresh(app: &App, installing: Option<P>) {
     w.set_needs_node(false);
     w.set_agent_message(installing.map_or_else(
         || "Checking agents…".into(),
-        |p| format!("Installing {}…", p.label()).into(),
+        |p| format!("Getting the latest {}…", p.label()).into(),
     ));
     w.set_cli_rows(Default::default());
     std::thread::spawn(move || {
         let message = installing
             .map(|p| match install(p, t.as_ref()) {
                 Ok(_) => format!(
-                    "{} installer finished. Restart your terminal if PATH changed.",
+                    "{} is up to date. Restart your terminal if PATH changed.",
                     p.label()
                 ),
                 Err(e) => format!(
-                    "Installation failed: {}",
+                    "Could not install or update: {}",
                     e.chars().take(700).collect::<String>()
                 ),
             })

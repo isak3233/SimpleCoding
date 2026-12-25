@@ -34,7 +34,7 @@ cp app.apk "$E2E/www/simplecoding-android-arm64.apk"
 echo '{"tag_name":"v1.0.0","assets":[{"name":"simplecoding-android-arm64.apk","browser_download_url":"http://10.0.2.2:8787/simplecoding-android-arm64.apk"}]}' > "$E2E/www/latest"
 python3 -m http.server 8787 --bind 127.0.0.1 --directory "$E2E/www" > "$OUT/http.log" 2>&1 &
 HOME="$E2E/home" CLAUDE_LOG="$OUT/claude.log" \
-    PATH="$PWD/.github/android-e2e:$PATH" SIMPLECODING_DATA_DIR="$E2E/data" \
+    SIMPLECODING_NO_CLI_UPDATE=1 PATH="$PWD/.github/android-e2e:$PATH" SIMPLECODING_DATA_DIR="$E2E/data" \
     SIMPLECODING_LISTEN=127.0.0.1:7979 target/release/simplecoding-daemon > "$OUT/daemon.log" 2>&1 &
 for _ in {1..50}; do
     grep -q listening "$OUT/daemon.log" && break

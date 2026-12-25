@@ -67,6 +67,7 @@ fn main() -> anyhow::Result<()> {
     }
     app::install(app);
     agents::fetch_models();
+    sc_adapters::update::keep_current(agents::fetch_models);
     with_app(remote::reattach);
 
     let tasks_timer = slint::Timer::default();

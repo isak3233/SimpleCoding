@@ -17,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
     let data = sc_core::data_dir().join("daemon");
     let daemon = simplecoding_daemon::Daemon::new(&data, std::env::current_exe().ok())?;
     daemon.resume();
+    sc_adapters::update::keep_current(|| {});
     let app = simplecoding_daemon::router(daemon.clone(), &token);
     println!(
         "simplecoding-daemon listening on {address} (data in {})",
