@@ -41,6 +41,15 @@ fn error(message: impl Into<String>) -> AgentEvent {
 
 type ModelUse = (String, Option<String>);
 
+/// Från Claude 5 är texten i ett `thinking`-block skriven till användaren. Äldre modeller
+/// lägger sitt tänkande där.
+fn narrates_in_thinking(model: &str) -> bool {
+    model
+        .split('-')
+        .find_map(|part| part.parse::<u32>().ok())
+        .is_some_and(|major| major >= 5)
+}
+
 /// En händelse när modell eller nivå blivit känd eller ändrats.
 fn model_change(
     reported: &mut Option<ModelUse>,
@@ -376,6 +385,14 @@ impl EventParser for ClaudeParser {
                         "text" => out.push(AgentEvent::Text {
                             text: str_of(&block["text"]),
                         }),
+                        // En längre text mellan två verktygsanrop, t.ex. svaret på en fråga
+                        // under arbetet, kommer sammanfattad så här. Själva tänkandet är tomt.
+                        "thinking" if narrates_in_thinking(&self.answered) => {
+                            let text = str_of(&block["thinking"]).trim().to_string();
+                            if !text.is_empty() {
+                                out.push(AgentEvent::Text { text });
+                            }
+                        }
                         "tool_use" => out.push(AgentEvent::ToolCall {
                             id: str_of(&block["id"]),
                             name: str_of(&block["name"]),
@@ -1279,6 +1296,28 @@ mod tests {
     }
 
     const SETTINGS: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"sc-settings","response":{"applied":{"model":"claude-haiku-5-5","effort":"medium"}}}}"#;
+
+    #[test]
+    fn text_between_tool_calls_is_shown_but_not_reasoning() {
+        let texts = |model: &str, thinking: &str| -> Vec<AgentEvent> {
+            let line = serde_json::json!({"type":"assistant","message":{"model":model,
+                "content":[{"type":"thinking","thinking":thinking,"signature":"x"}]}});
+            ClaudeParser::default()
+                .parse_line(&line.to_string())
+                .into_iter()
+                .filter(|e| matches!(e, AgentEvent::Text { .. }))
+                .collect()
+        };
+        let answer = [AgentEvent::Text {
+            text: "SQLite needs no server.".into(),
+        }];
+        let written = "SQLite needs no server.\n\n";
+        assert_eq!(texts("claude-opus-5-6", written), answer);
+        assert_eq!(texts("claude-sonnet-5-6[1m]", written), answer);
+        assert_eq!(texts("claude-opus-5-6", ""), []);
+        assert_eq!(texts("claude-sonnet-4-5", written), []);
+        assert_eq!(texts("claude-3-5-sonnet", written), []);
+    }
 
     #[test]
     fn claude_reports_the_model_that_answers_not_the_one_in_init() {

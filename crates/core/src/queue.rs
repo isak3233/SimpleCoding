@@ -65,12 +65,14 @@ impl QueuedMessage {
 }
 /// Läggs efter användarens text när den når agenten mitt i en tur. Utan det kvitterar
 /// agenten ofta bara ("I'll look into it") och svarar först när hela uppgiften är klar.
+/// Kort svar: en lång text mellan två verktygsanrop kommer från Claude bara sammanfattad.
 const ANSWER_FIRST: &str = "[SimpleCoding: the user sent this while you were working and is \
-waiting for a reply. If it contains a question, answer the question itself now, in plain text, \
-before you continue with your task. If you must look something up first, do only that and then \
-write the answer straight away. Do not just acknowledge it or save the answer for your final \
-message. If it asks for a change, say briefly how and when you will do it. Then continue your \
-task, unless the user asked you to stop or do something else.]";
+waiting for a reply. Handle it before you continue your task. If it contains a question, look \
+up only what you need and then write the answer itself as a text message of at most three short \
+sentences. An acknowledgement such as 'I will check' is not an answer. Give any further details \
+in your final message, which must also answer the question. If it asks for a change, say in one \
+sentence how and when you will do it. Then continue your task, unless the user told you to stop \
+or change it.]";
 
 pub const DURING_WORK: &str = "You · sent during work";
 
