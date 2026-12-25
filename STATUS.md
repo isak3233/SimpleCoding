@@ -1,3 +1,14 @@
+# SimpleCoding v0.26.0: krysset stoppar inte lokala agenter
+
+Senast uppdaterad 2026-12-25. Kod: Antigravity. Granskning: Claude Sonnet och Opus.
+- **Krysset** gömmer fönstret medan lokala agenter arbetar. Appen avslutas själv cirka 5 sekunder efter att allt är
+  klart. Köade meddelanden och väntande `resume_later` räknas som arbete, men inte VM-körningar eller Remote Control.
+- **En instans per datamapp:** en ny start visar det gömda fönstret i stället för att öppna en andra app.
+Provat med riktigt fönster på Windows och Linux (låtsasagent). Ej verifierat: notisen, tray-menyn och macOS, där
+ett klick i Dock inte visar ett gömt fönster.
+
+---
+
 # SimpleCoding v0.25.0: ledaren ser kvoten och fortsätter efter återställningen
 
 Senast uppdaterad 2026-12-25. Kod: Antigravity. Granskning: Claude Sonnet och Opus.
