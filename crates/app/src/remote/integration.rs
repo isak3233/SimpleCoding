@@ -144,7 +144,7 @@ echo '{"type":"result","is_error":false,"usage":{}}'
                 ServerMsg::Done { seq, status, .. } => (seq, RunOutput::Exit(status)),
                 other => panic!("{other:?}"),
             };
-            if imports.accept(&store, &vm.name, id, seq, out).unwrap() {
+            if imports.accept(&store, &vm.name, id, seq, out).unwrap() == import::Accepted::Done {
                 break;
             }
         }

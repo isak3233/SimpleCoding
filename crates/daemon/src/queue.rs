@@ -251,10 +251,11 @@ impl Daemon {
         }
         Ok(changed)
     }
-    /// Anropas när tjänsten har startat. Förfallna väckningar körs först, sedan meddelanden
-    /// som en död tur inte hann läsa.
+    /// Anropas när tjänsten har startat. Förfallna väckningar körs först, sedan väntande
+    /// kvotsäkerhetsnät och meddelanden som en död tur inte hann läsa.
     pub fn resume(self: &Arc<Self>) {
         self.poll_wakeups();
+        self.resume_pending_quota_safety_nets();
         let mut runs = self.runs.lock().unwrap();
         let ids = self.log.lock().unwrap().queued_sessions();
         let resume = |runs: &mut HashMap<Uuid, Run>, id| -> anyhow::Result<()> {

@@ -126,6 +126,9 @@ impl App {
         let Some(m) = self.queued.get_mut(&id).and_then(|q| q.remove(key)) else {
             return;
         };
+        if m.from_phone && self.vm_of(id).is_none() && self.parent_of(id).is_none() {
+            let _ = self.store.set_last_turn_from_phone(id, true);
+        }
         self.save_queue(id);
         self.on_output(
             id,
@@ -458,6 +461,7 @@ impl App {
 
     /// Nollställer kontexten. Äldre inlägg döljs men finns kvar i databasen.
     pub(crate) fn clear(&mut self, id: Uuid, summary: Option<String>) {
+        self.cancel_wakeup_for_chat(id);
         self.controls.stop(id);
         self.plan_done.remove(&id);
         self.update_session(id, |s| s.conversation_id = None);

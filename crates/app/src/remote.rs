@@ -1443,9 +1443,11 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
         let Some(c) = app.remote.connections.get_mut(name) else {
             return Ok(());
         };
-        // `accept` svarar ja bara för en ny avslutad tur.
-        let done = c.imports.accept(&app.store, name, id, seq, out)?;
+        // `accept` svarar `Done` för en ny avslutad tur och `Notice` för en fristående notis efter Done.
+        let accepted = c.imports.accept(&app.store, name, id, seq, out)?;
+        let done = accepted == import::Accepted::Done;
         app.remote.imported |= done;
+        app.remote.refresh |= accepted == import::Accepted::Notice;
         // En körning som appen följer utan att ha startat den. Kön fortsätter direkt.
         if done
             && live

@@ -3,10 +3,10 @@
 use super::*;
 use sc_core::LimitWindow;
 use sc_core::wakeup::{
-    MAX_CONSECUTIVE_AUTO_QUOTA, MAX_START_ATTEMPTS, QUOTA_SAFETY_NOTE, QuotaResumeOutcome,
-    STALE_CLAIM_SECS, quota_resume_at, resume_prompt, retry_backoff_secs,
+    MAX_START_ATTEMPTS, QuotaResumeOutcome, STALE_CLAIM_SECS, quota_notice, quota_resume_at,
+    resume_prompt, retry_backoff_secs,
 };
-use sc_store::Store;
+use sc_store::{PendingQuotaSafety, Store};
 
 pub(super) const HOST: &str = "daemon";
 
@@ -33,6 +33,7 @@ impl Daemon {
         if let Some(store) = self.store() {
             let _ = store.cancel_wakeup(id);
             let _ = store.set_auto_quota_streak(id, 0);
+            let _ = store.clear_pending_quota_safety(id);
         }
     }
 
@@ -41,6 +42,32 @@ impl Daemon {
         self.bump_wakeup_gen(id);
         if let Some(store) = self.store() {
             let _ = store.cancel_wakeup(id);
+            let _ = store.clear_pending_quota_safety(id);
+        }
+    }
+
+    pub(super) fn save_pending_quota_safety(
+        &self,
+        id: Uuid,
+        provider: sc_core::Provider,
+        auto_resume: bool,
+        turn_limits: &[LimitWindow],
+    ) {
+        if let Ok(store) = Store::open(&self.db_path) {
+            let _ = store.set_pending_quota_safety(
+                id,
+                &PendingQuotaSafety {
+                    provider,
+                    auto_resume,
+                    turn_limits: turn_limits.to_vec(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn clear_pending_quota_safety(&self, id: Uuid) {
+        if let Some(store) = self.store() {
+            let _ = store.clear_pending_quota_safety(id);
         }
     }
 
@@ -90,47 +117,85 @@ impl Daemon {
         let Ok(store) = Store::open(&self.db_path) else {
             return QuotaResumeOutcome::NoResetTime;
         };
-        let streak = if auto_resume {
-            let next = store.auto_quota_streak(id).saturating_add(1);
-            let _ = store.set_auto_quota_streak(id, next);
-            next
-        } else {
-            store.auto_quota_streak(id)
-        };
-        if streak >= MAX_CONSECUTIVE_AUTO_QUOTA {
-            // Även en väckning som agenten själv lagt, så att meddelandet i chatten stämmer.
-            let _ = store.cancel_wakeup(id);
-            return QuotaResumeOutcome::LoopLimitReached;
-        }
-        let existing = store.wakeup(id).ok().flatten();
-        if let Some((reset_at, wake_at)) = quota_resume_at(windows, now) {
-            // En väckning som agenten själv lagt efter återställningen behålls oförändrad.
-            if let Some(w) = &existing
-                && w.source == "agent"
-                && w.state == "pending"
-                && w.wake_at > reset_at
-            {
-                return QuotaResumeOutcome::Scheduled(w.wake_at);
+        store.apply_quota_safety_net(id, auto_resume, windows, now)
+    }
+
+    /// Kör kvotläsning på en egen tråd utan lås och tillämpar säkerhetsnätet efteråt.
+    pub(super) fn spawn_quota_safety_net(
+        self: &Arc<Self>,
+        id: Uuid,
+        provider: sc_core::Provider,
+        expected_gen: u64,
+        auto_resume: bool,
+        turn_limits: Vec<LimitWindow>,
+    ) {
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            if me.stopping.load(Ordering::SeqCst) || me.wakeup_gen_of(id) != expected_gen {
+                return;
             }
-            let note = match &existing {
-                Some(w) if w.source == "agent" && w.state == "pending" => {
-                    format!("{QUOTA_SAFETY_NOTE}\n\nPrevious handover note:\n{}", w.note)
+            // Hämta kvot helt utanför alla lås.
+            let windows = me.find_quota_windows(provider, &turn_limits, sc_core::now());
+            let runs = me.runs.lock().unwrap();
+            let stopping = me.stopping.load(Ordering::SeqCst);
+            let deleted = me.log.lock().unwrap().is_deleted(id);
+            let still_valid = !stopping
+                && !deleted
+                && !runs.contains_key(&id)
+                && me.wakeup_gen_of(id) == expected_gen;
+            if !still_valid {
+                // Behåll markören vid nedstängning så att omstarten kan göra om säkerhetsnätet.
+                if !stopping && deleted {
+                    me.clear_pending_quota_safety(id);
                 }
-                _ => QUOTA_SAFETY_NOTE.to_string(),
-            };
-            if store.set_wakeup(id, wake_at, &note, "quota", now).is_ok() {
-                return QuotaResumeOutcome::Scheduled(wake_at);
+                return;
             }
-            return QuotaResumeOutcome::NoResetTime;
+            let now = sc_core::now();
+            let outcome = me.apply_quota_safety_net(id, auto_resume, &windows, now);
+            me.clear_pending_quota_safety(id);
+            let notice = quota_notice(outcome, now);
+            me.emit(id, provider, |seq| ServerMsg::Event {
+                at: now,
+                session_id: id,
+                seq,
+                event: AgentEvent::Text { text: notice },
+            });
+            drop(runs);
+            // Skicka sessionslistan så att även äldre mobilklienter ser att chatten är ledig.
+            let _ = me.tx.send(me.sessions_msg());
+        });
+    }
+
+    /// Gör om kvotsäkerhetsnät som avbröts av en omstart innan kvotläsningen hann bli klar.
+    pub(super) fn resume_pending_quota_safety_nets(self: &Arc<Self>) {
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
         }
-        if let Some(w) = existing
-            && w.source == "agent"
-            && w.state == "pending"
-            && w.wake_at > now
-        {
-            return QuotaResumeOutcome::Scheduled(w.wake_at);
+        let Some(store) = self.store() else {
+            return;
+        };
+        let pending = store.all_pending_quota_safety().unwrap_or_default();
+        for (id, job) in pending {
+            let runs = self.runs.lock().unwrap();
+            let deleted = self.log.lock().unwrap().is_deleted(id)
+                || store.session_deleted(id).unwrap_or(false);
+            if deleted {
+                let _ = store.clear_pending_quota_safety(id);
+                continue;
+            }
+            if runs.contains_key(&id) {
+                continue;
+            }
+            let expected_gen = self.wakeup_gen_of(id);
+            drop(runs);
+            self.spawn_quota_safety_net(
+                id,
+                job.provider,
+                expected_gen,
+                job.auto_resume,
+                job.turn_limits,
+            );
         }
-        QuotaResumeOutcome::NoResetTime
     }
 
     /// Kör förfallna väckningar för huvudchattar som ägs av den här daemonen.
@@ -193,6 +258,11 @@ impl Daemon {
             match self.start_locked_inner(spec, &mut runs, None, true) {
                 Ok(()) => {
                     let _ = store.complete_wakeup(id, HOST);
+                    self.bump_wakeup_gen(id);
+                    let _ = store.clear_pending_quota_safety(id);
+                    if let Err(e) = self.hand_over_queued(&runs, id) {
+                        eprintln!("Queue: {e}");
+                    }
                 }
                 Err(e) => {
                     let backoff = retry_backoff_secs(claimed.attempts);

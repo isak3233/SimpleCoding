@@ -3,8 +3,8 @@
 use super::*;
 use sc_core::LimitWindow;
 use sc_core::wakeup::{
-    MAX_CONSECUTIVE_AUTO_QUOTA, MAX_START_ATTEMPTS, QUOTA_SAFETY_NOTE, QuotaResumeOutcome,
-    STALE_CLAIM_SECS, quota_notice, quota_resume_at, resume_prompt, retry_backoff_secs,
+    MAX_START_ATTEMPTS, STALE_CLAIM_SECS, quota_notice, quota_resume_at, resume_prompt,
+    retry_backoff_secs,
 };
 use sc_store::Wakeup;
 
@@ -31,6 +31,20 @@ impl App {
     pub(crate) fn cancel_local_wakeup(&mut self, id: Uuid) {
         self.bump_wakeup_gen(id);
         let _ = self.store.cancel_wakeup(id);
+    }
+
+    /// Avbokar eventuell väntande väckning för chatten (lokalt eller på VM:en).
+    pub(crate) fn cancel_wakeup_for_chat(&mut self, id: Uuid) {
+        if let Some(vm) = self.vm_of(id) {
+            // `Cancel` på en ledig chat avbokar väckningen och tolereras tyst av äldre daemoner.
+            crate::remote::queue_request(
+                self,
+                &vm,
+                sc_core::protocol::ClientMsg::Cancel { session_id: id },
+            );
+        } else {
+            self.cancel_local_wakeup(id);
+        }
     }
 
     /// Kör förfallna väckningar för lokala huvudchattar som ägs av appen.
@@ -87,20 +101,32 @@ impl App {
             .workflow
             .as_deref()
             .and_then(|w| self.workflow_for(session, w));
-        let spec = crate::relay::turn(
+        let mut spec = crate::relay::turn(
             session,
             prompt,
             crate::workflow::instructions(workflow.as_ref()),
         );
+        // Okänd ursprungsflagga behandlas strikt så att en väckning aldrig får fler rättigheter.
+        let from_phone = self.store.last_turn_from_phone(id).unwrap_or(true);
+        if from_phone && !self.config.allow_phone_yolo {
+            spec.yolo = false;
+        }
+        if from_phone && !self.config.allow_phone_approvals && spec.mode == RunMode::Auto {
+            spec.mode = RunMode::Manual;
+        }
+        let yolo = spec.yolo;
         let mode = spec.mode;
         let fresh = spec.resume.is_none();
         let learns = (
             fresh && spec.model.is_none(),
             fresh && spec.effort.is_none(),
         );
-        match self.start_local(spec, false) {
+        match self.start_local(spec, from_phone) {
             Ok(ctl) => {
                 let _ = self.store.complete_wakeup(id, HOST);
+                // Kedjade automatiska återupptagningar behåller samma telefonbegränsning.
+                let _ = self.store.set_last_turn_from_phone(id, from_phone);
+                self.bump_wakeup_gen(id);
                 self.flows.remove(&id);
                 self.plan_done.remove(&id);
                 self.presence.remove(&id);
@@ -127,12 +153,14 @@ impl App {
                     id,
                     Running {
                         ctl,
-                        yolo: session.yolo,
+                        yolo,
                         mode,
                         learns,
                         auto_resume: true,
+                        quota_gen: None,
                     },
                 );
+                self.hand_over(id);
                 self.show_chat();
                 self.refresh_sidebar();
             }
@@ -170,6 +198,7 @@ impl App {
     pub(crate) fn handle_local_quota_exit(
         &mut self,
         id: Uuid,
+        epoch: u64,
         turn_limits: Vec<LimitWindow>,
         auto_resume: bool,
     ) {
@@ -177,10 +206,15 @@ impl App {
             return;
         };
         let provider = session.leader;
-        let epoch = self.wakeup_gen_of(id);
         let now = sc_core::now();
         if quota_resume_at(&turn_limits, now).is_some() {
             self.finish_local_quota_safety_net(id, epoch, provider, Some(turn_limits), auto_resume);
+            return;
+        }
+        #[cfg(test)]
+        if let Some(probe) = self.quota_probe.clone() {
+            let windows = probe(provider);
+            self.finish_local_quota_safety_net(id, epoch, provider, windows, auto_resume);
             return;
         }
         // Kör färsk kvotavläsning på en bakgrundstråd så att UI-tråden aldrig blockeras.
@@ -217,53 +251,9 @@ impl App {
             .or_else(|| crate::usage::limits(self, provider, &Target::Local).map(|s| s.windows))
             .unwrap_or_default();
         let now = sc_core::now();
-        let streak = if auto_resume {
-            let next = self.store.auto_quota_streak(id).saturating_add(1);
-            let _ = self.store.set_auto_quota_streak(id, next);
-            next
-        } else {
-            self.store.auto_quota_streak(id)
-        };
-        let outcome = if streak >= MAX_CONSECUTIVE_AUTO_QUOTA {
-            // Även en väckning som agenten själv lagt, så att meddelandet i chatten stämmer.
-            let _ = self.store.cancel_wakeup(id);
-            QuotaResumeOutcome::LoopLimitReached
-        } else {
-            let existing = self.store.wakeup(id).ok().flatten();
-            if let Some((reset_at, wake_at)) = quota_resume_at(&windows, now) {
-                if let Some(w) = &existing
-                    && w.source == "agent"
-                    && w.state == "pending"
-                    && w.wake_at > reset_at
-                {
-                    QuotaResumeOutcome::Scheduled(w.wake_at)
-                } else {
-                    let note = match &existing {
-                        Some(w) if w.source == "agent" && w.state == "pending" => {
-                            format!("{QUOTA_SAFETY_NOTE}\n\nPrevious handover note:\n{}", w.note)
-                        }
-                        _ => QUOTA_SAFETY_NOTE.to_string(),
-                    };
-                    if self
-                        .store
-                        .set_wakeup(id, wake_at, &note, "quota", now)
-                        .is_ok()
-                    {
-                        QuotaResumeOutcome::Scheduled(wake_at)
-                    } else {
-                        QuotaResumeOutcome::NoResetTime
-                    }
-                }
-            } else if let Some(w) = existing
-                && w.source == "agent"
-                && w.state == "pending"
-                && w.wake_at > now
-            {
-                QuotaResumeOutcome::Scheduled(w.wake_at)
-            } else {
-                QuotaResumeOutcome::NoResetTime
-            }
-        };
+        let outcome = self
+            .store
+            .apply_quota_safety_net(id, auto_resume, &windows, now);
         let notice = quota_notice(outcome, now);
         self.info(id, &notice);
         crate::remote::publish(

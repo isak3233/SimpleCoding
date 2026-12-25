@@ -143,7 +143,6 @@ impl Transcript {
         t
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn is_running(&self) -> bool {
         self.items.iter().any(|i| i.open)
     }

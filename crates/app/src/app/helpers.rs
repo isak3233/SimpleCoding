@@ -402,6 +402,7 @@ impl App {
                         mode: spec.mode,
                         learns: (false, false),
                         auto_resume: false,
+                        quota_gen: None,
                     },
                 );
             }

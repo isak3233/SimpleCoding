@@ -18,6 +18,8 @@ pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
 pub(crate) mod view;
+#[cfg(all(test, unix))]
+mod wakeup_tests;
 mod wakeups;
 mod workflows;
 
@@ -37,6 +39,9 @@ pub fn install(app: App) {
 /// Testfönstret har ingen händelseslinga, så testet tar emot anropen själv.
 #[cfg(test)]
 pub(crate) type Posted = Box<dyn FnOnce(&mut App) + Send>;
+#[cfg(test)]
+pub(crate) type TestQuotaProbe =
+    std::sync::Arc<dyn Fn(Provider) -> Option<Vec<sc_core::LimitWindow>> + Send + Sync>;
 #[cfg(test)]
 pub(crate) static TEST_POSTS: std::sync::OnceLock<std::sync::mpsc::Sender<Posted>> =
     std::sync::OnceLock::new();
@@ -77,6 +82,8 @@ struct Running {
     learns: (bool, bool),
     /// Startades turen automatiskt av en schemalagd väckning?
     auto_resume: bool,
+    /// Generationen när turen först fick kvotfel, så att ett senare stopp avbryter säkerhetsnätet.
+    quota_gen: Option<u64>,
 }
 
 /// En pågående sidoagentkörning för en chat.
@@ -160,6 +167,8 @@ pub struct App {
     turn_limits: HashMap<Uuid, Vec<sc_core::LimitWindow>>,
     /// Ökas vid användaringripande/stopp så att en pågående kvotläsning inte skriver över det.
     wakeup_gen: HashMap<Uuid, u64>,
+    #[cfg(test)]
+    pub(crate) quota_probe: Option<TestQuotaProbe>,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -245,6 +254,8 @@ impl App {
             shown_plan: String::new(),
             turn_limits: HashMap::new(),
             wakeup_gen: HashMap::new(),
+            #[cfg(test)]
+            quota_probe: None,
         };
         let _ = app.store.release_claimed_wakeups(wakeups::HOST);
         app.restore_zoom();
@@ -869,6 +880,7 @@ impl App {
             self.show_toolbar();
             return;
         }
+        self.cancel_wakeup_for_chat(id);
         self.controls.stop(id);
         self.plan_done.remove(&id);
         let had_conversation = self
@@ -1027,6 +1039,7 @@ impl App {
         let helper = session.parent.is_some();
         if session.target == Target::Local && !helper {
             self.user_intervened_local(id);
+            let _ = self.store.set_last_turn_from_phone(id, phone);
         }
         if !phone && let Err(e) = self.store.adopt_session(id) {
             self.status(e.to_string());
@@ -1126,6 +1139,7 @@ impl App {
                         mode,
                         learns,
                         auto_resume: false,
+                        quota_gen: None,
                     },
                 );
                 self.hand_over(id);
@@ -1304,6 +1318,13 @@ impl App {
                 self.save_model(id, &model, effort.as_deref());
             }
             RunOutput::Event(e) => {
+                if seq.is_none()
+                    && matches!(e, AgentEvent::Error { quota: true, .. })
+                    && let Some(run) = self.runs.get_mut(&id)
+                {
+                    let epoch = self.wakeup_gen.get(&id).copied().unwrap_or(0);
+                    run.quota_gen.get_or_insert(epoch);
+                }
                 if let AgentEvent::ApprovalRequested { request } = &e
                     && !self.remote.replayed(id, seq)
                     && self.may_notify(id)
@@ -1376,7 +1397,9 @@ impl App {
                 let notify = self.may_notify(id);
                 self.user_turns.remove(&id);
                 self.note_plan_done(id, status);
-                let auto_resume = self.runs.remove(&id).is_some_and(|r| r.auto_resume);
+                let removed = self.runs.remove(&id);
+                let auto_resume = removed.as_ref().is_some_and(|r| r.auto_resume);
+                let quota_gen = removed.and_then(|r| r.quota_gen);
                 let turn_limits = self.turn_limits.remove(&id).unwrap_or_default();
                 self.unsend(id);
                 self.update_session(id, |s| s.status = status);
@@ -1385,9 +1408,12 @@ impl App {
                         .session(id)
                         .is_some_and(|s| s.target == Target::Local && s.parent.is_none())
                 {
-                    if self.transcript(id).quota_hit {
-                        self.handle_local_quota_exit(id, turn_limits, auto_resume);
-                    } else if status == RunStatus::Done {
+                    if self.transcript(id).quota_hit && status != RunStatus::Cancelled {
+                        let epoch = quota_gen.unwrap_or_else(|| self.wakeup_gen_of(id));
+                        if self.wakeup_gen_of(id) == epoch {
+                            self.handle_local_quota_exit(id, epoch, turn_limits, auto_resume);
+                        }
+                    } else if !self.transcript(id).quota_hit && status == RunStatus::Done {
                         let _ = self.store.set_auto_quota_streak(id, 0);
                     }
                 }
@@ -1642,6 +1668,7 @@ impl App {
                 mode,
                 learns: (false, false),
                 auto_resume: false,
+                quota_gen: None,
             },
         );
         if self.current == Some(id) {

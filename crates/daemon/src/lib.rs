@@ -520,7 +520,7 @@ impl Daemon {
         let compact = run.prompt.ends_with(sc_core::queue::COMPACT_PROMPT);
         let mut reply = String::new();
         let mut quota = false;
-        let mut pending_quota_error: Option<String> = None;
+        let mut quota_gen: Option<u64> = None;
         let mut turn_limits: Vec<sc_core::LimitWindow> = Vec::new();
         // Antigravity frågar inte om planen: en klar tur i plan-läge är en färdig plan.
         let planning = run.provider == sc_core::Provider::Antigravity && run.mode == RunMode::Plan;
@@ -613,7 +613,12 @@ impl Daemon {
                         AgentEvent::Limits { windows } if !windows.is_empty() => {
                             turn_limits.clone_from(windows);
                         }
-                        AgentEvent::Error { quota: true, .. } => quota = true,
+                        AgentEvent::Error { quota: true, .. } => {
+                            quota = true;
+                            if main_chat {
+                                quota_gen.get_or_insert_with(|| me.wakeup_gen_of(id));
+                            }
+                        }
                         _ => {}
                     }
                     // Telefonens notis, för samma frågor som datorns.
@@ -628,17 +633,6 @@ impl Daemon {
                         )),
                         _ => None,
                     };
-                    // För en huvudchatt sparar vi kvotfelet till Exit så att det kan ange
-                    // exakt när (eller om) chatten fortsätter automatiskt.
-                    if main_chat
-                        && let AgentEvent::Error {
-                            quota: true,
-                            message,
-                        } = event
-                    {
-                        pending_quota_error = Some(message);
-                        return;
-                    }
                     let event = match event {
                         AgentEvent::Error {
                             quota: true,
@@ -665,14 +659,6 @@ impl Daemon {
                     }
                 }
                 RunOutput::Exit(status) => {
-                    let exit_gen = me.wakeup_gen_of(id);
-                    let stopping_before_probe = me.stopping.load(Ordering::SeqCst);
-                    // Hämta kvot utanför alla lås (och på lästråden, inte asynkront).
-                    let safety_windows = if quota && main_chat && !stopping_before_probe {
-                        Some(me.find_quota_windows(provider, &turn_limits, sc_core::now()))
-                    } else {
-                        None
-                    };
                     let mut runs = me.runs.lock().unwrap();
                     let removed = runs.remove(&id);
                     let restart = removed.as_ref().is_some_and(|r| r.restart.is_some());
@@ -700,52 +686,6 @@ impl Daemon {
                     if !stopping && let Err(e) = me.unsend(id) {
                         eprintln!("Queue: {e}");
                     }
-                    if main_chat && !stopping {
-                        if let Some(windows) = safety_windows {
-                            let deleted = me.log.lock().unwrap().is_deleted(id);
-                            let intervened = me.wakeup_gen_of(id) != exit_gen;
-                            let now = sc_core::now();
-                            let outcome = if !deleted && !intervened {
-                                Some(me.apply_quota_safety_net(id, was_auto_resume, &windows, now))
-                            } else {
-                                None
-                            };
-                            if let Some(mut message) = pending_quota_error.take() {
-                                message.push_str(
-                                    " Automatic queue delivery paused. Queued messages are kept.",
-                                );
-                                if let Some(outcome) = outcome {
-                                    message.push(' ');
-                                    message.push_str(&sc_core::wakeup::quota_notice(outcome, now));
-                                }
-                                me.emit(id, provider, |seq| ServerMsg::Event {
-                                    at: now,
-                                    session_id: id,
-                                    seq,
-                                    event: AgentEvent::Error {
-                                        quota: true,
-                                        message,
-                                    },
-                                });
-                            }
-                        } else if !quota && status == RunStatus::Done {
-                            me.reset_quota_streak(id);
-                        }
-                    }
-                    if let Some(mut message) = pending_quota_error.take() {
-                        message.push_str(
-                            " Automatic queue delivery paused. Queued messages are kept.",
-                        );
-                        me.emit(id, provider, |seq| ServerMsg::Event {
-                            at: sc_core::now(),
-                            session_id: id,
-                            seq,
-                            event: AgentEvent::Error {
-                                quota: true,
-                                message,
-                            },
-                        });
-                    }
                     let pause = quota || (status == RunStatus::Cancelled && !restart && !stopping);
                     if main {
                         if pause {
@@ -756,6 +696,31 @@ impl Daemon {
                         }
                         me.end_helpers(&mut runs, id);
                     }
+                    // Kvotsäkerhetsnätet körs på en egen tråd efter Done, men aldrig vid Stopp.
+                    let safety_job = if main_chat && !stopping {
+                        if quota && status != RunStatus::Cancelled {
+                            let expected_gen = quota_gen.unwrap_or_else(|| me.wakeup_gen_of(id));
+                            let deleted = me.log.lock().unwrap().is_deleted(id);
+                            if !deleted && me.wakeup_gen_of(id) == expected_gen {
+                                me.save_pending_quota_safety(
+                                    id,
+                                    provider,
+                                    was_auto_resume,
+                                    &turn_limits,
+                                );
+                                Some((expected_gen, turn_limits.clone()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            if !quota && status == RunStatus::Done {
+                                me.reset_quota_streak(id);
+                            }
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     me.emit(id, provider, |seq| ServerMsg::Done {
                         at: sc_core::now(),
                         session_id: id,
@@ -772,6 +737,15 @@ impl Daemon {
                     // Börjar nästa köade meddelande direkt är arbetet inte klart än.
                     let finished = main && !stopping && !from_leader && !runs.contains_key(&id);
                     drop(runs);
+                    if let Some((expected_gen, limits)) = safety_job {
+                        me.spawn_quota_safety_net(
+                            id,
+                            provider,
+                            expected_gen,
+                            was_auto_resume,
+                            limits,
+                        );
+                    }
                     if finished {
                         me.notify_finished(id, status, planning, quota);
                     }

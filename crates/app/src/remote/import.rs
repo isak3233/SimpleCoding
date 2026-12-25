@@ -204,6 +204,14 @@ impl Replay {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Accepted {
+    None,
+    /// En fristående text-händelse efter `Done` (t.ex. kvotsäkerhetsnätets notis).
+    Notice,
+    Done,
+}
+
 #[derive(Default)]
 pub(super) struct Imports(HashMap<Uuid, Replay>);
 
@@ -215,26 +223,27 @@ impl Imports {
         id: Uuid,
         seq: u64,
         out: RunOutput,
-    ) -> Result<bool> {
+    ) -> Result<Accepted> {
         let Some(s) = store.session(id)? else {
             self.0.remove(&id);
-            return Ok(false);
+            return Ok(Accepted::None);
         };
         if s.archived || !matches!(&s.target, Target::Remote{name:n} if n == name) {
             self.0.remove(&id);
-            return Ok(false);
+            return Ok(Accepted::None);
         }
         let replay = match self.0.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => e.insert(Replay::new(store, id)?),
         };
         if seq <= replay.seq {
-            return Ok(false);
+            return Ok(Accepted::None);
         }
         let status = match out {
             RunOutput::Exit(status) => Some(status),
             _ => None,
         };
+        let is_text = matches!(&out, RunOutput::Event(AgentEvent::Text { .. }));
         // A phone can start a turn that needs a desktop decision before Done.
         let update_card = matches!(
             &out,
@@ -289,9 +298,21 @@ impl Imports {
                 replay.conversation = None;
                 replay.transcript.items.clear();
             }
-            return Ok(true);
+            return Ok(Accepted::Done);
         }
-        Ok(false)
+        // En fristående Text-händelse efter Done (t.ex. kvotnotis) har inga öppna inlägg
+        // och kan sparas och flytta fram sekvensnumret direkt utan att starta någon körning.
+        if is_text
+            && !replay.transcript.is_running()
+            && replay.conversation.is_none()
+            && replay.previous.is_empty()
+            && replay.transcript.items.len() == 1
+        {
+            store.set_meta(&seq_key(id), &seq.to_string())?;
+            self.0.remove(&id);
+            return Ok(Accepted::Notice);
+        }
+        Ok(Accepted::None)
     }
 }
 

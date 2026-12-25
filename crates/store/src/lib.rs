@@ -172,6 +172,15 @@ pub struct Wakeup {
     pub created_at: i64,
 }
 
+/// Väntande kvotsäkerhetsnät som görs om vid start om tjänsten stängs innan kvotläsningen är klar.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PendingQuotaSafety {
+    pub provider: Provider,
+    pub auto_resume: bool,
+    #[serde(default)]
+    pub turn_limits: Vec<sc_core::LimitWindow>,
+}
+
 const WAKEUP_COLS: &str = "session_id, wake_at, note, source, state, claimed_by, claimed_at, \
      attempts, retry_after, created_at";
 
@@ -581,8 +590,12 @@ impl Store {
             [id.to_string()],
         )?;
         self.0.execute(
-            "DELETE FROM meta WHERE key=?1",
-            [format!("auto-quota-streak:{id}")],
+            "DELETE FROM meta WHERE key IN (?1,?2,?3)",
+            params![
+                format!("auto-quota-streak:{id}"),
+                format!("turn-from-phone:{id}"),
+                format!("pending-quota-safety:{id}"),
+            ],
         )?;
         self.0.execute(
             "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE id=?1 OR parent=?1",
@@ -1019,6 +1032,126 @@ impl Store {
             &format!("auto-quota-streak:{session_id}"),
             &count.to_string(),
         )
+    }
+
+    /// Kom chattens senaste tur från telefonen? `None` betyder okänt (behandlas strikt).
+    pub fn last_turn_from_phone(&self, session_id: Uuid) -> Option<bool> {
+        match self
+            .meta(&format!("turn-from-phone:{session_id}"))
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn set_last_turn_from_phone(&self, session_id: Uuid, from_phone: bool) -> Result<()> {
+        self.set_meta(
+            &format!("turn-from-phone:{session_id}"),
+            if from_phone { "1" } else { "0" },
+        )
+    }
+
+    /// Sparar ett väntande kvotsäkerhetsnät så att det kan göras om vid omstart.
+    pub fn set_pending_quota_safety(
+        &self,
+        session_id: Uuid,
+        pending: &PendingQuotaSafety,
+    ) -> Result<()> {
+        let json = serde_json::to_string(pending).unwrap_or_default();
+        self.set_meta(&format!("pending-quota-safety:{session_id}"), &json)
+    }
+
+    pub fn clear_pending_quota_safety(&self, session_id: Uuid) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM meta WHERE key=?1",
+            [format!("pending-quota-safety:{session_id}")],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_quota_safety(&self, session_id: Uuid) -> Result<Option<PendingQuotaSafety>> {
+        Ok(self
+            .meta(&format!("pending-quota-safety:{session_id}"))?
+            .and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    pub fn all_pending_quota_safety(&self) -> Result<Vec<(Uuid, PendingQuotaSafety)>> {
+        let mut q = self
+            .0
+            .prepare("SELECT key, value FROM meta WHERE key LIKE 'pending-quota-safety:%'")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, value) = row?;
+            if let Some(rest) = key.strip_prefix("pending-quota-safety:")
+                && let Ok(id) = Uuid::parse_str(rest)
+                && let Ok(pending) = serde_json::from_str(&value)
+            {
+                out.push((id, pending));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Tillämpar kvotsäkerhetsnätet efter att en huvudchatt slutat i kvotfel.
+    pub fn apply_quota_safety_net(
+        &self,
+        session_id: Uuid,
+        auto_resume: bool,
+        windows: &[sc_core::LimitWindow],
+        now: i64,
+    ) -> sc_core::wakeup::QuotaResumeOutcome {
+        use sc_core::wakeup::{
+            MAX_CONSECUTIVE_AUTO_QUOTA, QUOTA_SAFETY_NOTE, QuotaResumeOutcome, quota_resume_at,
+        };
+        let streak = if auto_resume {
+            let next = self.auto_quota_streak(session_id).saturating_add(1);
+            let _ = self.set_auto_quota_streak(session_id, next);
+            next
+        } else {
+            self.auto_quota_streak(session_id)
+        };
+        if streak >= MAX_CONSECUTIVE_AUTO_QUOTA {
+            // Även en väckning som agenten själv lagt, så att meddelandet i chatten stämmer.
+            let _ = self.cancel_wakeup(session_id);
+            return QuotaResumeOutcome::LoopLimitReached;
+        }
+        let existing = self.wakeup(session_id).ok().flatten();
+        if let Some((reset_at, wake_at)) = quota_resume_at(windows, now) {
+            // En väckning som agenten själv lagt efter återställningen behålls oförändrad.
+            if let Some(w) = &existing
+                && w.source == "agent"
+                && w.state == "pending"
+                && w.wake_at > reset_at
+            {
+                return QuotaResumeOutcome::Scheduled(w.wake_at);
+            }
+            let note = match &existing {
+                Some(w) if w.source == "agent" && w.state == "pending" => {
+                    format!("{QUOTA_SAFETY_NOTE}\n\nPrevious handover note:\n{}", w.note)
+                }
+                _ => QUOTA_SAFETY_NOTE.to_string(),
+            };
+            if self
+                .set_wakeup(session_id, wake_at, &note, "quota", now)
+                .is_ok()
+            {
+                return QuotaResumeOutcome::Scheduled(wake_at);
+            }
+            return QuotaResumeOutcome::NoResetTime;
+        }
+        // Även en väntande agentväckning som redan har förfallit kommer att köras.
+        if let Some(w) = existing
+            && w.source == "agent"
+            && w.state == "pending"
+        {
+            return QuotaResumeOutcome::Scheduled(w.wake_at);
+        }
+        QuotaResumeOutcome::NoResetTime
     }
 
     // ---- Användning ----
@@ -1808,5 +1941,138 @@ pub(crate) mod tests {
 
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quota_safety_net_decision_covers_due_agent_wakeup_and_cap_of_three() {
+        use sc_core::LimitWindow;
+        use sc_core::wakeup::{MAX_CONSECUTIVE_AUTO_QUOTA, QuotaResumeOutcome};
+
+        let store = Store::in_memory().unwrap();
+        let now = 1_700_000_000;
+        let exhausted = |resets_at: Option<i64>| {
+            vec![LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 100.0,
+                resets_at,
+            }]
+        };
+
+        // Vanligt kvotfel utan agentväckning -> schemalägg reset + 60s.
+        let id = Uuid::new_v4();
+        assert_eq!(
+            store.apply_quota_safety_net(id, false, &exhausted(Some(now + 3600)), now),
+            QuotaResumeOutcome::Scheduled(now + 3660)
+        );
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.source, "quota");
+        assert_eq!(w.wake_at, now + 3660);
+        assert_eq!(store.auto_quota_streak(id), 0);
+
+        // Agentväckning efter återställningen behålls oförändrad.
+        store
+            .set_wakeup(id, now + 4000, "agent later", "agent", now)
+            .unwrap();
+        assert_eq!(
+            store.apply_quota_safety_net(id, false, &exhausted(Some(now + 3600)), now),
+            QuotaResumeOutcome::Scheduled(now + 4000)
+        );
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.source, "agent");
+        assert_eq!(w.note, "agent later");
+
+        // Agentväckning före återställningen flyttas till reset + 60s med bevarad anteckning.
+        store
+            .set_wakeup(id, now + 1200, "agent earlier", "agent", now)
+            .unwrap();
+        assert_eq!(
+            store.apply_quota_safety_net(id, false, &exhausted(Some(now + 3600)), now),
+            QuotaResumeOutcome::Scheduled(now + 3660)
+        );
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.source, "quota");
+        assert!(w.note.contains("agent earlier"), "{}", w.note);
+
+        // Ingen känd återställningstid utan agentväckning -> NoResetTime.
+        let id2 = Uuid::new_v4();
+        assert_eq!(
+            store.apply_quota_safety_net(id2, false, &[], now),
+            QuotaResumeOutcome::NoResetTime
+        );
+        assert!(store.wakeup(id2).unwrap().is_none());
+
+        // Ingen känd återställningstid, men agentväckning som REDAN har förfallit -> Scheduled.
+        store
+            .set_wakeup(id2, now - 15, "already due", "agent", now - 60)
+            .unwrap();
+        assert_eq!(
+            store.apply_quota_safety_net(id2, false, &[], now),
+            QuotaResumeOutcome::Scheduled(now - 15)
+        );
+        let w = store.wakeup(id2).unwrap().unwrap();
+        assert_eq!(w.source, "agent");
+        assert_eq!(w.wake_at, now - 15);
+
+        // Taket på 3 på varandra följande automatiska kvotfel tar bort även en agentväckning.
+        store
+            .set_auto_quota_streak(id2, MAX_CONSECUTIVE_AUTO_QUOTA - 1)
+            .unwrap();
+        assert_eq!(
+            store.apply_quota_safety_net(id2, true, &[], now),
+            QuotaResumeOutcome::LoopLimitReached
+        );
+        assert_eq!(store.auto_quota_streak(id2), MAX_CONSECUTIVE_AUTO_QUOTA);
+        assert!(store.wakeup(id2).unwrap().is_none());
+
+        // Även en framtida agentväckning tas bort när taket nås med känd återställningstid.
+        store
+            .set_wakeup(id2, now + 5000, "future agent", "agent", now)
+            .unwrap();
+        assert_eq!(
+            store.apply_quota_safety_net(id2, false, &exhausted(Some(now + 3600)), now),
+            QuotaResumeOutcome::LoopLimitReached
+        );
+        assert!(store.wakeup(id2).unwrap().is_none());
+    }
+
+    #[test]
+    fn phone_turn_flag_and_pending_quota_safety_round_trip_and_cleanup() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        let id = session.id;
+        assert_eq!(store.last_turn_from_phone(id), None);
+        store.set_last_turn_from_phone(id, true).unwrap();
+        assert_eq!(store.last_turn_from_phone(id), Some(true));
+        store.set_last_turn_from_phone(id, false).unwrap();
+        assert_eq!(store.last_turn_from_phone(id), Some(false));
+
+        let pending = PendingQuotaSafety {
+            provider: Provider::Claude,
+            auto_resume: true,
+            turn_limits: vec![sc_core::LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 100.0,
+                resets_at: Some(2000),
+            }],
+        };
+        store.set_pending_quota_safety(id, &pending).unwrap();
+        assert_eq!(
+            store.pending_quota_safety(id).unwrap(),
+            Some(pending.clone())
+        );
+        assert_eq!(
+            store.all_pending_quota_safety().unwrap(),
+            vec![(id, pending)]
+        );
+
+        // Synkas aldrig.
+        let changes = serde_json::to_string(&store.pending_changes().unwrap()).unwrap();
+        assert!(!changes.contains("turn-from-phone"), "{changes}");
+        assert!(!changes.contains("pending-quota-safety"), "{changes}");
+
+        // Rensas när sessionen tas bort.
+        store.delete_session(id).unwrap();
+        assert_eq!(store.last_turn_from_phone(id), None);
+        assert_eq!(store.pending_quota_safety(id).unwrap(), None);
     }
 }

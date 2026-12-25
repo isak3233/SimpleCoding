@@ -307,7 +307,21 @@ impl Chat {
                 event,
             } if session_id == self.info.session_id && seq > self.seq => {
                 self.seq = seq;
-                self.info.running = true;
+                // En fristående Text- eller statushändelse efter Done (t.ex. kvotnotis)
+                // får inte få chatten att se ut som om en tur kör.
+                if !matches!(
+                    event,
+                    E::Text { .. }
+                        | E::Limits { .. }
+                        | E::Context { .. }
+                        | E::Model { .. }
+                        | E::Usage { .. }
+                        | E::Finished { .. }
+                        | E::Log { .. }
+                        | E::Unknown
+                ) {
+                    self.info.running = true;
+                }
                 self.approvals.apply(&event);
                 #[cfg(debug_assertions)]
                 match &event {
@@ -810,6 +824,53 @@ mod tests {
         assert!(inst.starts_with(QUESTION_PROTOCOL));
         assert!(inst.contains("Follow this workflow chosen by the user:"));
         assert!(inst.ends_with(body));
+    }
+
+    #[test]
+    fn text_event_after_done_shows_notice_without_making_chat_busy() {
+        let mut c = Chat::new(crate::session("/repo", 0, "", false), None, None);
+        let id = c.info.session_id;
+        c.apply(ServerMsg::Event {
+            session_id: id,
+            seq: 1,
+            at: 100,
+            event: E::User {
+                during_work: false,
+                text: "run".into(),
+            },
+        });
+        assert!(c.info.running);
+        c.apply(ServerMsg::Event {
+            session_id: id,
+            seq: 2,
+            at: 101,
+            event: E::Error {
+                quota: true,
+                message: "Quota exhausted.".into(),
+            },
+        });
+        c.apply(ServerMsg::Done {
+            session_id: id,
+            seq: 3,
+            at: 102,
+            status: RunStatus::Error,
+        });
+        assert!(!c.info.running);
+        c.apply(ServerMsg::Event {
+            session_id: id,
+            seq: 4,
+            at: 105,
+            event: E::Text {
+                text: "Will continue automatically at 2026-12-25 22:00 +01:00 (in 1h 0m).".into(),
+            },
+        });
+        assert!(!c.info.running, "post-Done Text must not mark chat busy");
+        assert_eq!(c.seq, 4);
+        assert!(
+            c.items
+                .last()
+                .is_some_and(|i| i.text.contains("Will continue automatically at "))
+        );
     }
 }
 

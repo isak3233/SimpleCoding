@@ -57,6 +57,7 @@ case "$prompt" in
   *LATE*) echo "$result"; gate; exit 0;;
   *NEVER*) queued; echo "$result"; cat > /dev/null; exit 0;;
   *WAIT*) sleep 0.4;;
+  *QUOTA_SLOW*) echo '{"type":"result","is_error":true,"result":"quota exhausted"}'; sleep 30; exit 1;;
   *QUOTA*) sleep 0.4; echo '{"type":"result","is_error":true,"result":"quota exhausted"}'; exit 1;;
   *FOLLOW*) case "$*" in *"--resume=c1"*) ;; *) exit 1;; esac;;
 esac
@@ -2837,25 +2838,55 @@ mod wakeup_tests {
             id: None,
         })
         .unwrap();
-        wait_for(|| d.running().is_empty());
-
         let store = Store::open(&d.db_path).unwrap();
+        wait_for(|| {
+            d.running().is_empty()
+                && store.pending_quota_safety(id).unwrap().is_none()
+                && events(&d, id).iter().any(|m| {
+                    matches!(
+                        m,
+                        ServerMsg::Event {
+                            event: AgentEvent::Text { text },
+                            ..
+                        } if text.contains("Will continue automatically at ")
+                    )
+                })
+        });
         let w = store.wakeup(id).unwrap().unwrap();
         assert_eq!(w.wake_at, reset + 60);
         assert_eq!(w.source, "quota");
 
-        // Användarsynligt kvotmeddelande anger när chatten fortsätter automatiskt.
+        // Kvotfelet kommer direkt (före Done) och säkerhetsnätets notis kommer som Text efter Done.
         let log = events(&d, id);
-        assert!(
-            log.iter().any(|m| matches!(
-                m,
-                ServerMsg::Event {
-                    event: AgentEvent::Error { quota: true, message },
-                    ..
-                } if message.contains("Will continue automatically at ")
-            )),
-            "expected auto-resume notice in {log:?}"
-        );
+        let err_idx = log
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    ServerMsg::Event {
+                        event: AgentEvent::Error { quota: true, message },
+                        ..
+                    } if message.contains("Automatic queue delivery paused. Queued messages are kept.")
+                )
+            })
+            .expect("quota error missing");
+        let done_idx = log
+            .iter()
+            .position(|m| matches!(m, ServerMsg::Done { .. }))
+            .expect("Done missing");
+        let notice_idx = log
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    ServerMsg::Event {
+                        event: AgentEvent::Text { text },
+                        ..
+                    } if text.contains("Will continue automatically at ")
+                )
+            })
+            .expect("auto-resume notice missing");
+        assert!(err_idx < done_idx && done_idx < notice_idx, "{log:?}");
         // Kön är pausad tills väckningen körs.
         assert_eq!(d.log.lock().unwrap().queue(id).unwrap().0.len(), 1);
 
@@ -2911,7 +2942,19 @@ mod wakeup_tests {
         store
             .set_wakeup(id, reset + 600, "agent handover", "agent", sc_core::now())
             .unwrap();
-        wait_for(|| d.running().is_empty());
+        wait_for(|| {
+            d.running().is_empty()
+                && store.pending_quota_safety(id).unwrap().is_none()
+                && events(&d, id).iter().any(|m| {
+                    matches!(
+                        m,
+                        ServerMsg::Event {
+                            event: AgentEvent::Text { text },
+                            ..
+                        } if text.contains("Will continue automatically at ")
+                    )
+                })
+        });
         let w = store.wakeup(id).unwrap().unwrap();
         assert_eq!(w.wake_at, reset + 600);
         assert_eq!(w.note, "agent handover");
@@ -2924,7 +2967,18 @@ mod wakeup_tests {
         let run2 = spec("QUOTA");
         let id2 = run2.session_id;
         d2.start(run2).unwrap();
-        wait_for(|| d2.running().is_empty());
+        wait_for(|| {
+            d2.running().is_empty()
+                && events(&d2, id2).iter().any(|m| {
+                    matches!(
+                        m,
+                        ServerMsg::Event {
+                            event: AgentEvent::Text { text },
+                            ..
+                        } if text.contains("Will not continue automatically")
+                    )
+                })
+        });
         assert!(
             Store::open(&d2.db_path)
                 .unwrap()
@@ -2932,14 +2986,6 @@ mod wakeup_tests {
                 .unwrap()
                 .is_none()
         );
-        let log2 = events(&d2, id2);
-        assert!(log2.iter().any(|m| matches!(
-            m,
-            ServerMsg::Event {
-                event: AgentEvent::Error { quota: true, message },
-                ..
-            } if message.contains("Will not continue automatically")
-        )));
 
         // Fall 3: Återställning mer än 8 dygn bort -> schemalägg inget.
         let dir3 = tmp("quota-8d");
@@ -2955,7 +3001,18 @@ mod wakeup_tests {
         let run3 = spec("QUOTA");
         let id3 = run3.session_id;
         d3.start(run3).unwrap();
-        wait_for(|| d3.running().is_empty());
+        wait_for(|| {
+            d3.running().is_empty()
+                && events(&d3, id3).iter().any(|m| {
+                    matches!(
+                        m,
+                        ServerMsg::Event {
+                            event: AgentEvent::Text { text },
+                            ..
+                        } if text.contains("Will not continue automatically")
+                    )
+                })
+        });
         assert!(
             Store::open(&d3.db_path)
                 .unwrap()
@@ -2983,20 +3040,41 @@ mod wakeup_tests {
         // slutar i kvotfel varje gång.
         let run = spec("QUOTA");
         let id = run.session_id;
-        d.start(run).unwrap();
-        wait_for(|| d.running().is_empty());
+        let wait_safety = |d: &Daemon, store: &Store, prev_notices: usize| {
+            wait_for(|| {
+                let notices = events(d, id)
+                    .iter()
+                    .filter(|m| {
+                        matches!(
+                            m,
+                            ServerMsg::Event {
+                                event: AgentEvent::Text { text },
+                                ..
+                            } if text.starts_with("Will continue")
+                                || text.starts_with("Will not continue")
+                        )
+                    })
+                    .count();
+                d.running().is_empty()
+                    && store.pending_quota_safety(id).unwrap().is_none()
+                    && notices > prev_notices
+            });
+        };
 
+        d.start(run).unwrap();
         let store = Store::open(&d.db_path).unwrap();
+        wait_safety(&d, &store, 0);
+
         assert_eq!(store.auto_quota_streak(id), 0);
         assert!(store.wakeup(id).unwrap().is_some());
 
         // Automatisk återupptagning #1 och #2 slutar i kvotfel -> schemalägger nästa.
-        for expected_streak in [1u32, 2] {
+        for (i, expected_streak) in [1u32, 2].into_iter().enumerate() {
             store
                 .set_wakeup(id, reset + 60, "QUOTA again", "quota", sc_core::now())
                 .unwrap();
             d.poll_wakeups_at(reset + 60);
-            wait_for(|| d.running().is_empty());
+            wait_safety(&d, &store, i + 1);
             assert_eq!(store.auto_quota_streak(id), expected_streak);
             assert!(
                 store.wakeup(id).unwrap().is_some(),
@@ -3009,7 +3087,7 @@ mod wakeup_tests {
             .set_wakeup(id, reset + 60, "QUOTA third", "quota", sc_core::now())
             .unwrap();
         d.poll_wakeups_at(reset + 60);
-        wait_for(|| d.running().is_empty());
+        wait_safety(&d, &store, 3);
         assert_eq!(store.auto_quota_streak(id), 3);
         assert!(
             store.wakeup(id).unwrap().is_none(),
@@ -3019,17 +3097,291 @@ mod wakeup_tests {
         assert!(log.iter().any(|m| matches!(
             m,
             ServerMsg::Event {
-                event: AgentEvent::Error { quota: true, message },
+                event: AgentEvent::Text { text },
                 ..
-            } if message.contains("stopped after 3 consecutive quota errors")
+            } if text.contains("stopped after 3 consecutive quota errors")
         )));
 
         // Ett användarmeddelande nollställer räknaren så att säkerhetsnätet fungerar igen.
         let mut user_turn = spec("QUOTA");
         user_turn.session_id = id;
         d.start(user_turn).unwrap();
-        wait_for(|| d.running().is_empty());
+        wait_safety(&d, &store, 4);
         assert_eq!(store.auto_quota_streak(id), 0);
         assert!(store.wakeup(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn quota_exit_emits_done_before_slow_probe_and_user_message_starts_normally() {
+        fake_agents();
+        let dir = tmp("quota-async");
+        let d = Daemon::new(&dir, None).unwrap();
+        let reset = sc_core::now() + 3600;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let _ = d.usage.probe.set(Arc::new(move |provider| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            Reading {
+                provider,
+                at: sc_core::now(),
+                result: Ok(vec![LimitWindow {
+                    name: "5 hours".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(reset),
+                }]),
+            }
+        }));
+
+        let run = spec("QUOTA");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        // Kvotläsningen kör på en egen tråd, men chatten är redan ledig med Done.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("probe should start");
+        wait_for(|| d.running().is_empty());
+        let log = events(&d, id);
+        assert!(log.iter().any(|m| matches!(m, ServerMsg::Done { .. })));
+        let store = Store::open(&d.db_path).unwrap();
+        assert!(store.pending_quota_safety(id).unwrap().is_some());
+
+        // Ett nytt användarmeddelande efter Done startar direkt normalt och ogiltigförklarar proben.
+        let mut next = spec("hej");
+        next.session_id = id;
+        d.start(next).unwrap();
+        wait_for(|| d.running().is_empty());
+        assert!(store.pending_quota_safety(id).unwrap().is_none());
+
+        // När den gamla kvotläsningen släpps igenom får den varken schemalägga eller sända notis.
+        let _ = release_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(store.wakeup(id).unwrap().is_none());
+        let log_after = events(&d, id);
+        assert!(!log_after.iter().any(|m| matches!(
+            m,
+            ServerMsg::Event {
+                event: AgentEvent::Text { text },
+                ..
+            } if text.starts_with("Will continue") || text.starts_with("Will not continue")
+        )));
+    }
+
+    #[test]
+    fn pending_quota_safety_net_is_redone_after_restart() {
+        fake_agents();
+        let dir = tmp("quota-restart");
+        let d = Daemon::new(&dir, None).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let _ = d.usage.probe.set(Arc::new(move |provider| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            Reading {
+                provider,
+                at: sc_core::now(),
+                result: Err("aborted".into()),
+            }
+        }));
+
+        let run = spec("QUOTA");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("probe should start");
+        wait_for(|| d.running().is_empty());
+        // Simulera nedstängning innan kvotläsningen hinner bli klar.
+        d.stopping.store(true, Ordering::SeqCst);
+        let _ = release_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            Store::open(&d.db_path)
+                .unwrap()
+                .pending_quota_safety(id)
+                .unwrap()
+                .is_some()
+        );
+        drop(d);
+
+        // Vid omstart görs säkerhetsnätet om och schemalägger väckningen.
+        let reset = sc_core::now() + 3600;
+        let d2 = Daemon::new(&dir, None).unwrap();
+        set_probe(
+            &d2,
+            vec![LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 100.0,
+                resets_at: Some(reset),
+            }],
+        );
+        d2.resume();
+        let store = Store::open(&d2.db_path).unwrap();
+        wait_for(|| {
+            store.pending_quota_safety(id).unwrap().is_none() && store.wakeup(id).unwrap().is_some()
+        });
+        assert_eq!(store.wakeup(id).unwrap().unwrap().wake_at, reset + 60);
+        assert!(events(&d2, id).iter().any(|m| matches!(
+            m,
+            ServerMsg::Event {
+                event: AgentEvent::Text { text },
+                ..
+            } if text.contains("Will continue automatically at ")
+        )));
+    }
+
+    #[test]
+    fn due_agent_wakeup_during_quota_exit_without_reset_time_reports_scheduled() {
+        fake_agents();
+        let dir = tmp("quota-due-agent");
+        let d = Daemon::new(&dir, None).unwrap();
+        set_failing_probe(&d);
+
+        let run = spec("QUOTA");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        let store = Store::open(&d.db_path).unwrap();
+        let due_at = sc_core::now() - 10;
+        store
+            .set_wakeup(id, due_at, "already due agent wakeup", "agent", due_at - 30)
+            .unwrap();
+        wait_for(|| {
+            d.running().is_empty()
+                && store.pending_quota_safety(id).unwrap().is_none()
+                && events(&d, id).iter().any(|m| {
+                    matches!(
+                        m,
+                        ServerMsg::Event {
+                            event: AgentEvent::Text { text },
+                            ..
+                        } if text.starts_with("Will continue") || text.starts_with("Will not continue")
+                    )
+                })
+        });
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.source, "agent");
+        assert_eq!(w.wake_at, due_at);
+        let log = events(&d, id);
+        assert!(
+            log.iter().any(|m| matches!(
+                m,
+                ServerMsg::Event {
+                    event: AgentEvent::Text { text },
+                    ..
+                } if text.contains("Will continue automatically at ")
+            )),
+            "expected Scheduled notice for already-due agent wakeup in {log:?}"
+        );
+    }
+
+    #[test]
+    fn stop_after_quota_error_before_exit_skips_safety_net() {
+        fake_agents();
+        let dir = tmp("quota-stop");
+        let d = Daemon::new(&dir, None).unwrap();
+        let reset = sc_core::now() + 3600;
+        set_probe(
+            &d,
+            vec![LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 100.0,
+                resets_at: Some(reset),
+            }],
+        );
+
+        let run = spec("QUOTA_SLOW");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        // Vänta tills kvotfelet har kommit men processen fortfarande lever.
+        wait_for(|| {
+            events(&d, id).iter().any(|m| {
+                matches!(
+                    m,
+                    ServerMsg::Event {
+                        event: AgentEvent::Error { quota: true, .. },
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(!d.running().is_empty());
+        // Användaren trycker Stopp innan processen avslutas.
+        d.cancel(id);
+        wait_for(|| d.running().is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let store = Store::open(&d.db_path).unwrap();
+        assert!(store.wakeup(id).unwrap().is_none());
+        assert!(store.pending_quota_safety(id).unwrap().is_none());
+        let log = events(&d, id);
+        assert!(!log.iter().any(|m| matches!(
+            m,
+            ServerMsg::Event {
+                event: AgentEvent::Text { text },
+                ..
+            } if text.starts_with("Will continue") || text.starts_with("Will not continue")
+        )));
+    }
+
+    #[test]
+    fn wakeup_start_hands_over_queued_message_after_resume_prompt() {
+        fake_agents();
+        let dir = tmp("wake-handover");
+        let d = Daemon::new(&dir, None).unwrap();
+        let run = spec("hej");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        wait_for(|| d.running().is_empty());
+
+        // Pausa chatten (som efter kvotfel) och lägg ett köat meddelande i kön.
+        d.log
+            .lock()
+            .unwrap()
+            .0
+            .execute(
+                "UPDATE sessions SET paused=1 WHERE session_id=?",
+                [id.to_string()],
+            )
+            .unwrap();
+        d.change(ClientMsg::QueueAdd {
+            session_id: id,
+            text: "check search".into(),
+            source: sc_core::queue::Source::User,
+            id: None,
+        })
+        .unwrap();
+        assert_eq!(d.log.lock().unwrap().queue(id).unwrap().0.len(), 1);
+
+        // Väckningen använder READ_NOTE som kräver att det köade meddelandet injiceras i turen.
+        let now = sc_core::now();
+        let store = Store::open(&d.db_path).unwrap();
+        store
+            .set_wakeup(id, now - 10, "READ_NOTE", "quota", now - 20)
+            .unwrap();
+        d.poll_wakeups_at(now);
+        wait_for(|| d.running().is_empty());
+
+        assert!(d.log.lock().unwrap().queue(id).unwrap().is_empty());
+        let users: Vec<(bool, String)> = events(&d, id)
+            .into_iter()
+            .filter_map(|m| match m {
+                ServerMsg::Event {
+                    event: AgentEvent::User { during_work, text },
+                    ..
+                } => Some((during_work, text)),
+                _ => None,
+            })
+            .collect();
+        let resume_idx = users
+            .iter()
+            .position(|(dw, t)| !dw && t.contains("[Automatic resume]") && t.contains("READ_NOTE"))
+            .expect("resume prompt missing");
+        let handed_idx = users
+            .iter()
+            .position(|(dw, t)| *dw && t == "check search")
+            .expect("queued message should be handed over during resumed turn");
+        assert!(resume_idx < handed_idx, "{users:?}");
     }
 }
