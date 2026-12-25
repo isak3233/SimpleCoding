@@ -1,3 +1,14 @@
+# SimpleCoding v0.23.0: CLI:erna uppdateras själva och tydligare sidolist
+
+Senast uppdaterad 2026-12-25. Kod, granskning och sammanslagning: Opus.
+- **CLI:er:** appen och daemonen uppdaterar Claude, Codex och Antigravity strax efter start och var sjätte timme, när
+  ingen agent kör. **Settings → Agents → Update** gör det direkt.
+- **Sidolisten:** chattar är indragna under sitt projekt, och projektnamnet går före VM-namnet när det är trångt.
+- **Frågerutan** kan fällas ihop och upp.
+Ej verifierat: uppdatering med riktiga CLI:er och på Windows. På VM:en krävs daemon v0.23.0.
+
+---
+
 # SimpleCoding v0.22.0: pushnotiser på mobilen och datorns chattar per projekt
 
 Senast uppdaterad 2026-12-25. Kod: Claude Sonnet. Planering, granskning och sammanslagning: Opus.
