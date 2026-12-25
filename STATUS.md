@@ -1,3 +1,16 @@
+# SimpleCoding v0.25.0: ledaren ser kvoten och fortsätter efter återställningen
+
+Senast uppdaterad 2026-12-25. Kod: Antigravity. Granskning: Claude Sonnet och Opus.
+- **Kvot:** `list_agents` visar använd kvot, återställningstid och inloggning, och vilken rad som är ledaren.
+- **`resume_later`:** ledaren sparar tid och överlämning, och daemonen eller appen startar en ny tur i chatten då.
+  Meddelande, Stop, `/clear` och ledarbyte avbokar. En tur från telefonen får inte fler rättigheter när den väcks.
+- **Skyddsnät:** tar kvoten slut fortsätter chatten en minut efter återställningen, högst tre gånger i rad.
+- **Leader-texten** använder verktygen. En egen ändrad `leader.md` skrivs aldrig över.
+`list_agents` är provad mot riktiga konton. Ej verifierat: en riktig väntan över flera timmar. På VM:en krävs
+daemon v0.25.0. En lokal chatt väcks bara när appen är igång.
+
+---
+
 # SimpleCoding v0.24.0: svar under arbetet och en sidoagent som svarar själv
 
 Senast uppdaterad 2026-12-25. Kod, granskning och sammanslagning: Opus.
