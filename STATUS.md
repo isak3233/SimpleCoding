@@ -1,3 +1,14 @@
+# SimpleCoding v0.22.0: pushnotiser på mobilen och datorns chattar per projekt
+
+Senast uppdaterad 2026-12-25. Kod: Claude Sonnet. Planering, granskning och sammanslagning: Opus.
+- **Pushnotiser** på Android via Firebase, även när appen är stängd. Kräver ett eget Firebase-projekt, se `docs/PUSH.md`.
+- **Används datorn** hålls mobilens notiser inne. Efter 5 minuter utan aktivitet skickas de, även det som hände under tiden.
+- **Mobilen:** en dators chattar grupperas per projekt under datorns namn.
+- **Android** byggs med Gradle i stället för cargo-apk.
+Ej verifierat: riktig leverans via Firebase, riktig telefon och inaktivitet på macOS. Pushnotiser kräver daemon v0.22.0.
+
+---
+
 # SimpleCoding v0.21.0: Usage visas direkt och workflows synkas med VM:en
 
 Senast uppdaterad 2026-12-24. Kod: Claude Sonnet. Planering, granskning och sammanslagning: Opus.
