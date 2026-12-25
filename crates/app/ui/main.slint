@@ -55,6 +55,8 @@ export struct CommandHint { name: string, args: string, description: string }
 export struct QuestionOption { label: string, description: string, recommended: bool, picked: bool }
 export struct QuestionView {
     active: bool,
+    // The message the questions came with.
+    key: string,
     index: int,
     total: int,
     header: string,
@@ -627,9 +629,16 @@ component SideItem inherits Rectangle {
     in property <bool> switching;
     in property <bool> active: entry.kind != "group" && entry.selected;
     height: switching ? 44px : entry.kind == "project" ? Ui.control : entry.kind == "group" ? 28px : entry.kind == "task" ? 36px : 40px;
-    background: active ? Ui.info.with-alpha(0.14) : area.has-hover ? Ui.hover : transparent;
-    border-radius: Ui.radius;
-    if active: Rectangle { x: 0; width: 2px; background: Ui.info; }
+    // Everything under a project is indented along a guide line.
+    property <bool> nested: !switching && entry.kind != "project";
+    if nested: Rectangle { x: 8px; width: 1px; background: Ui.line; }
+    Rectangle {
+        x: nested ? Ui.lg : 0px;
+        width: parent.width - self.x;
+        background: active ? Ui.info.with-alpha(0.14) : area.has-hover ? Ui.hover : transparent;
+        border-radius: Ui.radius;
+        if active: Rectangle { x: 0; width: 2px; background: Ui.info; }
+    }
     area := TouchArea {
         mouse-cursor: entry.kind == "group" ? pointer : default;
         clicked => { root.clicked(); }
@@ -639,7 +648,7 @@ component SideItem inherits Rectangle {
         accessible-label: entry.title + (entry.expanded ? ", expanded" : ", collapsed");
         accessible-action-default => { root.clicked(); }
         HorizontalLayout {
-            padding-left: 20px;
+            padding-left: 40px;
             padding-right: Ui.xs;
             spacing: Ui.xs;
             Image {
@@ -661,7 +670,7 @@ component SideItem inherits Rectangle {
         }
     }
     if entry.kind == "task": HorizontalLayout {
-        padding-left: 36px;
+        padding-left: 58px;
         padding-right: Ui.xs;
         spacing: Ui.sm;
         StatusDot { status: entry.status; y: (parent.height - self.height) / 2; }
@@ -673,39 +682,48 @@ component SideItem inherits Rectangle {
         }
     }
     if entry.kind == "project": HorizontalLayout {
+        property <bool> hovered: area.has-hover || delp.has-hover || add.has-hover;
         spacing: Ui.xs;
         Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/chevron-down.svg"); }
-        TouchArea {
-            horizontal-stretch: 1;
-            clicked => { root.clicked(); }
-            Text { x: 0; width: parent.width; text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; }
-        }
+        // The name takes the width it needs; the target gets what is left.
+        Text { text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; horizontal-stretch: 0; }
         Text {
             text: entry.target;
             font-size: Type.caption;
             vertical-alignment: center;
             color: Ui.muted;
+            overflow: elide;
+            min-width: 0px;
+            preferred-width: 0px;
+            horizontal-stretch: 1;
         }
 
-        if !switching: delp := Tooltip { hint: "Remove project";
-            Button { ghost: true; icon: @image-url("icons/trash-2.svg"); accessible-label: "Remove project";
-                opacity: area.has-hover || delp.has-hover ? 1 : 0;
-                clicked => { Tip.message = ""; root.remove(); }
+        Rectangle {
+            width: hovered && !switching ? 32px : 0px;
+            clip: true;
+            delp := Tooltip { hint: "Remove project"; width: 32px;
+                Button { ghost: true; icon: @image-url("icons/trash-2.svg"); accessible-label: "Remove project";
+                    clicked => { Tip.message = ""; root.remove(); }
+                }
             }
         }
-        Tooltip { hint: "New chat";
+        add := Tooltip { hint: "New chat";
             Button { ghost: true; icon: @image-url("icons/plus.svg"); accessible-label: "New chat"; clicked => { root.new-chat(); } }
         }
     }
     if entry.kind == "chat": HorizontalLayout {
-        padding-left: entry.tasks > 0 && !switching ? 0px : Ui.lg;
+        property <bool> hovered: area.has-hover || arch.has-hover || del.has-hover;
+        padding-left: switching ? Ui.lg : 20px;
         padding-right: Ui.xs;
-        spacing: Ui.sm;
-        if entry.tasks > 0 && !switching: Tooltip {
+        spacing: switching ? Ui.sm : 6px;
+        // Kept without helpers too, so that all titles line up.
+        if !switching: Rectangle {
             width: 16px;
-            hint: "Helper agents";
-            clicked => { root.toggle-tasks(); }
-            Rectangle { Glyph { y: (parent.height - self.height) / 2; source: entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); colorize: entry.running-tasks > 0 ? Ui.info : Palette.foreground; } }
+            if entry.tasks > 0: Tooltip {
+                hint: "Helper agents";
+                clicked => { root.toggle-tasks(); }
+                Rectangle { Glyph { y: (parent.height - self.height) / 2; source: entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); colorize: entry.running-tasks > 0 ? Ui.info : Palette.foreground; } }
+            }
         }
         StatusDot { status: entry.status; y: (parent.height - self.height) / 2; }
         VerticalLayout {
@@ -722,18 +740,27 @@ component SideItem inherits Rectangle {
         }
 
         if switching && entry.selected: Help { text: "Current"; vertical-alignment: center; }
-        if !switching: arch := Tooltip {
-            hint: entry.archived ? "Restore" : "Archive";
-            Button { ghost: true; icon: @image-url("icons/archive.svg"); accessible-label: entry.archived ? "Restore chat" : "Archive chat";
-                opacity: area.has-hover || arch.has-hover ? 1 : 0;
-                clicked => { Tip.message = ""; root.archive(); }
+        Rectangle {
+            width: hovered && !switching ? 32px : 0px;
+            clip: true;
+            arch := Tooltip {
+                width: 32px;
+                hint: entry.archived ? "Restore" : "Archive";
+                Button { ghost: true; icon: @image-url("icons/archive.svg"); accessible-label: entry.archived ? "Restore chat" : "Archive chat";
+                    clicked => { Tip.message = ""; root.archive(); }
+                }
             }
         }
-        if !switching: del := Tooltip {
-            hint: "Delete";
-            Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Delete chat";
-                opacity: area.has-hover || del.has-hover ? 1 : 0.45;
-                clicked => { Tip.message = ""; root.remove(); }
+        Rectangle {
+            width: switching ? 0px : 32px;
+            clip: true;
+            del := Tooltip {
+                width: 32px;
+                hint: "Delete";
+                Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Delete chat";
+                    opacity: hovered ? 1 : 0.45;
+                    clicked => { Tip.message = ""; root.remove(); }
+                }
             }
         }
     }
@@ -875,6 +902,10 @@ export component MainWindow inherits Window {
     in property <int> side-waiting;
     callback send-side(string);
     in property <QuestionView> question;
+    in-out property <bool> question-collapsed;
+    in-out property <string> question-answer;
+    private property <string> question-key: question.key;
+    changed question-key => { root.question-collapsed = false; root.question-answer = ""; }
     callback question-pick(int);
     callback question-next(string);
     callback question-back();
@@ -1944,18 +1975,29 @@ export component MainWindow inherits Window {
                     border-color: Ui.info.with-alpha(0.6);
                     VerticalLayout {
                         padding: Ui.md; spacing: Ui.sm;
-                        HorizontalLayout {
-                            spacing: Ui.sm;
-                            Text { text: root.question.header != "" ? root.question.header : "Question"; font-weight: 600; color: Ui.info; vertical-alignment: center; }
-                            Text { text: (root.question.index + 1) + " of " + root.question.total; color: Ui.muted; font-size: Type.help; vertical-alignment: center; horizontal-stretch: 1; }
-                            Button { text: "Use recommended"; clicked => { root.question-recommended(); input.focus(); } }
-                            Tooltip { hint: "Close";
-                                Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close questions"; clicked => { root.question-dismiss(); input.focus(); } }
+                        Rectangle {
+                            if root.question-collapsed: TouchArea { mouse-cursor: pointer; clicked => { root.question-collapsed = false; } }
+                            HorizontalLayout {
+                                spacing: Ui.sm;
+                                Text { text: root.question.header != "" ? root.question.header : "Question"; font-weight: 600; color: Ui.info; vertical-alignment: center; }
+                                Text { text: (root.question.index + 1) + " of " + root.question.total; color: Ui.muted; font-size: Type.help; vertical-alignment: center; }
+                                Text { text: root.question-collapsed ? root.question.text : ""; overflow: elide; min-width: 0px; preferred-width: 0px; vertical-alignment: center; horizontal-stretch: 1; }
+                                if !root.question-collapsed: Button { text: "Use recommended"; clicked => { root.question-recommended(); input.focus(); } }
+                                Tooltip { hint: root.question-collapsed ? "Expand" : "Collapse";
+                                    Button { ghost: true;
+                                        icon: root.question-collapsed ? @image-url("icons/chevron-right.svg") : @image-url("icons/chevron-down.svg");
+                                        accessible-label: root.question-collapsed ? "Expand questions" : "Collapse questions";
+                                        clicked => { Tip.message = ""; root.question-collapsed = !root.question-collapsed; input.focus(); }
+                                    }
+                                }
+                                Tooltip { hint: "Close";
+                                    Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close questions"; clicked => { root.question-dismiss(); input.focus(); } }
+                                }
                             }
                         }
-                        Text { text: root.question.text; wrap: word-wrap; font-size: Type.section; }
-                        if root.question.multi: Help { text: "Choose one or more, then Next."; }
-                        for option[i] in root.question.options: opt := TouchArea {
+                        if !root.question-collapsed: Text { text: root.question.text; wrap: word-wrap; font-size: Type.section; }
+                        if !root.question-collapsed && root.question.multi: Help { text: "Choose one or more, then Next."; }
+                        for option[i] in root.question-collapsed ? [] : root.question.options: opt := TouchArea {
                             clicked => { root.question-pick(i); }
                             Rectangle {
                                 min-height: 36px;
@@ -1984,17 +2026,18 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        HorizontalLayout {
+                        if !root.question-collapsed: HorizontalLayout {
                             spacing: Ui.sm;
                             if root.question.index > 0: Button { text: "Back"; clicked => { root.question-back(); } }
                             VerticalLayout { horizontal-stretch: 1;
-                                other := LineEdit {
+                                LineEdit {
+                                    text <=> root.question-answer;
                                     placeholder-text: "Other answer…";
-                                    accepted => { root.question-next(self.text); self.text = ""; }
+                                    accepted => { root.question-next(root.question-answer); root.question-answer = ""; }
                                 }
                             }
-                            Button { text: root.question.index + 1 == root.question.total ? "Send answers" : "Next"; primary: other.text != "" || root.question.multi;
-                                clicked => { root.question-next(other.text); other.text = ""; }
+                            Button { text: root.question.index + 1 == root.question.total ? "Send answers" : "Next"; primary: root.question-answer != "" || root.question.multi;
+                                clicked => { root.question-next(root.question-answer); root.question-answer = ""; }
                             }
                         }
                     }

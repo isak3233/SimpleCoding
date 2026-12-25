@@ -204,6 +204,57 @@ fn mode_and_plan_views(
     Ok(())
 }
 
+/// Projekt på en VM med långt namn, och hjälpagenter under en chat.
+fn sidebar_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    let vm = |path: &str| {
+        Project::new(
+            path,
+            Target::Remote {
+                name: "Production server".into(),
+            },
+        )
+    };
+    let projects = [
+        vm("/srv/SimpleCoding"),
+        vm("/srv/quarterly-planning-dashboard-rewrite"),
+    ];
+    for p in &projects {
+        app.store.upsert_project(p)?;
+        let mut chat = Session::new(p, Provider::Claude);
+        chat.title = "Fix the login page on small screens".into();
+        app.store.upsert_session(&chat)?;
+    }
+    app.reload();
+    let row = |fits: fn(&crate::SideRow) -> bool| w.get_side_rows().iter().find(fits);
+    if let Some(chat) = row(|r| r.tasks > 0 && r.kind == "chat" && !r.expanded) {
+        app.toggle_chat_tasks(chat.id.parse()?);
+    }
+    if let Some(group) = row(|r| r.kind == "group" && !r.expanded) {
+        app.toggle_sidebar_group(group.id.parse()?, &group.status);
+    }
+    ensure!(row(|r| r.kind == "task").is_some(), "no helper row");
+    for theme in ["dark", "light"] {
+        w.invoke_set_dark(theme == "dark");
+        save(&format!("sidebar-{theme}.png"))?;
+    }
+    // Knapparna som bara syns under pekaren.
+    for (name, y) in [("project", 148.), ("chat", 184.)] {
+        for x in [100., 190., 191.] {
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(x, y),
+                });
+            save(&format!("sidebar-hover-{name}.png"))?;
+        }
+    }
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerExited);
+    for p in &projects {
+        app.delete_project(p.id);
+    }
+    Ok(())
+}
+
 pub fn run(dir: &Path) -> Result<()> {
     let data = tempfile::tempdir()?;
     // SAFETY: Anropas direkt från main innan några andra trådar startats.
@@ -329,8 +380,11 @@ pub fn run(dir: &Path) -> Result<()> {
     w.set_context_label("Context 45k / 1.0M (4%)".into());
     w.set_context_percent(0.045);
     w.set_limits_label("5h 31% · Week 32%".into());
-    w.set_question(QuestionView {
+    sidebar_views(&mut app, &w, &save)?;
+    app.select_chat(id);
+    let mut question = QuestionView {
         active: true,
+        key: "first".into(),
         index: 0,
         total: 2,
         header: "Database".into(),
@@ -352,8 +406,28 @@ pub fn run(dir: &Path) -> Result<()> {
         ]
         .as_slice()
         .into(),
-    });
+    };
+    w.set_question(question.clone());
     save("questions.png")?;
+    w.set_question_answer("DuckDB".into());
+    w.set_question_collapsed(true);
+    for theme in ["dark", "light"] {
+        w.invoke_set_dark(theme == "dark");
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            w.window().take_snapshot()?;
+        }
+        save(&format!("questions-collapsed-{theme}.png"))?;
+    }
+    // Nästa fråga i samma omgång ändrar inget; en ny omgång fälls upp.
+    question.index = 1;
+    w.set_question(question.clone());
+    slint::platform::update_timers_and_animations();
+    ensure!(w.get_question_collapsed() && w.get_question_answer() == "DuckDB");
+    question.key = "second".into();
+    w.set_question(question);
+    slint::platform::update_timers_and_animations();
+    ensure!(!w.get_question_collapsed() && w.get_question_answer().is_empty());
     w.set_question(Default::default());
     app.input_edited("/c");
     save("commands.png")?;

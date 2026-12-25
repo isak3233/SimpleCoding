@@ -584,13 +584,21 @@ impl App {
     }
 
     fn question_view(&self) -> QuestionView {
-        let Some(flow) = self.current.and_then(|id| self.flows.get(&id)) else {
+        let Some((id, flow)) = self
+            .current
+            .and_then(|id| self.flows.get(&id).map(|flow| (id, flow)))
+        else {
             return QuestionView::default();
         };
         let q = flow.current();
         let answer = &flow.answers[flow.index];
         QuestionView {
             active: true,
+            key: self
+                .flow_message
+                .get(&id)
+                .map(|m| m.to_string().into())
+                .unwrap_or_default(),
             index: flow.index as i32,
             total: flow.questions.len() as i32,
             header: q.header.as_str().into(),
