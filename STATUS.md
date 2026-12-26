@@ -1,3 +1,18 @@
+# SimpleCoding v0.28.0: fortsätt när kvoten är tillbaka och automatiska uppdateringar
+
+Senast uppdaterad 2026-12-26. Kod: Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
+- **Continue when usage resets:** val per chatt (under inmatningsfältet, `/continue` och i telefonen). Stoppas chatten av
+  kvoten skickas "continue" en minut efter återställningen. Av från början; nya chattar tar över det senaste valet.
+  Claudes text "You've hit your 5-hour limit" känns nu igen. Det var därför chattarna aldrig fortsatte.
+- **Uppdatera VM:en från telefonen** eller från *Edit VM*. VM:en väntar tills chattarna är klara, kontrollerar SHA-256
+  och går tillbaka till den gamla versionen om den nya inte håller sig igång.
+- **Automatiska uppdateringar** av VM:en och datorappen, var för sig. Båda är av från början.
+Testat med låtsastjänster. Ej verifierat: en riktig uppdatering av en VM eller av datorappen, och en fortsättning efter
+ett riktigt kvotstopp. VM:en måste uppdateras en gång från datorn till daemon v0.28.0. Android kräver fortfarande
+att du godkänner installationen av appen.
+
+---
+
 # SimpleCoding v0.27.0: chattar pratar med varandra, snabbare Usage och riktig kopiering
 
 Senast uppdaterad 2026-12-26. Kod: Antigravity, Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
