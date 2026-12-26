@@ -2205,6 +2205,8 @@ mod helper_chats {
                 depth: 0,
                 timeout,
                 provider: Some(Provider::Claude),
+                bridge_addr: None,
+                bridge_token: None,
             })
         }
 
@@ -3383,5 +3385,1997 @@ mod wakeup_tests {
             .position(|(dw, t)| *dw && t == "check search")
             .expect("queued message should be handed over during resumed turn");
         assert!(resume_idx < handed_idx, "{users:?}");
+    }
+}
+
+mod chat_link_tests {
+    use super::*;
+    use sc_core::chat_link::{BridgeOp, BridgeRequest, BridgeResponse};
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::Duration;
+
+    fn start_daemon_with_handle() -> (Arc<Daemon>, String) {
+        let daemon = Daemon::new(&tmp("chatlink"), None).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let d = daemon.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, router(d, "hemlig")).await.unwrap();
+            });
+        });
+        (daemon, addr)
+    }
+
+    fn bridge_call(addr: &str, req: &BridgeRequest) -> BridgeResponse {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut line = serde_json::to_string(req).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        BufReader::new(stream).read_line(&mut resp).unwrap();
+        serde_json::from_str(&resp).unwrap()
+    }
+
+    struct NoopParser;
+    impl sc_core::EventParser for NoopParser {
+        fn parse_line(&mut self, _line: &str) -> Vec<AgentEvent> {
+            Vec::new()
+        }
+    }
+
+    fn dummy_run(yolo: bool) -> Run {
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "exit 0"]);
+            c
+        };
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        let handle = sc_adapters::process::spawn(cmd, Box::new(NoopParser), |_| {}).unwrap();
+        Run {
+            handle,
+            provider: Provider::Claude,
+            yolo,
+            restart: None,
+            mode: RunMode::Manual,
+            compact: false,
+            auto_resume: false,
+        }
+    }
+
+    fn seed_vm_session(daemon: &Daemon, title: &str, yolo: bool, archived: bool) -> Uuid {
+        let mut run = spec(title);
+        run.yolo = yolo;
+        let id = run.session_id;
+        {
+            let log = daemon.log.lock().unwrap();
+            log.record_start(&run).unwrap();
+            if archived {
+                log.set_archived(id, true).unwrap();
+            }
+        }
+        daemon.emit(id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: id,
+            seq,
+            event: AgentEvent::User {
+                during_work: false,
+                text: format!("Question for {title}"),
+            },
+        });
+        daemon.emit(id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: id,
+            seq,
+            event: AgentEvent::Text {
+                text: format!("Answer from {title}"),
+            },
+        });
+        daemon.emit(id, Provider::Claude, |seq| ServerMsg::Done {
+            at: sc_core::now(),
+            session_id: id,
+            seq,
+            status: RunStatus::Done,
+        });
+        id
+    }
+
+    fn sample_computer_session(title: &str, yolo: bool, archived: bool) -> SessionInfo {
+        SessionInfo {
+            needs_approval: false,
+            session_id: Uuid::new_v4(),
+            workdir: "/Users/dev/my-app".into(),
+            provider: Provider::Codex,
+            model: Some("gpt-5".into()),
+            title: title.into(),
+            updated_at: sc_core::now(),
+            running: false,
+            last_seq: 3,
+            conversation_id: Some("conv-1".into()),
+            yolo,
+            archived,
+            archived_at: archived.then_some(100),
+            mode: RunMode::Manual,
+            effort: None,
+            workflow: None,
+            used_model: None,
+            used_effort: None,
+            helper_total: 0,
+            helper_running: 0,
+        }
+    }
+
+    #[test]
+    fn bridge_auth_rejects_missing_wrong_and_revoked_tokens() {
+        let daemon = Daemon::new(&tmp("bridge-auth"), None).unwrap();
+        let addr = daemon.bridge_addr().to_string();
+        let caller = Uuid::new_v4();
+
+        // Missing/empty token rejected.
+        let resp = bridge_call(
+            &addr,
+            &BridgeRequest {
+                token: String::new(),
+                op: BridgeOp::ListChats {
+                    include_archived: false,
+                },
+            },
+        );
+        assert!(!resp.ok);
+        assert!(resp.text.contains("Unauthorized"));
+
+        // Wrong token rejected.
+        let resp = bridge_call(
+            &addr,
+            &BridgeRequest {
+                token: "not-a-real-token".into(),
+                op: BridgeOp::ListChats {
+                    include_archived: false,
+                },
+            },
+        );
+        assert!(!resp.ok);
+        assert!(resp.text.contains("Unauthorized"));
+
+        // Valid token succeeds.
+        let token = daemon.chat_link.mint_token(caller, false);
+        assert_eq!(token.len(), 64);
+        let resp = bridge_call(
+            &addr,
+            &BridgeRequest {
+                token: token.clone(),
+                op: BridgeOp::ListChats {
+                    include_archived: false,
+                },
+            },
+        );
+        assert!(resp.ok, "unexpected error: {}", resp.text);
+        assert!(resp.text.contains(&caller.to_string()));
+
+        // Revoked token rejected.
+        daemon.chat_link.revoke_token(&token);
+        let resp = bridge_call(
+            &addr,
+            &BridgeRequest {
+                token,
+                op: BridgeOp::ListChats {
+                    include_archived: false,
+                },
+            },
+        );
+        assert!(!resp.ok);
+        assert!(resp.text.contains("Unauthorized"));
+    }
+
+    #[test]
+    fn token_is_revoked_when_spawn_turn_fails() {
+        let daemon = Daemon::new(&tmp("token-fail"), Some(PathBuf::from("fake-mcp"))).unwrap();
+        let mut run = spec("hi");
+        run.delegation = true;
+        run.workdir = "/nonexistent-dir-for-chat-link-test".into();
+        let err = daemon.start(run).unwrap_err();
+        assert!(err.contains("does not exist"));
+        assert_eq!(daemon.chat_link.active_token_count(), 0);
+    }
+
+    #[test]
+    fn list_chats_includes_vm_and_online_computer_sessions_with_access_markers() {
+        let (daemon, ws_addr) = start_daemon_with_handle();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let caller_id = seed_vm_session(&daemon, "Caller Chat", false, false);
+        let vm_normal = seed_vm_session(&daemon, "VM Normal", false, false);
+        let vm_yolo = seed_vm_session(&daemon, "VM Yolo", true, false);
+        let vm_archived = seed_vm_session(&daemon, "VM Archived", false, true);
+
+        let computer_id = Uuid::new_v4();
+        let comp_normal = sample_computer_session("Desktop Normal", false, false);
+        let comp_yolo = sample_computer_session("Desktop Yolo", true, false);
+        let comp_archived = sample_computer_session("Desktop Archived", false, true);
+
+        let mut desktop = connect(&ws_addr, "hemlig").unwrap();
+        let mut watcher = connect(&ws_addr, "hemlig").unwrap();
+        send(&mut watcher, &ClientMsg::ListComputers);
+        let _ = recv(&mut watcher);
+
+        send(
+            &mut desktop,
+            &ClientMsg::RegisterComputer {
+                computer_id,
+                name: "Studio".into(),
+                capabilities: Default::default(),
+            },
+        );
+        let _ = recv(&mut watcher);
+
+        send(
+            &mut desktop,
+            &ClientMsg::ComputerSessions {
+                sessions: vec![
+                    comp_normal.clone(),
+                    comp_yolo.clone(),
+                    comp_archived.clone(),
+                ],
+            },
+        );
+        let _ = recv(&mut watcher);
+
+        // Non-full-access caller: sees VM + online computer sessions, full-access ones blocked, archived excluded.
+        let tok_normal = daemon.chat_link.mint_token(caller_id, false);
+        let resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_normal.clone(),
+                op: BridgeOp::ListChats {
+                    include_archived: false,
+                },
+            },
+        );
+        assert!(resp.ok, "list_chats failed: {}", resp.text);
+        assert!(resp.text.contains(&caller_id.to_string()));
+        assert!(resp.text.contains("access: (this chat)"));
+        assert!(resp.text.contains(&vm_normal.to_string()));
+        assert!(resp.text.contains("location: vm"));
+        assert!(resp.text.contains(&vm_yolo.to_string()));
+        assert!(resp.text.contains("location: computer:Studio"));
+        assert!(resp.text.contains(&comp_normal.session_id.to_string()));
+        assert!(resp.text.contains(&comp_yolo.session_id.to_string()));
+        assert!(resp.text.contains("full_access: true"));
+        assert!(resp.text.contains("access: blocked (requires Full access)"));
+        assert!(!resp.text.contains(&vm_archived.to_string()));
+        assert!(!resp.text.contains(&comp_archived.session_id.to_string()));
+
+        // include_archived: true reveals both VM and computer archived chats.
+        let resp_arch = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_normal,
+                op: BridgeOp::ListChats {
+                    include_archived: true,
+                },
+            },
+        );
+        assert!(resp_arch.ok);
+        assert!(resp_arch.text.contains(&vm_archived.to_string()));
+        assert!(
+            resp_arch
+                .text
+                .contains(&comp_archived.session_id.to_string())
+        );
+
+        // Full-access caller: nothing is blocked.
+        let tok_full = daemon.chat_link.mint_token(caller_id, true);
+        let resp_full = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_full,
+                op: BridgeOp::ListChats {
+                    include_archived: false,
+                },
+            },
+        );
+        assert!(resp_full.ok);
+        assert!(!resp_full.text.contains("blocked (requires Full access)"));
+    }
+
+    #[test]
+    fn full_access_self_and_archived_enforced_via_bridge_and_websocket() {
+        let (daemon, ws_addr) = start_daemon_with_handle();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let caller_id = seed_vm_session(&daemon, "Caller", false, false);
+        let vm_yolo_db = seed_vm_session(&daemon, "DB Yolo", true, false);
+        let vm_run_yolo_only = seed_vm_session(&daemon, "Run Yolo Only", false, false);
+        let vm_db_yolo_run_false = seed_vm_session(&daemon, "DB Yolo Run False", true, false);
+        let vm_normal = seed_vm_session(&daemon, "Normal Target", false, false);
+        let vm_archived = seed_vm_session(&daemon, "Archived Target", false, true);
+
+        // Inject active runs to test both mismatches:
+        // 1. db.yolo == false, Run.yolo == true
+        // 2. db.yolo == true, Run.yolo == false
+        {
+            let mut runs = daemon.runs.lock().unwrap();
+            runs.insert(vm_run_yolo_only, dummy_run(true));
+            runs.insert(vm_db_yolo_run_false, dummy_run(false));
+        }
+
+        let tok_no_yolo = daemon.chat_link.mint_token(caller_id, false);
+        let tok_yolo = daemon.chat_link.mint_token(caller_id, true);
+
+        // 1. Loopback bridge: non-full-access caller DENIED for all 3 full-access targets (send & read).
+        for target in [vm_yolo_db, vm_run_yolo_only, vm_db_yolo_run_false] {
+            let send_resp = bridge_call(
+                &bridge_addr,
+                &BridgeRequest {
+                    token: tok_no_yolo.clone(),
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target,
+                        message: "hello".into(),
+                        wait_seconds: 0,
+                    },
+                },
+            );
+            assert!(!send_resp.ok, "expected send denied for {target}");
+            assert!(
+                send_resp.text.contains("Access denied"),
+                "got: {}",
+                send_resp.text
+            );
+
+            let read_resp = bridge_call(
+                &bridge_addr,
+                &BridgeRequest {
+                    token: tok_no_yolo.clone(),
+                    op: BridgeOp::ReadChat {
+                        target_session_id: target,
+                        limit: 5,
+                        wait_seconds: 0,
+                    },
+                },
+            );
+            assert!(!read_resp.ok, "expected read denied for {target}");
+            assert!(
+                read_resp.text.contains("Access denied"),
+                "got: {}",
+                read_resp.text
+            );
+        }
+
+        // Full-access caller CAN read full-access targets.
+        let read_ok = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_yolo.clone(),
+                op: BridgeOp::ReadChat {
+                    target_session_id: vm_run_yolo_only,
+                    limit: 5,
+                    wait_seconds: 0,
+                },
+            },
+        );
+        assert!(read_ok.ok, "expected read allowed: {}", read_ok.text);
+        assert!(read_ok.text.contains("full_access: true"));
+        assert!(read_ok.text.contains("Answer from Run Yolo Only"));
+
+        // Non-full-access caller CAN read non-full-access target.
+        let read_normal = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_no_yolo.clone(),
+                op: BridgeOp::ReadChat {
+                    target_session_id: vm_normal,
+                    limit: 5,
+                    wait_seconds: 0,
+                },
+            },
+        );
+        assert!(read_normal.ok, "got: {}", read_normal.text);
+        assert!(read_normal.text.contains("Answer from Normal Target"));
+
+        // Self-messaging DENIED (send & read).
+        let self_send = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_yolo.clone(),
+                op: BridgeOp::SendToChat {
+                    target_session_id: caller_id,
+                    message: "echo".into(),
+                    wait_seconds: 0,
+                },
+            },
+        );
+        assert!(!self_send.ok);
+        assert!(self_send.text.contains("cannot talk to itself"));
+
+        let self_read = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_yolo.clone(),
+                op: BridgeOp::ReadChat {
+                    target_session_id: caller_id,
+                    limit: 5,
+                    wait_seconds: 0,
+                },
+            },
+        );
+        assert!(!self_read.ok);
+        assert!(self_read.text.contains("cannot talk to itself"));
+
+        // Archived target send DENIED, read ALLOWED.
+        let arch_send = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_yolo.clone(),
+                op: BridgeOp::SendToChat {
+                    target_session_id: vm_archived,
+                    message: "wake up".into(),
+                    wait_seconds: 0,
+                },
+            },
+        );
+        assert!(!arch_send.ok);
+        assert_eq!(arch_send.text, "Target chat is archived.");
+
+        let arch_read = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_no_yolo,
+                op: BridgeOp::ReadChat {
+                    target_session_id: vm_archived,
+                    limit: 5,
+                    wait_seconds: 0,
+                },
+            },
+        );
+        assert!(arch_read.ok);
+        assert!(arch_read.text.contains("Answer from Archived Target"));
+
+        // 2. WebSocket ClientMsg::ChatSend / ChatRead enforcement (Desktop -> VM).
+        let mut ws = connect(&ws_addr, "hemlig").unwrap();
+        let desktop_caller = Uuid::new_v4();
+
+        for target in [vm_yolo_db, vm_run_yolo_only, vm_db_yolo_run_false] {
+            let req_id = Uuid::new_v4();
+            send(
+                &mut ws,
+                &ClientMsg::ChatSend {
+                    request_id: req_id,
+                    caller_session_id: desktop_caller,
+                    caller_title: "Desktop".into(),
+                    caller_location: "Local".into(),
+                    caller_full_access: false,
+                    target_session_id: target,
+                    message: "hi".into(),
+                    wait_seconds: 0,
+                },
+            );
+            match recv(&mut ws) {
+                ServerMsg::ChatReply {
+                    request_id,
+                    ok,
+                    text,
+                } => {
+                    assert_eq!(request_id, req_id);
+                    assert!(!ok);
+                    assert!(text.contains("Access denied"), "got: {text}");
+                }
+                other => panic!("expected ChatReply, got {other:?}"),
+            }
+
+            let req_id = Uuid::new_v4();
+            send(
+                &mut ws,
+                &ClientMsg::ChatRead {
+                    request_id: req_id,
+                    caller_session_id: desktop_caller,
+                    caller_full_access: false,
+                    target_session_id: target,
+                    limit: 5,
+                    wait_seconds: 0,
+                },
+            );
+            match recv(&mut ws) {
+                ServerMsg::ChatReply {
+                    request_id,
+                    ok,
+                    text,
+                } => {
+                    assert_eq!(request_id, req_id);
+                    assert!(!ok);
+                    assert!(text.contains("Access denied"), "got: {text}");
+                }
+                other => panic!("expected ChatReply, got {other:?}"),
+            }
+        }
+
+        // Self-messaging over WebSocket denied.
+        let req_id = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::ChatSend {
+                request_id: req_id,
+                caller_session_id: vm_normal,
+                caller_title: "Self".into(),
+                caller_location: "Local".into(),
+                caller_full_access: true,
+                target_session_id: vm_normal,
+                message: "hi".into(),
+                wait_seconds: 0,
+            },
+        );
+        match recv(&mut ws) {
+            ServerMsg::ChatReply {
+                request_id,
+                ok,
+                text,
+            } => {
+                assert_eq!(request_id, req_id);
+                assert!(!ok);
+                assert!(text.contains("cannot talk to itself"));
+            }
+            other => panic!("expected ChatReply, got {other:?}"),
+        }
+
+        // Archived send over WebSocket denied.
+        let req_id = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::ChatSend {
+                request_id: req_id,
+                caller_session_id: desktop_caller,
+                caller_title: "Desktop".into(),
+                caller_location: "Local".into(),
+                caller_full_access: true,
+                target_session_id: vm_archived,
+                message: "hi".into(),
+                wait_seconds: 0,
+            },
+        );
+        match recv(&mut ws) {
+            ServerMsg::ChatReply {
+                request_id,
+                ok,
+                text,
+            } => {
+                assert_eq!(request_id, req_id);
+                assert!(!ok);
+                assert_eq!(text, "Target chat is archived.");
+            }
+            other => panic!("expected ChatReply, got {other:?}"),
+        }
+
+        // Allowed ChatRead over WebSocket succeeds.
+        let req_id = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::ChatRead {
+                request_id: req_id,
+                caller_session_id: desktop_caller,
+                caller_full_access: false,
+                target_session_id: vm_normal,
+                limit: 5,
+                wait_seconds: 0,
+            },
+        );
+        match recv(&mut ws) {
+            ServerMsg::ChatReply {
+                request_id,
+                ok,
+                text,
+            } => {
+                assert_eq!(request_id, req_id);
+                assert!(ok, "expected ok, got: {text}");
+                assert!(text.contains("Answer from Normal Target"));
+            }
+            other => panic!("expected ChatReply, got {other:?}"),
+        }
+
+        // Clean up dummy runs before dropping daemon.
+        daemon.runs.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn vm_to_desktop_relay_enforces_access_anti_spoofing_and_disconnect() {
+        let (daemon, ws_addr) = start_daemon_with_handle();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let vm_caller = seed_vm_session(&daemon, "VM Leader", false, false);
+        let computer_a = Uuid::new_v4();
+        let computer_b = Uuid::new_v4();
+        let comp_yolo = sample_computer_session("Desktop Root", true, false);
+        let comp_archived = sample_computer_session("Desktop Old", false, true);
+
+        let mut desktop_a = connect(&ws_addr, "hemlig").unwrap();
+        let mut desktop_b = connect(&ws_addr, "hemlig").unwrap();
+        let mut rogue_peer = connect(&ws_addr, "hemlig").unwrap();
+        let mut watcher = connect(&ws_addr, "hemlig").unwrap();
+        send(&mut watcher, &ClientMsg::ListComputers);
+        let _ = recv(&mut watcher);
+
+        send(
+            &mut desktop_a,
+            &ClientMsg::RegisterComputer {
+                computer_id: computer_a,
+                name: "DesktopA".into(),
+                capabilities: sc_core::protocol::ComputerCapabilities {
+                    allow_chat_link: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let _ = recv(&mut watcher);
+        send(
+            &mut desktop_a,
+            &ClientMsg::ComputerSessions {
+                sessions: vec![comp_yolo.clone(), comp_archived.clone()],
+            },
+        );
+        let _ = recv(&mut watcher);
+
+        send(
+            &mut desktop_b,
+            &ClientMsg::RegisterComputer {
+                computer_id: computer_b,
+                name: "DesktopB".into(),
+                capabilities: sc_core::protocol::ComputerCapabilities {
+                    allow_chat_link: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let _ = recv(&mut watcher);
+
+        // 1. Non-full-access VM caller -> Full-access computer chat: DENIED before forwarding!
+        let tok_no_yolo = daemon.chat_link.mint_token(vm_caller, false);
+        let denied_send = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_no_yolo.clone(),
+                op: BridgeOp::SendToChat {
+                    target_session_id: comp_yolo.session_id,
+                    message: "should not forward".into(),
+                    wait_seconds: 5,
+                },
+            },
+        );
+        assert!(!denied_send.ok);
+        assert!(denied_send.text.contains("Access denied"));
+
+        let denied_read = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_no_yolo,
+                op: BridgeOp::ReadChat {
+                    target_session_id: comp_yolo.session_id,
+                    limit: 5,
+                    wait_seconds: 0,
+                },
+            },
+        );
+        assert!(!denied_read.ok);
+        assert!(denied_read.text.contains("Access denied"));
+
+        // Archived computer chat send denied before forwarding!
+        let tok_full = daemon.chat_link.mint_token(vm_caller, true);
+        let denied_arch = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: tok_full.clone(),
+                op: BridgeOp::SendToChat {
+                    target_session_id: comp_archived.session_id,
+                    message: "archived".into(),
+                    wait_seconds: 5,
+                },
+            },
+        );
+        assert!(!denied_arch.ok);
+        assert_eq!(denied_arch.text, "Target chat is archived.");
+
+        // 2. Full-access VM caller -> Full-access computer chat: forwarded, spoofed replies ignored, real reply delivered!
+        let addr_clone = bridge_addr.clone();
+        let tok_clone = tok_full.clone();
+        let target_id = comp_yolo.session_id;
+        let send_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_clone,
+                &BridgeRequest {
+                    token: tok_clone,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "run checks".into(),
+                        wait_seconds: 10,
+                    },
+                },
+            )
+        });
+
+        // Desktop A receives ComputerChatSend (proving the earlier denied requests were NOT forwarded!).
+        let req_id = match recv(&mut desktop_a) {
+            ServerMsg::ComputerChatSend {
+                request_id,
+                caller_session_id,
+                caller_title,
+                caller_location,
+                caller_full_access,
+                session_id,
+                message,
+                wait_seconds,
+            } => {
+                assert_eq!(caller_session_id, vm_caller);
+                assert_eq!(caller_title, "VM Leader");
+                assert_eq!(caller_location, "vm");
+                assert!(caller_full_access);
+                assert_eq!(session_id, comp_yolo.session_id);
+                assert_eq!(message, "run checks");
+                assert_eq!(wait_seconds, 10);
+                request_id
+            }
+            other => panic!("expected ComputerChatSend, got {other:?}"),
+        };
+
+        // Spoofed ComputerChatReply from unregistered rogue peer -> MUST BE IGNORED.
+        send(
+            &mut rogue_peer,
+            &ClientMsg::ComputerChatReply {
+                request_id: req_id,
+                ok: true,
+                text: "SPOOFED FROM ROGUE".into(),
+            },
+        );
+        // Spoofed ComputerChatReply from another registered computer B -> MUST BE IGNORED.
+        send(
+            &mut desktop_b,
+            &ClientMsg::ComputerChatReply {
+                request_id: req_id,
+                ok: true,
+                text: "SPOOFED FROM COMPUTER B".into(),
+            },
+        );
+        // Sync both spoofers via a List roundtrip so their frames are definitely processed.
+        for peer in [&mut rogue_peer, &mut desktop_b] {
+            send(peer, &ClientMsg::List);
+            assert!(matches!(recv(peer), ServerMsg::Running { .. }));
+        }
+
+        // Real ComputerChatReply from Desktop A succeeds!
+        send(
+            &mut desktop_a,
+            &ClientMsg::ComputerChatReply {
+                request_id: req_id,
+                ok: true,
+                text: "Checks passed on DesktopA".into(),
+            },
+        );
+
+        let resp = send_thread.join().unwrap();
+        assert!(resp.ok, "unexpected error: {}", resp.text);
+        assert_eq!(resp.text, "Checks passed on DesktopA");
+
+        // 3. ComputerChatRead forwarded and delivered.
+        let addr_clone = bridge_addr.clone();
+        let tok_clone = tok_full.clone();
+        let read_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_clone,
+                &BridgeRequest {
+                    token: tok_clone,
+                    op: BridgeOp::ReadChat {
+                        target_session_id: target_id,
+                        limit: 7,
+                        wait_seconds: 5,
+                    },
+                },
+            )
+        });
+        let read_req_id = match recv(&mut desktop_a) {
+            ServerMsg::ComputerChatRead {
+                request_id,
+                caller_session_id,
+                caller_full_access,
+                session_id,
+                limit,
+                wait_seconds,
+            } => {
+                assert_eq!(caller_session_id, vm_caller);
+                assert!(caller_full_access);
+                assert_eq!(session_id, comp_yolo.session_id);
+                assert_eq!(limit, 7);
+                assert_eq!(wait_seconds, 5);
+                request_id
+            }
+            other => panic!("expected ComputerChatRead, got {other:?}"),
+        };
+        send(
+            &mut desktop_a,
+            &ClientMsg::ComputerChatReply {
+                request_id: read_req_id,
+                ok: true,
+                text: "Transcript from DesktopA".into(),
+            },
+        );
+        let read_resp = read_thread.join().unwrap();
+        assert!(read_resp.ok);
+        assert_eq!(read_resp.text, "Transcript from DesktopA");
+
+        // 4. Computer disconnect fails pending request IMMEDIATELY with "Computer disconnected.".
+        let addr_clone = bridge_addr.clone();
+        let tok_clone = tok_full;
+        let started = std::time::Instant::now();
+        let disc_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_clone,
+                &BridgeRequest {
+                    token: tok_clone,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "will disconnect".into(),
+                        wait_seconds: 40,
+                    },
+                },
+            )
+        });
+        assert!(matches!(
+            recv(&mut desktop_a),
+            ServerMsg::ComputerChatSend { .. }
+        ));
+        drop(desktop_a);
+
+        let disc_resp = disc_thread.join().unwrap();
+        assert!(!disc_resp.ok);
+        assert_eq!(disc_resp.text, "Computer disconnected.");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "disconnect should fail pending request immediately, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn daemon_shutdown_stops_bridge_listener() {
+        let daemon = Daemon::new(&tmp("bridge-shutdown"), None).unwrap();
+        let addr = daemon.bridge_addr().to_string();
+        assert!(TcpStream::connect(&addr).is_ok());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(daemon.shutdown());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(&addr).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bridge listener still accepting after shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn waiter_registry_handles_queued_turn_approval_and_read_wait() {
+        let daemon = Daemon::new(&tmp("waiter-reg"), None).unwrap();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let caller_id = seed_vm_session(&daemon, "Caller", false, false);
+        let target_id = seed_vm_session(&daemon, "Worker", false, false);
+        let token = daemon.chat_link.mint_token(caller_id, false);
+
+        // Put target in running state so send_to_chat queues and waits for User + Done.
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .insert(target_id, dummy_run(false));
+
+        let addr_c = bridge_addr.clone();
+        let tok_c = token.clone();
+        let send_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_c,
+                &BridgeRequest {
+                    token: tok_c,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "please summarize".into(),
+                        wait_seconds: 10,
+                    },
+                },
+            )
+        });
+
+        // Wait until the message appears in target's queue.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let queued_text = loop {
+            let q = daemon.log.lock().unwrap().queue(target_id).unwrap();
+            if let Some(first) = q.0.first() {
+                break first.text.clone();
+            }
+            assert!(std::time::Instant::now() < deadline, "message not queued");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(queued_text.contains("please summarize"));
+
+        // An earlier turn finishing must NOT resolve the queued waiter.
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Done {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            status: RunStatus::Done,
+        });
+
+        // Now simulate the queued turn starting, emitting text, and completing.
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            event: AgentEvent::User {
+                during_work: false,
+                text: queued_text,
+            },
+        });
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            event: AgentEvent::Text {
+                text: "Queued reply OK".into(),
+            },
+        });
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Done {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            status: RunStatus::Done,
+        });
+
+        let resp = send_thread.join().unwrap();
+        assert!(resp.ok, "queued waiter failed: {}", resp.text);
+        assert!(resp.text.contains("status: done"));
+        assert!(resp.text.contains("reply:\nQueued reply OK"));
+
+        // ApprovalRequested wakes waiter immediately with status: waiting_for_approval.
+        let addr_c = bridge_addr.clone();
+        let tok_c = token.clone();
+        let approval_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_c,
+                &BridgeRequest {
+                    token: tok_c,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "needs approval".into(),
+                        wait_seconds: 10,
+                    },
+                },
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.log.lock().unwrap().queue(target_id).unwrap().0.len() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            event: AgentEvent::ApprovalRequested {
+                request: sc_core::ApprovalRequest {
+                    id: "req-1".into(),
+                    session_id: target_id,
+                    tool: "Bash".into(),
+                    summary: "echo hi".into(),
+                    input_json: "{}".into(),
+                    created_at: sc_core::now(),
+                },
+            },
+        });
+        let appr_resp = approval_thread.join().unwrap();
+        assert!(appr_resp.ok, "approval wait failed: {}", appr_resp.text);
+        assert!(appr_resp.text.contains("status: waiting_for_approval"));
+
+        // read_chat with wait_seconds > 0 waits for Done and returns the latest transcript.
+        let addr_c = bridge_addr.clone();
+        let tok_c = token;
+        let read_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_c,
+                &BridgeRequest {
+                    token: tok_c,
+                    op: BridgeOp::ReadChat {
+                        target_session_id: target_id,
+                        limit: 5,
+                        wait_seconds: 10,
+                    },
+                },
+            )
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            event: AgentEvent::Text {
+                text: "Fresh line before done".into(),
+            },
+        });
+        daemon.runs.lock().unwrap().remove(&target_id);
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Done {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            status: RunStatus::Done,
+        });
+        let read_resp = read_thread.join().unwrap();
+        assert!(read_resp.ok, "read_chat wait failed: {}", read_resp.text);
+        assert!(read_resp.text.contains("status: idle"));
+        assert!(read_resp.text.contains("Fresh line before done"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vm_to_vm_chat_send_idle_and_queued_and_remote_ws_e2e() {
+        fake_agents();
+        let (daemon, ws_addr) = start_daemon_with_handle();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        // Start & finish a target VM chat so it has a saved template and conversation_id.
+        let target_run = spec("initial hello");
+        let target_id = target_run.session_id;
+        let caller_id = seed_vm_session(&daemon, "Coordinator", false, false);
+        daemon.start(target_run).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !daemon.running().is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let token = daemon.chat_link.mint_token(caller_id, false);
+
+        // 1. Send to IDLE VM chat via loopback bridge and wait for reply.
+        let resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: token.clone(),
+                op: BridgeOp::SendToChat {
+                    target_session_id: target_id,
+                    message: "FOLLOW please report status".into(),
+                    wait_seconds: 15,
+                },
+            },
+        );
+        assert!(resp.ok, "idle send failed: {}", resp.text);
+        assert!(resp.text.contains(&format!("chat_id: {target_id}")));
+        assert!(resp.text.contains("status: done"));
+        assert!(resp.text.contains("reply:\nhej från VM"));
+
+        // 2. Send to RUNNING VM chat (queued behind WAIT turn) and wait for reply.
+        let mut slow = spec("WAIT");
+        slow.session_id = target_id;
+        daemon.start(slow).unwrap();
+        assert!(daemon.running().contains(&target_id));
+
+        let queued_resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: token.clone(),
+                op: BridgeOp::SendToChat {
+                    target_session_id: target_id,
+                    message: "FOLLOW after wait".into(),
+                    wait_seconds: 15,
+                },
+            },
+        );
+        assert!(queued_resp.ok, "queued send failed: {}", queued_resp.text);
+        assert!(queued_resp.text.contains("status: done"));
+        assert!(queued_resp.text.contains("reply:\nhej från VM"));
+
+        // 3. Desktop -> VM via WebSocket ClientMsg::ChatSend and ChatRead.
+        let mut ws = connect(&ws_addr, "hemlig").unwrap();
+        let req_id = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::ChatSend {
+                request_id: req_id,
+                caller_session_id: Uuid::new_v4(),
+                caller_title: "Local Desktop".into(),
+                caller_location: "Local".into(),
+                caller_full_access: false,
+                target_session_id: target_id,
+                message: "FOLLOW from desktop".into(),
+                wait_seconds: 15,
+            },
+        );
+        match recv(&mut ws) {
+            ServerMsg::ChatReply {
+                request_id,
+                ok,
+                text,
+            } => {
+                assert_eq!(request_id, req_id);
+                assert!(ok, "remote ChatSend failed: {text}");
+                assert!(text.contains("status: done"));
+                assert!(text.contains("reply:\nhej från VM"));
+            }
+            other => panic!("expected ChatReply, got {other:?}"),
+        }
+
+        let read_req = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::ChatRead {
+                request_id: read_req,
+                caller_session_id: Uuid::new_v4(),
+                caller_full_access: false,
+                target_session_id: target_id,
+                limit: 10,
+                wait_seconds: 0,
+            },
+        );
+        match recv(&mut ws) {
+            ServerMsg::ChatReply {
+                request_id,
+                ok,
+                text,
+            } => {
+                assert_eq!(request_id, read_req);
+                assert!(ok, "remote ChatRead failed: {text}");
+                assert!(text.contains("FOLLOW from desktop"));
+                assert!(text.contains("hej från VM"));
+            }
+            other => panic!("expected ChatReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn queued_no_full_access_message_blocked_on_advance_and_send_now_when_target_enables_yolo() {
+        let daemon = Daemon::new(&tmp("queue-yolo-block"), None).unwrap();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let caller_id = seed_vm_session(&daemon, "Restricted Caller", false, false);
+        let target_id = seed_vm_session(&daemon, "Target Worker", false, false);
+        let tok_no_yolo = daemon.chat_link.mint_token(caller_id, false);
+
+        // 1. Target is running without Full access -> non-Full-access caller queues a message.
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .insert(target_id, dummy_run(false));
+
+        let addr_c = bridge_addr.clone();
+        let tok_c = tok_no_yolo.clone();
+        let send_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_c,
+                &BridgeRequest {
+                    token: tok_c,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "run something".into(),
+                        wait_seconds: 30,
+                    },
+                },
+            )
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let queued = loop {
+            let q = daemon.log.lock().unwrap().queue(target_id).unwrap();
+            if let Some(first) = q.0.first() {
+                break first.clone();
+            }
+            assert!(std::time::Instant::now() < deadline, "message not queued");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            queued.no_full_access,
+            "queued message from non-full-access caller must have no_full_access = true"
+        );
+
+        // Target now enables Full access (`yolo = true`) in DB/template and finishes its turn.
+        let mut yolo_spec = spec("enabled yolo");
+        yolo_spec.session_id = target_id;
+        yolo_spec.yolo = true;
+        daemon.log.lock().unwrap().record_start(&yolo_spec).unwrap();
+        {
+            let mut runs = daemon.runs.lock().unwrap();
+            runs.remove(&target_id);
+            daemon.advance(&mut runs, target_id, false).unwrap();
+            assert!(
+                !runs.contains_key(&target_id),
+                "advance() must NOT start a no_full_access item on a Full-access chat"
+            );
+        }
+        assert!(
+            daemon
+                .log
+                .lock()
+                .unwrap()
+                .queue(target_id)
+                .unwrap()
+                .is_empty(),
+            "no_full_access item should be removed from queue when target has Full access"
+        );
+
+        let resp = send_thread.join().unwrap();
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.text,
+            "Access denied: target chat enabled Full access while the message was queued. Turn on Full access for this chat first."
+        );
+
+        // 2. QueueSendNow while idle on a Full-access target MUST refuse a no_full_access item.
+        let qid_idle = {
+            let runs = daemon.runs.lock().unwrap();
+            daemon
+                .enqueue_chat_locked(&runs, target_id, "blocked idle force".into(), true)
+                .unwrap()
+        };
+        let (_guard, waiter_rx) = daemon.chat_link.register_waiter(target_id);
+        daemon
+            .change(ClientMsg::QueueSendNow {
+                session_id: target_id,
+                id: qid_idle,
+            })
+            .unwrap();
+        assert!(
+            daemon.running().is_empty(),
+            "QueueSendNow must not start a no_full_access item when target has Full access"
+        );
+        assert!(
+            daemon
+                .log
+                .lock()
+                .unwrap()
+                .queue(target_id)
+                .unwrap()
+                .is_empty(),
+            "refused no_full_access item should be removed"
+        );
+        assert!(matches!(
+            waiter_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(chat_link::WaitSignal::AccessDenied)
+        ));
+
+        // 3. QueueSendNow while running on a Full-access target MUST refuse to inject/restart.
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .insert(target_id, dummy_run(true));
+        let qid_running = {
+            let runs = daemon.runs.lock().unwrap();
+            daemon
+                .enqueue_chat_locked(&runs, target_id, "blocked running force".into(), true)
+                .unwrap()
+        };
+        daemon
+            .change(ClientMsg::QueueSendNow {
+                session_id: target_id,
+                id: qid_running,
+            })
+            .unwrap();
+        assert!(
+            daemon
+                .log
+                .lock()
+                .unwrap()
+                .queue(target_id)
+                .unwrap()
+                .is_empty(),
+            "refused no_full_access item should be removed while running"
+        );
+        assert!(matches!(
+            waiter_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(chat_link::WaitSignal::AccessDenied)
+        ));
+        daemon.runs.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn chat_link_stop_immediately_wakes_blocked_waiters() {
+        let daemon = Daemon::new(&tmp("stop-wakes-waiters"), None).unwrap();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let caller_id = seed_vm_session(&daemon, "Caller", false, false);
+        let target_id = seed_vm_session(&daemon, "Busy Target", false, false);
+        let token = daemon.chat_link.mint_token(caller_id, false);
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .insert(target_id, dummy_run(false));
+
+        let addr1 = bridge_addr.clone();
+        let tok1 = token.clone();
+        let send_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr1,
+                &BridgeRequest {
+                    token: tok1,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "wait for shutdown".into(),
+                        wait_seconds: 50,
+                    },
+                },
+            )
+        });
+
+        let addr2 = bridge_addr.clone();
+        let tok2 = token;
+        let read_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr2,
+                &BridgeRequest {
+                    token: tok2,
+                    op: BridgeOp::ReadChat {
+                        target_session_id: target_id,
+                        limit: 5,
+                        wait_seconds: 50,
+                    },
+                },
+            )
+        });
+
+        // Wait until the queued send is registered and both waiters are active.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon
+            .log
+            .lock()
+            .unwrap()
+            .queue(target_id)
+            .unwrap()
+            .is_empty()
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        let started = std::time::Instant::now();
+        daemon.chat_link.stop();
+
+        let send_resp = send_thread.join().unwrap();
+        let read_resp = read_thread.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "ChatLink::stop() should wake waiters immediately, took {:?}",
+            started.elapsed()
+        );
+        assert!(!send_resp.ok);
+        assert_eq!(send_resp.text, "Daemon is shutting down.");
+        assert!(!read_resp.ok);
+        assert_eq!(read_resp.text, "Daemon is shutting down.");
+        daemon.runs.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn send_to_vm_chat_exits_early_on_removed_paused_and_failed_queue() {
+        let daemon = Daemon::new(&tmp("queue-early-exit"), None).unwrap();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let caller_id = seed_vm_session(&daemon, "Caller", false, false);
+        let target_id = seed_vm_session(&daemon, "Target", false, false);
+        let token = daemon.chat_link.mint_token(caller_id, false);
+
+        // 1. Removed from queue before running -> early error.
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .insert(target_id, dummy_run(false));
+        let addr_c = bridge_addr.clone();
+        let tok_c = token.clone();
+        let removed_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_c,
+                &BridgeRequest {
+                    token: tok_c,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "will be removed".into(),
+                        wait_seconds: 50,
+                    },
+                },
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let qid = loop {
+            let q = daemon.log.lock().unwrap().queue(target_id).unwrap();
+            if let Some(first) = q.0.first() {
+                break first.id;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let started = std::time::Instant::now();
+        daemon
+            .change(ClientMsg::QueueRemove {
+                session_id: target_id,
+                id: qid,
+            })
+            .unwrap();
+        let removed_resp = removed_thread.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!removed_resp.ok);
+        assert_eq!(
+            removed_resp.text,
+            "Queued message was removed before it could run."
+        );
+
+        // 2. Target paused and stops running -> early queued (paused) response.
+        let addr_c = bridge_addr.clone();
+        let tok_c = token.clone();
+        let paused_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_c,
+                &BridgeRequest {
+                    token: tok_c,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "will be paused".into(),
+                        wait_seconds: 50,
+                    },
+                },
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon
+            .log
+            .lock()
+            .unwrap()
+            .queue(target_id)
+            .unwrap()
+            .is_empty()
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = std::time::Instant::now();
+        {
+            let mut runs = daemon.runs.lock().unwrap();
+            runs.remove(&target_id);
+            daemon
+                .log
+                .lock()
+                .unwrap()
+                .0
+                .execute(
+                    "UPDATE sessions SET paused=1 WHERE session_id=?",
+                    [target_id.to_string()],
+                )
+                .unwrap();
+            daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Done {
+                at: sc_core::now(),
+                session_id: target_id,
+                seq,
+                status: RunStatus::Cancelled,
+            });
+        }
+        let paused_resp = paused_thread.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(paused_resp.ok, "got: {}", paused_resp.text);
+        assert!(paused_resp.text.contains("status: queued (paused)"));
+
+        // Clear queue and unpause for case 3.
+        {
+            let q = daemon.log.lock().unwrap().queue(target_id).unwrap();
+            for item in q.0 {
+                daemon
+                    .change(ClientMsg::QueueRemove {
+                        session_id: target_id,
+                        id: item.id,
+                    })
+                    .unwrap();
+            }
+            daemon
+                .log
+                .lock()
+                .unwrap()
+                .0
+                .execute(
+                    "UPDATE sessions SET paused=0 WHERE session_id=?",
+                    [target_id.to_string()],
+                )
+                .unwrap();
+        }
+
+        // 3. Target stops running and advance fails (item still in queue, not paused) -> early queued response.
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .insert(target_id, dummy_run(false));
+        let addr_c = bridge_addr.clone();
+        let tok_c = token;
+        let failed_thread = std::thread::spawn(move || {
+            bridge_call(
+                &addr_c,
+                &BridgeRequest {
+                    token: tok_c,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "advance will fail".into(),
+                        wait_seconds: 50,
+                    },
+                },
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon
+            .log
+            .lock()
+            .unwrap()
+            .queue(target_id)
+            .unwrap()
+            .is_empty()
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = std::time::Instant::now();
+        {
+            let mut runs = daemon.runs.lock().unwrap();
+            runs.remove(&target_id);
+            daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Done {
+                at: sc_core::now(),
+                session_id: target_id,
+                seq,
+                status: RunStatus::Done,
+            });
+        }
+        let failed_resp = failed_thread.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(failed_resp.ok, "got: {}", failed_resp.text);
+        assert!(failed_resp.text.contains("status: queued"));
+        assert!(failed_resp.text.contains("Queued message did not start."));
+    }
+
+    #[test]
+    fn computer_without_allow_chat_link_fails_fast_without_forwarding() {
+        let (daemon, ws_addr) = start_daemon_with_handle();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let vm_caller = seed_vm_session(&daemon, "VM Caller", true, false);
+        let computer_id = Uuid::new_v4();
+        let comp_session = sample_computer_session("Legacy Desktop Chat", false, false);
+
+        let mut desktop = connect(&ws_addr, "hemlig").unwrap();
+        let mut watcher = connect(&ws_addr, "hemlig").unwrap();
+        send(&mut watcher, &ClientMsg::ListComputers);
+        let _ = recv(&mut watcher);
+
+        // Register computer with default capabilities (`allow_chat_link: false`).
+        send(
+            &mut desktop,
+            &ClientMsg::RegisterComputer {
+                computer_id,
+                name: "LegacyMac".into(),
+                capabilities: Default::default(),
+            },
+        );
+        let _ = recv(&mut watcher);
+        send(
+            &mut desktop,
+            &ClientMsg::ComputerSessions {
+                sessions: vec![comp_session.clone()],
+            },
+        );
+        let _ = recv(&mut watcher);
+
+        let token = daemon.chat_link.mint_token(vm_caller, true);
+        let expected_err = "The desktop app on LegacyMac does not support chat-to-chat yet. Update SimpleCoding on that computer.";
+
+        let started = std::time::Instant::now();
+        let send_resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: token.clone(),
+                op: BridgeOp::SendToChat {
+                    target_session_id: comp_session.session_id,
+                    message: "hello legacy".into(),
+                    wait_seconds: 50,
+                },
+            },
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!send_resp.ok);
+        assert_eq!(send_resp.text, expected_err);
+
+        let started = std::time::Instant::now();
+        let read_resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token,
+                op: BridgeOp::ReadChat {
+                    target_session_id: comp_session.session_id,
+                    limit: 5,
+                    wait_seconds: 50,
+                },
+            },
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!read_resp.ok);
+        assert_eq!(read_resp.text, expected_err);
+
+        // Verify neither ComputerChatSend nor ComputerChatRead was forwarded to desktop.
+        send(&mut desktop, &ClientMsg::List);
+        assert!(matches!(recv(&mut desktop), ServerMsg::Running { .. }));
+    }
+
+    #[test]
+    fn turn_reply_between_caps_oversized_replies_and_read_ignores_stale_done() {
+        let daemon = Daemon::new(&tmp("cap-and-stale-done"), None).unwrap();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let caller_id = seed_vm_session(&daemon, "Caller", false, false);
+        let target_id = seed_vm_session(&daemon, "Verbose Worker", false, false);
+
+        // Emit an oversized multi-byte UTF-8 reply in a new turn.
+        let start_seq = daemon.log.lock().unwrap().last_seq(target_id);
+        let huge = format!(
+            "{}TAIL-MARKER",
+            "å".repeat(sc_core::chat_link::MAX_TRANSCRIPT_CHARS + 500)
+        );
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            event: AgentEvent::Text { text: huge },
+        });
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Done {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            status: RunStatus::Done,
+        });
+        let end_seq = daemon.log.lock().unwrap().last_seq(target_id);
+
+        let capped = daemon.turn_reply_between(target_id, start_seq, Some(end_seq));
+        assert!(capped.chars().count() <= sc_core::chat_link::MAX_TRANSCRIPT_CHARS);
+        assert!(capped.starts_with("[...truncated...]\n"));
+        assert!(capped.ends_with("TAIL-MARKER"));
+
+        // Verify read_vm_chat ignores stale WaitSignal::Done with seq <= start_seq.
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .insert(target_id, dummy_run(false));
+        let token = daemon.chat_link.mint_token(caller_id, false);
+        let stale_seq = daemon.log.lock().unwrap().last_seq(target_id);
+
+        let read_thread = std::thread::spawn(move || {
+            bridge_call(
+                &bridge_addr,
+                &BridgeRequest {
+                    token,
+                    op: BridgeOp::ReadChat {
+                        target_session_id: target_id,
+                        limit: 5,
+                        wait_seconds: 10,
+                    },
+                },
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        // Deliver a stale Done signal (seq == stale_seq): read_vm_chat MUST NOT break yet.
+        daemon.chat_link.notify_waiters(
+            target_id,
+            chat_link::WaitSignal::Done {
+                seq: stale_seq,
+                status: RunStatus::Done,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !read_thread.is_finished(),
+            "read_vm_chat should ignore stale Done signal with seq <= start_seq"
+        );
+
+        // Now emit a real new event + Done with seq > stale_seq.
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            event: AgentEvent::Text {
+                text: "After stale done".into(),
+            },
+        });
+        daemon.runs.lock().unwrap().remove(&target_id);
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Done {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            status: RunStatus::Done,
+        });
+
+        let read_resp = read_thread.join().unwrap();
+        assert!(read_resp.ok, "read_chat failed: {}", read_resp.text);
+        assert!(read_resp.text.contains("After stale done"));
+    }
+
+    #[test]
+    fn send_to_vm_chat_re_verifies_access_before_returning_turn_reply() {
+        let daemon = Daemon::new(&tmp("reverify-reply"), None).unwrap();
+        let bridge_addr = daemon.bridge_addr().to_string();
+
+        let caller_id = seed_vm_session(&daemon, "Restricted Caller", false, false);
+        let target_id = seed_vm_session(&daemon, "Worker", false, false);
+        let token = daemon.chat_link.mint_token(caller_id, false);
+
+        // Start running without Full access so caller can enqueue.
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .insert(target_id, dummy_run(false));
+
+        let send_thread = std::thread::spawn(move || {
+            bridge_call(
+                &bridge_addr,
+                &BridgeRequest {
+                    token,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target_id,
+                        message: "secret question".into(),
+                        wait_seconds: 10,
+                    },
+                },
+            )
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let queued_text = loop {
+            let q = daemon.log.lock().unwrap().queue(target_id).unwrap();
+            if let Some(first) = q.0.first() {
+                break first.text.clone();
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // Simulate the turn starting, then target switching to Full access before Done.
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            event: AgentEvent::User {
+                during_work: false,
+                text: queued_text,
+            },
+        });
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            event: AgentEvent::Text {
+                text: "TOP SECRET REPLY".into(),
+            },
+        });
+        let mut yolo_spec = spec("upgraded");
+        yolo_spec.session_id = target_id;
+        yolo_spec.yolo = true;
+        daemon.log.lock().unwrap().record_start(&yolo_spec).unwrap();
+        daemon.runs.lock().unwrap().remove(&target_id);
+        daemon.emit(target_id, Provider::Claude, |seq| ServerMsg::Done {
+            at: sc_core::now(),
+            session_id: target_id,
+            seq,
+            status: RunStatus::Done,
+        });
+
+        let resp = send_thread.join().unwrap();
+        assert!(!resp.ok);
+        assert!(resp.text.contains("Access denied"), "got: {}", resp.text);
+        assert!(!resp.text.contains("TOP SECRET REPLY"));
+    }
+    fn queue_limited(daemon: &Daemon, target: Uuid, text: &str) -> Uuid {
+        let runs = daemon.runs.lock().unwrap();
+        daemon
+            .enqueue_chat_locked(&runs, target, text.into(), true)
+            .unwrap()
+    }
+
+    fn queued_ids(daemon: &Daemon, target: Uuid) -> Vec<Uuid> {
+        let q = daemon.log.lock().unwrap().queue(target).unwrap();
+        q.0.iter().map(|m| m.id).collect()
+    }
+
+    fn full_access(on: bool) -> sc_core::protocol::ChatSettings {
+        sc_core::protocol::ChatSettings {
+            yolo: Some(on),
+            ..Default::default()
+        }
+    }
+
+    /// Sends from a limited chat on a thread and returns once the message is queued.
+    fn send_to_busy(
+        daemon: &Arc<Daemon>,
+        caller: Uuid,
+        target: Uuid,
+    ) -> (std::thread::JoinHandle<BridgeResponse>, Uuid) {
+        let addr = daemon.bridge_addr().to_string();
+        let token = daemon.chat_link.mint_token(caller, false);
+        let send = std::thread::spawn(move || {
+            bridge_call(
+                &addr,
+                &BridgeRequest {
+                    token,
+                    op: BridgeOp::SendToChat {
+                        target_session_id: target,
+                        message: "hello".into(),
+                        wait_seconds: 10,
+                    },
+                },
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(&id) = queued_ids(daemon, target).first() {
+                return (send, id);
+            }
+            assert!(std::time::Instant::now() < deadline, "message not queued");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn full_access_turned_on_drops_limited_messages_before_they_enter_the_turn() {
+        let daemon = Daemon::new(&tmp("handover-yolo"), None).unwrap();
+        let target = seed_vm_session(&daemon, "Target", false, false);
+        daemon.runs.lock().unwrap().insert(target, dummy_run(false));
+        queue_limited(&daemon, target, "from a limited chat");
+
+        daemon.set_settings(target, full_access(true)).unwrap();
+        assert!(queued_ids(&daemon, target).is_empty());
+    }
+
+    #[test]
+    fn a_full_access_turn_holds_limited_messages_until_it_would_take_them() {
+        let daemon = Daemon::new(&tmp("handover-hold"), None).unwrap();
+        let target = seed_vm_session(&daemon, "Target", false, false);
+        daemon.runs.lock().unwrap().insert(target, dummy_run(true));
+        let key = queue_limited(&daemon, target, "from a limited chat");
+
+        // The setting is off and the turn still has Full access: the message only waits.
+        daemon
+            .hand_over_queued(&daemon.runs.lock().unwrap(), target)
+            .unwrap();
+        assert_eq!(queued_ids(&daemon, target), [key]);
+
+        // Forcing it into that turn is refused.
+        daemon
+            .change(ClientMsg::QueueSendNow {
+                session_id: target,
+                id: key,
+            })
+            .unwrap();
+        assert!(queued_ids(&daemon, target).is_empty());
+    }
+
+    #[test]
+    fn a_users_message_does_not_carry_limited_ones_into_a_full_access_chat() {
+        let daemon = Daemon::new(&tmp("handover-add"), None).unwrap();
+        let target = seed_vm_session(&daemon, "Target", true, false);
+        daemon.runs.lock().unwrap().insert(target, dummy_run(true));
+        queue_limited(&daemon, target, "from a limited chat");
+
+        daemon
+            .change(ClientMsg::QueueAdd {
+                session_id: target,
+                text: "mine".into(),
+                source: sc_core::queue::Source::User,
+                id: None,
+            })
+            .unwrap();
+        let q = daemon.log.lock().unwrap().queue(target).unwrap();
+        assert_eq!(
+            q.0.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["mine"]
+        );
+    }
+
+    #[test]
+    fn a_message_read_during_a_turn_gets_the_reply_that_follows() {
+        let daemon = Daemon::new(&tmp("delivered"), None).unwrap();
+        let caller = seed_vm_session(&daemon, "Caller", false, false);
+        let target = seed_vm_session(&daemon, "Worker", false, false);
+        daemon.runs.lock().unwrap().insert(target, dummy_run(false));
+        let (send, key) = send_to_busy(&daemon, caller, target);
+
+        daemon.delivered(target, Provider::Claude, key).unwrap();
+        daemon.emit(target, Provider::Claude, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: target,
+            seq,
+            event: AgentEvent::Text {
+                text: "Read during work".into(),
+            },
+        });
+        daemon.emit(target, Provider::Claude, |seq| ServerMsg::Done {
+            at: sc_core::now(),
+            session_id: target,
+            seq,
+            status: RunStatus::Done,
+        });
+
+        let resp = send.join().unwrap();
+        assert!(resp.ok, "{}", resp.text);
+        assert!(
+            resp.text.contains("reply:\nRead during work"),
+            "{}",
+            resp.text
+        );
+    }
+
+    #[test]
+    fn deleting_the_target_releases_its_waiters() {
+        let daemon = Daemon::new(&tmp("delete-waiter"), None).unwrap();
+        let caller = seed_vm_session(&daemon, "Caller", false, false);
+        let target = seed_vm_session(&daemon, "Worker", false, false);
+        daemon.runs.lock().unwrap().insert(target, dummy_run(false));
+        let (send, _) = send_to_busy(&daemon, caller, target);
+
+        let started = std::time::Instant::now();
+        daemon.delete_session(target, false).unwrap();
+        let resp = send.join().unwrap();
+        assert!(!resp.ok);
+        assert!(resp.text.contains("deleted"), "{}", resp.text);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn helper_chats_are_neither_listed_nor_reachable() {
+        let daemon = Daemon::new(&tmp("helper-target"), None).unwrap();
+        let caller = seed_vm_session(&daemon, "Leader", false, false);
+        let helper = seed_vm_session(&daemon, "Helper", false, false);
+        daemon
+            .log
+            .lock()
+            .unwrap()
+            .set_parent(helper, caller)
+            .unwrap();
+        let token = daemon.chat_link.mint_token(caller, false);
+        let ask = |op| {
+            bridge_call(
+                daemon.bridge_addr(),
+                &BridgeRequest {
+                    token: token.clone(),
+                    op,
+                },
+            )
+        };
+
+        let list = ask(BridgeOp::ListChats {
+            include_archived: true,
+        });
+        assert!(list.ok && !list.text.contains(&helper.to_string()));
+        let send = ask(BridgeOp::SendToChat {
+            target_session_id: helper,
+            message: "hi".into(),
+            wait_seconds: 0,
+        });
+        assert!(!send.ok && send.text.contains("not found"), "{}", send.text);
+        let read = ask(BridgeOp::ReadChat {
+            target_session_id: helper,
+            limit: 5,
+            wait_seconds: 0,
+        });
+        assert!(!read.ok && read.text.contains("not found"), "{}", read.text);
     }
 }

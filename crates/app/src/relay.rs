@@ -86,6 +86,7 @@ pub fn capabilities(
         allow_workflows,
         can_delete: true,
         can_configure: true,
+        allow_chat_link: true,
     }
 }
 
@@ -319,6 +320,26 @@ fn new_session(
     Ok(session)
 }
 
+pub fn computer_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .or_else(|| {
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .and_then(|v| String::from_utf8(v.stdout).ok())
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Computer".into())
+    })
+    .clone()
+}
+
 fn check_model(raw: &str) -> Result<&str, &'static str> {
     let model = raw.trim();
     if model.is_empty()
@@ -353,21 +374,10 @@ pub fn registration(
             id
         }
     };
-    let name = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .ok()
-                .and_then(|v| String::from_utf8(v.stdout).ok())
-        })
-        .unwrap_or_else(|| "Computer".into());
     Ok(ClientMsg::RegisterComputer {
         capabilities,
         computer_id,
-        name: name.trim().into(),
+        name: computer_name(),
     })
 }
 
@@ -954,7 +964,8 @@ mod tests {
     fn relay_sessions_include_archived_owned_local_chats_only() {
         let local_proj = Project::new("/local", Target::Local);
         let vm_proj = Project::new("/vm", Target::Remote { name: "VM".into() });
-        let active = Session::new(&local_proj, Provider::Claude);
+        let mut active = Session::new(&local_proj, Provider::Claude);
+        active.yolo = true;
         let mut archived = Session::new(&local_proj, Provider::Codex);
         archived.archived = true;
         let mut foreign = Session::new(&local_proj, Provider::Claude);
@@ -965,8 +976,10 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].session_id, active.id);
         assert!(!list[0].archived);
+        assert!(list[0].yolo);
         assert_eq!(list[1].session_id, archived.id);
         assert!(list[1].archived);
+        assert!(!list[1].yolo);
 
         let req_id = Uuid::new_v4();
         assert_eq!(

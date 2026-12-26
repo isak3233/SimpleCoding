@@ -108,6 +108,8 @@ fn hostless(workdir: &Path, depth: u32) -> (Server, Uuid) {
         depth,
         timeout: Duration::from_secs(60),
         provider: Some(Provider::Claude),
+        bridge_addr: None,
+        bridge_token: None,
     };
     (Server::new(ctx), session.id)
 }
@@ -140,6 +142,9 @@ fn lists_a_delegate_tool_per_provider_and_ignores_notifications() {
         assert!(names.contains(&format!("delegate_to_{}", p.id())));
     }
     assert!(names.contains(&"get_task_result".to_string()));
+    assert!(names.contains(&"list_chats".to_string()));
+    assert!(names.contains(&"send_to_chat".to_string()));
+    assert!(names.contains(&"read_chat".to_string()));
     assert!(
         s.handle(&json!({"method": "notifications/initialized"}))
             .is_none()
@@ -577,6 +582,311 @@ fn unknown_task_id_is_an_error() {
         json!({"task_id": Uuid::new_v4().to_string(), "wait_seconds": 0}),
     );
     assert!(is_error);
+}
+
+#[test]
+fn helpers_cannot_use_chat_link_tools() {
+    let (mut s, _) = server(&tmp("w"), 1);
+    s.ctx.bridge_addr = Some("127.0.0.1:1".into());
+    s.ctx.bridge_token = Some("tok".into());
+    let target = Uuid::new_v4().to_string();
+
+    for (tool, args) in [
+        ("list_chats", json!({})),
+        ("send_to_chat", json!({"chat_id": target, "message": "hi"})),
+        ("read_chat", json!({"chat_id": target})),
+    ] {
+        let (text, is_error) = call(&s, tool, args);
+        assert!(is_error, "{tool}: {text}");
+        assert!(
+            text.contains("Helpers cannot talk to other chats."),
+            "{tool}: {text}"
+        );
+    }
+}
+
+#[test]
+fn chat_link_rejects_non_loopback_and_missing_bridge() {
+    let (mut s, _) = server(&tmp("w"), 0);
+    let (text, is_error) = call(&s, "list_chats", json!({}));
+    assert!(is_error);
+    assert!(text.contains("not available"), "{text}");
+
+    s.ctx.bridge_addr = Some("8.8.8.8:12345".into());
+    s.ctx.bridge_token = Some("tok".into());
+    let (text, is_error) = call(&s, "list_chats", json!({}));
+    assert!(is_error);
+    assert!(text.contains("non-loopback"), "{text}");
+
+    s.ctx.bridge_addr = Some("0.0.0.0:12345".into());
+    let (text, is_error) = call(&s, "list_chats", json!({}));
+    assert!(is_error);
+    assert!(text.contains("non-loopback"), "{text}");
+
+    // Input validation before dialing bridge.
+    s.ctx.bridge_addr = Some("127.0.0.1:1".into());
+    let (text, is_error) = call(
+        &s,
+        "send_to_chat",
+        json!({"chat_id": "not-a-uuid", "message": "hi"}),
+    );
+    assert!(is_error);
+    assert!(text.contains("Invalid chat_id"), "{text}");
+
+    let (text, is_error) = call(
+        &s,
+        "send_to_chat",
+        json!({"chat_id": Uuid::new_v4().to_string(), "message": "   "}),
+    );
+    assert!(is_error);
+    assert!(text.contains("Missing `message`"), "{text}");
+}
+
+#[test]
+fn server_for_with_bridge_sets_bridge_env_only_when_provided() {
+    let work = tmp("bridge-env");
+    let db = tmp("bridge-db").join("data.db");
+    let run = RunSpec {
+        session_id: Uuid::new_v4(),
+        provider: Provider::Claude,
+        model: None,
+        workdir: work.display().to_string(),
+        prompt: "hi".into(),
+        resume: None,
+        yolo: false,
+        delegation: true,
+        effort: None,
+        instructions: None,
+        edits_only: false,
+        hidden: false,
+        mode: RunMode::Manual,
+    };
+    let exe = Path::new("simplecoding-mcp");
+    setup();
+
+    let plain = server_for(&run, false, exe, &[], &db).unwrap();
+    let plain_env: HashMap<_, _> = plain.env.into_iter().collect();
+    assert!(!plain_env.contains_key(ENV_BRIDGE_ADDR));
+    assert!(!plain_env.contains_key(ENV_BRIDGE_TOKEN));
+
+    let bridged = server_for_with_bridge(
+        &run,
+        false,
+        exe,
+        &[],
+        &db,
+        Some(("127.0.0.1:45678", "secret-tok")),
+    )
+    .unwrap();
+    let bridged_env: HashMap<_, _> = bridged.env.into_iter().collect();
+    assert_eq!(bridged_env[ENV_BRIDGE_ADDR], "127.0.0.1:45678");
+    assert_eq!(bridged_env[ENV_BRIDGE_TOKEN], "secret-tok");
+}
+
+#[test]
+fn server_for_with_bridge_writes_config_file_only_for_claude() {
+    let work = tmp("mcp-cfg");
+    let db = tmp("mcp-cfg-db").join("data.db");
+    let exe = Path::new("simplecoding-mcp");
+    setup();
+
+    for provider in Provider::ALL {
+        let session_id = Uuid::new_v4();
+        let run = RunSpec {
+            session_id,
+            provider,
+            model: None,
+            workdir: work.display().to_string(),
+            prompt: "hi".into(),
+            resume: None,
+            yolo: false,
+            delegation: true,
+            effort: None,
+            instructions: None,
+            edits_only: false,
+            hidden: false,
+            mode: RunMode::Manual,
+        };
+        let server = server_for_with_bridge(
+            &run,
+            false,
+            exe,
+            &[],
+            &db,
+            Some(("127.0.0.1:45678", "secret-tok")),
+        )
+        .unwrap();
+        let expected_path = sc_core::data_dir()
+            .join("mcp")
+            .join(format!("{session_id}.json"));
+        if provider == Provider::Claude {
+            let file = server
+                .config_file
+                .as_ref()
+                .expect("Claude should set config_file");
+            assert_eq!(file, &expected_path);
+            assert!(file.exists(), "Claude config file should be written");
+        } else {
+            assert!(
+                server.config_file.is_none(),
+                "{provider:?} should not set config_file"
+            );
+            assert!(
+                !expected_path.exists(),
+                "{provider:?} should not write bridge token to disk"
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_link_bridge_roundtrip_and_clamping() {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected_token = "per-turn-cap-token-xyz".to_string();
+    let target_id = Uuid::new_v4();
+
+    let seen = Arc::new(Mutex::new(Vec::<BridgeRequest>::new()));
+    let seen_server = seen.clone();
+    let handle = std::thread::spawn(move || {
+        // Expect 5 requests: list_chats, send_to_chat (clamped), read_chat (clamped),
+        // read_chat (defaults), and send_to_chat (ok: false).
+        for idx in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut line).unwrap();
+            let req: BridgeRequest = serde_json::from_str(&line).unwrap();
+            seen_server.lock().unwrap().push(req);
+            let resp = match idx {
+                0 => BridgeResponse {
+                    ok: true,
+                    text: "chat list ok".into(),
+                },
+                1 => BridgeResponse {
+                    ok: true,
+                    text: "reply from peer".into(),
+                },
+                2 => BridgeResponse {
+                    ok: true,
+                    text: "transcript clamped".into(),
+                },
+                3 => BridgeResponse {
+                    ok: true,
+                    text: "transcript default".into(),
+                },
+                _ => BridgeResponse {
+                    ok: false,
+                    text: "Access denied: target chat has Full access enabled".into(),
+                },
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            stream.write_all(out.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let (mut s, _) = server(&tmp("w"), 0);
+    s.ctx.bridge_addr = Some(addr.to_string());
+    s.ctx.bridge_token = Some(expected_token.clone());
+
+    // 1. list_chats
+    let (text, is_error) = call(&s, "list_chats", json!({"include_archived": true}));
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "chat list ok");
+
+    // 2. send_to_chat with wait_seconds > 50 clamped to 50
+    let (text, is_error) = call(
+        &s,
+        "send_to_chat",
+        json!({"chat_id": target_id.to_string(), "message": "  ping  ", "wait_seconds": 999}),
+    );
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "reply from peer");
+
+    // 3. read_chat with limit > 50 and wait_seconds > 50 clamped
+    let (text, is_error) = call(
+        &s,
+        "read_chat",
+        json!({"chat_id": target_id.to_string(), "limit": 500, "wait_seconds": 120}),
+    );
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "transcript clamped");
+
+    // 4. read_chat with defaults (limit 10, wait_seconds 0)
+    let (text, is_error) = call(&s, "read_chat", json!({"chat_id": target_id.to_string()}));
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "transcript default");
+
+    // 5. send_to_chat returning ok: false (default wait_seconds 50)
+    let (text, is_error) = call(
+        &s,
+        "send_to_chat",
+        json!({"chat_id": target_id.to_string(), "message": "blocked"}),
+    );
+    assert!(is_error);
+    assert!(text.contains("Access denied"), "{text}");
+
+    handle.join().unwrap();
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 5);
+    assert_eq!(
+        recorded[0],
+        BridgeRequest {
+            token: expected_token.clone(),
+            op: BridgeOp::ListChats {
+                include_archived: true,
+            },
+        }
+    );
+    assert_eq!(
+        recorded[1],
+        BridgeRequest {
+            token: expected_token.clone(),
+            op: BridgeOp::SendToChat {
+                target_session_id: target_id,
+                message: "ping".into(),
+                wait_seconds: 50,
+            },
+        }
+    );
+    assert_eq!(
+        recorded[2],
+        BridgeRequest {
+            token: expected_token.clone(),
+            op: BridgeOp::ReadChat {
+                target_session_id: target_id,
+                limit: 50,
+                wait_seconds: 50,
+            },
+        }
+    );
+    assert_eq!(
+        recorded[3],
+        BridgeRequest {
+            token: expected_token.clone(),
+            op: BridgeOp::ReadChat {
+                target_session_id: target_id,
+                limit: 10,
+                wait_seconds: 0,
+            },
+        }
+    );
+    assert_eq!(
+        recorded[4],
+        BridgeRequest {
+            token: expected_token,
+            op: BridgeOp::SendToChat {
+                target_session_id: target_id,
+                message: "blocked".into(),
+                wait_seconds: 50,
+            },
+        }
+    );
 }
 
 /// Riktigt test mot inloggade CLI:er (kostar kvot). Kör manuellt:

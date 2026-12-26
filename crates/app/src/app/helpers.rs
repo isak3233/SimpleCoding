@@ -403,6 +403,7 @@ impl App {
                         learns: (false, false),
                         auto_resume: false,
                         quota_gen: None,
+                        _bridge_lease: None,
                     },
                 );
             }

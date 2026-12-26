@@ -171,12 +171,19 @@ impl RunHandle {
     }
 }
 
-/// Tjänsternas egna variabler. Token ger full kontroll över daemonen, så ingen agent
-/// eller annat barnprogram får ärva den.
-const PRIVATE_ENV: [&str; 3] = [
+/// Tjänsternas och MCP-bryggans egna variabler. Token och brygg-capability ger känslig
+/// åtkomst, så ingen agent, hjälpagent eller annat barnprogram får ärva dem oavsiktligt.
+const PRIVATE_ENV: [&str; 10] = [
     "SIMPLECODING_TOKEN",
     "SIMPLECODING_LISTEN",
     "SIMPLECODING_DB",
+    "SIMPLECODING_BRIDGE_ADDR",
+    "SIMPLECODING_BRIDGE_TOKEN",
+    "SIMPLECODING_SESSION",
+    "SIMPLECODING_WORKDIR",
+    "SIMPLECODING_YOLO",
+    "SIMPLECODING_TRUSTED",
+    "SIMPLECODING_DEPTH",
 ];
 
 pub fn clean_env(cmd: &mut Command) -> &mut Command {
@@ -519,6 +526,64 @@ pub fn run_to_end(
         }
     }
     Ok((events, RunStatus::Error))
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn clean_env_strips_service_and_bridge_secrets() {
+        let mut cmd = Command::new("test");
+        clean_env(&mut cmd);
+        let removed: Vec<&OsStr> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        for key in [
+            "SIMPLECODING_TOKEN",
+            "SIMPLECODING_LISTEN",
+            "SIMPLECODING_DB",
+            "SIMPLECODING_BRIDGE_ADDR",
+            "SIMPLECODING_BRIDGE_TOKEN",
+            "SIMPLECODING_SESSION",
+            "SIMPLECODING_WORKDIR",
+            "SIMPLECODING_YOLO",
+            "SIMPLECODING_TRUSTED",
+            "SIMPLECODING_DEPTH",
+        ] {
+            assert!(
+                removed.contains(&OsStr::new(key)),
+                "expected {key} to be removed by clean_env"
+            );
+        }
+    }
+
+    #[test]
+    fn command_runs_clean_env_before_spec_env() {
+        let program = Program {
+            path: "fake-agent".into(),
+            prefix_args: vec![],
+        };
+        let mut spec = CommandSpec::new("fake-agent", vec![]);
+        spec.env = vec![
+            ("SIMPLECODING_BRIDGE_ADDR".into(), "127.0.0.1:43210".into()),
+            ("SIMPLECODING_BRIDGE_TOKEN".into(), "leader-token".into()),
+        ];
+        let cmd = command(&program, &spec, Path::new("."));
+        let envs: std::collections::HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("SIMPLECODING_BRIDGE_ADDR")),
+            Some(&Some(OsStr::new("127.0.0.1:43210")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("SIMPLECODING_BRIDGE_TOKEN")),
+            Some(&Some(OsStr::new("leader-token")))
+        );
+        assert_eq!(envs.get(OsStr::new("SIMPLECODING_TOKEN")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("SIMPLECODING_SESSION")), Some(&None));
+    }
 }
 
 #[cfg(all(test, unix))]

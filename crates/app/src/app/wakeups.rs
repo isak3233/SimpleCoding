@@ -160,7 +160,7 @@ impl App {
             fresh && spec.effort.is_none(),
         );
         match self.start_local(spec, from_phone) {
-            Ok(ctl) => {
+            Ok((ctl, bridge_lease)) => {
                 let _ = self.store.complete_wakeup(id, HOST);
                 // Kedjade automatiska återupptagningar behåller samma telefonbegränsning.
                 let _ = self.store.set_last_turn_from_phone(id, from_phone);
@@ -196,6 +196,7 @@ impl App {
                         learns,
                         auto_resume: true,
                         quota_gen: None,
+                        _bridge_lease: bridge_lease,
                     },
                 );
                 self.hand_over(id);

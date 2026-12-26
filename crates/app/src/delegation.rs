@@ -7,7 +7,12 @@ pub fn db_path() -> std::path::PathBuf {
     sc_core::data_dir().join("simplecoding.db")
 }
 
-pub fn mcp_server(run: &RunSpec, trusted: bool) -> Result<McpServer, String> {
+pub fn mcp_server(
+    run: &RunSpec,
+    trusted: bool,
+    bridge: Option<(&str, &str)>,
+) -> Result<McpServer, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    sc_mcp::server_for(run, trusted, &exe, &["mcp"], &db_path()).map_err(|e| e.to_string())
+    sc_mcp::server_for_with_bridge(run, trusted, &exe, &["mcp"], &db_path(), bridge)
+        .map_err(|e| e.to_string())
 }

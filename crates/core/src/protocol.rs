@@ -19,6 +19,9 @@ pub struct ComputerCapabilities {
     pub can_delete: bool,
     /// `ComputerSettings`, lägen i nya chattar och vilken modell en chat kör på.
     pub can_configure: bool,
+    /// May remote chats send/read messages to/from chats on this computer?
+    #[serde(default)]
+    pub allow_chat_link: bool,
 }
 impl Default for ComputerCapabilities {
     fn default() -> Self {
@@ -31,6 +34,7 @@ impl Default for ComputerCapabilities {
             allow_workflows: false,
             can_delete: false,
             can_configure: false,
+            allow_chat_link: false,
         }
     }
 }
@@ -397,6 +401,32 @@ pub enum ClientMsg {
         id: String,
         content: String,
     },
+    ChatSend {
+        request_id: Uuid,
+        caller_session_id: Uuid,
+        caller_title: String,
+        caller_location: String,
+        caller_full_access: bool,
+        target_session_id: Uuid,
+        message: String,
+        #[serde(default)]
+        wait_seconds: u64,
+    },
+    ChatRead {
+        request_id: Uuid,
+        caller_session_id: Uuid,
+        caller_full_access: bool,
+        target_session_id: Uuid,
+        #[serde(default)]
+        limit: usize,
+        #[serde(default)]
+        wait_seconds: u64,
+    },
+    ComputerChatReply {
+        request_id: Uuid,
+        ok: bool,
+        text: String,
+    },
     /// Vilka publika Firebase-värden ska telefonen använda? Svaret är `ServerMsg::PushConfig`.
     PushConfig,
     /// Push-notiser till den här telefonen. Samma token igen ändrar bara valen.
@@ -665,6 +695,32 @@ pub enum ServerMsg {
         #[serde(default)]
         error: Option<String>,
     },
+    ChatReply {
+        request_id: Uuid,
+        ok: bool,
+        text: String,
+    },
+    ComputerChatSend {
+        request_id: Uuid,
+        caller_session_id: Uuid,
+        caller_title: String,
+        caller_location: String,
+        caller_full_access: bool,
+        session_id: Uuid,
+        message: String,
+        #[serde(default)]
+        wait_seconds: u64,
+    },
+    ComputerChatRead {
+        request_id: Uuid,
+        caller_session_id: Uuid,
+        caller_full_access: bool,
+        session_id: Uuid,
+        #[serde(default)]
+        limit: usize,
+        #[serde(default)]
+        wait_seconds: u64,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -795,10 +851,15 @@ mod tests {
             panic!()
         };
         assert_eq!(capabilities, ComputerCapabilities::default());
-        assert!(capabilities.allow_approvals && !capabilities.allow_yolo);
+        assert!(
+            capabilities.allow_approvals
+                && !capabilities.allow_yolo
+                && !capabilities.allow_chat_link
+        );
         let older: ComputerCapabilities =
             serde_json::from_value(serde_json::json!({"allow_yolo":true})).unwrap();
         assert!(older.allow_approvals);
+        assert!(!older.allow_chat_link);
         let wire = serde_json::json!({"type":"computer_new_chat","computer_id":id,"project_id":id,"provider":"claude","text":"Hello","workdir":"/ignored"});
         let request: ClientMsg = serde_json::from_value(wire).unwrap();
         let encoded = serde_json::to_value(request).unwrap();
@@ -1361,5 +1422,167 @@ mod tests {
             serde_json::from_value::<ClientMsg>(wire).unwrap(),
             reply_text
         );
+    }
+
+    #[test]
+    fn chat_link_protocol_messages_roundtrip() {
+        let request_id = Uuid::new_v4();
+        let caller_session_id = Uuid::new_v4();
+        let target_session_id = Uuid::new_v4();
+
+        let client_cases = [
+            (
+                ClientMsg::ChatSend {
+                    request_id,
+                    caller_session_id,
+                    caller_title: "Frontend".into(),
+                    caller_location: "Local".into(),
+                    caller_full_access: true,
+                    target_session_id,
+                    message: "Please check API".into(),
+                    wait_seconds: 30,
+                },
+                "chat_send",
+            ),
+            (
+                ClientMsg::ChatRead {
+                    request_id,
+                    caller_session_id,
+                    caller_full_access: false,
+                    target_session_id,
+                    limit: 15,
+                    wait_seconds: 5,
+                },
+                "chat_read",
+            ),
+            (
+                ClientMsg::ComputerChatReply {
+                    request_id,
+                    ok: true,
+                    text: "API looks good".into(),
+                },
+                "computer_chat_reply",
+            ),
+        ];
+
+        for (msg, tag) in client_cases {
+            let wire = serde_json::to_value(&msg).unwrap();
+            assert_eq!(wire["type"], tag);
+            assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), msg);
+        }
+
+        let server_cases = [
+            (
+                ServerMsg::ChatReply {
+                    request_id,
+                    ok: false,
+                    text: "Access denied".into(),
+                },
+                "chat_reply",
+            ),
+            (
+                ServerMsg::ComputerChatSend {
+                    request_id,
+                    caller_session_id,
+                    caller_title: "Worker".into(),
+                    caller_location: "VM: dev".into(),
+                    caller_full_access: false,
+                    session_id: target_session_id,
+                    message: "Run tests".into(),
+                    wait_seconds: 50,
+                },
+                "computer_chat_send",
+            ),
+            (
+                ServerMsg::ComputerChatRead {
+                    request_id,
+                    caller_session_id,
+                    caller_full_access: true,
+                    session_id: target_session_id,
+                    limit: 20,
+                    wait_seconds: 0,
+                },
+                "computer_chat_read",
+            ),
+        ];
+
+        for (msg, tag) in server_cases {
+            let wire = serde_json::to_value(&msg).unwrap();
+            assert_eq!(wire["type"], tag);
+            assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
+        }
+
+        // Verify optional fields default to zero when omitted.
+        let min_send: ClientMsg = serde_json::from_value(serde_json::json!({
+            "type": "chat_send",
+            "request_id": request_id,
+            "caller_session_id": caller_session_id,
+            "caller_title": "Main",
+            "caller_location": "Local",
+            "caller_full_access": false,
+            "target_session_id": target_session_id,
+            "message": "hi"
+        }))
+        .unwrap();
+        assert!(matches!(
+            min_send,
+            ClientMsg::ChatSend {
+                wait_seconds: 0,
+                ..
+            }
+        ));
+
+        let min_read: ClientMsg = serde_json::from_value(serde_json::json!({
+            "type": "chat_read",
+            "request_id": request_id,
+            "caller_session_id": caller_session_id,
+            "caller_full_access": false,
+            "target_session_id": target_session_id
+        }))
+        .unwrap();
+        assert!(matches!(
+            min_read,
+            ClientMsg::ChatRead {
+                limit: 0,
+                wait_seconds: 0,
+                ..
+            }
+        ));
+
+        let min_comp_send: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "computer_chat_send",
+            "request_id": request_id,
+            "caller_session_id": caller_session_id,
+            "caller_title": "Main",
+            "caller_location": "Local",
+            "caller_full_access": true,
+            "session_id": target_session_id,
+            "message": "hi"
+        }))
+        .unwrap();
+        assert!(matches!(
+            min_comp_send,
+            ServerMsg::ComputerChatSend {
+                wait_seconds: 0,
+                ..
+            }
+        ));
+
+        let min_comp_read: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "computer_chat_read",
+            "request_id": request_id,
+            "caller_session_id": caller_session_id,
+            "caller_full_access": true,
+            "session_id": target_session_id
+        }))
+        .unwrap();
+        assert!(matches!(
+            min_comp_read,
+            ServerMsg::ComputerChatRead {
+                limit: 0,
+                wait_seconds: 0,
+                ..
+            }
+        ));
     }
 }

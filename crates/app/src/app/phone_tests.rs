@@ -738,3 +738,53 @@ fn vm_workflow_sync() {
     assert!(rx.try_recv().is_err());
     assert_eq!(app.window.get_status_text(), "");
 }
+
+/// Another chat's message in a running turn: its waiter follows it once read, and it never
+/// enters a turn in a chat with Full access.
+#[test]
+fn chat_messages_in_a_running_turn_follow_full_access() {
+    if !in_child("chat_messages_in_a_running_turn_follow_full_access") {
+        return;
+    }
+    let store = Store::in_memory().unwrap();
+    let project = Project::new("/tmp", Target::Local);
+    store.upsert_project(&project).unwrap();
+    let session = Session::new(&project, Provider::Claude);
+    store.upsert_session(&session).unwrap();
+    let id = session.id;
+    let mut app = App::new(MainWindow::new().unwrap(), store, Default::default());
+    app.start_turn(id, "go", "go");
+    let limited = |app: &mut App, text: &str| {
+        let q = app.queued.entry(id).or_default();
+        let key = q.add(text.into(), Source::User);
+        q.mark_no_full_access(key);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.chat_waiters
+            .entry(id)
+            .or_default()
+            .push(crate::chat_link::ChatWaiter {
+                id: Uuid::new_v4(),
+                pending_queue_id: Some(key),
+                before_msg_count: 0,
+                open_assistant_offset: None,
+                tx,
+            });
+        (key, rx)
+    };
+
+    let (key, _read) = limited(&mut app, "read");
+    app.hand_over(id);
+    assert_eq!(app.handed_over(id), ["read"]);
+    app.delivered(id, key);
+    assert!(app.chat_waiters[&id][0].pending_queue_id.is_none());
+
+    app.update_session(id, |s| s.yolo = true);
+    let (_, denied) = limited(&mut app, "denied");
+    app.hand_over(id);
+    assert!(app.texts(id).is_empty());
+    assert_eq!(
+        denied.try_recv(),
+        Ok(crate::chat_link::WaitEvent::AccessDenied)
+    );
+    app.end_run(id);
+}

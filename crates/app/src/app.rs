@@ -93,6 +93,8 @@ struct Running {
     auto_resume: bool,
     /// Generationen när turen först fick kvotfel, så att ett senare stopp avbryter säkerhetsnätet.
     quota_gen: Option<u64>,
+    /// Revokes the per-turn chat-to-chat bridge token automatically when dropped.
+    _bridge_lease: Option<crate::chat_link::BridgeLease>,
 }
 
 /// En pågående sidoagentkörning för en chat.
@@ -184,6 +186,10 @@ pub struct App {
     pub(crate) quitting: bool,
     #[cfg(test)]
     pub(crate) quota_probe: Option<TestQuotaProbe>,
+    /// Loopback TCP-brygga för chat-till-chat-kommunikation.
+    pub(crate) chat_bridge: Option<std::sync::Arc<crate::chat_link::ChatBridge>>,
+    /// Bakgrundstrådar som väntar på att en lokal chattur ska bli klar.
+    pub(crate) chat_waiters: HashMap<Uuid, Vec<crate::chat_link::ChatWaiter>>,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -274,6 +280,8 @@ impl App {
             quitting: false,
             #[cfg(test)]
             quota_probe: None,
+            chat_bridge: crate::chat_link::ChatBridge::start().ok(),
+            chat_waiters: HashMap::new(),
         };
         let _ = app.store.release_claimed_wakeups(wakeups::HOST);
         app.restore_zoom();
@@ -364,6 +372,17 @@ impl App {
             .iter()
             .find(|s| s.id == id)
             .or_else(|| self.helper_sessions.get(&id))
+    }
+
+    pub(crate) fn project_name(&self, project_id: Uuid) -> Option<&str> {
+        self.projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.as_str())
+    }
+
+    pub(crate) fn is_chat_running(&self, id: Uuid) -> bool {
+        self.runs.contains_key(&id)
     }
 
     pub fn current_session(&self) -> Option<&Session> {
@@ -565,6 +584,7 @@ impl App {
         self.queued.remove(&id);
         self.save_queue(id);
         self.flows.remove(&id);
+        self.chat_waiters.remove(&id);
         let was_current = self.current.is_some();
         self.forget_helpers(id);
         // Var en av hjälpagenterna öppen visas en annan chat.
@@ -998,6 +1018,7 @@ impl App {
                 "Full access will be off from your next message."
             },
         );
+        crate::remote::refresh_relay(self);
         self.refresh_sidebar();
     }
 
@@ -1147,9 +1168,9 @@ impl App {
                 }
             }
         }
-        let started = self.start_spec(&session.target, spec, phone);
+        let started = self.start_spec_with_lease(&session.target, spec, phone);
         match started {
-            Ok(ctl) => {
+            Ok((ctl, bridge_lease)) => {
                 self.runs.insert(
                     id,
                     Running {
@@ -1159,6 +1180,7 @@ impl App {
                         learns,
                         auto_resume: false,
                         quota_gen: None,
+                        _bridge_lease: bridge_lease,
                     },
                 );
                 self.hand_over(id);
@@ -1190,23 +1212,54 @@ impl App {
         spec: RunSpec,
         phone: bool,
     ) -> Result<RunCtl, String> {
+        debug_assert!(
+            !spec.delegation,
+            "start_spec drops local BridgeLease; use start_turn for delegation"
+        );
+        self.start_spec_with_lease(target, spec, phone)
+            .map(|(ctl, _lease)| ctl)
+    }
+
+    fn start_spec_with_lease(
+        &mut self,
+        target: &Target,
+        spec: RunSpec,
+        phone: bool,
+    ) -> Result<(RunCtl, Option<crate::chat_link::BridgeLease>), String> {
         match target {
             Target::Local => self.start_local(spec, phone),
             Target::Remote { name } => {
                 let name = name.clone();
-                crate::remote::start(self, &name, spec).map(RunCtl::Remote)
+                crate::remote::start(self, &name, spec).map(|r| (RunCtl::Remote(r), None))
             }
         }
     }
 
-    fn start_local(&mut self, spec: RunSpec, phone: bool) -> Result<RunCtl, String> {
+    fn start_local(
+        &mut self,
+        spec: RunSpec,
+        phone: bool,
+    ) -> Result<(RunCtl, Option<crate::chat_link::BridgeLease>), String> {
         // En hjälpagent ärver förtroendet för mappen som uppgiften gavs i.
         let trusted = self.store.folder_trusted(&spec.workdir)
             || (self.parent_of(spec.session_id).is_some()
                 && matches!(self.store.task(spec.session_id), Ok(Some(t))
                     if self.store.folder_trusted(&t.workdir)));
+        let mut bridge_lease = None;
         let mcp = if spec.delegation {
-            crate::delegation::mcp_server(&spec, trusted).ok()
+            let lease = self
+                .chat_bridge
+                .as_ref()
+                .map(|b| b.mint_lease(spec.session_id, spec.yolo));
+            let bridge = match (&self.chat_bridge, &lease) {
+                (Some(b), Some(l)) => Some((b.addr(), l.token())),
+                _ => None,
+            };
+            let server = crate::delegation::mcp_server(&spec, trusted, bridge).ok();
+            if server.is_some() {
+                bridge_lease = lease;
+            }
+            server
         } else {
             None
         };
@@ -1223,7 +1276,7 @@ impl App {
         let handle = sc_adapters::spawn_turn(permissions, &spec, mcp, move |out| {
             post(move |app| app.on_output(id, out))
         })?;
-        Ok(RunCtl::Local(handle))
+        Ok((RunCtl::Local(handle), bridge_lease))
     }
 
     /// VM:en som chatten kör på. `None` för lokala chattar.
@@ -1406,6 +1459,9 @@ impl App {
                     self.save_card(id);
                 }
                 self.persist(&msgs);
+                if matches!(e, AgentEvent::ApprovalRequested { .. }) {
+                    crate::chat_link::notify_approval_requested(self, id);
+                }
             }
             RunOutput::Exit(status) => {
                 let msgs = self.transcript(id).finish_at(seq, status);
@@ -1422,6 +1478,7 @@ impl App {
                 let turn_limits = self.turn_limits.remove(&id).unwrap_or_default();
                 self.unsend(id);
                 self.update_session(id, |s| s.status = status);
+                crate::chat_link::notify_turn_done(self, id, status);
                 if seq.is_none()
                     && self
                         .session(id)
@@ -1688,6 +1745,7 @@ impl App {
                 learns: (false, false),
                 auto_resume: false,
                 quota_gen: None,
+                _bridge_lease: None,
             },
         );
         if self.current == Some(id) {
