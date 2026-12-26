@@ -65,6 +65,17 @@ impl EventLog {
         )?;
         Ok(())
     }
+    pub(super) fn is_paused(&self, id: Uuid) -> anyhow::Result<bool> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT paused FROM sessions WHERE session_id=?",
+                [id.to_string()],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
     pub(super) fn template(&self, id: Uuid) -> anyhow::Result<Option<RunSpec>> {
         let row = self
             .0
@@ -108,6 +119,7 @@ impl EventLog {
                 mode: RunMode::Manual,
             }
         };
+        spec.yolo |= yolo;
         spec.resume = resume.or(spec.resume);
         Ok(Some(spec))
     }
@@ -181,6 +193,16 @@ impl Daemon {
         });
         Ok(())
     }
+    /// Drops what chats without Full access queued for a chat that has it, and tells their
+    /// waiters. What a turn already holds cannot be taken back. The caller saves the queue.
+    fn drop_limited(&self, id: Uuid, q: &mut Queue) -> bool {
+        let dropped = !q.drop_no_full_access().is_empty();
+        if dropped {
+            self.chat_link
+                .notify_waiters(id, chat_link::WaitSignal::AccessDenied);
+        }
+        dropped
+    }
     /// Lägger in köade meddelanden i Claudes pågående tur. De står kvar i kön tills
     /// turen bekräftat att den läst dem (`delivered`).
     fn hand_over(&self, id: Uuid, run: &Run, q: &mut Queue) -> anyhow::Result<bool> {
@@ -188,13 +210,17 @@ impl Daemon {
         // turen får ändra filer. Den väntar och startar en plan-tur. Samma sak när Full
         // access stängts av under en tur med det.
         let template = self.log.lock().unwrap().template(id)?;
+        let full_setting = template.as_ref().is_some_and(|t| t.yolo);
         let hold = template.is_some_and(|t| {
             (run.mode != RunMode::Plan && t.mode == RunMode::Plan) || (run.yolo && !t.yolo)
         });
         if run.provider != sc_core::Provider::Claude || run.compact || hold {
             return Ok(false);
         }
-        let mut changed = false;
+        // Full access now, in this turn or in the chat's setting: nothing that a chat without
+        // it queued may go in.
+        let full = run.yolo || full_setting;
+        let mut changed = full && self.drop_limited(id, q);
         for m in q.0.iter_mut().filter(|m| !m.sent) {
             if !run.handle.inject_queued(m.id, &m.text_during_work()) {
                 break;
@@ -273,6 +299,22 @@ impl Daemon {
             eprintln!("Queue: {e}");
         }
     }
+    /// Atomically enqueues a chat-to-chat message while the caller holds `self.runs`.
+    pub(super) fn enqueue_chat_locked(
+        &self,
+        _runs: &HashMap<Uuid, Run>,
+        session_id: Uuid,
+        text: String,
+        no_full_access: bool,
+    ) -> anyhow::Result<Uuid> {
+        let mut q = self.log.lock().unwrap().queue(session_id)?;
+        let queue_id = q.add(text, Source::User);
+        if no_full_access {
+            q.mark_no_full_access(queue_id);
+        }
+        self.save(session_id, q)?;
+        Ok(queue_id)
+    }
     pub(super) fn change(self: &Arc<Self>, msg: ClientMsg) -> anyhow::Result<()> {
         let mut runs = self.runs.lock().unwrap();
         let id = match &msg {
@@ -294,7 +336,10 @@ impl Daemon {
                 {
                     r.restart = None;
                 }
-                return self.save(id, q);
+                self.save(id, q)?;
+                self.chat_link
+                    .notify_waiters(id, chat_link::WaitSignal::QueueChanged);
+                return Ok(());
             }
             ClientMsg::QueueAdd {
                 text,
@@ -324,6 +369,28 @@ impl Daemon {
             _ => return Ok(()),
         };
         if let Some(r) = runs.get_mut(&id) {
+            let full = r.yolo
+                || self
+                    .log
+                    .lock()
+                    .unwrap()
+                    .template(id)?
+                    .is_some_and(|t| t.yolo);
+            // What a chat without Full access queued is neither injected nor forced here.
+            if let Some(key) = key
+                && full
+                && q.0
+                    .iter()
+                    .any(|m| m.id == key && m.no_full_access && !m.sent)
+            {
+                q.remove(key);
+                if r.restart == Some(key) {
+                    r.restart = None;
+                }
+                self.chat_link
+                    .notify_waiters(id, chat_link::WaitSignal::AccessDenied);
+                return self.save(id, q);
+            }
             if r.provider == sc_core::Provider::Claude {
                 self.hand_over(id, r, &mut q)?;
                 if force
@@ -341,11 +408,23 @@ impl Daemon {
             }
             return self.save(id, q);
         }
-        if force
-            && let Some(key) = key
-            && !q.force(key)
-        {
-            return Ok(());
+        if force && let Some(key) = key {
+            let template_yolo = self
+                .log
+                .lock()
+                .unwrap()
+                .template(id)?
+                .is_some_and(|t| t.yolo);
+            if template_yolo && q.0.iter().any(|m| m.id == key && m.no_full_access) {
+                q.remove(key);
+                self.save(id, q)?;
+                self.chat_link
+                    .notify_waiters(id, chat_link::WaitSignal::AccessDenied);
+                return Ok(());
+            }
+            if !q.force(key) {
+                return Ok(());
+            }
         }
         self.save(id, q)?;
         self.advance(&mut runs, id, force)
@@ -356,28 +435,28 @@ impl Daemon {
         id: Uuid,
         force: bool,
     ) -> anyhow::Result<()> {
-        let mut q = self.log.lock().unwrap().queue(id)?;
-        let Some(m) = q.take_next() else {
+        let (mut q, paused, spec) = {
+            let log = self.log.lock().unwrap();
+            let q = log.queue(id)?;
+            if q.is_empty() {
+                return Ok(());
+            }
+            let paused = log.is_paused(id)?;
+            let spec = log.template(id)?;
+            (q, paused, spec)
+        };
+        let Some(mut spec) = spec else {
             return Ok(());
         };
-        let log = self.log.lock().unwrap();
-        if !force
-            && log
-                .0
-                .query_row(
-                    "SELECT paused FROM sessions WHERE session_id=?",
-                    [id.to_string()],
-                    |r| r.get::<_, bool>(0),
-                )
-                .optional()?
-                .unwrap_or(false)
-        {
+        if spec.yolo && self.drop_limited(id, &mut q) {
+            self.save(id, q.clone())?;
+        }
+        if !force && paused {
             return Ok(());
         }
-        let Some(mut spec) = log.template(id)? else {
+        let Some((_, m)) = q.take_sendable_for(true, spec.yolo) else {
             return Ok(());
         };
-        drop(log);
         spec.prompt = m.text;
         let provider = spec.provider;
         match self.start_locked(spec, runs, None) {

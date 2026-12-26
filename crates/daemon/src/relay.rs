@@ -3,13 +3,22 @@
 use super::Daemon;
 use sc_core::protocol::{ClientMsg as C, ComputerInfo, ServerMsg as S, SessionInfo};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+pub(super) struct OnlineComputerSession {
+    pub computer_id: Uuid,
+    pub computer_name: String,
+    pub allow_chat_link: bool,
+    pub session: SessionInfo,
+}
 
 #[derive(Default)]
 pub(super) struct Hub {
     peers: HashMap<Uuid, Peer>,
     computers: HashMap<Uuid, Computer>,
+    on_computer_offline: Option<Arc<dyn Fn(Uuid) + Send + Sync>>,
 }
 struct Peer {
     tx: mpsc::Sender<S>,
@@ -90,11 +99,85 @@ impl Hub {
             );
         }
     }
+    pub fn set_on_computer_offline(&mut self, cb: impl Fn(Uuid) + Send + Sync + 'static) {
+        self.on_computer_offline = Some(Arc::new(cb));
+    }
+
+    pub fn online_computer_sessions(&self) -> Vec<(Uuid, String, Vec<SessionInfo>)> {
+        let mut out: Vec<_> = self
+            .computers
+            .values()
+            .filter(|c| c.info.online && c.owner.is_some())
+            .map(|c| (c.info.computer_id, c.info.name.clone(), c.sessions.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    pub fn find_online_computer_for_session(
+        &self,
+        session_id: Uuid,
+    ) -> Option<OnlineComputerSession> {
+        for c in self
+            .computers
+            .values()
+            .filter(|c| c.info.online && c.owner.is_some())
+        {
+            if let Some(session) = c.sessions.iter().find(|s| s.session_id == session_id) {
+                return Some(OnlineComputerSession {
+                    computer_id: c.info.computer_id,
+                    computer_name: c.info.name.clone(),
+                    allow_chat_link: c.info.capabilities.allow_chat_link,
+                    session: session.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn computer_owner(&self, computer_id: Uuid) -> Option<Uuid> {
+        self.computers
+            .get(&computer_id)
+            .filter(|c| c.info.online)
+            .and_then(|c| c.owner)
+    }
+
+    pub fn send_to_computer(&mut self, computer_id: Uuid, msg: S) -> bool {
+        let Some(owner) = self.computer_owner(computer_id) else {
+            return false;
+        };
+        let Some(peer) = self.peers.get(&owner) else {
+            return false;
+        };
+        if peer.tx.try_send(msg).is_ok() {
+            true
+        } else {
+            self.disconnect(owner);
+            false
+        }
+    }
+
+    pub fn computer_id_for_owner(&self, peer_id: Uuid) -> Option<Uuid> {
+        self.computers
+            .values()
+            .find(|c| c.info.online && c.owner == Some(peer_id))
+            .map(|c| c.info.computer_id)
+    }
+
     fn unregister(&mut self, id: Uuid) {
-        if let Some(c) = self.computers.values_mut().find(|c| c.owner == Some(id)) {
+        let offline_id = if let Some(c) = self.computers.values_mut().find(|c| c.owner == Some(id))
+        {
             c.owner = None;
             c.info.online = false;
             c.info.last_seen = sc_core::now();
+            Some(c.info.computer_id)
+        } else {
+            None
+        };
+        if let Some(computer_id) = offline_id {
+            if let Some(cb) = &self.on_computer_offline {
+                cb(computer_id);
+            }
             self.announce(None);
         }
     }

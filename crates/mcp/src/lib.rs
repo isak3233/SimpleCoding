@@ -6,12 +6,17 @@
 //! samma SQLite-databas som appen läser, så att de syns som kort i chatten.
 
 use anyhow::Result;
+use sc_core::chat_link::{
+    BridgeOp, BridgeRequest, BridgeResponse, DEFAULT_READ_LIMIT, MAX_READ_LIMIT,
+    MAX_WAIT_SECS as BRIDGE_MAX_WAIT_SECS,
+};
 use sc_core::protocol::RunSpec;
 use sc_core::{McpServer, Provider, RunMode, RunStatus, Task};
 use sc_store::{Store, TaskRequest};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +32,8 @@ pub const ENV_MODE: &str = "SIMPLECODING_MODE";
 pub const ENV_TRUSTED: &str = "SIMPLECODING_TRUSTED";
 pub const ENV_DEPTH: &str = "SIMPLECODING_DEPTH";
 pub const ENV_PROVIDER: &str = "SIMPLECODING_PROVIDER";
+pub const ENV_BRIDGE_ADDR: &str = "SIMPLECODING_BRIDGE_ADDR";
+pub const ENV_BRIDGE_TOKEN: &str = "SIMPLECODING_BRIDGE_TOKEN";
 
 /// Högst så många hjälpagenter samtidigt per ledare.
 pub const MAX_CONCURRENT: usize = 3;
@@ -72,11 +79,16 @@ pub struct Context {
     pub timeout: Duration,
     /// Ledarens egen leverantör (för att markera "you" i `list_agents`).
     pub provider: Option<Provider>,
+    /// Loopback TCP address (`127.0.0.1:<port>`) for the chat-to-chat bridge.
+    pub bridge_addr: Option<String>,
+    /// Per-turn capability token for the chat-to-chat bridge.
+    pub bridge_token: Option<String>,
 }
 
 impl Context {
     pub fn from_env() -> Result<Context> {
         let var = |k: &str| std::env::var(k).map_err(|_| anyhow::anyhow!("Missing {k}"));
+        let opt = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         Ok(Context {
             db: var(ENV_DB)?.into(),
             session_id: Uuid::parse_str(&var(ENV_SESSION)?)?,
@@ -99,6 +111,8 @@ impl Context {
             provider: std::env::var(ENV_PROVIDER)
                 .ok()
                 .and_then(|v| Provider::from_id(&v)),
+            bridge_addr: opt(ENV_BRIDGE_ADDR),
+            bridge_token: opt(ENV_BRIDGE_TOKEN),
         })
     }
 
@@ -118,6 +132,12 @@ impl Context {
         ];
         if let Some(p) = self.provider {
             env.push((ENV_PROVIDER.into(), p.id().into()));
+        }
+        if let Some(addr) = &self.bridge_addr {
+            env.push((ENV_BRIDGE_ADDR.into(), addr.clone()));
+        }
+        if let Some(token) = &self.bridge_token {
+            env.push((ENV_BRIDGE_TOKEN.into(), token.clone()));
         }
         env
     }
@@ -139,6 +159,18 @@ pub fn server_for(
     exe_args: &[&str],
     db: &Path,
 ) -> Result<McpServer> {
+    server_for_with_bridge(run, trusted, exe, exe_args, db, None)
+}
+
+/// Bygger MCP-serverkonfigurationen för en tur, med valfri chat-till-chat-brygga.
+pub fn server_for_with_bridge(
+    run: &RunSpec,
+    trusted: bool,
+    exe: &Path,
+    exe_args: &[&str],
+    db: &Path,
+    bridge: Option<(&str, &str)>,
+) -> Result<McpServer> {
     let ctx = Context {
         db: db.to_path_buf(),
         session_id: run.session_id,
@@ -149,6 +181,8 @@ pub fn server_for(
         depth: 0,
         timeout: Duration::ZERO,
         provider: Some(run.provider),
+        bridge_addr: bridge.map(|(addr, _)| addr.to_string()),
+        bridge_token: bridge.map(|(_, token)| token.to_string()),
     };
     let mut server = McpServer {
         command: exe.display().to_string(),
@@ -156,11 +190,13 @@ pub fn server_for(
         env: ctx.env(),
         config_file: None,
     };
-    let dir = sc_core::data_dir().join("mcp");
-    sc_core::private::own_dir(&dir)?;
-    let file = dir.join(format!("{}.json", run.session_id));
-    sc_core::private::write(&file, server.claude_config_json())?;
-    server.config_file = Some(file);
+    if run.provider == Provider::Claude {
+        let dir = sc_core::data_dir().join("mcp");
+        sc_core::private::own_dir(&dir)?;
+        let file = dir.join(format!("{}.json", run.session_id));
+        sc_core::private::write(&file, server.claude_config_json())?;
+        server.config_file = Some(file);
+    }
     Ok(server)
 }
 
@@ -254,6 +290,45 @@ fn tools() -> Value {
                     "description": "Set to true to cancel any pending wake-up for this chat."
                 }
             }
+        }
+    }));
+    tools.push(json!({
+        "name": "list_chats",
+        "description": "List other SimpleCoding chats (both local and on connected VMs) with their chat_id, location, title, project, full_access status, running status, and whether this chat is allowed to talk to them.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_archived": {
+                    "type": "boolean",
+                    "description": "Include archived chats (default false)"
+                }
+            }
+        }
+    }));
+    tools.push(json!({
+        "name": "send_to_chat",
+        "description": "Send a message to another SimpleCoding chat (local or on a VM) by its chat_id and optionally wait up to wait_seconds (0-50, default 50) for its reply. A chat without Full access cannot talk to a chat with Full access. If another chat sent you a message and is waiting for your reply, answer in your normal response instead of calling send_to_chat back.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "chat_id": {"type": "string", "description": "Target chat_id (UUID from list_chats)"},
+                "message": {"type": "string", "description": "Message to send to the target chat"},
+                "wait_seconds": {"type": "integer", "description": "Seconds to wait for a reply, 0-50 (default 50)"}
+            },
+            "required": ["chat_id", "message"]
+        }
+    }));
+    tools.push(json!({
+        "name": "read_chat",
+        "description": "Read recent messages and status from another SimpleCoding chat by its chat_id, optionally waiting up to wait_seconds (0-50, default 0) if it is currently running. A chat without Full access cannot read a chat with Full access.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "chat_id": {"type": "string", "description": "Target chat_id (UUID from list_chats)"},
+                "limit": {"type": "integer", "description": "Maximum number of recent messages to return, 1-50 (default 10)"},
+                "wait_seconds": {"type": "integer", "description": "Seconds to wait if the chat is currently running, 0-50 (default 0)"}
+            },
+            "required": ["chat_id"]
         }
     }));
     json!({ "tools": tools })
@@ -359,6 +434,30 @@ fn remove_worktree(top: &str, path: &str, branch: &str) {
 
 fn clamp_wait(v: &Value) -> Duration {
     Duration::from_secs(v.as_u64().unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS))
+}
+
+fn clamp_bridge_wait(v: &Value, default: u64) -> u64 {
+    if let Some(n) = v.as_u64() {
+        n.min(BRIDGE_MAX_WAIT_SECS)
+    } else if let Some(n) = v.as_i64() {
+        n.clamp(0, BRIDGE_MAX_WAIT_SECS as i64) as u64
+    } else {
+        default
+    }
+}
+
+fn clamp_read_limit(v: &Value) -> usize {
+    if let Some(n) = v.as_u64() {
+        usize::try_from(n)
+            .unwrap_or(usize::MAX)
+            .clamp(1, MAX_READ_LIMIT)
+    } else if let Some(n) = v.as_i64() {
+        usize::try_from(n.max(1))
+            .unwrap_or(usize::MAX)
+            .clamp(1, MAX_READ_LIMIT)
+    } else {
+        DEFAULT_READ_LIMIT
+    }
 }
 
 /// Förklarar tidsgränsen först, och behåller det som hjälpagenten hann svara.
@@ -552,6 +651,9 @@ impl Server {
                 "list_agents" => self.list_agents(),
                 "get_task_result" => self.get_task_result(args),
                 "resume_later" => self.resume_later(args),
+                "list_chats" => self.list_chats(args),
+                "send_to_chat" => self.send_to_chat(args),
+                "read_chat" => self.read_chat(args),
                 _ => Err(anyhow::anyhow!("unknown tool {name}")),
             }
         };
@@ -922,6 +1024,97 @@ impl Server {
         let id = Uuid::parse_str(args["task_id"].as_str().unwrap_or_default())
             .map_err(|_| anyhow::anyhow!("invalid task_id"))?;
         self.wait_for(id, clamp_wait(&args["wait_seconds"]))
+    }
+
+    fn list_chats(&self, args: &Value) -> Result<String> {
+        if self.ctx.depth > 0 {
+            anyhow::bail!("Helpers cannot talk to other chats.");
+        }
+        let include_archived = args["include_archived"].as_bool().unwrap_or(false);
+        self.call_bridge(BridgeOp::ListChats { include_archived }, 0)
+    }
+
+    fn send_to_chat(&self, args: &Value) -> Result<String> {
+        if self.ctx.depth > 0 {
+            anyhow::bail!("Helpers cannot talk to other chats.");
+        }
+        let target_session_id =
+            Uuid::parse_str(args["chat_id"].as_str().unwrap_or_default().trim())
+                .map_err(|_| anyhow::anyhow!("Invalid chat_id (expected UUID)."))?;
+        let message = args["message"].as_str().unwrap_or_default().trim();
+        if message.is_empty() {
+            anyhow::bail!("Missing `message`.");
+        }
+        let wait_seconds = clamp_bridge_wait(&args["wait_seconds"], BRIDGE_MAX_WAIT_SECS);
+        self.call_bridge(
+            BridgeOp::SendToChat {
+                target_session_id,
+                message: message.to_string(),
+                wait_seconds,
+            },
+            wait_seconds,
+        )
+    }
+
+    fn read_chat(&self, args: &Value) -> Result<String> {
+        if self.ctx.depth > 0 {
+            anyhow::bail!("Helpers cannot talk to other chats.");
+        }
+        let target_session_id =
+            Uuid::parse_str(args["chat_id"].as_str().unwrap_or_default().trim())
+                .map_err(|_| anyhow::anyhow!("Invalid chat_id (expected UUID)."))?;
+        let limit = clamp_read_limit(&args["limit"]);
+        let wait_seconds = clamp_bridge_wait(&args["wait_seconds"], 0);
+        self.call_bridge(
+            BridgeOp::ReadChat {
+                target_session_id,
+                limit,
+                wait_seconds,
+            },
+            wait_seconds,
+        )
+    }
+
+    fn call_bridge(&self, op: BridgeOp, wait_secs: u64) -> Result<String> {
+        let (Some(addr_str), Some(token)) = (
+            self.ctx.bridge_addr.as_deref().filter(|s| !s.is_empty()),
+            self.ctx.bridge_token.as_deref().filter(|s| !s.is_empty()),
+        ) else {
+            anyhow::bail!("Chat-to-chat bridge is not available in this session.");
+        };
+        let addr: SocketAddr = addr_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid chat-to-chat bridge address."))?;
+        if !addr.ip().is_loopback() {
+            anyhow::bail!("Refusing to connect to non-loopback bridge address.");
+        }
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .map_err(|e| anyhow::anyhow!("Could not connect to chat-to-chat bridge: {e}"))?;
+        let io_timeout = Duration::from_secs(wait_secs.saturating_add(25));
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
+
+        let req = BridgeRequest {
+            token: token.to_string(),
+            op,
+        };
+        let mut payload = serde_json::to_string(&req)?;
+        payload.push('\n');
+        stream.write_all(payload.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            anyhow::bail!("Chat-to-chat bridge closed the connection without a response.");
+        }
+        let resp: BridgeResponse = serde_json::from_str(&line)?;
+        if resp.ok {
+            Ok(resp.text)
+        } else {
+            anyhow::bail!("{}", resp.text)
+        }
     }
 
     /// Väntar tills uppgiften är klar eller tiden gått, och beskriver läget.

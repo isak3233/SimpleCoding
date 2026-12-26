@@ -838,6 +838,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         allow_workflows: false,
         can_delete: true,
         can_configure: true,
+        allow_chat_link: false,
     };
     let hosts = [
         studio,

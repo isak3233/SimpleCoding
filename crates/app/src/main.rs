@@ -5,6 +5,7 @@ mod activity;
 mod agents;
 mod app;
 mod chat;
+mod chat_link;
 mod commands;
 mod delegation;
 mod desktop;

@@ -73,6 +73,13 @@ echo 1.0
             .env("SIMPLECODING_TOKEN", "service-secret")
             .env("SIMPLECODING_LISTEN", "service-listen")
             .env("SIMPLECODING_DB", "service-db")
+            .env("SIMPLECODING_BRIDGE_ADDR", "service-bridge-addr")
+            .env("SIMPLECODING_BRIDGE_TOKEN", "service-bridge-token")
+            .env("SIMPLECODING_SESSION", "service-session")
+            .env("SIMPLECODING_WORKDIR", "service-workdir")
+            .env("SIMPLECODING_YOLO", "service-yolo")
+            .env("SIMPLECODING_TRUSTED", "service-trusted")
+            .env("SIMPLECODING_DEPTH", "service-depth")
             .status()
             .unwrap();
         assert!(status.success());
@@ -102,14 +109,26 @@ echo 1.0
     let _ = sc_adapters::usage::probe_local();
     clean(&fs::read_to_string(&log).unwrap());
 
-    // agy:s MCP-server ärver miljön och behöver chattens databas, inte tjänstens.
+    // agy:s MCP-server ärver miljön och behöver chattens databas och brygga, inte tjänstens.
     let mcp = McpServer {
-        env: vec![("SIMPLECODING_DB".into(), "chat-db".into())],
+        env: vec![
+            ("SIMPLECODING_DB".into(), "chat-db".into()),
+            ("SIMPLECODING_BRIDGE_ADDR".into(), "127.0.0.1:45678".into()),
+            ("SIMPLECODING_BRIDGE_TOKEN".into(), "chat-bridge-tok".into()),
+        ],
         ..Default::default()
     };
     let (_, env) = turn(&spec(Provider::Antigravity, dir.path()), Some(mcp), false);
     clean(&env);
     assert!(env.contains("SIMPLECODING_DB=chat-db"), "{env}");
+    assert!(
+        env.contains("SIMPLECODING_BRIDGE_ADDR=127.0.0.1:45678"),
+        "{env}"
+    );
+    assert!(
+        env.contains("SIMPLECODING_BRIDGE_TOKEN=chat-bridge-tok"),
+        "{env}"
+    );
 
     let ignored = |args: &str| args.contains("--setting-sources=user");
     let mut run = spec(Provider::Claude, dir.path());

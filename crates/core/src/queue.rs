@@ -25,6 +25,9 @@ pub struct QueuedMessage {
     /// gränssnittet visar det som "Sending…".
     #[serde(default)]
     pub sent: bool,
+    /// Queued by a non-Full-access chat; must never run if the target chat later enables Full access.
+    #[serde(default)]
+    pub no_full_access: bool,
 }
 impl QueuedMessage {
     pub fn badge(&self) -> &'static str {
@@ -39,7 +42,11 @@ impl QueuedMessage {
     /// Texten till en agent som redan arbetar. Chatten visar `text`.
     pub fn text_during_work(&self) -> String {
         // Ett CLI-kommando fungerar bara om det är hela texten.
-        if self.source == Source::Side || self.text.trim_start().starts_with('/') {
+        // Another chat's message is not from the user, so it asks for no answer to them.
+        if self.source == Source::Side
+            || self.text.trim_start().starts_with('/')
+            || self.text.starts_with(crate::chat_link::INCOMING_PREFIX)
+        {
             return self.text.clone();
         }
         format!("{}\n\n{ANSWER_FIRST}", self.text)
@@ -98,6 +105,7 @@ impl Queue {
             created_at: crate::now(),
             from_phone: false,
             sent: false,
+            no_full_access: false,
         });
     }
     /// Användaren tar bort meddelandet. Ett överlämnat går inte att ta tillbaka.
@@ -163,13 +171,42 @@ impl Queue {
     }
     /// Nästa meddelande och dess plats. Telefonens hoppas över om de inte får skickas nu.
     pub fn take_sendable(&mut self, phone: bool) -> Option<(usize, QueuedMessage)> {
-        let i = self.0.iter().position(|m| phone || !m.from_phone)?;
+        self.take_sendable_for(phone, false)
+    }
+    /// Next sendable message and its index, skipping phone items when `!phone` and
+    /// `no_full_access` items when the target chat has Full access enabled.
+    pub fn take_sendable_for(
+        &mut self,
+        phone: bool,
+        target_full_access: bool,
+    ) -> Option<(usize, QueuedMessage)> {
+        let i = self.0.iter().position(|m| {
+            !((!phone && m.from_phone) || (target_full_access && m.no_full_access))
+        })?;
         Some((i, self.0.remove(i)))
     }
     pub fn mark_from_phone(&mut self, id: Uuid) {
         for m in self.0.iter_mut().filter(|m| m.id == id) {
             m.from_phone = true;
         }
+    }
+    pub fn mark_no_full_access(&mut self, id: Uuid) {
+        for m in self.0.iter_mut().filter(|m| m.id == id) {
+            m.no_full_access = true;
+        }
+    }
+    /// Removes what chats without Full access queued, for a chat that has it, and returns
+    /// their ids. A message already handed to a turn is beyond recall and stays.
+    pub fn drop_no_full_access(&mut self) -> Vec<Uuid> {
+        let mut dropped = Vec::new();
+        self.0.retain(|m| {
+            let keep = m.sent || !m.no_full_access;
+            if !keep {
+                dropped.push(m.id);
+            }
+            keep
+        });
+        dropped
     }
     pub fn force(&mut self, id: Uuid) -> bool {
         let Some(item) = self.remove(id) else {
@@ -262,5 +299,53 @@ mod tests {
         assert_eq!(q.remove(b).unwrap().source, Source::Side);
         assert_eq!(q.take_next().unwrap().id, a);
         assert_eq!(q.take_next(), None);
+    }
+    #[test]
+    fn dropping_limited_messages_spares_those_a_turn_already_holds() {
+        let mut q = Queue::default();
+        let held = q.add("[Message from chat \"a\"]\nhi".into(), Source::User);
+        let waiting = q.add("waiting".into(), Source::User);
+        let mine = q.add("mine".into(), Source::User);
+        q.mark_no_full_access(held);
+        q.mark_no_full_access(waiting);
+        // Another chat's message does not ask for an answer to the user.
+        assert_eq!(q.0[0].text_during_work(), q.0[0].text);
+        q.0[0].sent = true;
+        assert_eq!(q.drop_no_full_access(), [waiting]);
+        assert_eq!(q.0.iter().map(|m| m.id).collect::<Vec<_>>(), [held, mine]);
+    }
+    #[test]
+    fn no_full_access_defaults_false_and_is_held_back_when_target_has_full_access() {
+        let id = Uuid::new_v4();
+        let legacy_json = format!(r#"[{{"id":"{id}","text":"legacy"}}]"#);
+        let legacy: Queue = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy.0.len(), 1);
+        assert!(!legacy.0[0].no_full_access);
+        assert!(!legacy.0[0].from_phone);
+
+        let mut q = Queue::default();
+        let restricted = q.add("from non-yolo chat".into(), Source::User);
+        let normal = q.add("normal".into(), Source::User);
+        let phone = q.add("phone".into(), Source::User);
+        q.mark_no_full_access(restricted);
+        q.mark_from_phone(phone);
+
+        let saved = serde_json::to_string(&q).unwrap();
+        assert_eq!(serde_json::from_str::<Queue>(&saved).unwrap(), q);
+
+        // When target has Full access, `no_full_access` is skipped even when phone is allowed.
+        let (i, item) = q.take_sendable_for(false, true).unwrap();
+        assert_eq!((i, item.id), (1, normal));
+        assert_eq!(q.take_sendable_for(false, true), None);
+
+        let (i, item) = q.take_sendable_for(true, true).unwrap();
+        assert_eq!((i, item.id), (1, phone));
+        assert_eq!(q.take_sendable_for(true, true), None);
+
+        // If target no longer has Full access, the restricted item becomes sendable.
+        let (i, item) = q.take_sendable_for(false, false).unwrap();
+        assert_eq!((i, item.id), (0, restricted));
+        assert!(item.no_full_access);
+        assert!(q.is_empty());
     }
 }

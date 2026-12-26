@@ -61,6 +61,8 @@ pub struct Connection {
     /// Att agenttjänsten är för gammal har sagts.
     told_helpers: bool,
     wf: workflow_sync::State,
+    /// Senaste `ServerMsg::Sessions`-snapshot från denna VM (för bl.a. `list_chats`).
+    remote_sessions: HashMap<Uuid, sc_core::protocol::SessionInfo>,
 }
 
 impl Connection {
@@ -99,6 +101,8 @@ pub struct Remotes {
     /// Senaste svaren från VM:arna: (VM, mapp) och chat.
     pub folder_trust: HashMap<(String, String), FolderTrust>,
     pub allowed_tools: HashMap<Uuid, Vec<String>>,
+    /// Pågående chat-till-chat-anrop (Local → VM) som väntar på `ServerMsg::ChatReply`.
+    pub(crate) pending_chat_replies: HashMap<Uuid, (String, mpsc::Sender<(bool, String)>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,6 +118,52 @@ impl Remotes {
     pub fn forget(&mut self, name: &str) {
         self.connections.remove(name);
         self.reconnect.remove(name);
+        self.fail_pending_chat_replies(name, &format!("Connection to VM {name} was closed."));
+    }
+
+    pub fn is_connected(&self, name: &str) -> bool {
+        self.connections.contains_key(name)
+    }
+
+    pub fn remote_session_info(
+        &self,
+        name: &str,
+        id: Uuid,
+    ) -> Option<&sc_core::protocol::SessionInfo> {
+        self.connections
+            .get(name)
+            .and_then(|c| c.remote_sessions.get(&id))
+    }
+
+    pub(crate) fn fail_pending_chat_replies(&mut self, name: &str, reason: &str) {
+        let mut failed = Vec::new();
+        self.pending_chat_replies.retain(|_, (vm, tx)| {
+            if vm == name {
+                failed.push(tx.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for tx in failed {
+            let _ = tx.send((false, reason.to_string()));
+        }
+    }
+
+    pub(crate) fn send_chat_if_connected(
+        &mut self,
+        name: &str,
+        request_id: Uuid,
+        msg: &ClientMsg,
+    ) -> Option<mpsc::Receiver<(bool, String)>> {
+        let c = self.connections.get(name)?;
+        let (tx, rx) = mpsc::channel();
+        if c.tx.send(msg.clone()).is_err() {
+            return None;
+        }
+        self.pending_chat_replies
+            .insert(request_id, (name.to_string(), tx));
+        Some(rx)
     }
 
     /// Är händelsen äldre än anslutningen (uppspelad historik)? `None` = lokal körning.
@@ -425,6 +475,10 @@ fn lost(target: String, id: Uuid, why: &str) {
         {
             app.remote.connections.remove(&target);
             app.remote.reconnect.insert(target.clone(), Instant::now());
+            app.remote.fail_pending_chat_replies(
+                &target,
+                &format!("Disconnected from VM {target} ({why})."),
+            );
             app.status(format!(
                 "Disconnected from VM {target} ({why}). Will reconnect."
             ));
@@ -435,6 +489,42 @@ fn lost(target: String, id: Uuid, why: &str) {
 fn dial(t: &RemoteTarget, token: &str) -> Result<(Socket, Tunnel), String> {
     let tunnel = open_tunnel(t, t.local_port, t.daemon_port)?;
     Ok((connect_ws(tunnel.port, token)?, tunnel))
+}
+
+pub(crate) fn dial_params(app: &App, name: &str) -> Result<(RemoteTarget, String), String> {
+    let target = app
+        .config
+        .target(name)
+        .cloned()
+        .ok_or_else(|| format!("VM {name} is missing from settings."))?;
+    let token = target
+        .token
+        .clone()
+        .or_else(|| app.config.token.clone())
+        .ok_or_else(|| format!("VM {name} has no daemon token. {FIX_TOKEN}"))?;
+    Ok((target, token))
+}
+
+pub(crate) fn dial_for_chat(
+    target: &RemoteTarget,
+    token: &str,
+) -> Result<(Socket, Tunnel), String> {
+    dial(target, token)
+}
+
+pub(crate) fn finish_chat_connect(
+    app: &mut App,
+    name: &str,
+    pair: (Socket, Tunnel),
+    request_id: Uuid,
+    msg: ClientMsg,
+) -> Result<mpsc::Receiver<(bool, String)>, String> {
+    if !app.remote.connections.contains_key(name) {
+        register(app, name, pair);
+    }
+    app.remote
+        .send_chat_if_connected(name, request_id, &msg)
+        .ok_or_else(|| format!("Daemon connection to {name} closed."))
 }
 
 fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::Sender<ClientMsg> {
@@ -474,6 +564,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             helper_waiting: Default::default(),
             told_helpers: false,
             wf: Default::default(),
+            remote_sessions: Default::default(),
         },
     );
     let _ = tx.send(ClientMsg::Sessions);
@@ -1101,6 +1192,9 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 .connections
                 .get_mut(name)
                 .is_some_and(|c| !std::mem::replace(&mut c.listed, true));
+            if let Some(c) = app.remote.connections.get_mut(name) {
+                c.remote_sessions = sessions.iter().map(|s| (s.session_id, s.clone())).collect();
+            }
             reconcile_deleted(app, name, &sessions, &deleted);
             for info in sessions {
                 // Körningar som appen redan följer: efter en återanslutning är allt fram till
@@ -1254,6 +1348,60 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             }
             Ok(())
         }
+        ServerMsg::ChatReply {
+            request_id,
+            ok,
+            text,
+        } => {
+            if let Some((_, tx)) = app.remote.pending_chat_replies.remove(&request_id) {
+                let _ = tx.send((ok, text));
+            }
+            Ok(())
+        }
+        ServerMsg::ComputerChatSend {
+            request_id,
+            caller_session_id,
+            caller_title,
+            caller_location,
+            caller_full_access,
+            session_id,
+            message,
+            wait_seconds,
+        } => {
+            handle_vm_chat_send(
+                app,
+                name,
+                request_id,
+                caller_session_id,
+                caller_title,
+                caller_location,
+                caller_full_access,
+                session_id,
+                message,
+                wait_seconds,
+            );
+            Ok(())
+        }
+        ServerMsg::ComputerChatRead {
+            request_id,
+            caller_session_id,
+            caller_full_access,
+            session_id,
+            limit,
+            wait_seconds,
+        } => {
+            handle_vm_chat_read(
+                app,
+                name,
+                request_id,
+                caller_session_id,
+                caller_full_access,
+                session_id,
+                limit,
+                wait_seconds,
+            );
+            Ok(())
+        }
         ServerMsg::Workflows {
             computer_id: None,
             workflows,
@@ -1319,6 +1467,18 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 c.lacks_plan = true;
             }
             app.status(NO_PLAN);
+            Ok(())
+        }
+        ServerMsg::Error { ref message }
+            if message.contains("unknown variant `chat_send`")
+                || message.contains("unknown variant `chat_read`") =>
+        {
+            app.remote.fail_pending_chat_replies(
+                name,
+                &format!(
+                    "The daemon on {name} does not support chat-to-chat yet. Update it in Settings."
+                ),
+            );
             Ok(())
         }
         ServerMsg::Error { ref message }
@@ -1473,83 +1633,221 @@ pub fn poll_helpers(app: &mut App) {
 }
 
 pub fn refresh_relay(app: &mut App) {
-    let target = app
-        .config
-        .sync_target()
-        .or_else(|| app.config.targets.first())
-        .filter(|_| !app.config.disable_computer_relay)
-        .cloned();
+    let targets: Vec<RemoteTarget> = if app.config.disable_computer_relay {
+        Vec::new()
+    } else {
+        app.config.targets.clone()
+    };
+    let target_names: HashSet<String> = targets.iter().map(|t| t.name.clone()).collect();
     for (name, c) in &mut app.remote.connections {
-        if c.relay.advertised.is_some() && target.as_ref().is_none_or(|t| t.name != *name) {
+        if (c.relay.advertised.is_some() || c.relay.capabilities.is_some())
+            && !target_names.contains(name)
+        {
             let _ = c.tx.send(ClientMsg::UnregisterComputer);
             c.relay = Default::default();
         }
     }
-    let Some(t) = target else { return };
-    if !app.remote.connections.contains_key(&t.name) {
-        if !app.remote.reconnect.contains_key(&t.name) {
-            ensure_connected(app, t);
+    if targets.is_empty() {
+        return;
+    }
+    for t in &targets {
+        if !app.remote.connections.contains_key(&t.name)
+            && !app.remote.reconnect.contains_key(&t.name)
+        {
+            ensure_connected(app, t.clone());
         }
+    }
+    let connected: Vec<String> = targets
+        .iter()
+        .filter(|t| app.remote.connections.contains_key(&t.name))
+        .map(|t| t.name.clone())
+        .collect();
+    if connected.is_empty() {
         return;
     }
     let owned = app.store.owned_sessions().unwrap_or_default();
     let mut sessions = relay::sessions(app.sessions(), &owned);
     for s in &mut sessions {
         s.needs_approval = app.needs_approval(s.session_id);
-        // Bara för chatten telefonen har öppen: frågan går till databasen.
-        if app
-            .remote
-            .connections
-            .get(&t.name)
-            .is_some_and(|c| c.relay.watching(s.session_id))
-        {
-            (s.used_model, s.used_effort) = app.used_now(s.session_id);
-        }
         let (total, running) = app.task_counts_for(s.session_id);
         s.helper_total = total as u32;
         s.helper_running = running as u32;
     }
-    let c = app.remote.connections.get_mut(&t.name).unwrap();
-    if c.relay
-        .checked
-        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-        || c.relay.capabilities.as_ref().is_some_and(|caps| {
-            caps.allow_yolo != app.config.allow_phone_yolo
-                || caps.allow_approvals != app.config.allow_phone_approvals
-                || caps.allow_workflows != app.config.allow_phone_workflows
-        })
-    {
-        c.relay.checked = Some(Instant::now());
-        let Ok(projects) = relay::own_projects(&app.store) else {
-            return;
+    let mut computed_caps: Option<sc_core::protocol::ComputerCapabilities> = None;
+    for name in connected {
+        let needs_caps = {
+            let c = app.remote.connections.get(&name).unwrap();
+            c.relay
+                .checked
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                || c.relay.capabilities.as_ref().is_some_and(|caps| {
+                    caps.allow_yolo != app.config.allow_phone_yolo
+                        || caps.allow_approvals != app.config.allow_phone_approvals
+                        || caps.allow_workflows != app.config.allow_phone_workflows
+                })
         };
-        let mut caps = relay::capabilities(
-            &projects,
-            &app.catalog,
-            app.config.allow_phone_yolo,
-            app.config.allow_phone_approvals,
-            app.config.allow_phone_workflows,
-        );
-        for p in &mut caps.providers {
-            (p.default_model, p.default_effort) =
-                app.store.default_model(&sc_core::Target::Local, p.provider);
-        }
-        if c.relay.capabilities.as_ref() != Some(&caps) {
-            match relay::registration(&app.store, caps.clone()) {
-                Ok(msg) => {
-                    c.relay.capabilities = Some(caps);
-                    let _ = c.tx.send(msg);
-                }
-                Err(e) => {
-                    app.status(e.to_string());
+        if needs_caps {
+            if computed_caps.is_none() {
+                let Ok(projects) = relay::own_projects(&app.store) else {
                     return;
+                };
+                let mut caps = relay::capabilities(
+                    &projects,
+                    &app.catalog,
+                    app.config.allow_phone_yolo,
+                    app.config.allow_phone_approvals,
+                    app.config.allow_phone_workflows,
+                );
+                for p in &mut caps.providers {
+                    (p.default_model, p.default_effort) =
+                        app.store.default_model(&sc_core::Target::Local, p.provider);
+                }
+                computed_caps = Some(caps);
+            }
+            let caps = computed_caps.as_ref().unwrap();
+            let c = app.remote.connections.get_mut(&name).unwrap();
+            c.relay.checked = Some(Instant::now());
+            if c.relay.capabilities.as_ref() != Some(caps) {
+                match relay::registration(&app.store, caps.clone()) {
+                    Ok(msg) => {
+                        c.relay.capabilities = Some(caps.clone());
+                        let _ = c.tx.send(msg);
+                    }
+                    Err(e) => {
+                        app.status(e.to_string());
+                        return;
+                    }
                 }
             }
         }
+        let mut sessions = sessions.clone();
+        for s in &mut sessions {
+            // Bara för chatten telefonen har öppen: frågan går till databasen.
+            if app
+                .remote
+                .connections
+                .get(&name)
+                .is_some_and(|c| c.relay.watching(s.session_id))
+            {
+                (s.used_model, s.used_effort) = app.used_now(s.session_id);
+            }
+        }
+        let c = app.remote.connections.get_mut(&name).unwrap();
+        if c.relay.advertised.as_ref() != Some(&sessions) {
+            c.relay.advertised = Some(sessions.clone());
+            let _ = c.tx.send(ClientMsg::ComputerSessions { sessions });
+        }
     }
-    if c.relay.advertised.as_ref() != Some(&sessions) {
-        c.relay.advertised = Some(sessions.clone());
-        let _ = c.tx.send(ClientMsg::ComputerSessions { sessions });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_vm_chat_send(
+    app: &mut App,
+    name: &str,
+    request_id: Uuid,
+    caller_session_id: Uuid,
+    caller_title: String,
+    caller_location: String,
+    caller_full_access: bool,
+    session_id: Uuid,
+    message: String,
+    wait_seconds: u64,
+) {
+    let Some(c) = app.remote.connections.get(name) else {
+        return;
+    };
+    let tx = c.tx.clone();
+    if app.config.disable_computer_relay || c.relay.advertised.is_none() {
+        let _ = tx.send(ClientMsg::ComputerChatReply {
+            request_id,
+            ok: false,
+            text: "Computer relay is disabled on this desktop.".into(),
+        });
+        return;
+    }
+    let location = if caller_location.trim().is_empty() {
+        format!("vm:{name}")
+    } else {
+        caller_location
+    };
+    match crate::chat_link::start_local_send(
+        app,
+        caller_session_id,
+        &caller_title,
+        &location,
+        caller_full_access,
+        session_id,
+        &message,
+        wait_seconds,
+    ) {
+        crate::chat_link::LocalSendOutcome::Immediate(resp) => {
+            let _ = tx.send(ClientMsg::ComputerChatReply {
+                request_id,
+                ok: resp.ok,
+                text: resp.text,
+            });
+        }
+        crate::chat_link::LocalSendOutcome::Wait(wait) => {
+            std::thread::spawn(move || {
+                let resp = crate::chat_link::await_local_send(wait);
+                let _ = tx.send(ClientMsg::ComputerChatReply {
+                    request_id,
+                    ok: resp.ok,
+                    text: resp.text,
+                });
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_vm_chat_read(
+    app: &mut App,
+    name: &str,
+    request_id: Uuid,
+    caller_session_id: Uuid,
+    caller_full_access: bool,
+    session_id: Uuid,
+    limit: usize,
+    wait_seconds: u64,
+) {
+    let Some(c) = app.remote.connections.get(name) else {
+        return;
+    };
+    let tx = c.tx.clone();
+    if app.config.disable_computer_relay || c.relay.advertised.is_none() {
+        let _ = tx.send(ClientMsg::ComputerChatReply {
+            request_id,
+            ok: false,
+            text: "Computer relay is disabled on this desktop.".into(),
+        });
+        return;
+    }
+    match crate::chat_link::start_local_read(
+        app,
+        caller_session_id,
+        caller_full_access,
+        session_id,
+        limit,
+        wait_seconds,
+    ) {
+        crate::chat_link::LocalReadOutcome::Immediate(resp) => {
+            let _ = tx.send(ClientMsg::ComputerChatReply {
+                request_id,
+                ok: resp.ok,
+                text: resp.text,
+            });
+        }
+        crate::chat_link::LocalReadOutcome::Wait(wait) => {
+            std::thread::spawn(move || {
+                let resp = crate::chat_link::await_local_read(wait);
+                let _ = tx.send(ClientMsg::ComputerChatReply {
+                    request_id,
+                    ok: resp.ok,
+                    text: resp.text,
+                });
+            });
+        }
     }
 }
 
@@ -1764,4 +2062,29 @@ fn sync_tunnel_forwards_loopback_only() {
     assert!(args.ends_with(&["-L", "127.0.0.1:41001:127.0.0.1:9091", "--", "user@vm"]));
     assert!(args.contains(&"ExitOnForwardFailure=yes"));
     assert!(args.contains(&"BatchMode=yes"));
+}
+
+#[test]
+fn fail_pending_chat_replies_only_notifies_disconnected_vm() {
+    let mut remotes = Remotes::default();
+    let req_a = Uuid::new_v4();
+    let req_b = Uuid::new_v4();
+    let (tx_a, rx_a) = mpsc::channel();
+    let (tx_b, rx_b) = mpsc::channel();
+    remotes
+        .pending_chat_replies
+        .insert(req_a, ("vm-a".into(), tx_a));
+    remotes
+        .pending_chat_replies
+        .insert(req_b, ("vm-b".into(), tx_b));
+
+    remotes.fail_pending_chat_replies("vm-a", "Disconnected from VM vm-a");
+
+    assert_eq!(
+        rx_a.try_recv().unwrap(),
+        (false, "Disconnected from VM vm-a".into())
+    );
+    assert!(rx_b.try_recv().is_err());
+    assert!(!remotes.pending_chat_replies.contains_key(&req_a));
+    assert!(remotes.pending_chat_replies.contains_key(&req_b));
 }

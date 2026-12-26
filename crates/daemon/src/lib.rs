@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+mod chat_link;
 mod folders;
 mod helpers;
 mod models;
@@ -221,6 +222,64 @@ impl EventLog {
         ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
     }
 
+    /// En rad ur `sessions`. `yolo` är chattens inställning, inte den pågående turens.
+    fn session_from_row(
+        row: &rusqlite::Row<'_>,
+        runs: &HashMap<Uuid, Run>,
+    ) -> anyhow::Result<SessionInfo> {
+        let session_id = Uuid::parse_str(&row.get::<_, String>(0)?)?;
+        let provider = sc_core::Provider::from_id(&row.get::<_, String>(2)?)
+            .ok_or_else(|| anyhow::anyhow!("Unknown provider for {session_id}"))?;
+        let template = row
+            .get::<_, Option<String>>(11)?
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let field = |name| template.as_ref().and_then(|t| t[name].as_str());
+        Ok(SessionInfo {
+            needs_approval: runs
+                .get(&session_id)
+                .is_some_and(|r| r.handle.needs_approval()),
+            session_id,
+            workdir: row.get(1)?,
+            provider,
+            model: row.get(3)?,
+            title: row.get(4)?,
+            yolo: row.get(5)?,
+            mode: field("mode").map(RunMode::from_id).unwrap_or_default(),
+            effort: field("effort").map(Into::into),
+            workflow: None,
+            used_model: None,
+            used_effort: None,
+            updated_at: row.get(6)?,
+            conversation_id: row.get(7)?,
+            archived: row.get(8)?,
+            archived_at: row
+                .get::<_, Option<i64>>(9)?
+                .and_then(|t| u64::try_from(t).ok()),
+            last_seq: row.get::<_, i64>(10)?.try_into()?,
+            running: runs.contains_key(&session_id),
+            helper_total: 0,
+            helper_running: 0,
+        })
+    }
+
+    /// En chat som andra chattar får nå: inte borttagen och inte en hjälpagents.
+    fn session(
+        &self,
+        session_id: Uuid,
+        runs: &HashMap<Uuid, Run>,
+    ) -> anyhow::Result<Option<SessionInfo>> {
+        let mut stmt = self.0.prepare(
+            "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
+             (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id),
+             template
+             FROM sessions s WHERE session_id=?1 AND deleted_at IS NULL AND parent IS NULL",
+        )?;
+        let mut rows = stmt.query([session_id.to_string()])?;
+        rows.next()?
+            .map(|row| Self::session_from_row(row, runs))
+            .transpose()
+    }
+
     fn sessions(&self, runs: &HashMap<Uuid, Run>) -> anyhow::Result<Vec<SessionInfo>> {
         let mut stmt = self.0.prepare(
             "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
@@ -232,39 +291,7 @@ impl EventLog {
         let mut rows = stmt.query([])?;
         let mut sessions = Vec::new();
         while let Some(row) = rows.next()? {
-            let session_id = Uuid::parse_str(&row.get::<_, String>(0)?)?;
-            let provider = sc_core::Provider::from_id(&row.get::<_, String>(2)?)
-                .ok_or_else(|| anyhow::anyhow!("Unknown provider for {session_id}"))?;
-            let template = row
-                .get::<_, Option<String>>(11)?
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-            let field = |name| template.as_ref().and_then(|t| t[name].as_str());
-            sessions.push(SessionInfo {
-                needs_approval: runs
-                    .get(&session_id)
-                    .is_some_and(|r| r.handle.needs_approval()),
-                session_id,
-                workdir: row.get(1)?,
-                provider,
-                model: row.get(3)?,
-                title: row.get(4)?,
-                yolo: row.get(5)?,
-                mode: field("mode").map(RunMode::from_id).unwrap_or_default(),
-                effort: field("effort").map(Into::into),
-                workflow: None,
-                used_model: None,
-                used_effort: None,
-                updated_at: row.get(6)?,
-                conversation_id: row.get(7)?,
-                archived: row.get(8)?,
-                archived_at: row
-                    .get::<_, Option<i64>>(9)?
-                    .and_then(|t| u64::try_from(t).ok()),
-                last_seq: row.get::<_, i64>(10)?.try_into()?,
-                running: runs.contains_key(&session_id),
-                helper_total: 0,
-                helper_running: 0,
-            });
+            sessions.push(Self::session_from_row(row, runs)?);
         }
         Ok(sessions)
     }
@@ -362,6 +389,7 @@ struct Run {
 
 pub struct Daemon {
     relay: Mutex<relay::Hub>,
+    chat_link: chat_link::ChatLink,
     agy_models: Mutex<Option<(std::time::Instant, sc_core::models::Models)>>,
     log: Mutex<EventLog>,
     usage: usage::State,
@@ -393,8 +421,19 @@ impl Daemon {
         }
         let (tx, _) = broadcast::channel(4096);
         let delegates = mcp_exe.is_some();
+        let (chat_link, listener) = chat_link::ChatLink::new()?;
+        let pending_handle = chat_link.pending_computer_handle();
+        let mut hub = relay::Hub::default();
+        hub.set_on_computer_offline(move |computer_id| {
+            chat_link::fail_computer_pending(
+                &pending_handle,
+                computer_id,
+                "Computer disconnected.",
+            );
+        });
         let daemon = Arc::new(Daemon {
-            relay: Default::default(),
+            relay: Mutex::new(hub),
+            chat_link,
             agy_models: Default::default(),
             log: Mutex::new(EventLog::open(&data_dir.join("events.db"))?),
             usage: Default::default(),
@@ -409,6 +448,7 @@ impl Daemon {
             push: Arc::new(push::Push::new(data_dir.join("firebase"))),
         });
         helpers::serve(Arc::downgrade(&daemon), delegates);
+        chat_link::ChatLink::start_accept_thread(&daemon, listener);
         Ok(daemon)
     }
 
@@ -428,12 +468,15 @@ impl Daemon {
         *cursor += 1;
         let seq = *cursor;
         let msg = make(seq);
-        let log = self.log.lock().unwrap();
-        // Sena händelser får inte väcka en borttagen chat.
-        if log.is_deleted(session) {
-            return;
+        {
+            let log = self.log.lock().unwrap();
+            // Sena händelser får inte väcka en borttagen chat.
+            if log.is_deleted(session) {
+                return;
+            }
+            log.append(session, seq, provider, &msg);
         }
-        log.append(session, seq, provider, &msg);
+        self.chat_link.notify_server_msg(&msg);
         let _ = self.tx.send(msg);
     }
 
@@ -504,10 +547,29 @@ impl Daemon {
                     .as_ref()
                     .is_some_and(|t| store.folder_trusted(&t.workdir))
         });
+        let mut bridge_token: Option<String> = None;
         let mcp = match (&self.mcp_exe, run.delegation) {
             (Some(exe), true) => {
                 self.ensure_session(&run).map_err(|e| e.to_string())?;
-                sc_mcp::server_for(&run, trusted, exe, &["mcp"], &self.db_path).ok()
+                let token = self.chat_link.mint_token(run.session_id, run.yolo);
+                let addr = self.chat_link.addr();
+                match sc_mcp::server_for_with_bridge(
+                    &run,
+                    trusted,
+                    exe,
+                    &["mcp"],
+                    &self.db_path,
+                    Some((addr, &token)),
+                ) {
+                    Ok(server) => {
+                        bridge_token = Some(token);
+                        Some(server)
+                    }
+                    Err(_) => {
+                        self.chat_link.revoke_token(&token);
+                        None
+                    }
+                }
             }
             _ => None,
         };
@@ -525,6 +587,7 @@ impl Daemon {
         // Antigravity frågar inte om planen: en klar tur i plan-läge är en färdig plan.
         let planning = run.provider == sc_core::Provider::Antigravity && run.mode == RunMode::Plan;
         let me = self.clone();
+        let exit_token = bridge_token.clone();
         // Processen kan svara direkt. Vänta på registrering och User före första utdata.
         let (ready, wait) = std::sync::mpsc::channel();
         let mut registered = false;
@@ -659,6 +722,9 @@ impl Daemon {
                     }
                 }
                 RunOutput::Exit(status) => {
+                    if let Some(tok) = &exit_token {
+                        me.chat_link.revoke_token(tok);
+                    }
                     let mut runs = me.runs.lock().unwrap();
                     let removed = runs.remove(&id);
                     let restart = removed.as_ref().is_some_and(|r| r.restart.is_some());
@@ -769,6 +835,9 @@ impl Daemon {
             Ok(handle) => handle,
             Err(e) => {
                 self.end_turn(id, &e);
+                if let Some(tok) = &bridge_token {
+                    self.chat_link.revoke_token(tok);
+                }
                 return Err(e);
             }
         };
@@ -779,6 +848,9 @@ impl Daemon {
                     .and_then(|()| parent.map_or(Ok(0), |p| log.set_parent(id, p)))
             };
             if let Err(e) = recorded {
+                if let Some(tok) = &bridge_token {
+                    self.chat_link.revoke_token(tok);
+                }
                 handle.cancel();
                 return Err(e.to_string());
             }
@@ -897,6 +969,9 @@ impl Daemon {
                 run.restart = None;
                 run.handle.cancel();
             }
+            // Deleted chats emit nothing more, so whoever waits for one is told here.
+            self.chat_link
+                .notify_waiters(id, chat_link::WaitSignal::Deleted);
         }
         if let Some(store) = store {
             store.fail_running_tasks(session, "Chat deleted")?;
@@ -1019,6 +1094,7 @@ impl Daemon {
     /// startar om tjänsten utan systemd väntar inte längre.
     pub async fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.chat_link.stop();
         let handles: Vec<_> = {
             let runs = self.runs.lock().unwrap();
             runs.values().map(|r| r.handle.clone()).collect()
@@ -1110,6 +1186,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
     let (peer, mut inbox) = relay::connect(&daemon);
     // Högst en pågående kvotkontroll per anslutning.
     let mut usage_job: Option<tokio::sync::mpsc::UnboundedReceiver<ServerMsg>> = None;
+    let (chat_tx, mut chat_rx) = tokio::sync::mpsc::channel(64);
     let mut model_jobs = tokio::task::JoinSet::new();
     let mut push_jobs = tokio::task::JoinSet::new();
     let mut rx = daemon.tx.subscribe();
@@ -1129,6 +1206,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                 if !matches!(&reply, ServerMsg::Usage { pending, .. } if !pending.is_empty()) {
                     usage_job = None;
                 }
+                if !send(&mut socket, &reply).await { break; }
+            }
+            Some(reply) = chat_rx.recv() => {
                 if !send(&mut socket, &reply).await { break; }
             }
             Some(reply) = model_jobs.join_next(), if !model_jobs.is_empty() => {
@@ -1341,6 +1421,78 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     ClientMsg::List => {
                         let sessions = daemon.running();
                         if !send(&mut socket, &ServerMsg::Running { sessions }).await { break; }
+                    }
+                    ClientMsg::ComputerChatReply {
+                        request_id,
+                        ok,
+                        text,
+                    } => {
+                        let computer_id = daemon.relay.lock().unwrap().computer_id_for_owner(peer.id);
+                        if let Some(computer_id) = computer_id {
+                            daemon
+                                .chat_link
+                                .deliver_computer_reply(computer_id, request_id, ok, text);
+                        }
+                    }
+                    ClientMsg::ChatSend {
+                        request_id,
+                        caller_session_id,
+                        caller_title,
+                        caller_location,
+                        caller_full_access,
+                        target_session_id,
+                        message,
+                        wait_seconds,
+                    } => {
+                        let d = daemon.clone();
+                        let tx = chat_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let (ok, text) = match d.handle_remote_chat_send(
+                                caller_session_id,
+                                &caller_title,
+                                &caller_location,
+                                caller_full_access,
+                                target_session_id,
+                                &message,
+                                wait_seconds,
+                            ) {
+                                Ok(text) => (true, text),
+                                Err(err) => (false, err),
+                            };
+                            let _ = tx.blocking_send(ServerMsg::ChatReply {
+                                request_id,
+                                ok,
+                                text,
+                            });
+                        });
+                    }
+                    ClientMsg::ChatRead {
+                        request_id,
+                        caller_session_id,
+                        caller_full_access,
+                        target_session_id,
+                        limit,
+                        wait_seconds,
+                    } => {
+                        let d = daemon.clone();
+                        let tx = chat_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let (ok, text) = match d.handle_remote_chat_read(
+                                caller_session_id,
+                                caller_full_access,
+                                target_session_id,
+                                limit,
+                                wait_seconds,
+                            ) {
+                                Ok(text) => (true, text),
+                                Err(err) => (false, err),
+                            };
+                            let _ = tx.blocking_send(ServerMsg::ChatReply {
+                                request_id,
+                                ok,
+                                text,
+                            });
+                        });
                     }
                     other => daemon.relay.lock().unwrap().route(peer.id, other),
                 }

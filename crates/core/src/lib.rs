@@ -1,6 +1,7 @@
 //! Delade typer för app, daemon, server och MCP.
 
 pub mod approval;
+pub mod chat_link;
 pub mod config;
 pub mod delete;
 pub use approval::{

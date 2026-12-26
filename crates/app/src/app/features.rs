@@ -102,10 +102,22 @@ impl App {
                 handle.has_allowed() || run.mode == RunMode::Auto,
                 self.config.allow_phone_approvals,
             );
+        let full_access = full_access || run.yolo;
+        let denied = if full_access {
+            self.drop_limited(id)
+        } else {
+            false
+        };
+        let Some(run) = self.runs.get(&id) else {
+            return;
+        };
+        let RunCtl::Local(handle) = &run.ctl else {
+            return;
+        };
         let Some(q) = self.queued.get_mut(&id) else {
             return;
         };
-        let mut changed = false;
+        let mut changed = denied;
         for m in &mut q.0 {
             if m.sent || (m.from_phone && !phone) {
                 continue;
@@ -121,6 +133,18 @@ impl App {
             self.show_extras();
         }
     }
+    /// Drops what chats without Full access queued for a chat that has it, and tells their
+    /// waiters. What a turn already holds cannot be taken back. The caller saves the queue.
+    fn drop_limited(&mut self, id: Uuid) -> bool {
+        let Some(q) = self.queued.get_mut(&id) else {
+            return false;
+        };
+        let denied = q.drop_no_full_access();
+        for &item in &denied {
+            crate::chat_link::notify_queued_access_denied(self, id, item);
+        }
+        !denied.is_empty()
+    }
     /// Turen har läst meddelandet: nu lämnar det kön och syns i chatten.
     pub(crate) fn delivered(&mut self, id: Uuid, key: Uuid) {
         let Some(m) = self.queued.get_mut(&id).and_then(|q| q.remove(key)) else {
@@ -130,6 +154,26 @@ impl App {
             let _ = self.store.set_last_turn_from_phone(id, true);
         }
         self.save_queue(id);
+        // Den som väntar på svaret följer turen från hit.
+        let (before_msg_count, open_assistant_offset) = {
+            let items = &self.transcript(id).items;
+            let open = items
+                .iter()
+                .rposition(|i| i.msg.title != sc_core::queue::DURING_WORK)
+                .and_then(|idx| {
+                    let item = &items[idx];
+                    (item.open && item.msg.role == Role::Assistant)
+                        .then_some((idx, item.msg.body.len()))
+                });
+            (items.len(), open)
+        };
+        crate::chat_link::mark_queued_started(
+            self,
+            id,
+            key,
+            before_msg_count,
+            open_assistant_offset,
+        );
         self.on_output(
             id,
             RunOutput::Event(AgentEvent::User {
@@ -167,18 +211,36 @@ impl App {
     }
     pub(crate) fn advance(&mut self, id: Uuid) {
         // Inställningarna kan ha ändrats sedan telefonens meddelande ställdes i kön.
-        let phone = self.config.allow_phone_yolo || !self.session(id).is_some_and(|s| s.yolo);
-        let Some(q) = self.queued.get_mut(&id) else {
-            return;
+        let target_full_access =
+            self.session(id).is_some_and(|s| s.yolo) || self.runs_with_full_access(id);
+        let phone = self.config.allow_phone_yolo || !target_full_access;
+        let had_denied = target_full_access && self.drop_limited(id);
+        let taken = {
+            let Some(q) = self.queued.get_mut(&id) else {
+                return;
+            };
+            (q.take_sendable_for(phone, target_full_access), q.is_empty())
         };
-        if let Some((i, item)) = q.take_sendable(phone) {
+        if let (Some((i, item)), _) = taken {
+            let item_id = item.id;
+            let before_msg_count = self.transcript(id).items.len();
             self.start_turn_from(id, &item.text, &item.text, item.from_phone);
             if !self.runs.contains_key(&id) {
                 self.queued.entry(id).or_default().0.insert(i, item);
+                crate::chat_link::notify_queued_failed(self, id, item_id, before_msg_count);
+            } else {
+                crate::chat_link::mark_queued_started(self, id, item_id, before_msg_count, None);
             }
             self.save_queue(id);
-        } else if !q.is_empty() {
-            self.status(crate::relay::HELD);
+        } else {
+            if had_denied {
+                self.save_queue(id);
+                self.show_extras();
+            }
+            if !taken.1 {
+                self.status(crate::relay::HELD);
+                crate::chat_link::notify_queued_paused(self, id);
+            }
         }
     }
     pub(crate) fn queue_action(&mut self, session_id: Uuid, id: Uuid, now: bool) {
@@ -217,13 +279,31 @@ impl App {
             return;
         };
         let from_phone = q.0.iter().any(|m| m.id == id && m.from_phone);
+        // Överlämnat till en tur utan Full access går inte att ta tillbaka.
+        let no_full_access =
+            q.0.iter()
+                .any(|m| m.id == id && m.no_full_access && !m.sent);
+        if now && no_full_access && yolo {
+            q.remove(id);
+            if self.restart.get(&session_id) == Some(&id) {
+                self.restart.remove(&session_id);
+            }
+            crate::chat_link::notify_queued_access_denied(self, session_id, id);
+            self.save_queue(session_id);
+            self.show_extras();
+            self.status("Blocked a queued message from a chat without Full access.");
+            return;
+        }
         if now && from_phone && yolo && !self.config.allow_phone_yolo {
             self.status(crate::relay::HELD);
             return;
         }
         if !now {
-            if q.recall(id) && self.restart.get(&session_id) == Some(&id) {
-                self.restart.remove(&session_id);
+            if q.recall(id) {
+                if self.restart.get(&session_id) == Some(&id) {
+                    self.restart.remove(&session_id);
+                }
+                crate::chat_link::notify_queued_removed(self, session_id, id);
             }
         } else if !self.runs.contains_key(&session_id) {
             if q.force(id) {
@@ -307,6 +387,7 @@ impl App {
         }
         if self.queued.get(&id).is_some_and(|q| !q.is_empty()) {
             self.status("Queued messages were kept. Send a message or type /queue to see them.");
+            crate::chat_link::notify_queued_paused(self, id);
         }
         if let Some(s) = self.session(id).cloned()
             && !helper
@@ -1102,6 +1183,7 @@ impl App {
             self.queued.remove(chat);
             self.save_queue(*chat);
             self.flows.remove(chat);
+            self.chat_waiters.remove(chat);
         }
         if let Err(e) = self.store.delete_project(id) {
             self.status(format!("Could not delete: {e}"));
