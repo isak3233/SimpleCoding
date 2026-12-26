@@ -526,7 +526,12 @@ impl Daemon {
         }
         let log = self.log.lock().unwrap();
         for id in log.queued_sessions()? {
-            if !log.is_paused(id)? && !log.queue(id)?.is_empty() && log.template(id)?.is_some() {
+            // A helper's leftover queue is never sent by itself, so it must not block.
+            if store.task(id)?.is_none()
+                && !log.is_paused(id)?
+                && !log.queue(id)?.is_empty()
+                && log.template(id)?.is_some()
+            {
                 return Ok(false);
             }
         }
@@ -606,6 +611,47 @@ mod tests {
             archive.push(entry);
             assert!(unpack(&archive).is_err(), "{entry:?}");
         }
+    }
+
+    #[test]
+    fn only_queues_that_will_be_sent_delay_an_update() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = Daemon::new(temp.path(), None).unwrap();
+        let run: RunSpec = serde_json::from_value(serde_json::json!({
+            "session_id": Uuid::new_v4(), "provider": "claude", "workdir": "/test",
+            "prompt": "first", "delegation": false, "yolo": false
+        }))
+        .unwrap();
+        let id = run.session_id;
+        d.log.lock().unwrap().record_start(&run).unwrap();
+        assert!(d.update_idle().unwrap());
+        let mut queue = sc_core::queue::Queue::default();
+        queue.add("next".into(), sc_core::queue::Source::User);
+        d.save(id, queue).unwrap();
+        assert!(!d.update_idle().unwrap());
+        // The same queue on a helper is never sent by itself.
+        let store = sc_store::Store::open(&d.db_path).unwrap();
+        let project = sc_core::Project::new("/test", sc_core::Target::Local);
+        store.upsert_project(&project).unwrap();
+        let leader = sc_core::Session::new(&project, sc_core::Provider::Claude);
+        store.upsert_session(&leader).unwrap();
+        store
+            .upsert_task(&sc_core::Task {
+                id,
+                session_id: leader.id,
+                provider: sc_core::Provider::Claude,
+                model: None,
+                prompt: "helper".into(),
+                workdir: "/test".into(),
+                worktree: None,
+                status: sc_core::RunStatus::Done,
+                result: String::new(),
+                log: String::new(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        assert!(d.update_idle().unwrap());
     }
 
     #[test]
