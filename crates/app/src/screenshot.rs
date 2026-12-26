@@ -3287,6 +3287,8 @@ echo '{"type":"result","is_error":false,"usage":{}}'
         depth: 0,
         timeout: Duration::from_secs(60),
         provider: Some(Provider::Claude),
+        bridge_addr: None,
+        bridge_token: None,
     }));
     let delegate = |task: &str, wait: u64| {
         let (server, task) = (server.clone(), task.to_string());
