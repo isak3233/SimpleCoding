@@ -5430,10 +5430,12 @@ name = "sc-adapters"
 version = "0.26.0"
 dependencies = [
  "libc",
+ "rustls",
  "sc-core",
  "serde_json",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
+ "ureq",
  "uuid",
 ]
 

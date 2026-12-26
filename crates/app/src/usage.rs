@@ -3,7 +3,10 @@
 
 use crate::app::{App, post};
 use crate::{LimitBar, TokenRow, UsageRow, vm_setup};
-use sc_adapters::usage::{self as adapter_usage, Reading};
+use sc_adapters::{
+    parse,
+    usage::{self as adapter_usage, Reading},
+};
 use sc_core::config::RemoteTarget;
 use sc_core::{LimitWindow, Provider as P, Target};
 use serde::{Deserialize, Serialize};
@@ -245,7 +248,11 @@ const END_PREFIX: &str = "__SIMPLECODING_USAGE_END__:";
 const MISSING_MARKER: &str = "__SIMPLECODING_CLI_MISSING__";
 
 /// Skriver en leverantör i taget, så fort den är klar.
+///
+/// Claude och Codex frågas via leverantörens API från VM:en, med CLI:n som reservväg. Token
+/// går till curl via stdin så att den inte syns i processlistan, och lämnar aldrig VM:en.
 fn remote_script(providers: &[P]) -> String {
+    use sc_adapters::usage_api as api;
     let version = env!("CARGO_PKG_VERSION");
     // Avsnitten är större än PIPE_BUF, så ett lås håller dem isär.
     let mut script = format!(
@@ -267,7 +274,17 @@ sc_end() {{
   printf '\n%s\n' "{END_PREFIX}$1"
   rmdir "$sc_tmp/lock"
 }}
-"#
+sc_field() {{
+  tr -d '\n' 2>/dev/null < "$1" | sed -n "s/.*$2\"$3\" *: *\"\([^\"]*\)\".*/\1/p"
+}}
+sc_api() {{
+  sc_token=$1
+  shift
+  [ -n "$sc_token" ] || return 1
+  printf 'header = "Authorization: Bearer %s"\n' "$sc_token" | curl -sf --max-time {timeout} -K - "$@" 2>/dev/null
+}}
+"#,
+        timeout = api::TIMEOUT,
     );
     for provider in providers {
         script.push_str(&match provider {
@@ -275,25 +292,42 @@ sc_end() {{
                 r#"
 (
   trap - EXIT INT TERM
+  : > "$sc_tmp/claude_api.sec"
+  : > "$sc_tmp/claude.sec"
   if command -v claude >/dev/null 2>&1; then
+    sc_token=$(sc_field "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/.credentials.json" '"claudeAiOauth"[^}}]*' accessToken 2>/dev/null)
+    sc_api "$sc_token" -H 'anthropic-beta: {claude_beta}' '{claude_url}' > "$sc_tmp/claude_api.sec"
     sc_cdir="$sc_tmp/claude"
     mkdir -p "$sc_cdir"
-    (cd "$sc_cdir" && claude -p --setting-sources=user --strict-mcp-config --no-session-persistence --output-format stream-json --verbose /usage </dev/null 2>/dev/null) > "$sc_tmp/claude.sec"
+    grep -q '"limits"' "$sc_tmp/claude_api.sec" || (cd "$sc_cdir" && claude -p --setting-sources=user --strict-mcp-config --no-session-persistence --output-format stream-json --verbose /usage </dev/null 2>/dev/null) > "$sc_tmp/claude.sec"
   else
     printf '%s\n' '{MISSING_MARKER}' > "$sc_tmp/claude.sec"
   fi
   sc_lock
+  sc_section claude_api
   sc_section claude
   sc_end claude
 ) &
-"#
+"#,
+                claude_beta = api::CLAUDE_BETA,
+                claude_url = api::CLAUDE_URL,
             ),
             P::Codex => format!(
                 r#"
 (
   trap - EXIT INT TERM
   : > "$sc_tmp/codex_fallback.sec"
+  : > "$sc_tmp/codex_api.sec"
+  : > "$sc_tmp/codex.sec"
   if command -v codex >/dev/null 2>&1; then
+    sc_auth="${{CODEX_HOME:-$HOME/.codex}}/auth.json"
+    sc_token=$(sc_field "$sc_auth" '' access_token 2>/dev/null)
+    sc_account=$(sc_field "$sc_auth" '' account_id 2>/dev/null)
+    sc_api "$sc_token" -H "ChatGPT-Account-Id: $sc_account" '{codex_url}' > "$sc_tmp/codex_api.sec"
+  fi
+  if grep -q '"used_percent"' "$sc_tmp/codex_api.sec"; then
+    :
+  elif command -v codex >/dev/null 2>&1; then
     sc_out="$sc_tmp/codex.sec"
     sc_in="$sc_tmp/codex.in"
     mkfifo "$sc_in"
@@ -334,11 +368,13 @@ sc_end() {{
     printf '%s\n' '{MISSING_MARKER}' > "$sc_tmp/codex.sec"
   fi
   sc_lock
+  sc_section codex_api
   sc_section codex
   sc_section codex_fallback
   sc_end codex
 ) &
-"#
+"#,
+                codex_url = api::CODEX_URL,
             ),
             P::Antigravity => format!(
                 r#"
@@ -383,14 +419,26 @@ impl Sections {
                     .any(|l| l.trim() == MISSING_MARKER)
                     .then(|| adapter_usage::not_installed(p, now))
             };
+            let from_api = |provider: P, windows: Vec<LimitWindow>| {
+                (!windows.is_empty()).then_some(Reading {
+                    provider,
+                    at: now,
+                    result: Ok(windows),
+                })
+            };
             return match name {
                 "claude" => Some(
-                    missing(P::Claude, "claude")
+                    from_api(P::Claude, parse::claude_api(get("claude_api")))
+                        .or_else(|| missing(P::Claude, "claude"))
                         .unwrap_or_else(|| adapter_usage::claude_reading(get("claude"), now)),
                 ),
-                "codex" => Some(missing(P::Codex, "codex").unwrap_or_else(|| {
-                    adapter_usage::codex_reading(get("codex"), get("codex_fallback"), now)
-                })),
+                "codex" => Some(
+                    from_api(P::Codex, parse::codex_api(get("codex_api")))
+                        .or_else(|| missing(P::Codex, "codex"))
+                        .unwrap_or_else(|| {
+                            adapter_usage::codex_reading(get("codex"), get("codex_fallback"), now)
+                        }),
+                ),
                 "agy" => Some(
                     missing(P::Antigravity, "agy")
                         .unwrap_or_else(|| adapter_usage::agy_reading(get("agy"), now)),
@@ -406,7 +454,7 @@ impl Sections {
     }
 }
 
-/// Läser kvoten direkt från CLI:erna (lokalt eller på VM via SSH). `found` får varje svar så
+/// Läser kvoten (lokalt eller på VM via SSH). `found` får varje svar så
 /// fort det är klart.
 fn probe(
     t: Option<&RemoteTarget>,
@@ -774,7 +822,45 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         assert_eq!(codex_fb[1].used_percent, 33.0);
         assert_eq!(codex_fb[1].resets_at, Some(1_798_300_000));
 
-        // Case 3: Missing CLIs report "is not installed."
+        // Case 3: The providers' APIs answer. The login goes to curl on stdin, never as an argument.
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"claude-secret","refreshToken":"no"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.join("auth.json"),
+            "{\n  \"tokens\": {\n    \"access_token\": \"codex-secret\",\n    \"account_id\": \"acc-1\"\n  }\n}",
+        )
+        .unwrap();
+        write_exe(
+            "curl",
+            r#"login=$(cat)
+case "$*" in *secret*) exit 1 ;; esac
+case "$login $*" in
+  *"Bearer claude-secret"*anthropic-beta*api.anthropic.com*)
+    printf '%s' '{"limits":[{"kind":"session","group":"session","percent":9,"resets_at":null,"scope":null}]}' ;;
+  *"Bearer codex-secret"*"ChatGPT-Account-Id: acc-1"*chatgpt.com*)
+    printf '%s' '{"rate_limit":{"primary_window":{"used_percent":8,"limit_window_seconds":18000,"reset_at":1797925874}}}' ;;
+  *) exit 1 ;;
+esac"#,
+        );
+        std::fs::remove_file(&claude_args).unwrap();
+        let out = run_script("/usr/bin:/bin", Some(&codex_home));
+        assert!(!out.contains("secret"));
+        let readings = parse_remote_output(&out, now);
+        assert_eq!(readings.len(), 3);
+        let used = |p: P| {
+            let reading = readings.iter().find(|r| r.provider == p).unwrap();
+            reading.result.as_ref().unwrap()[0].used_percent
+        };
+        assert_eq!((used(P::Claude), used(P::Codex)), (9.0, 8.0));
+        assert!(!claude_args.exists(), "the CLI is only a fallback");
+        std::fs::remove_file(bin.join("curl")).unwrap();
+        std::fs::remove_dir_all(home.join(".claude")).unwrap();
+
+        // Case 4: Missing CLIs report "is not installed."
         std::fs::remove_file(bin.join("claude")).unwrap();
         std::fs::remove_file(bin.join("codex")).unwrap();
         std::fs::remove_file(bin.join("agy")).unwrap();

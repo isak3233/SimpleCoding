@@ -65,8 +65,8 @@ Binärerna är inte signerade:
   nya portar öppnas.
 - **Summarize** i en VM-chatt på telefonen visar vad agenten och dess hjälpagenter har gjort och vad som återstår.
 - **Usage** (mätaren i chattlistan) visar agenternas kvoter, när de återställs och hur många
-  token som använts på VM:en de senaste sju dagarna. Kvoterna hämtas direkt från varje CLI utan
-  att förbruka kvot.
+  token som använts på VM:en de senaste sju dagarna. Kvoterna hämtas direkt från leverantören
+  utan att förbruka kvot.
 - **I appen:** chattlista per projektmapp (alla chattar som körts via daemonen, även från
   datorn), chatten med svar som strömmar och visas formaterade (rubriker, fetstil,
   punktlistor, numrerade listor, citat, kodblock), verktygsanrop och **Stop**.
@@ -290,9 +290,10 @@ mörka/ljusa tema.
 - **Kontext och kvot** i sidfoten: *Context 45k / 1.0M (4%)* för chatten och kvoten för chattens
   agent (*5h 31% · Week 32%*). **Usage** (mätarikonen uppe till vänster, Ctrl/Cmd+U eller
   `/usage`) visar alla agenters kvotfönster för den valda datorn (lokalt eller VM) och tokens som
-  körts via appen senaste 7 dagarna. Kvoterna läses direkt utan att förbruka kvot: Claude med
-  `claude -p … /usage`, Codex med `codex app-server` (`account/rateLimits/read`, med reservväg
-  ur `~/.codex/sessions`) och Antigravity med `agy usage --json`.
+  körts via appen senaste 7 dagarna. Kvoterna läses utan att förbruka kvot: Claude och Codex
+  direkt från leverantörernas egna (inofficiella) API:er med CLI:ernas inloggningar på den datorn,
+  och Antigravity med `agy usage --json` (ett par sekunder). Appen förnyar aldrig token. Svarar ett
+  API inte används `claude -p … /usage` och `codex app-server`, och sist `~/.codex/sessions`.
 - **Andra agenter i samma mapp:** när du öppnar en chat letar appen efter andra `claude`,
   `codex` eller `agy`-processer vars arbetsmapp är projektmappen (lokalt på Linux/macOS, och på
   VM:en via SSH) och visar en varning, t.ex. en interaktiv Claude i tmux. Inte på Windows.

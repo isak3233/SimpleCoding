@@ -16,7 +16,10 @@ fn run_isolated(test_name: &str, envs: &[(&str, &std::ffi::OsStr)]) {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", test_name, "--nocapture"])
         .env("SC_USAGE_CHILD", "1")
-        .env("SIMPLECODING_NO_SHELL_PATH", "1");
+        .env("SIMPLECODING_NO_SHELL_PATH", "1")
+        // Inga riktiga inloggningar: annars svarar leverantörernas API:er före låtsas-CLI:erna.
+        .env("CLAUDE_CONFIG_DIR", "/nonexistent")
+        .env("CODEX_HOME", "/nonexistent");
     for (k, v) in envs {
         cmd.env(k, v);
     }

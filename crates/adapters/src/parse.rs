@@ -239,7 +239,33 @@ pub fn claude_usage_report(text: &str) -> Option<Vec<LimitWindow>> {
         let report = v.get("usage_report")?;
         report.is_object().then(|| report.clone())
     })?;
-    let mut out: Vec<LimitWindow> = report["rate_limits"]["limits"]
+    Some(claude_limit_list(&report["rate_limits"]["limits"]))
+}
+
+/// Claudes usage-API har samma lista som CLI:ns `/usage`.
+pub fn claude_api(text: &str) -> Vec<LimitWindow> {
+    let v: Value = serde_json::from_str(text).unwrap_or_default();
+    claude_limit_list(&v["limits"])
+}
+
+/// ChatGPT:s usage-API för Codex.
+pub fn codex_api(text: &str) -> Vec<LimitWindow> {
+    let v: Value = serde_json::from_str(text).unwrap_or_default();
+    ["primary_window", "secondary_window"]
+        .iter()
+        .filter_map(|key| {
+            let w = &v["rate_limit"][*key];
+            Some(LimitWindow {
+                name: codex_window_name(w["limit_window_seconds"].as_u64()? / 60),
+                used_percent: w["used_percent"].as_f64()?.clamp(0.0, 100.0),
+                resets_at: w["reset_at"].as_i64(),
+            })
+        })
+        .collect()
+}
+
+fn claude_limit_list(limits: &Value) -> Vec<LimitWindow> {
+    let mut out: Vec<LimitWindow> = limits
         .as_array()
         .into_iter()
         .flatten()
@@ -266,7 +292,7 @@ pub fn claude_usage_report(text: &str) -> Option<Vec<LimitWindow>> {
         s if s.starts_with("Week") => 3,
         _ => 4,
     });
-    Some(out)
+    out
 }
 
 /// `rate_limit_event` från Claude Code: `unifiedWindows.<namn>.utilization` (0–1).
@@ -1545,6 +1571,29 @@ mod usage_tests {
         let old_stream = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}
 {"type":"result","subtype":"success","is_error":false}"#;
         assert_eq!(claude_usage_report(old_stream), None);
+    }
+
+    #[test]
+    fn provider_apis_become_windows() {
+        let w = claude_api(
+            r#"{"five_hour":{"utilization":16.0},"tangelo":null,"limits":[{"kind":"session","group":"session","percent":16,"resets_at":"2026-12-26T06:30:00+00:00","scope":null},{"kind":"weekly_all","group":"weekly","percent":63,"resets_at":null,"scope":null}]}"#,
+        );
+        assert_eq!(w.len(), 2);
+        assert_eq!((w[0].name.as_str(), w[0].used_percent), ("5 hours", 16.0));
+        assert!(w[0].resets_at.is_some());
+        assert_eq!((w[1].name.as_str(), w[1].resets_at), ("Week", None));
+
+        let w = codex_api(
+            r#"{"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":1798254344},"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":1798331801}}}"#,
+        );
+        assert_eq!(w[0].name, "5 hours");
+        assert_eq!((w[1].name.as_str(), w[1].used_percent), ("Week", 100.0));
+        assert_eq!(w[1].resets_at, Some(1_798_331_801));
+
+        for parse in [claude_api, codex_api] {
+            assert!(parse("<html>").is_empty());
+            assert!(parse(r#"{"error":{}}"#).is_empty());
+        }
     }
 
     #[test]

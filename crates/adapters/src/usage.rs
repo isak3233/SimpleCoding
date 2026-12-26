@@ -80,7 +80,7 @@ pub fn codex_reading(app_server_out: &str, fallback_out: &str, now: i64) -> Read
     }
 }
 
-/// Läser kvot direkt från alla tre CLI:erna parallellt utan att förbruka kvot.
+/// Läser kvot från alla tre leverantörerna parallellt utan att förbruka kvot.
 pub fn probe_local() -> Vec<Reading> {
     let mut readings = Vec::new();
     probe(&P::ALL, |reading| readings.push(reading));
@@ -138,6 +138,14 @@ fn probe_claude() -> Reading {
     let Some(claude) = discover::find("claude") else {
         return not_installed(P::Claude, sc_core::now());
     };
+    // API:et svarar på en halv sekund, CLI:n är reservväg.
+    if let Some(windows) = crate::usage_api::claude() {
+        return Reading {
+            provider: P::Claude,
+            at: sc_core::now(),
+            result: Ok(windows),
+        };
+    }
     let Ok(dir) = tempfile::tempdir() else {
         return Reading {
             provider: P::Claude,
@@ -175,6 +183,13 @@ fn probe_codex() -> Reading {
     let Some(codex) = discover::find("codex") else {
         return not_installed(P::Codex, sc_core::now());
     };
+    if let Some(windows) = crate::usage_api::codex() {
+        return Reading {
+            provider: P::Codex,
+            at: sc_core::now(),
+            result: Ok(windows),
+        };
+    }
     if let Ok(windows) = codex_app_server(&codex, CODEX_APP_SERVER_TIMEOUT)
         && !windows.is_empty()
     {
