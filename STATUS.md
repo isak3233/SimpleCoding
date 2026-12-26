@@ -2,6 +2,7 @@
 
 Senast uppdaterad 2026-12-26. Kod: Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
 - Datorappen minns hopfällda projekt och tar bort egna oanvända nya chattar när de lämnas.
+- Egen fönsterram på Windows (Linux och macOS behåller systemets). Inte provad i ett riktigt fönster än.
 - **Continue when usage resets:** val per chatt (under inmatningsfältet, `/continue` och i telefonen). Stoppas chatten av
   kvoten skickas "continue" en minut efter återställningen. Av från början; nya chattar tar över det senaste valet.
   Claudes text "You've hit your 5-hour limit" känns nu igen. Det var därför chattarna aldrig fortsatte.

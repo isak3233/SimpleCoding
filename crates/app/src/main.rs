@@ -9,6 +9,7 @@ mod chat_link;
 mod commands;
 mod delegation;
 mod desktop;
+mod frame;
 mod instance;
 use sc_core::markdown;
 mod pair_phone;
@@ -84,6 +85,8 @@ fn main() -> anyhow::Result<()> {
     }
     let window = MainWindow::new()?;
     window.set_app_version(update::VERSION.into());
+    // Måste sättas före show(), annars skapas fönstret med systemets ram.
+    window.set_custom_frame(cfg!(windows));
     window.invoke_set_theme(app::theme_index(&config));
     wire(&window);
     let app = App::new(window.clone_strong(), store, config);
@@ -179,6 +182,7 @@ fn main() -> anyhow::Result<()> {
 /// Kopplar UI:ts callbacks till appen.
 fn wire(w: &MainWindow) {
     settings::wire(w);
+    frame::wire(w);
     w.global::<ChatClipboard>().on_copy(|text| {
         if let Err(error) = agents::copy_text(text.to_string()) {
             with_app(|a| a.status(format!("Could not copy: {error}")));

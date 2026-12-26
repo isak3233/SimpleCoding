@@ -209,7 +209,9 @@ pub fn apply_hotkey(app: &mut App) {
 
 /// Inmatning i appens fönster, för system där hela datorns inte går att läsa.
 fn watch_input(app: &App) {
-    app.window.window().on_winit_window_event(|_, event| {
+    // Fönstret har bara en lyssnare, så den egna ramen delar den.
+    let weak = app.window.as_weak();
+    app.window.window().on_winit_window_event(move |_, event| {
         if matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -222,8 +224,13 @@ fn watch_input(app: &App) {
         ) {
             crate::activity::app_input();
         }
+        if let Some(w) = weak.upgrade() {
+            crate::frame::on_event(&w, event);
+        }
         EventResult::Propagate
     });
+    // Fönstret kan redan finnas; annars kommer händelsen när det visas.
+    crate::frame::on_event(&app.window, &WindowEvent::Resized(Default::default()));
 }
 
 pub fn init(data_dir: &std::path::Path) -> Timer {

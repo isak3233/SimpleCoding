@@ -221,6 +221,35 @@ fn mode_and_plan_views(
     Ok(())
 }
 
+/// Den egna fönsterramen (Windows).
+fn frame_views(w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    use slint::platform::WindowEvent;
+    w.set_custom_frame(true);
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        save(&format!("frame-{theme}.png"))?;
+        w.set_settings_open(true);
+        save(&format!("frame-settings-{theme}.png"))?;
+        w.set_settings_open(false);
+    }
+    w.window().set_size(PhysicalSize::new(960, 640));
+    w.set_window_maximized(true);
+    w.set_window_focused(false);
+    w.set_settings_open(true);
+    save("frame-settings-small-unfocused.png")?;
+    w.set_settings_open(false);
+    w.set_window_focused(true);
+    w.set_window_maximized(false);
+    let position = slint::LogicalPosition::new(937., 18.);
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    save("frame-close-hover.png")?;
+    w.window().dispatch_event(WindowEvent::PointerExited);
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_custom_frame(false);
+    Ok(())
+}
+
 /// Projekt på en VM med långt namn, och hjälpagenter under en chat.
 fn sidebar_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     let vm = |path: &str| {
@@ -313,6 +342,7 @@ pub fn run(dir: &Path) -> Result<()> {
     save("main.png")?;
     w.invoke_set_dark(true);
     save("dark.png")?;
+    frame_views(&w, &save)?;
     // Exercise the long list at the minimum desktop window size.
     use slint::platform::{Key, PointerEventButton, WindowEvent};
     app.select_chat(other_id);

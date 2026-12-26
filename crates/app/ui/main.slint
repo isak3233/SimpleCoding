@@ -898,6 +898,79 @@ component SideItem inherits Rectangle {
 }
 import { ApprovalView, ApprovalCard } from "../../core/ui/approval.slint";
 import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
+// Egen fönsterram (Windows): 36px högst upp i stället för systemets titelrad.
+component DragArea inherits TouchArea {
+    callback drag();
+    callback toggle();
+    property <bool> armed;
+    pointer-event(e) => {
+        if e.button == PointerEventButton.left { self.armed = e.kind == PointerEventKind.down; }
+    }
+    // Först efter några pixlar, så att dubbelklick fungerar.
+    moved => {
+        if self.armed && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px) {
+            self.armed = false;
+            self.drag();
+        }
+    }
+    double-clicked => { self.toggle(); }
+}
+
+component WindowButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> close;
+    in property <bool> focused: true;
+    callback clicked();
+    width: 46px;
+    height: 36px;
+    horizontal-stretch: 0;
+    background: !touch.has-hover ? transparent : close ? #c42b1c : Ui.hover;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 10px;
+        height: 10px;
+        source: root.icon;
+        colorize: root.close && touch.has-hover ? white : root.focused || touch.has-hover ? Palette.foreground : Palette.foreground.with-alpha(0.45);
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component HeaderButtons inherits HorizontalLayout {
+    callback usage();
+    callback settings();
+    spacing: Ui.sm;
+    alignment: center;
+    VerticalLayout {
+        alignment: center;
+        Tooltip {
+            hint: "Usage";
+            Button {
+                accessible-label: "Usage";
+                icon: @image-url("icons/gauge.svg");
+                ghost: true;
+                clicked => { root.usage(); }
+            }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        Tooltip {
+            hint: "Settings";
+            Button {
+                accessible-label: "Settings";
+                icon: @image-url("icons/settings.svg");
+                ghost: true;
+                clicked => { root.settings(); }
+            }
+        }
+    }
+}
+
 export { QueueRow }
 export component MainWindow inherits Window {
     in property <ApprovalView> approval;
@@ -907,7 +980,7 @@ export component MainWindow inherits Window {
     // Sätts i efterhand: fönsterhöjden direkt i layouten ger en bindningsslinga.
     private property <length> plan-max-height: 320px;
     // I ett lågt fönster ska textfältet under planen ändå få plats.
-    changed height => { self.plan-max-height = clamp(self.height - 480px, 120px, self.height * 0.45); }
+    changed height => { self.plan-max-height = clamp(self.height - (self.custom-frame ? 500px : 480px), 120px, self.height * 0.45); }
     callback keep-planning(string);
     in property <bool> plan-strip;
     callback carry-out-plan();
@@ -974,6 +1047,19 @@ export component MainWindow inherits Window {
     min-width: 960px;
     min-height: 640px;
     background: Ui.app;
+
+    // Egen fönsterram, sätts bara på Windows.
+    in property <bool> custom-frame;
+    in property <bool> window-maximized;
+    in property <bool> window-focused: true;
+    callback window-minimize();
+    callback window-toggle-maximize();
+    callback window-close();
+    callback window-drag();
+    no-frame: root.custom-frame;
+    resize-border-width: root.custom-frame && !root.window-maximized ? 5px : 0px;
+    // Dialogerna får inte hamna under fönsterknapparna.
+    private property <length> dialog-margin: root.custom-frame ? 84px : 48px;
 
     // Sidopanel
     in property <[SideRow]> side-rows;
@@ -1664,27 +1750,30 @@ export component MainWindow inherits Window {
                 Rectangle { x: parent.width - 1px; width: 1px; background: Ui.line; }
                 VerticalLayout {
                     padding: Ui.md;
+                    padding-top: root.custom-frame ? 0px : Ui.md;
                     spacing: Ui.sm;
-                    HorizontalLayout {
-                        spacing: Ui.sm;
-                        Text { text: "SimpleCoding"; font-weight: 600; font-size: Type.section; vertical-alignment: center; horizontal-stretch: 1; }
-                        Tooltip {
-                            hint: "Usage";
-                            Button {
-                                accessible-label: "Usage";
-                                icon: @image-url("icons/gauge.svg");
-                                ghost: true;
-                                clicked => { root.open-usage(); }
+                    if root.custom-frame: Rectangle {
+                        height: 36px;
+                        DragArea {
+                            drag => { root.window-drag(); }
+                            toggle => { root.window-toggle-maximize(); }
+                        }
+                        HorizontalLayout {
+                            spacing: Ui.sm;
+                            Image { y: (parent.height - self.height) / 2; width: 18px; height: 18px; source: @image-url("app-32.png"); }
+                            Text { text: "SimpleCoding"; font-weight: 600; font-size: Type.section; vertical-alignment: center; horizontal-stretch: 1; }
+                            HeaderButtons {
+                                usage => { root.open-usage(); }
+                                settings => { root.open-settings(); }
                             }
                         }
-                        Tooltip {
-                            hint: "Settings";
-                            Button {
-                                accessible-label: "Settings";
-                                icon: @image-url("icons/settings.svg");
-                                ghost: true;
-                                clicked => { root.open-settings(); }
-                            }
+                    }
+                    if !root.custom-frame: HorizontalLayout {
+                        spacing: Ui.sm;
+                        Text { text: "SimpleCoding"; font-weight: 600; font-size: Type.section; vertical-alignment: center; horizontal-stretch: 1; }
+                        HeaderButtons {
+                            usage => { root.open-usage(); }
+                            settings => { root.open-settings(); }
                         }
                     }
 
@@ -1755,6 +1844,7 @@ export component MainWindow inherits Window {
                 horizontal-stretch: 1;
 
                 padding: Ui.lg;
+                padding-top: root.custom-frame ? 36px : Ui.lg;
                 spacing: Ui.sm;
                 if root.has-chat: HorizontalLayout {
                     spacing: Ui.sm;
@@ -2702,7 +2792,7 @@ export component MainWindow inherits Window {
             background: Ui.veil; TouchArea { clicked => { root.summary-open = false; } }
             Panel {
                 width: 640px;
-                height: min(root.height - 48px, summary-body.preferred-height + 140px);
+                height: min(root.height - root.dialog-margin, summary-body.preferred-height + 140px);
                 VerticalLayout {
                     padding: Ui.lg; spacing: Ui.sm;
                     HorizontalLayout {
@@ -2767,7 +2857,7 @@ export component MainWindow inherits Window {
             background: Ui.veil; TouchArea { clicked => { root.usage-open = false; } }
             Panel {
                 width: 640px;
-                height: min(root.height - 48px, usage-body.preferred-height + 120px);
+                height: min(root.height - root.dialog-margin, usage-body.preferred-height + 120px);
                 VerticalLayout {
                     padding: Ui.lg; spacing: Ui.sm;
                     HorizontalLayout {
@@ -2866,7 +2956,7 @@ export component MainWindow inherits Window {
             background: Ui.veil; TouchArea {}
             Panel {
                 width: 640px;
-                height: min(root.height - 48px, settings-body.preferred-height + 120px);
+                height: min(root.height - root.dialog-margin, settings-body.preferred-height + 120px);
                 VerticalLayout {
                     padding: Ui.lg; spacing: Ui.sm;
                     HorizontalLayout {
@@ -3033,7 +3123,7 @@ export component MainWindow inherits Window {
         background: Ui.veil; TouchArea {}
         Panel {
             width: root.editing ? 640px : 560px;
-            height: min(root.height - 48px, form.preferred-height + 124px);
+            height: min(root.height - root.dialog-margin, form.preferred-height + 124px);
             VerticalLayout {
                 padding: Ui.lg; spacing: Ui.sm;
                 Text { text: root.picking ? "Choose a folder on " + root.targets[root.picker-index + 1] : root.vm-index < 0 ? "Add VM" : "Edit VM"; overflow: elide; font-size: Type.title; font-weight: 600; }
@@ -3189,7 +3279,7 @@ export component MainWindow inherits Window {
         background: Ui.veil; TouchArea {}
         Panel {
             width: 560px;
-            height: min(root.height - 48px, phones-body.preferred-height + 124px);
+            height: min(root.height - root.dialog-margin, phones-body.preferred-height + 124px);
             VerticalLayout {
                 padding: Ui.lg; spacing: Ui.sm;
                 HorizontalLayout {
@@ -3382,7 +3472,7 @@ export component MainWindow inherits Window {
         TouchArea { clicked => { root.wf-close-request(); } }
         Panel {
             width: min(root.width - 48px, 920px);
-            height: min(root.height - 48px, 680px);
+            height: min(root.height - root.dialog-margin, 680px);
             VerticalLayout {
                 padding: Ui.lg;
                 spacing: Ui.sm;
@@ -3954,6 +4044,40 @@ export component MainWindow inherits Window {
                         clicked => { root.wf-discard-confirm(true); }
                     }
                 }
+            }
+        }
+    }
+
+    // Sist så att fönstret kan flyttas och stängas även med en dialog öppen.
+    if root.custom-frame: Rectangle {
+        x: 250px;
+        y: 0px;
+        width: root.width - self.x;
+        height: 36px;
+        DragArea {
+            drag => { root.window-drag(); }
+            toggle => { root.window-toggle-maximize(); }
+        }
+        HorizontalLayout {
+            alignment: end;
+            WindowButton {
+                label: "Minimize";
+                icon: @image-url("icons/window-minimize.svg");
+                focused: root.window-focused;
+                clicked => { root.window-minimize(); }
+            }
+            WindowButton {
+                label: root.window-maximized ? "Restore" : "Maximize";
+                icon: root.window-maximized ? @image-url("icons/window-restore.svg") : @image-url("icons/window-maximize.svg");
+                focused: root.window-focused;
+                clicked => { root.window-toggle-maximize(); }
+            }
+            WindowButton {
+                label: "Close";
+                icon: @image-url("icons/window-close.svg");
+                close: true;
+                focused: root.window-focused;
+                clicked => { root.window-close(); }
             }
         }
     }

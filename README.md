@@ -252,6 +252,7 @@ mörka/ljusa tema.
   när chattar skapas eller tas bort. Papperskorgen på ett projekt (syns när musen är över det)
   tar bort projektet och dess chattar ur appen efter en bekräftelse. Mappen rörs inte.
   Projektpilen fäller ihop chattarna och visar antalet. En ny, oanvänd chat tas bort när du lämnar den.
+  På Windows har appen en egen fönsterram: titelraden är en del av appen, med knapparna uppe till höger.
   Arkivknappen på en chat döljer den. **Archived (n)** längst ned visar arkiverade chattar
   (gråa, med knapp för att återställa). En arkiverad chat återställs också när du skriver i den.
 - **Effort** per chat (listan *Effort: …* i verktygsraden): Claude och Antigravity `--effort`,
