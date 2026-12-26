@@ -182,7 +182,7 @@ pub enum QuotaResumeOutcome {
 pub fn quota_notice(outcome: QuotaResumeOutcome, now: i64) -> String {
     match outcome {
         QuotaResumeOutcome::Scheduled(wake_at) if wake_at <= now => {
-            "Usage has reset. Continuing automatically now.".into()
+            "Continuing automatically now.".into()
         }
         QuotaResumeOutcome::Scheduled(wake_at) => format!(
             "Will continue automatically at {} ({}).",

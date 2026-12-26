@@ -3390,7 +3390,7 @@ mod wakeup_tests {
                         ServerMsg::Event {
                             event: AgentEvent::Text { text },
                             ..
-                        } if text.starts_with("Will continue") || text.starts_with("Will not continue")
+                        } if text.starts_with("Continuing") || text.starts_with("Will not continue")
                     )
                 })
         });
@@ -3404,7 +3404,7 @@ mod wakeup_tests {
                 ServerMsg::Event {
                     event: AgentEvent::Text { text },
                     ..
-                } if text.contains("Will continue automatically at ")
+                } if text == "Continuing automatically now."
             )),
             "expected Scheduled notice for already-due agent wakeup in {log:?}"
         );

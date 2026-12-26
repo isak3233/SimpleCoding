@@ -406,7 +406,7 @@ fn local_quota_exit_schedules_skips_on_cancel_and_post_done_vm_text_stays_idle()
         app.transcript(id)
             .items
             .last()
-            .is_some_and(|i| i.msg.body.contains("Will continue automatically at "))
+            .is_some_and(|i| i.msg.body == "Continuing automatically now.")
     );
 
     // 4. VM-chat som tar emot en fristående Text-händelse efter Done förblir ledig och sparar notisen.
