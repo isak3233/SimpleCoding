@@ -1,8 +1,18 @@
+# SimpleCoding v0.29.0: skarpare text, egen fönsterram och hopfällbara projekt
+
+Senast uppdaterad 2026-12-27. Kod: Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
+- **Skarpare text på Windows:** samma sorts kantutjämning som ClearType, efter Windows egna inställningar. Ligger i en ändrad
+  kopia av Slints renderare, se [vendor/README.md](vendor/README.md). Slint måste ligga kvar på 1.19.1 tills kopian uppdateras.
+  Windowsappen ritar därför med processorn i stället för grafikkortet (`SLINT_BACKEND=winit-femtovg` ger det gamla sättet).
+- Datorappen minns hopfällda projekt och tar bort egna oanvända nya chattar när de lämnas.
+- **Egen fönsterram på Windows** (Linux och macOS behåller systemets). Maximera, återställ och minimera är provade i ett riktigt
+  fönster. Dragning och storleksändring med musen är inte provade än.
+
+---
+
 # SimpleCoding v0.28.0: fortsätt när kvoten är tillbaka och automatiska uppdateringar
 
 Senast uppdaterad 2026-12-26. Kod: Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
-- Datorappen minns hopfällda projekt och tar bort egna oanvända nya chattar när de lämnas.
-- Egen fönsterram på Windows (Linux och macOS behåller systemets). Dragning och storleksändring med musen är inte provade än.
 - **Continue when usage resets:** val per chatt (under inmatningsfältet, `/continue` och i telefonen). Stoppas chatten av
   kvoten skickas "continue" en minut efter återställningen. Av från början; nya chattar tar över det senaste valet.
   Claudes text "You've hit your 5-hour limit" känns nu igen. Det var därför chattarna aldrig fortsatte.

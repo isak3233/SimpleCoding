@@ -78,10 +78,18 @@ fn main() -> anyhow::Result<()> {
     };
 
     update::cleanup();
+    let mut backend = slint::BackendSelector::new();
+    // ClearType-text finns bara i vår kopia av mjukvarurenderaren (vendor/), som dessutom slipper
+    // ladda grafikdrivrutinen. SLINT_BACKEND gäller fortfarande om den är satt.
+    let software = cfg!(windows) && std::env::var_os("SLINT_BACKEND").is_none();
+    if software {
+        backend = backend.renderer_name("software".into());
+    }
     if handover.is_some() {
-        slint::BackendSelector::new()
-            .with_winit_window_attributes_hook(|attrs| attrs.with_active(false))
-            .select()?;
+        backend = backend.with_winit_window_attributes_hook(|attrs| attrs.with_active(false));
+    }
+    if software || handover.is_some() {
+        backend.select()?;
     }
     let window = MainWindow::new()?;
     window.set_app_version(update::VERSION.into());
