@@ -135,6 +135,11 @@ fn main() -> anyhow::Result<()> {
 /// Kopplar UI:ts callbacks till appen.
 fn wire(w: &MainWindow) {
     settings::wire(w);
+    w.global::<ChatClipboard>().on_copy(|text| {
+        if let Err(error) = agents::copy_text(text.to_string()) {
+            with_app(|a| a.status(format!("Could not copy: {error}")));
+        }
+    });
     w.window().on_close_requested(|| {
         // Är appen upptagen just nu ligger fönstret kvar, annars kunde den bli osynlig men igång.
         with_app(App::on_close_requested).unwrap_or(slint::CloseRequestResponse::KeepWindowShown)

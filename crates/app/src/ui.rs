@@ -79,24 +79,181 @@ fn empty_table_rows() -> ModelRc<TableRow> {
     ModelRc::default()
 }
 
+fn md_block(b: markdown::Block) -> MdBlock {
+    MdBlock {
+        kind: b.kind.id().into(),
+        styled: match b.kind {
+            Kind::Paragraph | Kind::Bullet | Kind::Quote => styled(&b.text),
+            _ => StyledText::default(),
+        },
+        nowrap: is_nowrap(&b),
+        table_rows: b
+            .table
+            .as_ref()
+            .map(table_rows)
+            .unwrap_or_else(empty_table_rows),
+        text: b.text.into(),
+    }
+}
+
+fn is_nowrap(b: &markdown::Block) -> bool {
+    b.kind == Kind::Code && markdown::has_box_drawing(&b.text)
+}
+
+/// One element per markdown block, for plans, summaries and tool rows.
 pub fn blocks(text: &str) -> Vec<MdBlock> {
-    markdown::parse(text)
-        .into_iter()
-        .map(|b| MdBlock {
-            kind: b.kind.id().into(),
-            styled: match b.kind {
-                Kind::Paragraph | Kind::Bullet | Kind::Quote => styled(&b.text),
-                _ => StyledText::default(),
-            },
-            nowrap: b.kind == Kind::Code && markdown::has_box_drawing(&b.text),
-            table_rows: b
-                .table
-                .as_ref()
-                .map(table_rows)
-                .unwrap_or_else(empty_table_rows),
-            text: b.text.into(),
-        })
-        .collect()
+    markdown::parse(text).into_iter().map(md_block).collect()
+}
+
+/// The blocks of a chat message. A selection cannot leave a Slint element, so
+/// each run of text becomes one "text" block holding a single `StyledText`.
+/// Tables and box drawings stay as they are.
+fn message_blocks(text: &str) -> Vec<MdBlock> {
+    let mut out = Vec::new();
+    let mut run = Vec::new();
+    for b in markdown::parse(text) {
+        let text_like = matches!(
+            b.kind,
+            Kind::Paragraph | Kind::Heading | Kind::Bullet | Kind::Quote | Kind::Code
+        ) && !is_nowrap(&b);
+        if text_like {
+            run.push(b);
+        } else {
+            out.extend(document(&std::mem::take(&mut run)));
+            out.push(md_block(b));
+        }
+    }
+    out.extend(document(&run));
+    out
+}
+
+/// What the "Copy code" controls copy: every code block, and every run of diff lines.
+fn code_snippets(text: &str) -> Vec<SharedString> {
+    let mut out = Vec::new();
+    let mut diff: Vec<String> = Vec::new();
+    let flush = |diff: &mut Vec<String>, out: &mut Vec<SharedString>| {
+        if !diff.is_empty() {
+            out.push(std::mem::take(diff).join("\n").into());
+        }
+    };
+    for b in markdown::parse(text) {
+        if matches!(b.kind, Kind::DiffAdd | Kind::DiffDel | Kind::DiffContext) {
+            diff.push(b.text);
+            continue;
+        }
+        flush(&mut diff, &mut out);
+        if b.kind == Kind::Code && !b.text.is_empty() {
+            out.push(b.text.into());
+        }
+    }
+    flush(&mut diff, &mut out);
+    out
+}
+
+/// Every character as an entity, so that nothing in it is read as markup.
+fn escaped(text: &str) -> String {
+    text.chars().map(|c| format!("&#{};", c as u32)).collect()
+}
+
+/// One block as a markdown paragraph. The empty tag first on every line keeps
+/// the line from starting a list, heading or fence of its own.
+fn segment(b: &markdown::Block) -> String {
+    // Each line as markdown, and as the text to show if that markdown is unsupported.
+    let lines: Vec<(String, String)> = match b.kind {
+        Kind::Code => b
+            .text
+            .split('\n')
+            .map(|line| {
+                let ticks = line.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1;
+                let ticks = "`".repeat(ticks);
+                let markup = if line.trim_matches(' ').is_empty() {
+                    "&#32;".repeat(line.len())
+                } else {
+                    format!("{ticks} {line} {ticks}")
+                };
+                (markup, line.to_string())
+            })
+            .collect(),
+        Kind::Heading => vec![(markdown::bold_markdown(&b.text), b.text.clone())],
+        Kind::Bullet => {
+            let item = match b.text.strip_prefix("-  ") {
+                Some(rest) => format!("• {rest}"),
+                None => b.text.clone(),
+            };
+            vec![(item.clone(), item)]
+        }
+        // A grey that reads on both the light and the dark theme.
+        Kind::Quote => vec![(
+            format!(r##"<font color="#8b8b8b">&#x2002;{}</font>"##, b.text),
+            format!("\u{2002}{}", b.text),
+        )],
+        _ => b
+            .text
+            .split('\n')
+            .map(|line| (line.to_string(), line.to_string()))
+            .collect(),
+    };
+    let join = |lines: Vec<String>| {
+        lines
+            .iter()
+            .map(|line| format!("<u></u>{line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let valid = |markup: &str| StyledText::from_markdown(markup).is_ok();
+    let whole = join(lines.iter().map(|(markup, _)| markup.clone()).collect());
+    if valid(&whole) {
+        return whole;
+    }
+    let by_line = join(
+        lines
+            .iter()
+            .map(|(markup, plain)| {
+                if valid(&format!("<u></u>{markup}")) {
+                    markup.clone()
+                } else {
+                    escaped(plain)
+                }
+            })
+            .collect(),
+    );
+    if valid(&by_line) {
+        by_line
+    } else {
+        join(lines.iter().map(|(_, plain)| escaped(plain)).collect())
+    }
+}
+
+/// A run of text blocks as one selectable document. Its `text` is the markdown
+/// behind it, which is what `sync_blocks` compares.
+fn document(run: &[markdown::Block]) -> Option<MdBlock> {
+    let mut segments = Vec::new();
+    let mut previous = None;
+    for b in run.iter().filter(|b| !b.text.is_empty()) {
+        // An empty line between blocks, but not inside a list or a quote.
+        let joined = previous == Some(b.kind) && matches!(b.kind, Kind::Bullet | Kind::Quote);
+        if previous.is_some() && !joined {
+            segments.push("<u></u>".to_string());
+        }
+        segments.push(segment(b));
+        previous = Some(b.kind);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let markup = segments.join("\n\n");
+    let styled = styled(&markup);
+    Some(text_block(&markup, styled))
+}
+
+fn text_block(text: &str, styled: StyledText) -> MdBlock {
+    MdBlock {
+        kind: "text".into(),
+        text: text.into(),
+        styled,
+        nowrap: false,
+        table_rows: empty_table_rows(),
+    }
 }
 
 fn cell_eq(a: &TableCell, b: &TableCell) -> bool {
@@ -206,7 +363,17 @@ pub fn update_chat_item_in_place(
     if !sync_blocks(&cur.blocks, &next.blocks) || !sync_blocks(&cur.detail, &next.detail) {
         return false;
     }
-    if cur.sent != next.sent || cur.open != next.open || cur.expanded != next.expanded {
+    let same_snippets = cur.snippets.iter().eq(next.snippets.iter());
+    if cur.sent != next.sent
+        || cur.open != next.open
+        || cur.expanded != next.expanded
+        || cur.source != next.source
+        || !same_snippets
+    {
+        cur.source = next.source.clone();
+        if !same_snippets {
+            cur.snippets = next.snippets.clone();
+        }
         cur.sent = next.sent.clone();
         cur.open = next.open;
         cur.expanded = next.expanded;
@@ -242,46 +409,41 @@ fn tool_output(output: &str) -> Vec<MdBlock> {
 
 pub fn chat_item(item: &Item) -> ChatItem {
     let m = &item.msg;
-    if m.role == Role::Info
-        && let Some(reply) = m.body.strip_prefix(crate::side::PREFIX)
-    {
-        return ChatItem {
-            role: m.role.id().into(),
-            sent: sc_core::message_time::label(m.created_at / 1000).into(),
-            title: "side".into(),
-            step_label: SharedString::new(),
-            failed_label: SharedString::new(),
-            run_start: -1,
-            blocks: ModelRc::new(VecModel::from(blocks(reply))),
-            detail: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
-            steps: ModelRc::new(VecModel::from(Vec::<ToolStep>::new())),
-            open: false,
-            expanded: false,
-        };
-    }
+    let side = (m.role == Role::Info)
+        .then(|| m.body.strip_prefix(crate::side::PREFIX))
+        .flatten();
+    // The markdown behind the message, which "Copy message" copies.
+    let source = match m.role {
+        Role::Info => side.unwrap_or_default().to_string(),
+        Role::Assistant => crate::questions::strip(&m.body),
+        _ => m.body.clone(),
+    };
     let blocks = match m.role {
-        Role::Info => vec![MdBlock {
-            kind: "p".into(),
-            text: m.body.as_str().into(),
-            styled: StyledText::from_plain_text(&m.body),
-            nowrap: false,
-            table_rows: empty_table_rows(),
-        }],
-        Role::Assistant => blocks(&crate::questions::strip(&m.body)),
-        _ => blocks(&m.body),
+        Role::Info if side.is_none() => {
+            vec![text_block(&m.body, StyledText::from_plain_text(&m.body))]
+        }
+        Role::Tool => blocks(&source),
+        _ => message_blocks(&source),
+    };
+    let detail = if side.is_some() {
+        Vec::new()
+    } else {
+        tool_output(&m.detail)
     };
     ChatItem {
         role: m.role.id().into(),
         sent: sc_core::message_time::label(m.created_at / 1000).into(),
-        title: m.title.as_str().into(),
+        title: side.map_or(m.title.as_str(), |_| "side").into(),
         step_label: SharedString::new(),
         failed_label: SharedString::new(),
         run_start: -1,
         blocks: ModelRc::new(VecModel::from(blocks)),
-        detail: ModelRc::new(VecModel::from(tool_output(&m.detail))),
+        snippets: ModelRc::new(VecModel::from(code_snippets(&source))),
+        source: source.into(),
+        detail: ModelRc::new(VecModel::from(detail)),
         steps: ModelRc::new(VecModel::from(Vec::<ToolStep>::new())),
-        open: item.open,
-        expanded: item.expanded,
+        open: side.is_none() && item.open,
+        expanded: side.is_none() && item.expanded,
     }
 }
 
@@ -358,6 +520,8 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
         failed_label: run.failed_label.as_str().into(),
         run_start: run.range.start as i32,
         blocks: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
+        source: SharedString::new(),
+        snippets: ModelRc::default(),
         detail: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
         steps: ModelRc::new(VecModel::from(steps)),
         open: run.running,
@@ -959,6 +1123,85 @@ mod tests {
                 .text,
             "z"
         );
+    }
+
+    fn message(body: &str) -> ChatItem {
+        chat_item(&Item {
+            msg: sc_core::Message::new(uuid::Uuid::new_v4(), Role::Assistant, "", body),
+            open: true,
+            tool_id: None,
+            expanded: false,
+        })
+    }
+
+    fn kinds(blocks: &[MdBlock]) -> Vec<&str> {
+        blocks.iter().map(|b| b.kind.as_str()).collect()
+    }
+
+    #[test]
+    fn text_blocks_merge_and_tables_and_drawings_stay_apart() {
+        let merged = message_blocks(
+            "# Head\n\nRead [docs](https://example.com).\n- **item**\n- two\n> quoted\n```rs\n    a();\n\n    b(`x`);\n```\n| A |\n|---|\n| 1 |\n\nafter\n```\n├── a\n└── b\n```\nend",
+        );
+        assert_eq!(kinds(&merged), ["text", "table", "text", "code", "text"]);
+        assert!(merged[3].nowrap);
+        let expected = StyledText::from_markdown(concat!(
+            "<u></u>**Head**\n\n<u></u>\n\n",
+            "<u></u>Read [docs](https://example.com).\n\n<u></u>\n\n",
+            "<u></u>• **item**\n\n<u></u>• two\n\n<u></u>\n\n",
+            "<u></u><font color=\"#8b8b8b\">&#x2002;quoted</font>\n\n<u></u>\n\n",
+            "<u></u>`     a(); `\n<u></u>\n<u></u>``     b(`x`); ``",
+        ))
+        .unwrap();
+        assert_eq!(merged[0].styled, expected);
+    }
+
+    #[test]
+    fn unsupported_markup_in_a_document_keeps_its_text() {
+        let merged = message_blocks(
+            "[docs](https://example.com)\n\n<div>not html</div>\nVec<String> ![img](x.png)\n\n---\n[ref]: /url",
+        );
+        assert_eq!(kinds(&merged), ["text"]);
+        let shown = format!("{:?}", merged[0].styled);
+        for part in ["not html", "Vec", "String", "img", "---", "ref", "/url"] {
+            assert!(shown.contains(part), "missing {part:?} in {shown}");
+        }
+        // The link on another line survives the fallback.
+        assert!(shown.contains("https://example.com"), "{shown}");
+    }
+
+    #[test]
+    fn code_copies_hold_the_exact_code() {
+        let snippets = code_snippets(
+            "````md\r\n```\r\n\r\n```\r\n````\r\ntext\r\n```diff\r\n-a\r\n+b\r\n```\r\n```\r\n```\r\n~~~rs\r\n\tunfinished",
+        );
+        let snippets: Vec<&str> = snippets.iter().map(SharedString::as_str).collect();
+        assert_eq!(snippets, ["```\n\n```", "-a\n+b", "\tunfinished"]);
+        let item = message("Run\n```sh\nls\n```");
+        assert_eq!(item.source, "Run\n```sh\nls\n```");
+        assert_eq!(item.snippets.row_data(0).unwrap(), "ls");
+    }
+
+    #[test]
+    fn streaming_replaces_only_the_changed_document() {
+        let start = "One\n\n| A |\n|---|\n| 1 |\n\n```\nlet";
+        let model = VecModel::<ChatItem>::from(vec![message(start)]);
+        let blocks = model.row_data(0).unwrap().blocks;
+        let first = blocks.row_data(0).unwrap();
+        let second = blocks.row_data(2).unwrap();
+
+        let next = message(&format!("{start} x = 1;\n```\nDone"));
+        assert!(update_chat_item_in_place(&model, 0, &next));
+        let row = model.row_data(0).unwrap();
+        assert_eq!(row.blocks, blocks);
+        assert_eq!(
+            kinds(&blocks.iter().collect::<Vec<_>>()),
+            ["text", "table", "text"]
+        );
+        assert_eq!(blocks.row_data(0).unwrap(), first);
+        assert_ne!(blocks.row_data(2).unwrap().text, second.text);
+        assert_eq!(row.source, next.source);
+        assert_eq!(row.snippets.row_data(0).unwrap(), "let x = 1;");
     }
 
     #[test]

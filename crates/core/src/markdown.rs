@@ -245,13 +245,29 @@ fn is_heading(trimmed: &str) -> bool {
     trimmed.starts_with('#') && trimmed.trim_start_matches('#').starts_with(' ')
 }
 
+/// The marker, length and language of a code fence.
+type Fence<'a> = (char, usize, &'a str);
+
+fn fence_open(trimmed: &str) -> Option<Fence<'_>> {
+    let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = trimmed.chars().take_while(|&c| c == marker).count();
+    let info = trimmed[len..].trim();
+    (len >= 3 && !(marker == '`' && info.contains('`'))).then_some((marker, len, info))
+}
+
+/// Only the same marker, at least as long and alone on its line, closes a fence.
+fn fence_closes(trimmed: &str, marker: char, len: usize) -> bool {
+    let rest = trimmed.trim_start_matches(marker);
+    trimmed.len() - rest.len() >= len && rest.trim().is_empty()
+}
+
 /// Delar upp markdown i block. Ett oavslutat kodblock eller en halvfärdig tabell
 /// (under strömning) blir ändå kod respektive tabell så fort strukturen finns.
 pub fn parse(text: &str) -> Vec<Block> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut paragraph: Vec<&str> = Vec::new();
-    let mut code: Option<(String, Vec<&str>)> = None;
+    let mut code: Option<(Fence, Vec<&str>)> = None;
 
     let flush = |paragraph: &mut Vec<&str>, out: &mut Vec<Block>| {
         if !paragraph.is_empty() {
@@ -264,8 +280,8 @@ pub fn parse(text: &str) -> Vec<Block> {
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
-        if let Some((lang, clines)) = code.as_mut() {
-            if trimmed.starts_with("```") {
+        if let Some(((marker, len, lang), clines)) = code.as_mut() {
+            if fence_closes(trimmed, *marker, *len) {
                 out.extend(code_blocks(lang, clines));
                 code = None;
             } else {
@@ -274,9 +290,9 @@ pub fn parse(text: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
-        if let Some(lang) = trimmed.strip_prefix("```") {
+        if let Some(fence) = fence_open(trimmed) {
             flush(&mut paragraph, &mut out);
-            code = Some((lang.trim().to_string(), Vec::new()));
+            code = Some((fence, Vec::new()));
             i += 1;
         } else if trimmed.is_empty() {
             flush(&mut paragraph, &mut out);
@@ -313,8 +329,8 @@ pub fn parse(text: &str) -> Vec<Block> {
             i += 1;
         }
     }
-    if let Some((lang, clines)) = code {
-        out.extend(code_blocks(&lang, &clines));
+    if let Some(((_, _, lang), clines)) = code {
+        out.extend(code_blocks(lang, &clines));
     }
     flush(&mut paragraph, &mut out);
     out
@@ -371,7 +387,7 @@ fn is_pipe_table_start(lines: &[&str]) -> bool {
 fn starts_other_block(lines: &[&str]) -> bool {
     let trimmed = lines[0].trim_start();
     trimmed.is_empty()
-        || trimmed.starts_with("```")
+        || fence_open(trimmed).is_some()
         || is_heading(trimmed)
         || bullet(trimmed).is_some()
         || trimmed.starts_with('>')
@@ -1086,6 +1102,16 @@ mod tests {
         let blocks = parse("Kolla:\n```\nlet x = 1;");
         assert_eq!(kinds(&blocks), [Kind::Paragraph, Kind::Code]);
         assert_eq!(blocks[1].text, "let x = 1;");
+    }
+
+    #[test]
+    fn fences_close_only_on_a_matching_marker() {
+        let blocks = parse("````md\r\n```rs\r\nx\r\n```\r\n````\r\n~~~\n```\n~~~\nslut");
+        assert_eq!(kinds(&blocks), [Kind::Code, Kind::Code, Kind::Paragraph]);
+        assert_eq!(blocks[0].text, "```rs\nx\n```");
+        assert_eq!(blocks[1].text, "```");
+        // Backticks on both sides of a word are inline code, not a fence.
+        assert_eq!(kinds(&parse("```x``` here")), [Kind::Paragraph]);
     }
 
     #[test]
