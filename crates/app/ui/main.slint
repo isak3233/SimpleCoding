@@ -490,11 +490,13 @@ component CopyButton inherits Tooltip {
 
 component CodeCopies inherits HorizontalLayout {
     in property <[string]> snippets;
+    // Many code blocks must not make the message wider than the window.
+    min-width: 0px;
     alignment: start;
     spacing: Ui.md;
     for snippet[index] in root.snippets: CopyButton {
         hint: "Copy this code block.";
-        label: root.snippets.length == 1 ? "Copy code" : "Copy code " + (index + 1);
+        label: root.snippets.length == 1 ? "Copy code" : index == 0 ? "Copy code 1" : (index + 1);
         content: snippet;
     }
 }
