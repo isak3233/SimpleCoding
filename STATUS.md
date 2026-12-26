@@ -1,6 +1,7 @@
 # SimpleCoding v0.28.0: fortsätt när kvoten är tillbaka och automatiska uppdateringar
 
 Senast uppdaterad 2026-12-26. Kod: Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
+- Datorappen minns hopfällda projekt och tar bort egna oanvända nya chattar när de lämnas.
 - **Continue when usage resets:** val per chatt (under inmatningsfältet, `/continue` och i telefonen). Stoppas chatten av
   kvoten skickas "continue" en minut efter återställningen. Av från början; nya chattar tar över det senaste valet.
   Claudes text "You've hit your 5-hour limit" känns nu igen. Det var därför chattarna aldrig fortsatte.

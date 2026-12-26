@@ -52,6 +52,7 @@ export struct SideRow {
     // Hjälpagenter som chatten startat; task-rader har kind "task".
     tasks: int,
     running-tasks: int,
+    chats: int,
     expanded: bool,
 }
 
@@ -732,6 +733,8 @@ component SideItem inherits Rectangle {
     callback remove();
     callback archive();
     callback toggle-tasks();
+    callback toggle-project();
+    in property <bool> filtering;
 
     in property <bool> switching;
     in property <bool> active: entry.kind != "group" && entry.selected;
@@ -806,9 +809,26 @@ component SideItem inherits Rectangle {
     if entry.kind == "project": HorizontalLayout {
         property <bool> hovered: area.has-hover || delp.has-hover || add.has-hover;
         spacing: Ui.xs;
-        Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/chevron-down.svg"); }
+        Rectangle {
+            width: 24px;
+            if entry.chats > 0: Tooltip {
+                enabled: !root.filtering;
+                hint: entry.expanded ? "Collapse" : "Expand";
+                accessible-role: button;
+                accessible-label: self.hint + " " + entry.title;
+                accessible-action-default => { root.toggle-project(); }
+                clicked => { Tip.message = ""; root.toggle-project(); }
+                Rectangle { Glyph {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+                } }
+            }
+        }
+        if entry.status == "running": StatusDot { status: entry.status; y: (parent.height - self.height) / 2; }
         Text { text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
 
+        if !entry.expanded && entry.chats > 0: Help { text: entry.chats; vertical-alignment: center; }
         Rectangle {
             width: hovered && !switching ? 32px : 0px;
             clip: true;
@@ -957,12 +977,14 @@ export component MainWindow inherits Window {
 
     // Sidopanel
     in property <[SideRow]> side-rows;
+    in property <bool> filtering;
     in property <int> archived-count;
     in property <bool> show-archived;
     callback toggle-archived();
     callback archive-chat(string, bool);
     callback delete-project(string);
     callback toggle-chat-tasks(string);
+    callback toggle-project(string);
     callback toggle-sidebar-group(string, string);
     callback select-task(string);
     // Titeln på chatten som startade hjälpagenten; tom i vanliga chattar.
@@ -1686,6 +1708,8 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                         for row in root.side-rows: SideItem {
                             entry: row;
+                            filtering: root.filtering;
+                            toggle-project => { root.toggle-project(row.id); }
                             clicked => {
                                 if row.kind == "chat" { root.select-chat(row.id); input.focus(); }
                                 else if row.kind == "group" { root.toggle-sidebar-group(row.id, row.status); }

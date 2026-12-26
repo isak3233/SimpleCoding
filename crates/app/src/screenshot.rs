@@ -254,6 +254,9 @@ fn sidebar_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()
         w.invoke_set_dark(theme == "dark");
         save(&format!("sidebar-{theme}.png"))?;
     }
+    app.toggle_project(projects[0].id);
+    save("sidebar-folded.png")?;
+    app.toggle_project(projects[0].id);
     // Knapparna som bara syns under pekaren.
     for (name, y) in [("project", 148.), ("chat", 184.)] {
         for x in [100., 190., 191.] {

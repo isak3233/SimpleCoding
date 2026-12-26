@@ -118,6 +118,8 @@ pub struct App {
     sessions: Vec<Session>,
     current: Option<Uuid>,
     selected_project: Option<Uuid>,
+    folded_projects: HashSet<Uuid>,
+    new_chats: HashSet<Uuid>,
     transcripts: HashMap<Uuid, Transcript>,
     runs: HashMap<Uuid, Running>,
     chat_model: Rc<VecModel<crate::ChatItem>>,
@@ -232,6 +234,13 @@ impl App {
                 .collect::<Vec<_>>(),
         )));
         let mut app = App {
+            folded_projects: store
+                .meta("folded-projects")
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            new_chats: HashSet::new(),
             window,
             store,
             config,
@@ -322,6 +331,14 @@ impl App {
     pub fn reload(&mut self) {
         match (self.store.projects(), self.store.sessions()) {
             (Ok(p), Ok(s)) => {
+                let count = self.folded_projects.len();
+                self.folded_projects
+                    .retain(|id| p.iter().any(|project| project.id == *id));
+                if count != self.folded_projects.len() {
+                    self.save_folded_projects();
+                }
+                self.new_chats
+                    .retain(|id| s.iter().any(|session| session.id == *id));
                 self.projects = p;
                 self.controls.reconcile(&s);
                 self.sessions = s;
@@ -354,12 +371,14 @@ impl App {
         self.window
             .set_archived_count(self.sessions.iter().filter(|s| s.archived).count() as i32);
         self.window.set_show_archived(self.show_archived);
+        self.window.set_filtering(self.search_hits.is_some());
         let rows = ui::sidebar(
             &self.projects,
             &self.sessions,
-            self.current,
+            self.current.map(|id| self.parent_of(id).unwrap_or(id)),
             self.search_hits.as_deref(),
             self.show_archived,
+            &self.folded_projects,
             &ui::Helpers {
                 counts: &self.task_counts,
                 expanded: &self.expanded_tasks(),
@@ -419,8 +438,11 @@ impl App {
         }
     }
 
-    fn persist(&self, messages: &[Message]) {
+    fn persist(&mut self, messages: &[Message]) {
         for m in messages {
+            if m.role != Role::Info {
+                self.new_chats.remove(&m.session_id);
+            }
             if let Err(e) = self.store.add_message(m) {
                 self.status(format!("Could not save message: {e}"));
             }
@@ -434,7 +456,7 @@ impl App {
         self.search_hits = if text.is_empty() {
             None
         } else {
-            self.store.search(text).ok()
+            Some(self.store.search(text).unwrap_or_default())
         };
         self.refresh_sidebar();
     }
@@ -496,7 +518,32 @@ impl App {
         self.new_chat(Some(project.id));
     }
 
+    fn save_folded_projects(&self) {
+        let json = serde_json::to_string(&self.folded_projects).unwrap();
+        if let Err(e) = self.store.set_meta("folded-projects", &json) {
+            self.status(format!("Could not save sidebar: {e}"));
+        }
+    }
+
+    pub fn toggle_project(&mut self, id: Uuid) {
+        if self.search_hits.is_some() {
+            return;
+        }
+        if !self.folded_projects.remove(&id) {
+            self.folded_projects.insert(id);
+        }
+        self.save_folded_projects();
+        self.refresh_sidebar();
+    }
+
+    fn unfold_project(&mut self, id: Uuid) {
+        if self.search_hits.is_none() && self.folded_projects.remove(&id) {
+            self.save_folded_projects();
+        }
+    }
+
     pub fn select_project(&mut self, id: Uuid) {
+        self.unfold_project(id);
         self.selected_project = Some(id);
         // Öppna projektets senaste chat, eller skapa en.
         match self
@@ -517,6 +564,9 @@ impl App {
             .or_else(|| self.current_session().map(|s| s.project_id))
             .or(self.selected_project)
             .or_else(|| self.projects.first().map(|p| p.id));
+        if let Some(id) = project_id {
+            self.unfold_project(id);
+        }
         let Some(project) = project_id.and_then(|id| self.projects.iter().find(|p| p.id == id))
         else {
             self.status("Add a project first using the button at the bottom left.");
@@ -549,7 +599,10 @@ impl App {
         session.continue_on_reset = self.store.continue_default();
         let id = session.id;
         match self.insert_chat(session) {
-            Ok(()) => self.select_chat(id),
+            Ok(()) => {
+                self.new_chats.insert(id);
+                self.select_chat(id);
+            }
             Err(e) => self.status(format!("Could not create chat: {e}")),
         }
     }
@@ -600,6 +653,7 @@ impl App {
             self.status(format!("Could not delete: {e}"));
             return;
         }
+        self.new_chats.remove(&id);
         self.controls.stop(id);
         self.transcripts.remove(&id);
         self.task_counts.remove(&id);
@@ -647,11 +701,42 @@ impl App {
         self.transcripts.get_mut(&id).unwrap()
     }
 
+    fn unused_new_chat(&self, id: Uuid) -> bool {
+        self.new_chats.contains(&id)
+            && self.window.invoke_input_text().trim().is_empty()
+            && self.window.invoke_side_input_text().trim().is_empty()
+            && !self.runs.contains_key(&id)
+            && !self.side_runs.contains_key(&id)
+            && !self.summary_runs.contains_key(&id)
+            && self.queued.get(&id).is_none_or(|q| q.is_empty())
+            && !self.restart.contains_key(&id)
+            && !self.flows.contains_key(&id)
+            && !self.helper_sessions.values().any(|s| s.parent == Some(id))
+            && self.store.session(id).is_ok_and(|s| {
+                s.is_some_and(|s| {
+                    !s.archived
+                        && s.parent.is_none()
+                        && s.conversation_id.is_none()
+                        && s.status == RunStatus::Idle
+                        && s.title == "New chat"
+                })
+            })
+            && self.store.wakeup(id).is_ok_and(|w| w.is_none())
+            && self.store.tasks(id).is_ok_and(|tasks| tasks.is_empty())
+            && self
+                .store
+                .messages(id)
+                .is_ok_and(|messages| messages.iter().all(|m| m.role == Role::Info))
+    }
+
     pub fn select_chat(&mut self, id: Uuid) {
         if self.session(id).is_none() {
             return;
         }
-        self.current = Some(id);
+        let previous = self.current.replace(id);
+        if let Some(previous) = previous.filter(|&prev| prev != id && self.unused_new_chat(prev)) {
+            self.delete_chat(previous);
+        }
         crate::remote::follow_current(self);
         self.ask_chat_permissions(id);
         self.refresh_permissions();
@@ -1780,6 +1865,14 @@ impl App {
 
     /// Markerar att appen avslutas och stoppar händelseslingan direkt.
     pub fn quit_now(&mut self) {
+        if let Some(id) = self.current.filter(|&id| self.unused_new_chat(id)) {
+            self.current = None;
+            self.delete_chat(id);
+        }
+        self.exit_event_loop();
+    }
+
+    pub(crate) fn exit_event_loop(&mut self) {
         self.quitting = true;
         let _ = slint::quit_event_loop();
     }

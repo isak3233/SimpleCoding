@@ -1213,6 +1213,10 @@ impl App {
             self.status(format!("Could not delete: {e}"));
             return;
         }
+        if self.folded_projects.remove(&id) {
+            self.save_folded_projects();
+        }
+        self.new_chats.retain(|id| !chats.contains(id));
         self.projects.retain(|p| p.id != id);
         self.sessions.retain(|s| s.project_id != id);
         if self.selected_project == Some(id) {

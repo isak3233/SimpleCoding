@@ -254,7 +254,7 @@ pub fn restart(app: &mut App) {
     match result {
         Ok(_) => {
             app.stop_all();
-            app.quit_now();
+            app.exit_event_loop();
         }
         Err(e) => {
             app.window.set_update_state("restart-failed".into());

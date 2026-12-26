@@ -554,6 +554,7 @@ pub fn chat_row(s: &Session, selected: bool, project_name: Option<&str>) -> Side
         target: s.target.label().into(),
         status: s.status.id().into(),
         selected,
+        chats: 0,
         archived: s.archived,
         tasks: 0,
         running_tasks: 0,
@@ -580,6 +581,7 @@ pub fn group_row(chat_id: uuid::Uuid, group: HelperGroup, count: usize, expanded
         target: SharedString::new(),
         status: group.id().into(),
         selected: false,
+        chats: 0,
         archived: false,
         tasks: count as i32,
         running_tasks: if group == HelperGroup::InProgress {
@@ -606,6 +608,7 @@ pub fn task_row(t: &Task, selected: bool) -> SideRow {
         target: SharedString::new(),
         status: t.status.id().into(),
         selected,
+        chats: 0,
         archived: false,
         tasks: 0,
         running_tasks: 0,
@@ -623,6 +626,7 @@ pub fn project_row(p: &Project) -> SideRow {
         target: SharedString::new(),
         status: SharedString::new(),
         selected: false,
+        chats: 0,
         archived: false,
         tasks: 0,
         running_tasks: 0,
@@ -645,6 +649,7 @@ fn section_row(target: &sc_core::Target) -> SideRow {
         target: SharedString::new(),
         status: SharedString::new(),
         selected: false,
+        chats: 0,
         archived: false,
         tasks: 0,
         running_tasks: 0,
@@ -662,6 +667,7 @@ pub fn sidebar(
     current: Option<uuid::Uuid>,
     filter: Option<&[uuid::Uuid]>,
     show_archived: bool,
+    folded: &std::collections::HashSet<uuid::Uuid>,
     helpers: &Helpers,
 ) -> Vec<SideRow> {
     let mut targets: Vec<&sc_core::Target> = Vec::new();
@@ -691,9 +697,29 @@ pub fn sidebar(
                 rows.push(section_row(target));
                 heading = true;
             }
-            rows.push(project_row(p));
+            let collapsed = filter.is_none() && folded.contains(&p.id);
+            let mut project = project_row(p);
+            project.chats = chats.len() as i32;
+            project.expanded = !collapsed;
+            if collapsed {
+                project.selected = chats.iter().any(|s| Some(s.id) == current);
+                if chats.iter().any(|s| {
+                    s.status == sc_core::RunStatus::Running
+                        || helpers
+                            .counts
+                            .get(&s.id)
+                            .is_some_and(|&(_, running)| running > 0)
+                }) {
+                    project.status = "running".into();
+                }
+            }
+            rows.push(project);
+            if collapsed {
+                continue;
+            }
             for s in chats {
-                let mut row = chat_row(s, Some(s.id) == current, None);
+                let mut row =
+                    chat_row(s, Some(s.id) == current && helpers.selected.is_none(), None);
                 let (total, running) = helpers.counts.get(&s.id).copied().unwrap_or((0, 0));
                 row.tasks = total as i32;
                 row.running_tasks = running as i32;
@@ -772,7 +798,28 @@ mod tests {
             groups: &groups,
             selected: Some(task.id),
         };
-        let rows = sidebar(&[p], &[s], None, None, false, &h);
+        let folded = [p.id].into_iter().collect();
+        let projects = [p];
+        let current = Some(s.id);
+        let hit = [s.id];
+        let sessions = [s];
+        let rows = sidebar(&projects, &sessions, current, None, false, &folded, &h);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[1].chats, rows[1].expanded, rows[1].selected),
+            (1, false, true)
+        );
+        assert_eq!(rows[1].status, "running");
+        let rows = sidebar(
+            &projects,
+            &sessions,
+            current,
+            Some(&hit),
+            false,
+            &folded,
+            &h,
+        );
+        assert!(rows[1].expanded && !rows[1].selected);
         assert_eq!(rows.len(), 5);
         assert!(rows[2].expanded && rows[2].tasks == 1 && rows[2].running_tasks == 1);
         assert_eq!(rows[3].kind, "group");
@@ -823,6 +870,7 @@ mod tests {
             None,
             None,
             false,
+            &Default::default(),
             &h,
         );
         let summary: Vec<_> = rows
@@ -849,7 +897,7 @@ mod tests {
             groups: &groups,
             selected: None,
         };
-        let rows2 = sidebar(&[p], &[s], None, None, false, &h2);
+        let rows2 = sidebar(&[p], &[s], None, None, false, &Default::default(), &h2);
         let kinds_and_status: Vec<_> = rows2
             .iter()
             .skip(3)
@@ -886,11 +934,20 @@ mod tests {
             None,
             None,
             false,
+            &Default::default(),
             &none(),
         );
         let titles: Vec<_> = rows.iter().map(|r| r.title.to_string()).collect();
         assert_eq!(titles, ["Local", "a", "b", "New chat"]);
-        let rows = sidebar(&[a, b], &[new, old], None, None, true, &none());
+        let rows = sidebar(
+            &[a, b],
+            &[new, old],
+            None,
+            None,
+            true,
+            &Default::default(),
+            &none(),
+        );
         assert_eq!(rows.len(), 5);
         assert!(rows[2].archived);
     }
@@ -909,6 +966,7 @@ mod tests {
             Some(s1.id),
             None,
             false,
+            &Default::default(),
             &none(),
         );
         let kinds: Vec<_> = rows
@@ -932,6 +990,7 @@ mod tests {
             None,
             Some(&[s1.id]),
             false,
+            &Default::default(),
             &none(),
         );
         assert_eq!(filtered.len(), 3);
@@ -957,7 +1016,15 @@ mod tests {
         let s_beta = Session::new(&beta, Provider::Claude);
         let s_l2 = Session::new(&l2, Provider::Claude);
         let sessions = [s_beta.clone(), s_l2.clone()];
-        let rows = sidebar(&projects, &sessions, None, None, false, &none());
+        let rows = sidebar(
+            &projects,
+            &sessions,
+            None,
+            None,
+            false,
+            &Default::default(),
+            &none(),
+        );
         let seq: Vec<_> = rows
             .iter()
             .map(|r| (r.kind.to_string(), r.title.to_string()))
@@ -982,12 +1049,28 @@ mod tests {
 
         // Filtret döljer projekt utan träff, och då också rubriken.
         let filter = [s_l2.id];
-        let rows = sidebar(&projects, &sessions, None, Some(&filter), false, &none());
+        let rows = sidebar(
+            &projects,
+            &sessions,
+            None,
+            Some(&filter),
+            false,
+            &Default::default(),
+            &none(),
+        );
         let seq: Vec<_> = rows.iter().map(|r| r.kind.to_string()).collect();
         assert_eq!(seq, ["section", "project", "chat"]);
         assert_eq!(rows[0].title, "Local");
         let filter = [s_beta.id];
-        let rows = sidebar(&projects, &sessions, None, Some(&filter), false, &none());
+        let rows = sidebar(
+            &projects,
+            &sessions,
+            None,
+            Some(&filter),
+            false,
+            &Default::default(),
+            &none(),
+        );
         assert_eq!(rows[0].title, "beta");
         assert_eq!(rows.len(), 3);
     }

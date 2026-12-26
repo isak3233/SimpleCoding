@@ -196,6 +196,11 @@ fn wire(w: &MainWindow) {
             with_app(|a| a.select_chat(id));
         }
     });
+    w.on_toggle_project(|id| {
+        if let Ok(id) = id.parse() {
+            with_app(|a| a.toggle_project(id));
+        }
+    });
     w.on_select_project(|id| {
         if let Some(id) = uuid(&id) {
             with_app(|a| a.select_project(id));
