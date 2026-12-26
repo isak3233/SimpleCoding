@@ -881,7 +881,7 @@ mod tests {
             summary,
             [
                 ("section".into(), "Local".into(), false),
-                ("project".into(), "a".into(), false),
+                ("project".into(), "a".into(), true),
                 ("chat".into(), "New chat".into(), true),
                 ("group".into(), "In progress (1)".into(), true),
                 ("task".into(), "Active task".into(), false),

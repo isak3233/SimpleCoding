@@ -20,6 +20,8 @@ mod features;
 pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
+#[cfg(test)]
+mod sidebar_tests;
 pub(crate) mod view;
 #[cfg(all(test, unix))]
 mod wakeup_tests;
