@@ -48,7 +48,21 @@ fn main() -> anyhow::Result<()> {
     }
     let data_dir = sc_core::data_dir();
     sc_core::private::own_dir(&data_dir)?;
-    let Some(_instance_lock) = instance::acquire(&data_dir)? else {
+    let mut args = std::env::args_os().skip(1);
+    let handover = if args.next().as_deref() == Some(std::ffi::OsStr::new("--after-update")) {
+        Some(serde_json::from_str::<update::Handover>(
+            &args.next().unwrap_or_default().to_string_lossy(),
+        )?)
+    } else {
+        None
+    };
+    let hidden = handover.as_ref().is_some_and(|s| s.hidden);
+    let lock = if handover.is_some() {
+        Some(instance::handover(&data_dir)?)
+    } else {
+        instance::acquire(&data_dir)?
+    };
+    let Some(_instance_lock) = lock else {
         return Ok(());
     };
     let store_path = delegation::db_path();
@@ -63,6 +77,11 @@ fn main() -> anyhow::Result<()> {
     };
 
     update::cleanup();
+    if handover.is_some() {
+        slint::BackendSelector::new()
+            .with_winit_window_attributes_hook(|attrs| attrs.with_active(false))
+            .select()?;
+    }
     let window = MainWindow::new()?;
     window.set_app_version(update::VERSION.into());
     window.invoke_set_theme(app::theme_index(&config));
@@ -72,6 +91,21 @@ fn main() -> anyhow::Result<()> {
         app.status(format!("Configuration error: {e}"));
     }
     app::install(app);
+    if let Some(state) = handover {
+        state.restore_window(window.window());
+        with_app(|a| {
+            if let Some(id) = state.chat {
+                if a.store.task(id).ok().flatten().is_some() {
+                    a.select_task(id);
+                } else {
+                    a.select_chat(id);
+                }
+            }
+            if hidden {
+                a.background.enter();
+            }
+        });
+    }
     agents::fetch_models();
     sc_adapters::update::keep_current(agents::fetch_models);
     with_app(remote::reattach);
@@ -85,7 +119,16 @@ fn main() -> anyhow::Result<()> {
         || {
             with_app(App::poll_tasks);
             with_app(remote::poll);
-            with_app(App::poll_background);
+            with_app(|a| {
+                if a.config.update_automatically
+                    && a.window.get_update_state() == "ready"
+                    && a.ready_for_update()
+                {
+                    update::restart(a);
+                } else {
+                    a.poll_background();
+                }
+            });
         },
     );
 
@@ -121,10 +164,10 @@ fn main() -> anyhow::Result<()> {
         },
     );
 
+    activity::app_input();
     window.invoke_focus_input();
     let _desktop_timer = desktop::init(&data_dir);
-    let result = window
-        .show()
+    let result = (if hidden { Ok(()) } else { window.show() })
         .and_then(|()| slint::run_event_loop_until_quit());
     with_app(App::stop_all);
     app::uninstall();

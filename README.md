@@ -100,15 +100,23 @@ Binärerna är inte signerade:
 
 ### Uppdatera
 
-Appen kollar efter en ny version vid start och var sjätte timme. Finns en, visas
-**Update to x.y.z** nere till vänster (och under **Settings → Updates**). Den laddar ner den
-nya versionen och ersätter programfilen. **Restart to update** startar den. Körningar på en VM
-fortsätter under tiden; lokala körningar måste vara klara först. Programfilen måste ligga i en
-mapp du själv kan skriva i. Automatisk uppdatering finns från v0.4.1; äldre versioner
-installeras om en sista gång.
+Datorappen söker vid start och var sjätte timme. Välj **Update to x.y.z** och sedan
+**Restart to update**, eller slå på **Settings → Updates → Update automatically**.
+Då laddas den nya versionen ner i bakgrunden. Appen väntar tills lokala agenter är
+klara och du har lämnat fönstret orört i fem minuter eller gömt det. Appen väntar också om du har
+text i ett inmatningsfält, en dialog öppen eller en väckning inom fem minuter. Programfilen måste ligga
+i en mapp du kan skriva i.
 
-**Settings → Edit VM → Install or update on VM** uppdaterar daemonen och synkservern.
-Bara ändrade tjänster startas om. Vänta tills chattarna på VM:en är klara innan du uppdaterar.
+På telefonen finns **Update VM to x.y.z** i inställningarna för den valda VM:en.
+Samma knapp finns under **Settings → Edit VM** på datorn. VM:en väntar tills
+chattarna är klara. Under väntan kan du välja **Cancel**. Anslutningen kommer
+tillbaka när tjänsterna har startat om. Med **Update the VM automatically** söker
+VM:en själv efter en ny version var sjätte timme. Båda automatiska valen är av
+från början. Datorappen och VM:en kontrollerar nedladdningens SHA-256 före installation.
+
+Har du en äldre daemon, vänta tills chattarna på VM:en är klara och välj
+**Settings → Edit VM → Install or update on VM** på datorn en gång.
+Uppdatering från telefonen kräver att VM-tjänsterna körs som systemd-användartjänster.
 
 ### Förkrav
 

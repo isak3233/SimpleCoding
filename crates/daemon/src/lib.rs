@@ -28,6 +28,7 @@ mod models;
 mod push;
 mod queue;
 mod relay;
+mod update;
 mod usage;
 mod wakeups;
 mod workflows;
@@ -100,6 +101,8 @@ impl EventLog {
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS received(id TEXT PRIMARY KEY, session_id TEXT NOT NULL)",
         )?;
+        c.execute_batch("CREATE TABLE IF NOT EXISTS update_resume(id INTEGER PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS update_starts(session_id TEXT PRIMARY KEY, spec TEXT NOT NULL)")?;
         c.execute_batch(push::TABLE)?;
         Ok(EventLog(c))
     }
@@ -188,6 +191,14 @@ impl EventLog {
         tx.execute(
             "DELETE FROM queues WHERE session_id IN (?1,?2)",
             ids.clone(),
+        )?;
+        tx.execute(
+            "DELETE FROM update_starts WHERE session_id IN (?1,?2,?3)",
+            params![
+                ids[0],
+                ids[1],
+                sc_core::summary::summary_id(session_id).to_string()
+            ],
         )?;
         tx.execute("DELETE FROM received WHERE session_id IN (?1,?2)", ids)?;
         if erase {
@@ -394,6 +405,7 @@ struct Run {
 }
 
 pub struct Daemon {
+    updater: update::Updater,
     relay: Mutex<relay::Hub>,
     chat_link: chat_link::ChatLink,
     agy_models: Mutex<Option<(std::time::Instant, sc_core::models::Models)>>,
@@ -438,6 +450,7 @@ impl Daemon {
             );
         });
         let daemon = Arc::new(Daemon {
+            updater: update::Updater::new(data_dir),
             relay: Mutex::new(hub),
             chat_link,
             agy_models: Default::default(),
@@ -512,6 +525,9 @@ impl Daemon {
         if is_user_main {
             self.user_intervened(id);
         }
+        if self.updater.restarting() {
+            return self.defer_start(&run).map_err(|e| e.to_string());
+        }
         self.start_locked(run, &mut runs, None)?;
         if let Err(e) = self.hand_over_queued(&runs, id) {
             eprintln!("Queue: {e}");
@@ -536,6 +552,9 @@ impl Daemon {
         auto_resume: bool,
     ) -> Result<(), String> {
         let id = run.session_id;
+        if self.updater.restarting() {
+            return Err("VM service restarting".into());
+        }
         if runs.contains_key(&id) {
             return Err("Session is already running.".into());
         }
@@ -1070,10 +1089,18 @@ impl Daemon {
             .store()
             .is_some_and(|s| s.wakeup(session).ok().flatten().is_some());
         self.cancel_wakeup_only(session);
-        if let Some(run) = self.runs.lock().unwrap().get_mut(&session) {
+        let mut runs = self.runs.lock().unwrap();
+        if self.updater.restarting() {
+            let _ = self.log.lock().unwrap().0.execute(
+                "DELETE FROM update_starts WHERE session_id=?",
+                [session.to_string()],
+            );
+        }
+        if let Some(run) = runs.get_mut(&session) {
             run.restart = None;
             run.handle.cancel();
         }
+        drop(runs);
         if waiting {
             let _ = self.tx.send(self.sessions_msg());
         }
@@ -1312,6 +1339,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     other => other,
                 };
                 match msg {
+                    ClientMsg::VmUpdate(request) => {
+                        daemon.update_request(request.action);
+                    }
                     ClientMsg::ModelCatalog => {
                         if model_jobs.is_empty() {
                             model_jobs.spawn(models::request(daemon.clone()));
@@ -1586,6 +1616,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     }
                     Err(_) => break,
                 };
+                if matches!(&msg, ServerMsg::VmUpdate { .. }) {
+                    if !send(&mut socket, &msg).await { break; }
+                    continue;
+                }
                 if let ServerMsg::Queue { session_id, .. } = &msg {
                     if following.contains_key(session_id) && !send(&mut socket, &daemon.snapshot(*session_id)).await { break; }
                     continue;

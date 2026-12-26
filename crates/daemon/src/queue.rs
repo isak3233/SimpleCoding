@@ -160,7 +160,7 @@ impl EventLog {
         let ids = q.query_map([session.to_string()], |r| r.get::<_, String>(0))?;
         ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
     }
-    fn queued_sessions(&self) -> anyhow::Result<Vec<Uuid>> {
+    pub(super) fn queued_sessions(&self) -> anyhow::Result<Vec<Uuid>> {
         let mut q = self.0.prepare("SELECT session_id FROM queues")?;
         let ids = q.query_map([], |r| r.get::<_, String>(0))?;
         ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
@@ -281,19 +281,80 @@ impl Daemon {
         }
         Ok(changed)
     }
+    pub(super) fn defer_start(&self, run: &RunSpec) -> anyhow::Result<()> {
+        let log = self.log.lock().unwrap();
+        anyhow::ensure!(!log.is_deleted(run.session_id), "{DELETED}");
+        // A hidden or side turn must retain its exact RunSpec and must not create
+        // a visible session before it runs. Further messages go in the usual queue.
+        if log.0.execute(
+            "INSERT OR IGNORE INTO update_starts(session_id,spec) VALUES (?,?)",
+            params![run.session_id.to_string(), serde_json::to_string(run)?],
+        )? == 0
+        {
+            let mut queue = log.queue(run.session_id)?;
+            queue.add(run.prompt.clone(), Source::User);
+            drop(log);
+            self.save(run.session_id, queue)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume_update_starts(
+        self: &Arc<Self>,
+        runs: &mut HashMap<Uuid, Run>,
+    ) -> anyhow::Result<()> {
+        let saved = {
+            let log = self.log.lock().unwrap();
+            let mut stmt = log
+                .0
+                .prepare("SELECT spec FROM update_starts ORDER BY rowid")?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for saved in saved {
+            let run: RunSpec = serde_json::from_str(&saved)?;
+            let id = run.session_id;
+            let provider = run.provider;
+            match self.start_locked(run, runs, None) {
+                Ok(()) => self.hand_over_queued(runs, id)?,
+                Err(e) => start_failed(self, id, provider, e),
+            }
+            self.log.lock().unwrap().0.execute(
+                "DELETE FROM update_starts WHERE session_id=?",
+                [id.to_string()],
+            )?;
+        }
+        Ok(())
+    }
     /// Anropas när tjänsten har startat. Förfallna väckningar körs först, sedan väntande
     /// kvotsäkerhetsnät och meddelanden som en död tur inte hann läsa.
     pub fn resume(self: &Arc<Self>) {
+        if self.await_health_check(super::update::WATCHDOG) {
+            return;
+        }
         self.poll_wakeups();
         self.resume_pending_quota_safety_nets();
         let mut runs = self.runs.lock().unwrap();
+        let updated = self
+            .log
+            .lock()
+            .unwrap()
+            .0
+            .query_row("SELECT EXISTS(SELECT 1 FROM update_resume)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap_or(false);
+        if let Err(e) = self.resume_update_starts(&mut runs) {
+            eprintln!("VM update: {e}");
+            return;
+        }
         let ids = self.log.lock().unwrap().queued_sessions();
         let resume = |runs: &mut HashMap<Uuid, Run>, id| -> anyhow::Result<()> {
             // En hjälpagents tur väcks inte efter en omstart; kön ligger kvar.
             let helper = self
                 .store()
                 .is_some_and(|s| matches!(s.task(id), Ok(Some(_))));
-            if !runs.contains_key(&id) && self.unsend(id)? && !helper {
+            if !runs.contains_key(&id) && (self.unsend(id)? && !helper || updated) {
                 self.advance(runs, id, false)?;
             }
             Ok(())
@@ -301,6 +362,13 @@ impl Daemon {
         if let Err(e) = ids.and_then(|ids| ids.into_iter().try_for_each(|id| resume(&mut runs, id)))
         {
             eprintln!("Queue: {e}");
+        } else if updated {
+            let _ = self
+                .log
+                .lock()
+                .unwrap()
+                .0
+                .execute("DELETE FROM update_resume", []);
         }
     }
     /// Atomically enqueues a chat-to-chat message while the caller holds `self.runs`.
@@ -439,6 +507,15 @@ impl Daemon {
         id: Uuid,
         force: bool,
     ) -> anyhow::Result<()> {
+        if self.updater.restarting() {
+            if force {
+                self.log.lock().unwrap().0.execute(
+                    "UPDATE sessions SET paused=0 WHERE session_id=?",
+                    [id.to_string()],
+                )?;
+            }
+            return Ok(());
+        }
         let (mut q, paused, spec) = {
             let log = self.log.lock().unwrap();
             let q = log.queue(id)?;

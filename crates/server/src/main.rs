@@ -1,7 +1,15 @@
 //! Dataserver för sync. Lyssnar på 127.0.0.1 och nås via SSH-tunnel.
 
+fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let config = sc_core::config::load()?;
     let token = config
         .token

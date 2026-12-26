@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub update_automatically: bool,
     pub disable_computer_relay: bool,
     pub allow_phone_yolo: bool,
     /// Får telefonen godkänna verktyg i den här datorns chattar? Neka får den alltid.
@@ -145,6 +146,7 @@ ssh_host = "opc@vm"
         .unwrap();
         assert!(!c.allow_phone_yolo && !c.allow_phone_approvals && !c.allow_phone_workflows);
         // Notiser är på för en fil som saknar inställningarna.
+        assert!(!c.update_automatically && !Config::default().update_automatically);
         assert!(!c.disable_notifications && !c.disable_approval_notifications);
         assert!(!c.disable_plan_notifications && !c.disable_run_notifications);
         assert_eq!(c.targets[0].daemon_port, 7879);
@@ -162,6 +164,7 @@ ssh_host = "opc@vm"
             default_leader: Some("codex".into()),
             chat_zoom: Some(125),
             disable_plan_notifications: true,
+            update_automatically: true,
             targets: vec![RemoteTarget {
                 name: "vm".into(),
                 ssh_host: "h".into(),

@@ -115,6 +115,12 @@ fn edit(app: &mut App, i: i32) {
     w.set_saved_identity(w.get_identity());
     w.set_saved_port(w.get_port());
     w.set_editing(true);
+    w.set_vm_update_label("Checking VM service…".into());
+    w.set_vm_update_supported(false);
+    w.set_vm_update_button(Default::default());
+    if i >= 0 {
+        crate::remote::vm_update(app, sc_core::protocol::UpdateAction::Status);
+    }
 }
 
 fn action_vm(app: &mut App, action: &str) -> Result<(), String> {
@@ -643,6 +649,20 @@ pub fn wire(w: &MainWindow) {
             a.window.set_pair_qr(Default::default());
             a.window.set_copy_status(Default::default());
         });
+    });
+    w.on_vm_install(|| {
+        use sc_core::protocol::UpdateAction;
+        with_app(|a| {
+            let action = if a.window.get_vm_update_waiting() {
+                UpdateAction::Cancel
+            } else {
+                UpdateAction::Install
+            };
+            crate::remote::vm_update(a, action);
+        });
+    });
+    w.on_vm_set_automatic(|on| {
+        with_app(|a| crate::remote::vm_update(a, sc_core::protocol::UpdateAction::Automatic(on)));
     });
     w.on_edit_vm(|i| {
         with_app(|a| edit(a, i));

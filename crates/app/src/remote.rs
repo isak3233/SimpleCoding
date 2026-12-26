@@ -508,6 +508,10 @@ fn lost(target: String, id: Uuid, why: &str) {
             .get(&target)
             .is_some_and(|c| c.id == id)
         {
+            if editing_vm(app, &target) {
+                app.window.set_vm_update_enabled(false);
+                app.window.set_vm_update_supported(false);
+            }
             app.remote.connections.remove(&target);
             app.remote.reconnect.insert(target.clone(), Instant::now());
             app.remote.fail_pending_chat_replies(
@@ -571,6 +575,44 @@ fn register(app: &mut App, name: &str, (ws, tunnel): (Socket, Tunnel)) -> mpsc::
     tx
 }
 
+pub(crate) fn show_update(w: &crate::MainWindow, status: &sc_core::protocol::UpdateStatus) {
+    w.set_vm_update_label(status.label().into());
+    w.set_vm_update_enabled(status.actionable());
+    w.set_vm_update_waiting(status.state == sc_core::protocol::UpdateState::Waiting);
+    w.set_vm_update_button(status.button().into());
+    w.set_vm_automatic(status.automatic);
+    w.set_vm_update_supported(status.supported);
+}
+pub fn vm_update(app: &mut App, action: sc_core::protocol::UpdateAction) {
+    let Some(t) = app
+        .config
+        .targets
+        .get(app.window.get_vm_index() as usize)
+        .cloned()
+    else {
+        return;
+    };
+    if let Some(c) = app.remote.connections.get(&t.name) {
+        let _ = c.tx.send(ClientMsg::vm_update(action));
+    } else {
+        app.window.set_vm_update_supported(false);
+        if t.token.as_ref().or(app.config.token.as_ref()).is_none() {
+            app.window
+                .set_vm_update_label("Save a daemon token to connect to the VM service.".into());
+            return;
+        }
+        app.window.set_vm_update_label("Connecting…".into());
+        ensure_connected(app, t);
+    }
+}
+fn editing_vm(app: &App, name: &str) -> bool {
+    app.window.get_editing()
+        && app
+            .config
+            .targets
+            .get(app.window.get_vm_index() as usize)
+            .is_some_and(|t| t.name == name)
+}
 fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tunnel, id: Uuid) {
     app.remote.reconnect.remove(name);
     app.remote.connections.insert(
@@ -602,6 +644,11 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             remote_sessions: Default::default(),
         },
     );
+    if editing_vm(app, name) {
+        let _ = tx.send(ClientMsg::vm_update(
+            sc_core::protocol::UpdateAction::Status,
+        ));
+    }
     let _ = tx.send(ClientMsg::Sessions);
     // Före omsändningen, så att köade meddelanden körs med de valda inställningarna.
     for id in chats_on(app, name) {
@@ -903,6 +950,12 @@ pub fn ensure_connected(app: &mut App, t: RemoteTarget) {
                     app.remote
                         .reconnect
                         .insert(t.name.clone(), Instant::now() + POLL);
+                    if editing_vm(app, &t.name)
+                        && app.window.get_vm_update_button() != "Restarting…"
+                    {
+                        app.window
+                            .set_vm_update_label(format!("Cannot reach VM service: {e}").into());
+                    }
                     app.status(format!("Cannot import chats from {}: {e}", t.name));
                 }
             }
@@ -1319,6 +1372,20 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             status,
             ..
         } => output(app, name, session_id, seq, RunOutput::Exit(status)),
+        ServerMsg::VmUpdate { status } => {
+            if editing_vm(app, name) {
+                show_update(&app.window, &status);
+            }
+            Ok(())
+        }
+        ServerMsg::Error { message } if message.contains("unknown variant `vm_update`") => {
+            if editing_vm(app, name) {
+                app.window
+                    .set_vm_update_label(sc_core::protocol::OLD_VM_UPDATE.into());
+                app.window.set_vm_update_supported(false);
+            }
+            Ok(())
+        }
         ServerMsg::SettingsSaved { session_id } => {
             if let Some(c) = app.remote.connections.get_mut(name)
                 && let Some(n) = c.unsaved.get_mut(&session_id)

@@ -7,7 +7,6 @@ use crate::app::{App, post};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const REPO: &str = "isak3233/SimpleCoding";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Release-filen för den här plattformen.
@@ -25,26 +24,7 @@ pub fn asset() -> Option<&'static str> {
     }
 }
 
-/// `v1.2.3` → (1, 2, 3).
-fn parse(v: &str) -> Option<(u64, u64, u64)> {
-    let mut p = v.trim().trim_start_matches('v').split(['.', '-']);
-    Some((
-        p.next()?.parse().ok()?,
-        p.next()?.parse().ok()?,
-        p.next().unwrap_or("0").parse().ok()?,
-    ))
-}
-
-pub fn newer(latest: &str, current: &str) -> bool {
-    matches!((parse(latest), parse(current)), (Some(l), Some(c)) if l > c)
-}
-
-fn curl() -> Command {
-    let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-    c.args(["-fsSL", "--retry", "2", "--connect-timeout", "15"]);
-    sc_adapters::process::hide_console(&mut c);
-    c
-}
+pub use sc_adapters::release::newer;
 
 fn run(mut cmd: Command) -> Result<Vec<u8>, String> {
     let out = cmd
@@ -54,25 +34,6 @@ fn run(mut cmd: Command) -> Result<Vec<u8>, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(out.stdout)
-}
-
-/// Senaste release-taggen, t.ex. `v0.5.0`.
-pub fn latest() -> Result<String, String> {
-    let mut c = curl();
-    c.args([
-        "--max-time",
-        "30",
-        "-H",
-        "Accept: application/vnd.github+json",
-        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
-    ]);
-    let body = run(c)?;
-    let v: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|e| format!("Unexpected response: {e}"))?;
-    v["tag_name"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| "No release found.".into())
 }
 
 fn old_path(exe: &Path) -> PathBuf {
@@ -89,27 +50,28 @@ pub fn cleanup() {
 }
 
 /// Laddar ner `tag` och ersätter programfilen. Den nya versionen startar vid omstart.
-pub fn install(tag: &str) -> Result<(), String> {
+fn install(tag: &str) -> Result<PathBuf, String> {
     let asset = asset().ok_or("Automatic updates are not available for this platform.")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = exe.canonicalize().unwrap_or(exe);
     let dir = exe.parent().ok_or("Cannot find the program folder.")?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".simplecoding-update")
-        .tempdir_in(dir)
-        .map_err(|e| {
-            format!(
-                "Cannot write to {} ({e}). Move SimpleCoding to a folder you own, or update manually.",
-                dir.display()
-            )
-        })?;
+    let tmp = sc_adapters::release::staging_dir(dir).map_err(|e| {
+        format!(
+            "Cannot write to {} ({e}). Move SimpleCoding to a folder you own, or update manually.",
+            dir.display()
+        )
+    })?;
     let file = tmp.path().join(asset);
-    let mut c = curl();
-    c.args(["--max-time", "600", "-o"]).arg(&file).arg(format!(
-        "https://github.com/{REPO}/releases/download/{tag}/{asset}"
-    ));
-    run(c)?;
-    replace(&exe, &file, tmp.path())
+    let release = sc_adapters::release::latest().map_err(|e| e.to_string())?;
+    if release.tag != tag {
+        return Err("The latest release changed. Check again.".into());
+    }
+    release
+        .download(VERSION, asset, &file)
+        .map_err(|e| e.to_string())?;
+    replace(&exe, &file, tmp.path())?;
+    // On Linux current_exe now refers to the unlinked, old executable.
+    Ok(exe)
 }
 
 /// Packar upp (om det behövs) och ersätter `exe` med den nedladdade filen.
@@ -155,7 +117,16 @@ fn replace(exe: &Path, file: &Path, tmp: &Path) -> Result<(), String> {
 
 /// Kollar efter en ny version i bakgrunden. `manual` visar även "senaste versionen".
 pub fn check(app: &App, manual: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CHECKING: AtomicBool = AtomicBool::new(false);
+    if app.window.get_update_state() == "restart-failed" {
+        app.window.set_update_state("ready".into());
+        return;
+    }
     if app.window.get_update_state() == "downloading" || app.window.get_update_state() == "ready" {
+        return;
+    }
+    if CHECKING.swap(true, Ordering::AcqRel) {
         return;
     }
     if manual {
@@ -163,9 +134,13 @@ pub fn check(app: &App, manual: bool) {
             .set_update_message("Checking for updates…".into());
     }
     std::thread::spawn(move || {
-        let result = latest();
+        let result = sc_adapters::release::latest().map(|r| r.tag);
         post(move |a| {
+            CHECKING.store(false, Ordering::Release);
             let w = &a.window;
+            if matches!(w.get_update_state().as_str(), "downloading" | "ready") {
+                return;
+            }
             match result {
                 Ok(tag) if newer(&tag, VERSION) => {
                     w.set_update_version(tag.trim_start_matches('v').into());
@@ -173,8 +148,12 @@ pub fn check(app: &App, manual: bool) {
                     w.set_update_message(
                         format!("Version {} is available.", tag.trim_start_matches('v')).into(),
                     );
+                    if a.config.update_automatically {
+                        download(a);
+                    }
                 }
                 Ok(_) => {
+                    w.set_update_state("".into());
                     if manual {
                         w.set_update_message(
                             format!("You have the latest version ({VERSION}).").into(),
@@ -182,7 +161,7 @@ pub fn check(app: &App, manual: bool) {
                     }
                 }
                 Err(e) => {
-                    if manual {
+                    if manual || a.config.update_automatically {
                         w.set_update_message(format!("Could not check for updates: {e}").into());
                     }
                 }
@@ -193,6 +172,9 @@ pub fn check(app: &App, manual: bool) {
 
 pub fn download(app: &App) {
     let w = &app.window;
+    if w.get_update_state() != "available" {
+        return;
+    }
     let tag = format!("v{}", w.get_update_version());
     w.set_update_state("downloading".into());
     w.set_update_message(format!("Downloading {tag}…").into());
@@ -201,7 +183,8 @@ pub fn download(app: &App) {
         post(move |a| {
             let w = &a.window;
             match result {
-                Ok(()) => {
+                Ok(program) => {
+                    a.updated_program = Some(program);
                     w.set_update_state("ready".into());
                     w.set_update_message(
                         format!("{tag} is installed. Restart SimpleCoding to use it.").into(),
@@ -216,6 +199,28 @@ pub fn download(app: &App) {
     });
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Handover {
+    pub hidden: bool,
+    pub chat: Option<uuid::Uuid>,
+    position: (i32, i32),
+    size: (u32, u32),
+    maximized: bool,
+    minimized: bool,
+}
+impl Handover {
+    pub fn restore_window(&self, w: &slint::Window) {
+        w.set_position(slint::PhysicalPosition::new(
+            self.position.0,
+            self.position.1,
+        ));
+        if self.size.0 > 0 && self.size.1 > 0 {
+            w.set_size(slint::PhysicalSize::new(self.size.0, self.size.1));
+        }
+        w.set_maximized(self.maximized);
+        w.set_minimized(self.minimized);
+    }
+}
 /// Startar den nya versionen och avslutar. Körningar på VM:ar fortsätter i daemonen.
 pub fn restart(app: &mut App) {
     if app.has_local_runs() {
@@ -223,14 +228,39 @@ pub fn restart(app: &mut App) {
             .set_update_message("A local agent is running. Stop it or wait, then restart.".into());
         return;
     }
-    match std::env::current_exe().and_then(|exe| Command::new(exe).spawn()) {
+    use slint::ComponentHandle;
+    let Some(program) = app.updated_program.as_ref() else {
+        return;
+    };
+    let window = app.window.window();
+    let position = window.position();
+    let size = window.size();
+    let state = Handover {
+        hidden: app.background.is_active(),
+        chat: app.current_session().map(|s| s.id),
+        position: (position.x, position.y),
+        size: (size.width, size.height),
+        maximized: window.is_maximized(),
+        minimized: window.is_minimized(),
+    };
+    let result = serde_json::to_string(&state)
+        .map_err(std::io::Error::other)
+        .and_then(|state| {
+            Command::new(program)
+                .arg("--after-update")
+                .arg(state)
+                .spawn()
+        });
+    match result {
         Ok(_) => {
             app.stop_all();
             app.quit_now();
         }
-        Err(e) => app
-            .window
-            .set_update_message(format!("Could not restart: {e}").into()),
+        Err(e) => {
+            app.window.set_update_state("restart-failed".into());
+            app.window
+                .set_update_message(format!("Could not restart: {e}").into());
+        }
     }
 }
 

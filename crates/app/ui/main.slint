@@ -978,6 +978,17 @@ export component MainWindow inherits Window {
     in property <string> update-version;
     in property <string> update-message;
     in property <string> app-version;
+    in property <string> vm-update-label;
+    in property <string> vm-update-button;
+    in property <bool> vm-update-enabled;
+    in property <bool> vm-update-waiting;
+    in property <bool> vm-update-supported;
+    in-out property <bool> vm-automatic;
+    callback vm-install();
+    callback vm-set-automatic(bool);
+    in-out property <bool> update-automatically;
+    out property <bool> update-dialog: confirming || trusting-folder-id != "" || adding-project || settings-open || usage-open || deleting-project != "" || deleting-chat != "" || summary-open || wf-open || wf-new-open || phones-open || editing || picking || switcher-open || pair-code != "" || confirming-token;
+    out property <bool> update-input: input.text != "" || input.preedit-text != "" || side-input.text != "" || side-input.preedit-text != "" || search-text != "" || question-answer != "";
     callback check-update();
     callback download-update();
     callback restart-update();
@@ -1691,12 +1702,12 @@ export component MainWindow inherits Window {
                         }
                     }
                     if root.update-state != "": Button {
-                        text: root.update-state == "ready" ? "Restart to update" : root.update-state == "downloading" ? "Downloading update…" : "Update to " + root.update-version;
+                        text: (root.update-state == "ready" || root.update-state == "restart-failed") ? "Restart to update" : root.update-state == "downloading" ? "Downloading update…" : "Update to " + root.update-version;
                         icon: @image-url("icons/up.svg");
                         primary: root.update-state != "downloading";
                         enabled: root.update-state != "downloading";
                         clicked => {
-                            if root.update-state == "ready" { root.restart-update(); }
+                            if (root.update-state == "ready" || root.update-state == "restart-failed") { root.restart-update(); }
                             else { root.download-update(); }
                         }
                     }
@@ -2949,11 +2960,12 @@ export component MainWindow inherits Window {
                             }
 
                             Section { title: "Updates"; }
+                            CheckBox { text: "Update automatically"; checked <=> root.update-automatically; }
                             HorizontalLayout {
                                 spacing: Ui.sm;
                                 Text { text: "SimpleCoding " + root.app-version; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                                 if root.update-state == "available": Button { text: "Update to " + root.update-version; primary: true; clicked => { root.download-update(); } }
-                                if root.update-state == "ready": Button { text: "Restart to update"; primary: true; clicked => { root.restart-update(); } }
+                                if (root.update-state == "ready" || root.update-state == "restart-failed"): Button { text: "Restart to update"; primary: true; clicked => { root.restart-update(); } }
                                 Button { text: "Check for updates"; enabled: root.update-state != "downloading"; clicked => { root.check-update(); } }
                             }
                             if root.update-message != "": Help { text: root.update-message; }
@@ -3060,6 +3072,9 @@ export component MainWindow inherits Window {
                             }
                             Help { text: "Keeps projects and chats the same on every computer and the phone. Uses the sync server on this VM, installed by Install or update on VM."; }
                             Section { title: "Connection"; }
+                            if root.vm-index >= 0: Help { text: root.vm-update-label; }
+                            if root.vm-update-supported: Button { text: root.vm-update-button; enabled: root.vm-update-enabled; clicked => { root.vm-install(); } }
+                            if root.vm-update-supported: Toggle { label: "Update the VM automatically"; checked: root.vm-automatic; toggle => { root.vm-set-automatic(!root.vm-automatic); } }
                             HorizontalLayout {
                                 spacing: Ui.sm;
                                 Button { text: "Test connection"; enabled: !root.busy; clicked => { root.vm-action("test"); } }

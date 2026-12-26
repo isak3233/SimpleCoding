@@ -1069,6 +1069,57 @@ mod tests {
         (w, a, rx, dir)
     }
 
+    #[test]
+    fn vm_update_controls_follow_restart_and_legacy_errors() {
+        use sc_core::protocol::{UpdateState, UpdateStatus};
+        let (w, mut a, _rx, _dir) = setup();
+        a.updater.postpone();
+        let (tx, updates) = std::sync::mpsc::channel();
+        a.link.as_mut().unwrap().updates = updates;
+        for (state, button, enabled) in [
+            (UpdateState::Available, "Update VM to 1.1.0", true),
+            (UpdateState::Waiting, "Cancel", true),
+            (UpdateState::Downloading, "Downloading…", false),
+            (UpdateState::Restarting, "Restarting…", false),
+            (UpdateState::Idle, "Up to date", false),
+        ] {
+            let running = if state == UpdateState::Idle {
+                "1.1.0"
+            } else {
+                "1.0.0"
+            };
+            tx.send(network::Update::Data(ServerMsg::VmUpdate {
+                status: UpdateStatus {
+                    state,
+                    running: running.into(),
+                    latest: "1.1.0".into(),
+                    automatic: true,
+                    supported: true,
+                    message: String::new(),
+                },
+            }))
+            .unwrap();
+            a.poll(&w);
+            assert_eq!(w.get_vm_update_label(), format!("VM service {running}"));
+            assert_eq!(w.get_vm_update_button(), button);
+            assert_eq!(w.get_vm_update_enabled(), enabled);
+            assert!(w.get_vm_automatic());
+            if state == UpdateState::Restarting {
+                tx.send(network::Update::Offline("disconnected".into()))
+                    .unwrap();
+                a.poll(&w);
+                assert_eq!(w.get_vm_update_button(), "Restarting…");
+            }
+        }
+        tx.send(network::Update::Data(ServerMsg::Error {
+            message: "invalid message: unknown variant `vm_update`".into(),
+        }))
+        .unwrap();
+        a.poll(&w);
+        assert!(!w.get_vm_update_supported());
+        assert_eq!(w.get_vm_update_label(), sc_core::protocol::OLD_VM_UPDATE);
+    }
+
     fn computer(id: Uuid, can_configure: bool) -> ComputerInfo {
         ComputerInfo {
             computer_id: id,

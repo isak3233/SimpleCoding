@@ -9,6 +9,9 @@ name = "simplecoding_daemon"
 path = "src/lib.rs"
 
 [dependencies]
+tempfile = "3"
+tar = "0.4"
+flate2 = "1"
 sc-core.workspace = true
 sc-adapters.workspace = true
 sc-store.workspace = true

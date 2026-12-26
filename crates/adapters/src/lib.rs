@@ -975,3 +975,5 @@ mod tests {
         assert!(!has_skip_flag(&Claude.run_command(&r)));
     }
 }
+
+pub mod release;

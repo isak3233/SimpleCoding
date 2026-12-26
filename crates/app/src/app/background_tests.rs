@@ -83,12 +83,55 @@ fn detects_local_runs_helpers_wakeups_and_ignores_vm_and_paused_queues() {
     let _rx = crate::remote::connect_for_test(&mut app, "vm");
     let now = sc_core::now();
 
+    // An old daemon answers the VM update request with an error.
+    app.window.set_editing(true);
+    app.window.set_vm_index(0);
+    crate::remote::handle_for_test(
+        &mut app,
+        "vm",
+        sc_core::protocol::ServerMsg::Error {
+            message: "invalid message: unknown variant `vm_update`".into(),
+        },
+    );
+    assert_eq!(
+        app.window.get_vm_update_label(),
+        sc_core::protocol::OLD_VM_UPDATE
+    );
+    assert!(!app.window.get_vm_update_supported());
+    app.window.set_editing(false);
+
+    let ready = |app: &App| app.ready_for_update_at(Duration::from_secs(300), now);
+    assert!(ready(&app));
+    assert!(!app.ready_for_update_at(Duration::from_secs(299), now));
+    app.background.enter();
+    assert!(app.ready_for_update_at(Duration::ZERO, now));
+    app.background.leave();
+    app.window.invoke_set_input_text("draft".into());
+    assert!(!ready(&app));
+    app.window.invoke_set_input_text("".into());
+    app.window.invoke_set_side_input_text("note".into());
+    assert!(!ready(&app));
+    app.window.invoke_set_side_input_text("".into());
+    app.window.set_settings_open(true);
+    assert!(!ready(&app));
+    app.window.set_settings_open(false);
+    assert!(ready(&app));
+    app.store
+        .set_wakeup(local_id, now + 300, "due soon", "quota", now)
+        .unwrap();
+    assert!(!ready(&app));
+    app.store
+        .set_wakeup(local_id, now + 301, "later", "agent", now)
+        .unwrap();
+    assert!(ready(&app));
+    app.store.cancel_wakeup(local_id).unwrap();
     // Tom app: inget lokalt arbete.
     assert!(!app.has_local_work());
 
     // 1. Lokal huvudkörning räknas.
     app.select_chat(local_id);
     app.send("local work");
+    assert!(!ready(&app));
     assert!(app.has_local_work());
     end_run(&mut app, local_id);
     assert!(!app.has_local_work());
@@ -169,7 +212,9 @@ fn detects_local_runs_helpers_wakeups_and_ignores_vm_and_paused_queues() {
             timeout: Duration::from_secs(60),
         })
         .unwrap();
+    assert!(!ready(&app));
     app.host_helpers();
+    assert!(!ready(&app));
     assert!(app.runs.contains_key(&helper_id));
     assert!(app.has_local_work());
     end_run(&mut app, helper_id);
@@ -182,6 +227,7 @@ fn detects_local_runs_helpers_wakeups_and_ignores_vm_and_paused_queues() {
     // 6. Lokal sidoagent och sammanfattning räknas.
     app.select_chat(local_id);
     app.side_note("side check");
+    assert!(!ready(&app));
     assert!(app.has_local_work());
     if let Some(run) = app.side_runs.remove(&local_id) {
         run.ctl.cancel();
@@ -192,6 +238,7 @@ fn detects_local_runs_helpers_wakeups_and_ignores_vm_and_paused_queues() {
     app.select_chat(local_id);
     app.send("first");
     app.enqueue(local_id, "queued after cancel".into(), Source::User);
+    assert!(!ready(&app));
     assert!(app.has_local_work());
     app.stop_chat(local_id);
     app.on_output(local_id, RunOutput::Exit(RunStatus::Cancelled));

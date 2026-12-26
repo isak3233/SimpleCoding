@@ -89,7 +89,12 @@ pub struct Updater {
 impl Updater {
     pub fn new() -> Self {
         Self {
-            next: Instant::now(),
+            next: Instant::now()
+                + if cfg!(test) {
+                    Duration::from_secs(3600)
+                } else {
+                    Duration::ZERO
+                },
             url: String::new(),
             job: None,
         }

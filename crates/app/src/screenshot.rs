@@ -637,6 +637,33 @@ pub fn run(dir: &Path) -> Result<()> {
         w.set_saved_name(w.get_vm_name());
         w.set_saved_host(w.get_host());
         w.set_saved_port(w.get_port());
+        let release = sc_core::protocol::UpdateStatus {
+            running: env!("CARGO_PKG_VERSION").into(),
+            latest: "0.28.0".into(),
+            state: sc_core::protocol::UpdateState::Available,
+            message: String::new(),
+            automatic: false,
+            supported: true,
+        };
+        crate::remote::show_update(&w, &release);
+        ensure!(w.get_vm_update_button() == "Update VM to 0.28.0" && w.get_vm_update_enabled());
+        for (state, button, enabled) in [
+            (sc_core::protocol::UpdateState::Waiting, "Cancel", true),
+            (
+                sc_core::protocol::UpdateState::Restarting,
+                "Restarting…",
+                false,
+            ),
+            (sc_core::protocol::UpdateState::Idle, "Up to date", false),
+        ] {
+            let status = sc_core::protocol::UpdateStatus {
+                state,
+                ..release.clone()
+            };
+            crate::remote::show_update(&w, &status);
+            ensure!(w.get_vm_update_button() == button && w.get_vm_update_enabled() == enabled);
+        }
+        crate::remote::show_update(&w, &release);
         save(&format!("edit-vm-{theme}.png"))?;
         w.set_phone_rows(
             [

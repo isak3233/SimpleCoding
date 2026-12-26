@@ -895,6 +895,15 @@ export component Phone inherits Window {
 
     callback connect(string);
     callback refresh();
+    in property <string> vm-update-label;
+    in property <string> vm-update-button;
+    in property <bool> vm-update-enabled;
+    in property <bool> vm-update-waiting;
+    in property <bool> vm-update-supported;
+    in-out property <bool> vm-automatic;
+    callback vm-install();
+    callback vm-set-automatic(bool);
+    callback vm-check();
     callback check-update();
     callback install();
     callback open-chat(string);
@@ -1020,7 +1029,7 @@ export component Phone inherits Window {
                     busy: root.refresh-state != 0;
                     tapped => { root.refresh(); }
                 }
-                if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; } }
+                if root.page == 1: Action { caption: "Settings"; width: 88px; tapped => { root.page = 4; root.vm-check(); } }
                 if root.page == 10 && root.wf-mode == 0: Action {
                     caption: root.wf-loading ? "Loading…" : "Refresh";
                     busy: root.wf-loading;
@@ -2048,6 +2057,9 @@ export component Phone inherits Window {
                             clicked => { root.open-workflows(); }
                         }
                     }
+                    Label { text: root.vm-update-label; wrap: word-wrap; }
+                    if root.vm-update-supported: Action { caption: root.vm-update-button; enabled: root.online && root.vm-update-enabled; tapped => { root.vm-install(); } }
+                    if root.vm-update-supported && root.online: PushSwitch { caption: "Update the VM automatically"; checked <=> root.vm-automatic; toggled => { root.vm-set-automatic(root.vm-automatic); } }
                     if root.push-available: VerticalLayout {
                         spacing: 4px;
                         PushSwitch {

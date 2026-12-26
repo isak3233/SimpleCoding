@@ -145,7 +145,7 @@ impl Daemon {
             // Hämta kvot helt utanför alla lås.
             let windows = me.find_quota_windows(&job, sc_core::now());
             let runs = me.runs.lock().unwrap();
-            let stopping = me.stopping.load(Ordering::SeqCst);
+            let stopping = me.stopping.load(Ordering::SeqCst) || me.updater.restarting();
             let deleted = me.log.lock().unwrap().is_deleted(id);
             let Ok(store) = Store::open(&me.db_path) else {
                 return;
@@ -205,6 +205,9 @@ impl Daemon {
     }
 
     pub fn poll_wakeups_at(self: &Arc<Self>, now: i64) {
+        if self.updater.restarting() {
+            return;
+        }
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
@@ -224,6 +227,9 @@ impl Daemon {
             }
             let id = w.session_id;
             let mut runs = self.runs.lock().unwrap();
+            if self.updater.restarting() {
+                return;
+            }
             if runs.contains_key(&id) {
                 continue;
             }

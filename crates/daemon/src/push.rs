@@ -398,12 +398,12 @@ impl Push {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn set_base(&self, base: &str) {
         *self.urls.lock().unwrap() = (format!("{base}/token"), base.into());
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn set_hold(&self, hold: Duration) {
         self.outbox.lock().unwrap().hold = hold;
     }

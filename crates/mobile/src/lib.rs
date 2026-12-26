@@ -826,6 +826,8 @@ impl App {
             .with_file_name(format!("sync-{}.json", self.settings.cache_id))
     }
     fn connect(&mut self, w: &Phone, p: Pairing) {
+        w.set_vm_update_supported(false);
+        w.set_vm_update_label("Connecting…".into());
         self.disconnect_computers(w);
         self.usage_pending = None;
         self.quotas.clear();
@@ -1475,6 +1477,11 @@ impl App {
                     self.render(w);
                 }
                 Update::Online => {
+                    if w.get_page() == 4 {
+                        self.send(ClientMsg::vm_update(
+                            sc_core::protocol::UpdateAction::Status,
+                        ));
+                    }
                     w.set_online(true);
                     w.set_problem("".into());
                     if let Some(r) = &mut self.refresh_state
@@ -1532,7 +1539,11 @@ impl App {
                     self.resend.clear();
                     self.wf_offline(w);
                     w.set_online(false);
-                    w.set_problem(reason.into());
+                    if w.get_vm_update_button() == "Restarting…" {
+                        w.set_problem(Default::default());
+                    } else {
+                        w.set_problem(reason.into());
+                    }
                 }
                 Update::Data(ServerMsg::Task { task }) => redraw |= self.update_task(w, task),
                 Update::Data(ServerMsg::ComputerTask { computer_id, task })
@@ -1657,6 +1668,22 @@ impl App {
                     content,
                 }) => {
                     self.wf_on_text(w, computer_id, id, content);
+                }
+                Update::Data(ServerMsg::VmUpdate { status }) => {
+                    w.set_vm_update_label(status.label().into());
+                    w.set_vm_update_enabled(status.actionable());
+                    w.set_vm_update_waiting(
+                        status.state == sc_core::protocol::UpdateState::Waiting,
+                    );
+                    w.set_vm_update_button(status.button().into());
+                    w.set_vm_automatic(status.automatic);
+                    w.set_vm_update_supported(status.supported);
+                }
+                Update::Data(ServerMsg::Error { message })
+                    if message.contains("unknown variant `vm_update`") =>
+                {
+                    w.set_vm_update_label(sc_core::protocol::OLD_VM_UPDATE.into());
+                    w.set_vm_update_supported(false);
                 }
                 Update::Data(ServerMsg::ModelCatalog { catalog }) => {
                     self.vm_models = catalog;
@@ -2024,6 +2051,24 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }));
         }};
     }
+    callback!(on_vm_check, |a, _ui| {
+        a.send(ClientMsg::vm_update(
+            sc_core::protocol::UpdateAction::Status,
+        ));
+    });
+    callback!(on_vm_install, |a, ui| {
+        use sc_core::protocol::UpdateAction;
+        a.send(ClientMsg::vm_update(if ui.get_vm_update_waiting() {
+            UpdateAction::Cancel
+        } else {
+            UpdateAction::Install
+        }));
+    });
+    callback!(on_vm_set_automatic, |a, _ui, on| {
+        a.send(ClientMsg::vm_update(
+            sc_core::protocol::UpdateAction::Automatic(on),
+        ));
+    });
     callback!(on_check_update, |a, ui| {
         a.updater.start(ui, false);
     });

@@ -113,6 +113,7 @@ pub struct App {
     pub window: MainWindow,
     pub store: Store,
     pub config: Config,
+    pub(crate) updated_program: Option<std::path::PathBuf>,
     projects: Vec<Project>,
     sessions: Vec<Session>,
     current: Option<Uuid>,
@@ -234,6 +235,7 @@ impl App {
             window,
             store,
             config,
+            updated_program: None,
             catalog: Default::default(),
             projects: Vec::new(),
             sessions: Vec::new(),
@@ -1630,6 +1632,7 @@ impl App {
         w.set_phone_yolo(c.allow_phone_yolo);
         w.set_phone_approvals(c.allow_phone_approvals);
         w.set_phone_workflows(c.allow_phone_workflows);
+        w.set_update_automatically(c.update_automatically);
         w.set_notify_enabled(!c.disable_notifications);
         w.set_notify_approval(!c.disable_approval_notifications);
         w.set_notify_plan(!c.disable_plan_notifications);
@@ -1670,6 +1673,7 @@ impl App {
         c.allow_phone_yolo = w.get_phone_yolo();
         c.allow_phone_approvals = w.get_phone_approvals();
         c.allow_phone_workflows = w.get_phone_workflows();
+        c.update_automatically = w.get_update_automatically();
         c.disable_notifications = !w.get_notify_enabled();
         c.disable_approval_notifications = !w.get_notify_approval();
         c.disable_plan_notifications = !w.get_notify_plan();
@@ -1685,7 +1689,13 @@ impl App {
         );
         match sc_core::config::save(&c) {
             Ok(()) => {
+                let start_update = c.update_automatically
+                    && !self.config.update_automatically
+                    && self.window.get_update_state() == "available";
                 self.config = c;
+                if start_update {
+                    crate::update::download(self);
+                }
                 crate::remote::refresh_relay(self);
                 self.refresh_targets();
                 let path = sc_core::config::path()

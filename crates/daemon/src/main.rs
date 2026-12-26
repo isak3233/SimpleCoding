@@ -1,8 +1,16 @@
 //! Körs på VM:en. Lyssnar bara på localhost; nås via SSH-tunnel.
 //! `simplecoding-daemon mcp` startar MCP-servern som ledaren använder för att delegera.
 
+fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         return sc_mcp::serve_stdio();
     }
@@ -17,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
     let data = sc_core::data_dir().join("daemon");
     let daemon = simplecoding_daemon::Daemon::new(&data, std::env::current_exe().ok())?;
     daemon.resume();
+    daemon.schedule_updates();
     sc_adapters::update::keep_current(|| {});
     let app = simplecoding_daemon::router(daemon.clone(), &token);
     println!(

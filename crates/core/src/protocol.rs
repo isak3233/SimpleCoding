@@ -181,9 +181,77 @@ pub enum WorkflowOp {
     },
 }
 
+/// Clients can request an action but cannot select the source or release.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateAction {
+    Status,
+    Install,
+    Cancel,
+    Automatic(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRequest {
+    pub action: UpdateAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Available,
+    Waiting,
+    Downloading,
+    Restarting,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    pub running: String,
+    pub latest: String,
+    pub state: UpdateState,
+    pub message: String,
+    pub automatic: bool,
+    pub supported: bool,
+}
+impl UpdateStatus {
+    pub fn label(&self) -> String {
+        if self.message.is_empty() {
+            format!("VM service {}", self.running)
+        } else {
+            format!("VM service {} · {}", self.running, self.message)
+        }
+    }
+    pub fn actionable(&self) -> bool {
+        self.supported
+            && matches!(
+                self.state,
+                UpdateState::Waiting | UpdateState::Available | UpdateState::Failed
+            )
+    }
+    pub fn button(&self) -> String {
+        match self.state {
+            UpdateState::Waiting => "Cancel".into(),
+            UpdateState::Available => format!("Update VM to {}", self.latest),
+            UpdateState::Failed if self.supported => "Retry update".into(),
+            UpdateState::Checking => "Checking…".into(),
+            UpdateState::Downloading => "Downloading…".into(),
+            UpdateState::Restarting => "Restarting…".into(),
+            _ => "Up to date".into(),
+        }
+    }
+}
+pub const OLD_VM_UPDATE: &str =
+    "Update once from the desktop app: Settings → Edit VM → Install or update on VM.";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    VmUpdate(UpdateRequest),
     ApprovalAnswer {
         session_id: Uuid,
         answer: crate::ApprovalAnswer,
@@ -472,6 +540,9 @@ pub struct PushClientConfig {
 }
 
 impl ClientMsg {
+    pub fn vm_update(action: UpdateAction) -> Self {
+        Self::VmUpdate(UpdateRequest { action })
+    }
     /// Meddelandet som startar `run`. Plan-läget har ett eget.
     pub fn start(run: RunSpec) -> ClientMsg {
         match run.mode {
@@ -484,6 +555,9 @@ impl ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    VmUpdate {
+        status: UpdateStatus,
+    },
     /// Svar på `SetSettings`: daemonen har bytet. En äldre daemon svarar med ett fel.
     SettingsSaved {
         session_id: Uuid,
@@ -1644,5 +1718,67 @@ mod tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    #[test]
+    fn only_fixed_actions_cross_the_wire() {
+        for action in [
+            UpdateAction::Status,
+            UpdateAction::Install,
+            UpdateAction::Cancel,
+            UpdateAction::Automatic(true),
+        ] {
+            let msg = ClientMsg::vm_update(action);
+            let json = serde_json::to_value(&msg).unwrap();
+            assert_eq!(json.as_object().unwrap().len(), 2);
+            assert_eq!(serde_json::from_value::<ClientMsg>(json).unwrap(), msg);
+        }
+        let old_reply =
+            r#"{"type":"error","message":"invalid message: unknown variant `vm_update`"}"#;
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(old_reply),
+            Ok(ServerMsg::Error { .. })
+        ));
+        let reply = ServerMsg::VmUpdate {
+            status: UpdateStatus {
+                running: "1.0.0".into(),
+                latest: "1.1.0".into(),
+                state: UpdateState::Waiting,
+                message: "Waiting for chats…".into(),
+                automatic: false,
+                supported: true,
+            },
+        };
+        assert_eq!(
+            serde_json::from_slice::<ServerMsg>(&serde_json::to_vec(&reply).unwrap()).unwrap(),
+            reply
+        );
+        for key in ["url", "repo", "version", "file"] {
+            let mut request =
+                serde_json::to_value(ClientMsg::vm_update(UpdateAction::Install)).unwrap();
+            request[key] = "untrusted".into();
+            assert!(serde_json::from_value::<ClientMsg>(request).is_err());
+        }
+        let malicious = serde_json::json!({"type":"vm_update","action":{"install":{"url":"file:///bad","repo":"other","version":"0","file":"x"}}});
+        assert!(serde_json::from_value::<ClientMsg>(malicious).is_err());
+        assert_eq!(
+            serde_json::from_str::<ClientMsg>(r#"{"type":"list"}"#).unwrap(),
+            ClientMsg::List
+        );
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Legacy {
+            List,
+        }
+        assert!(
+            serde_json::from_value::<Legacy>(
+                serde_json::to_value(ClientMsg::vm_update(UpdateAction::Status)).unwrap()
+            )
+            .is_err()
+        );
     }
 }

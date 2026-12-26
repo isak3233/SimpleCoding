@@ -26,6 +26,12 @@ pub fn take_request(path: &Path) -> bool {
     std::fs::remove_file(path).is_ok()
 }
 
+/// Wait for the process that installed the update without asking it to show its window.
+pub fn handover(data_dir: &Path) -> anyhow::Result<InstanceLock> {
+    let file = open_lock_file(&data_dir.join(LOCK_FILE))?;
+    file.lock()?;
+    Ok(InstanceLock { _file: Some(file) })
+}
 /// Tar instanslåset i `data_dir`, eller ber den körande instansen visa sitt fönster.
 /// Returnerar `Ok(Some(lock))` om den här processen ska starta normalt, eller `Ok(None)` om
 /// den körande instansen tog emot visningsbegäran och den här processen ska avslutas tyst.
@@ -123,6 +129,19 @@ fn remove_if_ours(path: &Path, token: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_handover_waits_without_a_show_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = acquire(dir.path()).unwrap().unwrap();
+        let path = dir.path().to_owned();
+        let waiter = std::thread::spawn(move || handover(&path).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiter.is_finished());
+        assert!(!request_path(dir.path()).exists());
+        drop(old);
+        drop(waiter.join().unwrap());
+    }
 
     #[test]
     fn second_attempt_fails_while_held_and_cleans_up_its_request() {

@@ -172,6 +172,56 @@ fn spec(prompt: &str) -> RunSpec {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn queued_turn_runs_after_update_health_check() {
+    fake_agents();
+    let dir = tempfile::tempdir().unwrap();
+    let health = std::fs::File::create(dir.path().join("update-health.lock")).unwrap();
+    health.lock().unwrap();
+    let daemon = Daemon::new(dir.path(), None).unwrap();
+    assert!(daemon.updater.restarting());
+    let run = spec("message during update");
+    let id = run.session_id;
+    daemon.start(run).unwrap();
+    daemon.resume();
+    assert!(daemon.running().is_empty());
+    drop(health);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let replay = daemon.log.lock().unwrap().after(id, 0);
+        if replay.iter().any(|m| {
+            matches!(
+                m,
+                ServerMsg::Done {
+                    status: RunStatus::Done,
+                    ..
+                }
+            )
+        }) {
+            assert_eq!(replay.iter().filter(|m|matches!(m,ServerMsg::Event{event:AgentEvent::User{text,..},..} if text=="message during update")).count(),1);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{replay:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn update_state_is_broadcast_to_other_clients() {
+    use sc_core::protocol::UpdateAction;
+    let addr = start_daemon();
+    let mut observer = connect(&addr, "hemlig").unwrap();
+    // List doubles as a barrier: the observing socket is subscribed.
+    send(&mut observer, &ClientMsg::List);
+    let _ = recv(&mut observer);
+    let mut client = connect(&addr, "hemlig").unwrap();
+    send(&mut client, &ClientMsg::vm_update(UpdateAction::Cancel));
+    let reply = recv(&mut client);
+    assert!(matches!(reply, ServerMsg::VmUpdate { .. }));
+    assert_eq!(recv(&mut observer), reply);
+}
+
 #[test]
 fn wrong_token_is_rejected() {
     let addr = start_daemon();

@@ -53,14 +53,15 @@ pub fn app_input() {
 }
 
 /// Hela datorns stillhet, eller bara appens fönster om systemet inte säger något.
+pub fn app_idle() -> Duration {
+    APP_INPUT
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Instant::now)
+        .elapsed()
+}
 pub fn idle() -> Duration {
-    system_idle().unwrap_or_else(|| {
-        APP_INPUT
-            .lock()
-            .unwrap()
-            .get_or_insert_with(Instant::now)
-            .elapsed()
-    })
+    system_idle().unwrap_or_else(app_idle)
 }
 
 /// Windows räknar millisekunder i 32 bitar och börjar om efter 49 dagar.

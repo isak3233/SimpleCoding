@@ -38,8 +38,10 @@ tray-icon = "0.21"
 slint-build.workspace = true
 winresource = "0.1"
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 simplecoding-daemon = { path = "../daemon" }
 simplecoding-server = { path = "../server" }
+
+[dev-dependencies]
 axum.workspace = true
 tokio.workspace = true

@@ -756,6 +756,24 @@ impl Daemon {
                 return Some(Err("Target chat is archived.".into()));
             }
 
+            if self.updater.restarting() {
+                let queued = self.enqueue_chat_locked(
+                    &runs,
+                    target_id,
+                    formatted.clone(),
+                    !caller_full_access,
+                );
+                if let Err(e) = queued {
+                    return Some(Err(e.to_string()));
+                }
+                if let Err(e) = self.log.lock().unwrap().0.execute(
+                    "UPDATE sessions SET paused=0 WHERE session_id=?",
+                    [target_id.to_string()],
+                ) {
+                    return Some(Err(e.to_string()));
+                }
+                return Some(Ok("Message queued during VM restart.".into()));
+            }
             if let Some(run) = runs.get(&target_id) {
                 let needs_approval = run.handle.needs_approval();
                 let qid = match self.enqueue_chat_locked(

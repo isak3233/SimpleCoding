@@ -846,6 +846,13 @@ impl Store {
     }
 
     /// Tar över alla nya beställningar. Varje beställning lämnas ut bara en gång.
+    pub fn has_task_requests(&self) -> Result<bool> {
+        self.0
+            .query_row("SELECT EXISTS(SELECT 1 FROM task_requests)", [], |r| {
+                r.get(0)
+            })
+    }
+
     pub fn claim_task_requests(&self) -> Result<Vec<TaskRequest>> {
         let mut q = self.0.prepare(
             "SELECT task_id, spec, trusted, timeout FROM task_requests WHERE state='new'",

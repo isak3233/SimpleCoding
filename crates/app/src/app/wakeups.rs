@@ -78,14 +78,21 @@ impl App {
 
     /// Finns det någon väntande väckning i databasen som den här appen kommer att köra?
     pub(crate) fn has_pending_local_wakeup(&self) -> bool {
-        let Ok(wakeups) = self.store.pending_wakeups() else {
-            return false;
+        self.local_wakeup_by(i64::MAX)
+    }
+    pub(crate) fn local_wakeup_by(&self, until: i64) -> bool {
+        let Ok(wakeups) = self.store.due_wakeups(until) else {
+            return true;
         };
-        let retries = self.store.all_pending_quota_safety().unwrap_or_default();
-        let mut ids = wakeups
-            .into_iter()
-            .map(|w| w.session_id)
-            .chain(retries.into_iter().map(|(id, _)| id));
+        let Ok(retries) = self.store.all_pending_quota_safety() else {
+            return true;
+        };
+        let mut ids = wakeups.into_iter().map(|w| w.session_id).chain(
+            retries
+                .into_iter()
+                .filter(|(_, r)| r.next_at <= until)
+                .map(|(id, _)| id),
+        );
         ids.any(|id| {
             if self.store.session_deleted(id).unwrap_or(false) {
                 return false;

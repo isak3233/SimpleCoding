@@ -79,6 +79,22 @@ impl App {
         })
     }
 
+    pub(crate) fn ready_for_update(&self) -> bool {
+        self.ready_for_update_at(crate::activity::app_idle(), sc_core::now())
+    }
+    pub(super) fn ready_for_update_at(&self, inactive: Duration, now: i64) -> bool {
+        let w = &self.window;
+        (self.background.is_active() || inactive >= Duration::from_secs(300))
+            && !w.get_update_dialog()
+            && !w.get_update_input()
+            && !self.has_local_runs()
+            && self.helper_turns.is_empty()
+            && !self.has_auto_local_queue()
+            && self.quota_probes.load(Ordering::Acquire) == 0
+            && !self.store.has_task_requests().unwrap_or(true)
+            && !self.local_wakeup_by(now + 300)
+    }
+
     /// Användaren klickade på fönstrets stängknapp.
     pub fn on_close_requested(&mut self) -> slint::CloseRequestResponse {
         if !self.has_local_work() {
@@ -97,7 +113,9 @@ impl App {
         if !self.background.is_active() {
             return;
         }
-        let has_work = self.has_local_work();
+        let has_work = self.has_local_work()
+            || (self.config.update_automatically
+                && self.window.get_update_state() == "downloading");
         if self.background.should_quit(has_work, Instant::now()) {
             self.quit_now();
         }

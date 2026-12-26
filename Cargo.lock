@@ -5429,10 +5429,14 @@ dependencies = [
 name = "sc-adapters"
 version = "0.27.0"
 dependencies = [
+ "anyhow",
+ "hex",
  "libc",
  "rustls",
  "sc-core",
+ "semver",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "ureq",
@@ -5739,6 +5743,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "flate2",
  "ring",
  "rusqlite",
  "rustls",
@@ -5747,6 +5752,8 @@ dependencies = [
  "sc-store",
  "serde_json",
  "simplecoding-mcp",
+ "tar",
+ "tempfile",
  "tokio",
  "tungstenite 0.27.0",
  "ureq",
