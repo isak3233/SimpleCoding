@@ -15,9 +15,16 @@ use uuid::Uuid;
 
 struct Headless;
 
+#[cfg(test)]
+thread_local!(static COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    }
+    #[cfg(test)]
+    fn set_clipboard_text(&self, text: &str, _: slint::platform::Clipboard) {
+        COPIED.with(|c| *c.borrow_mut() = text.to_owned());
     }
 }
 
@@ -3443,5 +3450,107 @@ fn desktop_opens_helpers_without_a_transcript() -> Result<()> {
     app.back_to_parent();
     app.select_task(task);
     assert_eq!(app.store.messages(task)?.len(), messages.len());
+    Ok(())
+}
+
+/// Drags across the lines of a message, then presses Ctrl+C.
+#[cfg(test)]
+#[test]
+fn chat_text_can_be_copied_across_line_breaks() -> Result<()> {
+    if std::env::var_os("SC_COPY_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::chat_text_can_be_copied_across_line_breaks",
+            ])
+            .env("SC_COPY_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    slint::platform::set_platform(Box::new(Headless))?;
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/copy", Target::Local);
+    store.upsert_project(&project)?;
+    let chat = |body: &str| -> Result<Uuid> {
+        let chat = Session::new(&project, Provider::Claude);
+        store.upsert_session(&chat)?;
+        store.add_message(&Message::new(chat.id, Role::Assistant, "", body))?;
+        Ok(chat.id)
+    };
+    let text = chat(
+        "# Heading\n\nFirst line\nsecond line\n\n- one\n- two\n\n> quoted\n\n```rs\nlet a = 1;\n    let b = 2;\n```",
+    )?;
+    let table = chat(
+        "Alpha line\nBeta line\n\nGamma\n\n| Left | Right |\n|---|---|\n| 1 | 2 |\n\nAfter the table",
+    )?;
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(1160, 720));
+    let mut app = App::new(w.clone_strong(), store, Default::default());
+    let mut open = |id: Uuid| -> Result<()> {
+        app.select_chat(id);
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+    // The message is somewhere in the chat area: try each start until `first` is hit.
+    let drag_from = |first: &str| -> Option<String> {
+        let button = PointerEventButton::Left;
+        let bottom = slint::LogicalPosition::new(1000., 700.);
+        (0..220).find_map(|i| {
+            COPIED.with(|c| c.borrow_mut().clear());
+            let position = slint::LogicalPosition::new(334., 60. + i as f32 * 3.);
+            w.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            w.window()
+                .dispatch_event(WindowEvent::PointerMoved { position: bottom });
+            w.window().dispatch_event(WindowEvent::PointerReleased {
+                position: bottom,
+                button,
+            });
+            for text in [Key::Control.into(), slint::SharedString::from("c")] {
+                w.window().dispatch_event(WindowEvent::KeyPressed { text });
+            }
+            for text in [slint::SharedString::from("c"), Key::Control.into()] {
+                w.window().dispatch_event(WindowEvent::KeyReleased { text });
+            }
+            let copied = COPIED.with(|c| c.borrow().clone());
+            copied.contains(first).then_some(copied)
+        })
+    };
+    let check = |copied: Option<String>, parts: &[&str]| {
+        let copied = copied.expect("dragging over the message copied nothing");
+        for part in parts {
+            assert!(copied.contains(part), "missing {part:?} in {copied:?}");
+        }
+        println!("{copied}");
+    };
+
+    open(text)?;
+    check(
+        drag_from("Heading"),
+        &[
+            "First line\nsecond line",
+            "• one\n• two",
+            "quoted",
+            "let a = 1;\n    let b = 2;",
+        ],
+    );
+
+    open(table)?;
+    check(drag_from("Alpha"), &["Alpha line\nBeta line", "Gamma"]);
+    let messages = w.get_messages();
+    let blocks = messages.row_data(0).unwrap().blocks;
+    let kinds: Vec<_> = blocks.iter().map(|b| b.kind.to_string()).collect();
+    assert_eq!(kinds, ["text", "table", "text"]);
+    assert_eq!(blocks.row_data(1).unwrap().table_rows.row_count(), 2);
     Ok(())
 }

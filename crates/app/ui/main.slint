@@ -4,7 +4,8 @@ export { TableCell, TableRow }
 import { Mono } from "../../core/ui/mono.slint";
 export { Mono }
 
-// Ett block i ett inlägg. kind: p, h, li, quote, code, table, add, del, ctx
+// Ett block i ett inlägg. kind: p, h, li, quote, code, table, add, del, ctx.
+// I chattmeddelanden är löpande text sammanslagen till ett block av kind "text".
 export struct MdBlock { kind: string, text: string, styled: styled-text, nowrap: bool, table-rows: [TableRow] }
 
 export struct ToolStep {
@@ -28,6 +29,9 @@ export struct ChatItem {
     failed-label: string,
     run-start: int,
     blocks: [MdBlock],
+    // The markdown source and the code blocks in it, for the copy controls.
+    source: string,
+    snippets: [string],
     detail: [MdBlock],
     steps: [ToolStep],
     open: bool,
@@ -384,7 +388,7 @@ component Block inherits Rectangle {
         padding-right: mono ? Ui.sm : 0px;
         padding-top: block.kind == "code" ? Ui.sm : is-table ? Ui.xs : 1px;
         padding-bottom: block.kind == "code" ? Ui.sm : is-table ? Ui.xs : 1px;
-        if !mono && (block.kind == "p" || block.kind == "li" || block.kind == "quote"): StyledText {
+        if !mono && (block.kind == "text" || block.kind == "p" || block.kind == "li" || block.kind == "quote"): StyledText {
             text: block.styled;
             default-color: block.kind == "quote" ? Ui.muted : Palette.foreground;
             default-font-size: Type.body * root.zoom;
@@ -451,6 +455,50 @@ component Block inherits Rectangle {
     }
 }
 
+export global ChatClipboard {
+    callback copy(string);
+}
+
+// A quiet copy control: an icon, with a label where there can be several.
+component CopyButton inherits Tooltip {
+    in property <string> label;
+    in property <string> content;
+    mouse-cursor: pointer;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    clicked => { ChatClipboard.copy(root.content); }
+    accessible-role: button;
+    accessible-label: root.label == "" ? root.hint : root.label;
+    accessible-action-default => { ChatClipboard.copy(root.content); }
+    HorizontalLayout {
+        spacing: Ui.xs;
+        Image {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/copy.svg");
+            colorize: root.has-hover ? Palette.foreground : Ui.muted;
+        }
+        if root.label != "": Text {
+            text: root.label;
+            font-size: Type.help * Zoom.factor;
+            color: root.has-hover ? Palette.foreground : Ui.muted;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component CodeCopies inherits HorizontalLayout {
+    in property <[string]> snippets;
+    alignment: start;
+    spacing: Ui.md;
+    for snippet[index] in root.snippets: CopyButton {
+        hint: "Copy this code block.";
+        label: root.snippets.length == 1 ? "Copy code" : "Copy code " + (index + 1);
+        content: snippet;
+    }
+}
+
 component Bubble inherits Rectangle {
     in property <string> agent;
     in property <ChatItem> item;
@@ -499,9 +547,15 @@ component Bubble inherits Rectangle {
                 if item.open: Pill { label: item.step-label; status: "running"; zoom: Zoom.factor; }
             }
         }
-        if item.role == "user" || item.role == "assistant": Text {
-            text: (item.role == "user" ? (item.title == "" ? "You" : item.title) : root.agent) + root.stamp;
-            font-size: Type.help * Zoom.factor; font-weight: 600; color: Ui.muted;
+        if item.role == "user" || item.role == "assistant": HorizontalLayout {
+            spacing: Ui.sm;
+            Text {
+                text: (item.role == "user" ? (item.title == "" ? "You" : item.title) : root.agent) + root.stamp;
+                font-size: Type.help * Zoom.factor; font-weight: 600; color: Ui.muted;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            CopyButton { hint: "Copy message."; content: item.source; }
         }
         if item.role == "error": HorizontalLayout {
             spacing: Ui.sm;
@@ -513,6 +567,7 @@ component Bubble inherits Rectangle {
                 color: Ui.danger; horizontal-stretch: 1;
             }
             Text { text: item.sent; font-size: Type.help * Zoom.factor; color: Ui.muted; vertical-alignment: center; }
+            CopyButton { hint: "Copy message."; content: item.source; }
         }
 
         if is-tool && item.expanded: VerticalLayout {
@@ -584,12 +639,15 @@ component Bubble inherits Rectangle {
         if item.role != "info" && !is-tool: VerticalLayout {
             spacing: Ui.xs;
             for b in item.blocks: Block { block: b; zoom: Zoom.factor; }
+            if item.snippets.length > 0: CodeCopies { snippets: item.snippets; }
         }
-        if item.role == "info" && item.title != "side": Text {
-            text: item.blocks.length > 0 ? item.blocks[0].text : "";
-            font-size: Type.help * Zoom.factor;
-            color: Ui.muted;
-            wrap: word-wrap;
+        if item.role == "info" && item.title != "side": VerticalLayout {
+            for b in item.blocks: StyledText {
+                text: b.styled;
+                default-font-size: Type.help * Zoom.factor;
+                default-color: Ui.muted;
+                selectable: true;
+            }
         }
         if item.role == "info" && item.title == "side": Rectangle {
             background: Ui.card;
@@ -602,9 +660,11 @@ component Bubble inherits Rectangle {
                 HorizontalLayout {
                     spacing: Ui.sm;
                     Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/message-circle.svg"); colorize: Ui.info; }
-                    Text { text: "Side agent" + root.stamp; font-size: Type.help * Zoom.factor; font-weight: 600; color: Ui.muted; vertical-alignment: center; }
+                    Text { text: "Side agent" + root.stamp; font-size: Type.help * Zoom.factor; font-weight: 600; color: Ui.muted; vertical-alignment: center; horizontal-stretch: 1; }
+                    CopyButton { hint: "Copy message."; content: item.source; }
                 }
                 for b in item.blocks: Block { block: b; zoom: Zoom.factor; }
+                if item.snippets.length > 0: CodeCopies { snippets: item.snippets; }
             }
         }
     }
