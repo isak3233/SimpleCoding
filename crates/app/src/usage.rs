@@ -52,24 +52,22 @@ fn context_key(id: Uuid) -> String {
     format!("ctx:{id}")
 }
 
-pub fn save_context(app: &App, id: Uuid, used: u64, window: u64) {
+pub fn save_context(store: &sc_store::Store, id: Uuid, used: u64, window: u64) {
     // Behåll ett känt fönster om den nya händelsen saknar det.
     let window = if window == 0 {
-        context(app, id).map_or(0, |c| c.1)
+        context(store, id).map_or(0, |c| c.1)
     } else {
         window
     };
-    let _ = app
-        .store
-        .set_meta(&context_key(id), &format!("{used}/{window}"));
+    let _ = store.set_meta(&context_key(id), &format!("{used}/{window}"));
 }
 
-pub fn clear_context(app: &App, id: Uuid) {
-    let _ = app.store.set_meta(&context_key(id), "0/0");
+pub fn clear_context(store: &sc_store::Store, id: Uuid) {
+    let _ = store.set_meta(&context_key(id), "0/0");
 }
 
-pub fn context(app: &App, id: Uuid) -> Option<(u64, u64)> {
-    let v = app.store.meta(&context_key(id)).ok()??;
+pub fn context(store: &sc_store::Store, id: Uuid) -> Option<(u64, u64)> {
+    let v = store.meta(&context_key(id)).ok()??;
     let (a, b) = v.split_once('/')?;
     Some((a.parse().ok()?, b.parse().ok()?))
 }
@@ -794,6 +792,30 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             readings[2].result.as_ref().unwrap_err(),
             "Antigravity is not installed."
         );
+    }
+
+    #[test]
+    fn switching_leaders_starts_context_from_scratch() {
+        for target in [Target::Local, Target::Remote { name: "vm".into() }] {
+            let store = sc_store::Store::in_memory().unwrap();
+            let project = sc_core::Project::new("/repo", target);
+            store.upsert_project(&project).unwrap();
+            let session = sc_core::Session::new(&project, P::Claude);
+            store.upsert_session(&session).unwrap();
+            let id = session.id;
+            save_context(&store, id, 100, 1000);
+
+            for leader in [P::Codex, P::Claude] {
+                store.update_session(id, |s| s.leader = leader).unwrap();
+                assert_eq!(context(&store, id), None);
+                save_context(&store, id, 20, 0);
+                assert_eq!(context(&store, id), Some((20, 0)));
+                save_context(&store, id, 30, 200);
+                store.update_session(id, |s| s.leader = leader).unwrap();
+                save_context(&store, id, 40, 0);
+                assert_eq!(context(&store, id), Some((40, 200)));
+            }
+        }
     }
 
     #[test]

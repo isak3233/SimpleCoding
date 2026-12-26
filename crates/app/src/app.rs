@@ -929,6 +929,7 @@ impl App {
             );
         }
         self.show_toolbar();
+        self.show_footer();
         self.ask_chat_permissions(id);
         self.refresh_permissions();
         self.refresh_sidebar();
@@ -1316,7 +1317,7 @@ impl App {
                 }
             }
             RunOutput::Event(AgentEvent::Context { used, window }) => {
-                crate::usage::save_context(self, id, used, window);
+                crate::usage::save_context(&self.store, id, used, window);
                 if self.current == Some(id) {
                     self.show_footer();
                 }

@@ -368,7 +368,7 @@ impl App {
             "/side" if arg.is_empty() => self.status("Write the question or note after /side."),
             "/side" => self.side_note(arg),
             "/context" => {
-                let text = usage::context(self, id)
+                let text = usage::context(&self.store, id)
                     .map(|(u, w)| usage::context_label(u, w))
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| "No context data yet. Send a message first.".into());
@@ -486,7 +486,7 @@ impl App {
         self.persist(&msgs);
         self.transcripts.remove(&id);
         self.flows.remove(&id);
-        usage::clear_context(self, id);
+        usage::clear_context(&self.store, id);
         if self.current == Some(id) {
             self.chat_model.set_vec(Vec::new());
             self.transcript(id).dirty_from = 0;
@@ -802,7 +802,7 @@ impl App {
             w.set_limits_label("".into());
             return;
         };
-        let (used, window) = usage::context(self, s.id).unwrap_or((0, 0));
+        let (used, window) = usage::context(&self.store, s.id).unwrap_or((0, 0));
         w.set_context_label(usage::context_label(used, window).into());
         w.set_context_percent(if window > 0 {
             (used as f32 / window as f32).min(1.0)

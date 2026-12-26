@@ -69,6 +69,11 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_by_session ON tasks(session_id, created_at);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS clear_context_on_leader_change
+AFTER UPDATE OF leader ON sessions WHEN OLD.leader <> NEW.leader
+BEGIN
+    DELETE FROM meta WHERE key = 'ctx:' || NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS usage (
     session_id TEXT NOT NULL,
     provider TEXT NOT NULL,
