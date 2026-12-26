@@ -156,7 +156,7 @@ Daemonen startas likadant, med samma token i `~/.config/simplecoding/config.toml
 
 systemd-unit för att hålla den igång finns i [SPEC.md](SPEC.md#11-server-api-auth-och-deploy).
 
-## Vad appen gör (v0.26.0)
+## Vad appen gör (v0.27.0)
 
 Appens gränssnitt är på engelska. Kontrollerna nedan anges med sina riktiga namn.
 Bara ikonknappar och riskabla val har en tooltip. Appen följer systemets
@@ -282,6 +282,12 @@ mörka/ljusa tema.
 - **Summarize** (uppe till höger i chatten): en snabb modell (Claude: Haiku) läser chattens
   senaste inlägg, verktygsanrop och hjälpagenter och sammanfattar under *Goal*, *Done*, *Now*,
   *Helper agents* och *Next / blocked*. Fungerar också medan agenten arbetar. Per chat.
+- **Kopiera text:** markera över flera rader, listor och kodblock i ett inlägg och tryck Ctrl/Cmd+C.
+  Ikonen uppe till höger kopierar hela inlägget och *Copy code* kopierar ett kodblock.
+- **Chattar som pratar med varandra:** be agenten läsa eller skicka till en annan chatt, lokalt eller på
+  en VM, åt båda hållen (`list_chats`, `read_chat`, `send_to_chat`). En chatt utan **Full access** kan
+  aldrig läsa eller skicka till en chatt med Full access; slå då på det för chatten som ska skicka. Chattar
+  på en VM når datorns chattar bara när appen är igång och ansluten.
 - **Hjälpagenter i sidopanelen:** när ledaren startar en annan agent (t.ex. med workflowet
   *Leader*) får chatten en pil i sidopanelen. Fäll ut den för att se varje hjälpagent
   (Codex, Claude, Antigravity) med status. Chattar med hjälpagenter som arbetar fälls ut av sig

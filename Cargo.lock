@@ -5427,7 +5427,7 @@ dependencies = [
 
 [[package]]
 name = "sc-adapters"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "libc",
  "rustls",
@@ -5441,7 +5441,7 @@ dependencies = [
 
 [[package]]
 name = "sc-core"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5458,7 +5458,7 @@ dependencies = [
 
 [[package]]
 name = "sc-store"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -5698,7 +5698,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simplecoding"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5734,7 +5734,7 @@ dependencies = [
 
 [[package]]
 name = "simplecoding-daemon"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5755,7 +5755,7 @@ dependencies = [
 
 [[package]]
 name = "simplecoding-mcp"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "sc-adapters",
@@ -5767,7 +5767,7 @@ dependencies = [
 
 [[package]]
 name = "simplecoding-mobile"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -5799,7 +5799,7 @@ dependencies = [
 
 [[package]]
 name = "simplecoding-server"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "axum",

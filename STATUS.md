@@ -1,3 +1,18 @@
+# SimpleCoding v0.27.0: chattar pratar med varandra, snabbare Usage och riktig kopiering
+
+Senast uppdaterad 2026-12-26. Kod: Antigravity, Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
+- **Chatt till chatt:** `list_chats`, `read_chat` och `send_to_chat` mellan lokala chattar och VM-chattar. En chatt utan
+  Full access når aldrig en chatt med Full access, inte heller via kön.
+- **Usage:** Claude och Codex läses från leverantörernas API:er (0,3–0,5 s på datorn, cirka 1 s på VM:en). CLI:erna är
+  reservväg. Antigravity går via `agy usage`, eftersom Google nekar andra klienter.
+- **Projektlistan** har rubriken *Local* och en per VM i stället för VM-namn på varje projekt.
+- **Kopiering** över radbrytningar, listor och kod, och kopieringsikoner. Markeringen stannar vid tabeller.
+- **Kontextmätaren** nollställs när chatten byter CLI. Fönstret ritas inte om hela tiden medan en chatt kör.
+Usage är provat mot riktiga konton på Windows och en riktig VM. Ej verifierat: chatt till chatt med riktiga agenter och
+en riktig VM. På VM:en krävs daemon v0.27.0.
+
+---
+
 # SimpleCoding v0.26.0: krysset stoppar inte lokala agenter
 
 Senast uppdaterad 2026-12-25. Kod: Antigravity. Granskning: Claude Sonnet och Opus.
