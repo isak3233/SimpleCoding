@@ -21,6 +21,14 @@ pub fn wire(w: &MainWindow) {
         }
     });
     let weak = w.as_weak();
+    w.on_frame_color_changed(move || {
+        if let Some(w) = weak.upgrade()
+            && w.get_custom_frame()
+        {
+            decorate(&w);
+        }
+    });
+    let weak = w.as_weak();
     w.on_window_drag(move || {
         if let Some(w) = weak.upgrade() {
             w.window().with_winit_window(|w| w.drag_window().ok());
@@ -59,14 +67,16 @@ pub fn on_event(w: &MainWindow, event: &winit::event::WindowEvent) {
         }
         _ => return,
     }
-    decorate(w.window());
+    decorate(w);
 }
 
 /// Skugga, kant och rundade hörn från Windows. Gör inget om det redan är gjort.
-fn decorate(window: &slint::Window) {
+fn decorate(window: &MainWindow) {
     #[cfg(windows)]
-    window.with_winit_window(|w| {
-        use winit::platform::windows::{CornerPreference, WindowExtWindows};
+    window.window().with_winit_window(|w| {
+        use winit::platform::windows::{Color, CornerPreference, WindowExtWindows};
+        let c = window.get_frame_color();
+        w.set_title_background_color(Some(Color::from_rgb(c.red(), c.green(), c.blue())));
         w.set_undecorated_shadow(true);
         w.set_corner_preference(CornerPreference::Round);
     });

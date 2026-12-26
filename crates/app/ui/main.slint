@@ -1056,6 +1056,10 @@ export component MainWindow inherits Window {
     callback window-toggle-maximize();
     callback window-close();
     callback window-drag();
+    // Windows ritar en pixel överst i titelradens färg, så den ska följa temat.
+    out property <color> frame-color: Ui.app;
+    callback frame-color-changed();
+    changed frame-color => { root.frame-color-changed(); }
     no-frame: root.custom-frame;
     resize-border-width: root.custom-frame && !root.window-maximized ? 5px : 0px;
     // Dialogerna får inte hamna under fönsterknapparna.
