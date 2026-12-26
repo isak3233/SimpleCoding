@@ -406,6 +406,8 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
             workflow: s.workflow.clone(),
             used_model: None,
             used_effort: None,
+            continue_on_reset: s.parent.is_none().then_some(s.continue_on_reset),
+            wakeup_at: None,
             archived: s.archived,
             archived_at: None,
             helper_total: 0,
@@ -506,8 +508,23 @@ pub fn validate(
     }
     match action {
         Action::Archive(_) | Action::Delete if session.parent.is_some() => Err(NOT_IN_HELPER),
-        Action::Settings(s) if session.parent.is_some() && s.workflow.is_some() => {
+        Action::Settings(s)
+            if session.parent.is_some()
+                && (s.workflow.is_some() || s.continue_on_reset.is_some()) =>
+        {
             Err(NOT_IN_HELPER)
+        }
+        // Får alltid ändras från telefonen. Slås det på gäller telefonens begränsningar för
+        // väckningen, så den får aldrig mer än telefonen får.
+        Action::Settings(s)
+            if s.continue_on_reset.is_some()
+                && *s
+                    == (ChatSettings {
+                        continue_on_reset: s.continue_on_reset,
+                        ..Default::default()
+                    }) =>
+        {
+            Ok(())
         }
         Action::Send(text) if text.trim().is_empty() => Err("Empty message"),
         Action::Send(_) | Action::Enqueue(..) | Action::SendNow(_)
@@ -604,6 +621,7 @@ const ONLY_YOLO_OFF: ChatSettings = ChatSettings {
     mode: None,
     workflow: None,
     yolo: Some(false),
+    continue_on_reset: None,
 };
 pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
     let items = t
@@ -725,6 +743,7 @@ pub fn turn(session: &Session, prompt: String, instructions: String) -> RunSpec 
         } else {
             RunMode::Manual
         },
+        continue_on_reset: Some(session.continue_on_reset),
     }
 }
 
@@ -1036,6 +1055,40 @@ mod tests {
                 Ok(())
             );
         }
+    }
+
+    #[test]
+    fn a_phone_may_always_choose_to_continue_when_usage_resets() {
+        let project = Project::new(".", Target::Local);
+        let mut chat = Session::new(&project, Provider::Claude);
+        chat.yolo = true;
+        let config = sc_core::config::Config::default();
+        let set = |on| {
+            Action::Settings(ChatSettings {
+                continue_on_reset: Some(on),
+                ..Default::default()
+            })
+        };
+        for action in [set(true), set(false)] {
+            let ok = validate(Some(&chat), true, true, false, &action, &config);
+            assert_eq!(ok, Ok(()), "{action:?}");
+        }
+        // Tillsammans med något annat gäller de vanliga reglerna.
+        let more = Action::Settings(ChatSettings {
+            continue_on_reset: Some(true),
+            model: Some("opus".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            validate(Some(&chat), true, false, false, &more, &config),
+            Err(YOLO_OFF)
+        );
+        chat.parent = Some(Uuid::new_v4());
+        chat.yolo = false;
+        assert_eq!(
+            validate(Some(&chat), true, false, false, &set(true), &config),
+            Err(NOT_IN_HELPER)
+        );
     }
 
     #[test]

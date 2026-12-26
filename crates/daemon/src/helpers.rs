@@ -193,6 +193,7 @@ impl Daemon {
         }
         // En hjälpagent från före den här versionen: bygg chatten ur uppgiften.
         let spec = RunSpec {
+            continue_on_reset: None,
             session_id: id,
             provider: task.provider,
             model: task.model.clone(),

@@ -249,6 +249,9 @@ fn wire(w: &MainWindow) {
     w.on_model_edited(|t| {
         with_app(|a| a.model_edited(&t));
     });
+    w.on_continue_toggled(|on| {
+        with_app(|a| a.continue_toggled(on));
+    });
     w.on_yolo_toggled(|on| {
         with_app(|a| a.yolo_toggled(on));
     });

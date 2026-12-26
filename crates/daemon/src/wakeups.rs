@@ -3,8 +3,8 @@
 use super::*;
 use sc_core::LimitWindow;
 use sc_core::wakeup::{
-    MAX_START_ATTEMPTS, QuotaResumeOutcome, STALE_CLAIM_SECS, quota_notice, quota_resume_at,
-    resume_prompt, retry_backoff_secs,
+    MAX_START_ATTEMPTS, QUOTA_PROBE_LEASE_SECS, QuotaResumeOutcome, STALE_CLAIM_SECS, quota_notice,
+    quota_resume_at, relevant_windows, resume_prompt, retry_backoff_secs,
 };
 use sc_store::{PendingQuotaSafety, Store};
 
@@ -33,7 +33,7 @@ impl Daemon {
         if let Some(store) = self.store() {
             let _ = store.cancel_wakeup(id);
             let _ = store.set_auto_quota_streak(id, 0);
-            let _ = store.clear_pending_quota_safety(id);
+            let _ = store.clear_quota_state(id);
         }
     }
 
@@ -42,24 +42,18 @@ impl Daemon {
         self.bump_wakeup_gen(id);
         if let Some(store) = self.store() {
             let _ = store.cancel_wakeup(id);
-            let _ = store.clear_pending_quota_safety(id);
+            let _ = store.clear_quota_state(id);
         }
     }
 
-    pub(super) fn save_pending_quota_safety(
-        &self,
-        id: Uuid,
-        provider: sc_core::Provider,
-        auto_resume: bool,
-        turn_limits: &[LimitWindow],
-    ) {
+    /// Sparar turens kvotstopp innan kvoten läses av, så att en omstart gör om det.
+    pub(super) fn save_pending_quota_safety(&self, id: Uuid, job: &PendingQuotaSafety) {
         if let Ok(store) = Store::open(&self.db_path) {
             let _ = store.set_pending_quota_safety(
                 id,
                 &PendingQuotaSafety {
-                    provider,
-                    auto_resume,
-                    turn_limits: turn_limits.to_vec(),
+                    next_at: sc_core::now() + QUOTA_PROBE_LEASE_SECS,
+                    ..job.clone()
                 },
             );
         }
@@ -80,12 +74,13 @@ impl Daemon {
     /// Läser kvotfönster för säkerhetsnätet UTAN några lås och utanför asynkrona trådar.
     pub(super) fn find_quota_windows(
         &self,
-        provider: sc_core::Provider,
-        turn_limits: &[LimitWindow],
+        job: &PendingQuotaSafety,
         now: i64,
     ) -> Vec<LimitWindow> {
-        if quota_resume_at(turn_limits, now).is_some() {
-            return turn_limits.to_vec();
+        let provider = job.provider;
+        let known = relevant_windows(&job.turn_limits, provider, job.model.as_deref());
+        if quota_resume_at(&known, now).is_some() {
+            return known;
         }
         let reading = self.usage.probe_one(provider);
         if let Ok(windows) = reading.result
@@ -106,28 +101,41 @@ impl Daemon {
             .unwrap_or_default()
     }
 
-    /// Tillämpar kvotsäkerhetsnätet efter att en huvudchatt slutat i kvotfel.
-    pub(super) fn apply_quota_safety_net(
+    /// "Continue when usage resets" för en chat här. Saknas mallen är den av.
+    fn continues(&self, id: Uuid) -> bool {
+        self.log
+            .lock()
+            .unwrap()
+            .template(id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.continue_on_reset)
+            .unwrap_or(false)
+    }
+
+    /// Visar vad som händer med chatten, som text i den.
+    pub(super) fn quota_note(
         &self,
         id: Uuid,
-        auto_resume: bool,
-        windows: &[LimitWindow],
+        provider: sc_core::Provider,
+        outcome: QuotaResumeOutcome,
         now: i64,
-    ) -> QuotaResumeOutcome {
-        let Ok(store) = Store::open(&self.db_path) else {
-            return QuotaResumeOutcome::NoResetTime;
-        };
-        store.apply_quota_safety_net(id, auto_resume, windows, now)
+    ) {
+        let notice = quota_notice(outcome, now);
+        self.emit(id, provider, |seq| ServerMsg::Event {
+            at: now,
+            session_id: id,
+            seq,
+            event: AgentEvent::Text { text: notice },
+        });
     }
 
     /// Kör kvotläsning på en egen tråd utan lås och tillämpar säkerhetsnätet efteråt.
     pub(super) fn spawn_quota_safety_net(
         self: &Arc<Self>,
         id: Uuid,
-        provider: sc_core::Provider,
         expected_gen: u64,
-        auto_resume: bool,
-        turn_limits: Vec<LimitWindow>,
+        job: PendingQuotaSafety,
     ) {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
@@ -135,12 +143,18 @@ impl Daemon {
                 return;
             }
             // Hämta kvot helt utanför alla lås.
-            let windows = me.find_quota_windows(provider, &turn_limits, sc_core::now());
+            let windows = me.find_quota_windows(&job, sc_core::now());
             let runs = me.runs.lock().unwrap();
             let stopping = me.stopping.load(Ordering::SeqCst);
             let deleted = me.log.lock().unwrap().is_deleted(id);
+            let Ok(store) = Store::open(&me.db_path) else {
+                return;
+            };
+            // Har användaren gjort något sedan dess är markören borttagen.
+            let wanted = store.pending_quota_safety(id).ok().flatten().is_some();
             let still_valid = !stopping
                 && !deleted
+                && wanted
                 && !runs.contains_key(&id)
                 && me.wakeup_gen_of(id) == expected_gen;
             if !still_valid {
@@ -151,15 +165,8 @@ impl Daemon {
                 return;
             }
             let now = sc_core::now();
-            let outcome = me.apply_quota_safety_net(id, auto_resume, &windows, now);
-            me.clear_pending_quota_safety(id);
-            let notice = quota_notice(outcome, now);
-            me.emit(id, provider, |seq| ServerMsg::Event {
-                at: now,
-                session_id: id,
-                seq,
-                event: AgentEvent::Text { text: notice },
-            });
+            let outcome = store.apply_quota_safety_net(id, &job, me.continues(id), &windows, now);
+            me.quota_note(id, job.provider, outcome, now);
             drop(runs);
             // Skicka sessionslistan så att även äldre mobilklienter ser att chatten är ledig.
             let _ = me.tx.send(me.sessions_msg());
@@ -188,13 +195,7 @@ impl Daemon {
             }
             let expected_gen = self.wakeup_gen_of(id);
             drop(runs);
-            self.spawn_quota_safety_net(
-                id,
-                job.provider,
-                expected_gen,
-                job.auto_resume,
-                job.turn_limits,
-            );
+            self.spawn_quota_safety_net(id, expected_gen, job);
         }
     }
 
@@ -211,6 +212,11 @@ impl Daemon {
             return;
         };
         let _ = store.release_stale_wakeups(now.saturating_sub(STALE_CLAIM_SECS));
+        for (id, job) in store.claim_due_quota_retries(now).unwrap_or_default() {
+            if !self.runs.lock().unwrap().contains_key(&id) {
+                self.spawn_quota_safety_net(id, self.wakeup_gen_of(id), job);
+            }
+        }
         let due = store.due_wakeups(now).unwrap_or_default();
         for w in due {
             if self.stopping.load(Ordering::SeqCst) {
@@ -259,10 +265,13 @@ impl Daemon {
                 Ok(()) => {
                     let _ = store.complete_wakeup(id, HOST);
                     self.bump_wakeup_gen(id);
-                    let _ = store.clear_pending_quota_safety(id);
+                    let _ = store.clear_quota_state(id);
                     if let Err(e) = self.hand_over_queued(&runs, id) {
                         eprintln!("Queue: {e}");
                     }
+                    drop(runs);
+                    // Väntetiden vid chatten ska försvinna.
+                    let _ = self.tx.send(self.sessions_msg());
                 }
                 Err(e) => {
                     let backoff = retry_backoff_secs(claimed.attempts);

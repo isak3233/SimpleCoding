@@ -143,6 +143,7 @@ pub fn run<'a>(
         }
     }
     Ok(RunSpec {
+        continue_on_reset: None,
         session_id: summary_id(id),
         provider,
         model: match provider {

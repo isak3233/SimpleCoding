@@ -273,6 +273,44 @@ component Toggle inherits Rectangle {
     }
 }
 
+/// En liten Toggle för sidfoten.
+component FootSwitch inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback toggle();
+    accessible-role: switch;
+    accessible-label: label;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { toggle(); } }
+    height: max(18px, row.preferred-height);
+    width: row.preferred-width;
+    opacity: enabled ? 1 : 0.5;
+    row := HorizontalLayout {
+        spacing: Ui.xs;
+        Rectangle {
+            width: 26px; height: 14px; y: (parent.height - self.height) / 2; border-radius: 7px;
+            background: root.checked ? Ui.accent : Ui.edge;
+            border-color: Ui.info; border-width: focus.has-focus ? 2px : 0px;
+            Rectangle {
+                width: 10px; height: 10px; border-radius: 5px; background: white;
+                x: root.checked ? 14px : 2px;
+            }
+        }
+        Text { text: root.label; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.toggle(); return accept; }
+            reject
+        }
+        TouchArea { enabled: root.enabled; clicked => { root.toggle(); } }
+    }
+}
+
 component Panel inherits Rectangle {
     width: 560px;
     background: Ui.app;
@@ -970,6 +1008,10 @@ export component MainWindow inherits Window {
     in property <string> context-label;
     in property <float> context-percent;
     in property <string> limits-label;
+    in property <bool> continue-on-reset;
+    in property <bool> continue-supported: true;
+    in property <string> continue-note;
+    callback continue-toggled(bool);
     in property <int> queued-count;
     in property <bool> side-running;
     in property <int> side-waiting;
@@ -2500,9 +2542,30 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if root.has-chat && (root.context-label != "" || root.limits-label != ""): HorizontalLayout {
+                if root.has-chat: HorizontalLayout {
                     spacing: Ui.sm;
-                    alignment: end;
+                    if root.helper-parent == "": Tooltip {
+                        horizontal-stretch: 0;
+                        hint: root.continue-supported
+                            ? "If usage runs out, the chat continues by itself when it resets."
+                            : root.continue-note;
+                        FootSwitch {
+                            label: "Continue when usage resets";
+                            checked: root.continue-on-reset;
+                            enabled: root.continue-supported;
+                            toggle => { root.continue-toggled(!root.continue-on-reset); }
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        preferred-width: 0px;
+                        text: root.helper-parent == "" ? root.continue-note : "";
+                        overflow: elide;
+                        font-size: Type.caption;
+                        color: root.continue-supported ? Ui.info : Ui.muted;
+                        vertical-alignment: center;
+                    }
                     if root.context-label != "": HorizontalLayout {
                         spacing: Ui.xs;
                         if root.context-percent > 0: Rectangle {
@@ -2515,7 +2578,7 @@ export component MainWindow inherits Window {
                     }
                     if root.limits-label != "": TouchArea {
                         clicked => { root.open-usage(); }
-                        Text { text: root.limits-label; font-size: Type.caption; color: Ui.muted; }
+                        Text { text: root.limits-label; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
                     }
                 }
             }

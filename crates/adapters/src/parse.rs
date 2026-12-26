@@ -112,6 +112,10 @@ pub struct ClaudeParser {
     reported: Option<ModelUse>,
     /// Kostnaden hittills. `total_cost_usd` räknar hela processen, även tidigare turer.
     cost: f64,
+    /// Det avvisade kvotfönstret, tills ett nytt besked eller turens slut.
+    rejected: Option<Value>,
+    /// Turens kvotfel är redan visat, så `result` visar det inte en gång till.
+    quota_shown: bool,
 }
 
 impl ClaudeParser {
@@ -313,6 +317,94 @@ fn claude_limits(info: &Value) -> Vec<LimitWindow> {
     out
 }
 
+/// Kvotfönstren när `info` avvisar förfrågan: det avvisade räknas som helt slut, med exakt
+/// den återställningstid Claude anger. Övriga får inte se slut ut, för då väntar vi på dem.
+fn rejected_limits(info: &Value) -> Vec<LimitWindow> {
+    let mut windows = claude_limits(info);
+    let name = info["rateLimitType"].as_str().map(window_name);
+    let known = name
+        .as_ref()
+        .and_then(|n| windows.iter().position(|w| w.name == *n));
+    let resets_at = info["resetsAt"]
+        .as_i64()
+        .or_else(|| known.and_then(|i| windows[i].resets_at));
+    if name.is_none() && resets_at.is_none() {
+        return windows;
+    }
+    for w in &mut windows {
+        if w.used_percent < 100.0 {
+            w.used_percent = w.used_percent.min(sc_core::wakeup::EXHAUSTED_PERCENT - 0.1);
+        }
+    }
+    let window = LimitWindow {
+        name: name.unwrap_or_else(|| "Limit".into()),
+        used_percent: 100.0,
+        resets_at,
+    };
+    match known {
+        Some(i) => windows[i] = window,
+        None => windows.push(window),
+    }
+    windows
+}
+
+/// Ett 429 som går över av sig självt, inte en slut kvot.
+fn transient_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.starts_with("api error")
+        || ["temporarily", "overloaded", "not your usage limit"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
+impl ClaudeParser {
+    /// Claude svarar på slut kvot med ett eget `assistant`-meddelande. Det visas som fel,
+    /// inte som ett svar.
+    fn quota_message(&mut self, v: &Value) -> Option<Vec<AgentEvent>> {
+        let error = v["error"].as_str();
+        let api_error = v["apiError"].as_str();
+        if error.is_none() && api_error.is_none() {
+            return None;
+        }
+        let text = v["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let limits = &v["quotaLimits"];
+        let rejected = limits["status"] == "rejected";
+        let quota = api_error == Some("usage_limit_reached")
+            || rejected
+            || (error == Some("rate_limit")
+                && (self.rejected.is_some() || !transient_error(&text)));
+        if !quota {
+            return None;
+        }
+        let mut out = Vec::new();
+        if rejected {
+            self.rejected = Some(limits.clone());
+        }
+        if let Some(info) = &self.rejected {
+            let windows = rejected_limits(info);
+            if !windows.is_empty() {
+                out.push(AgentEvent::Limits { windows });
+            }
+        }
+        self.quota_shown = true;
+        out.push(AgentEvent::Error {
+            quota: true,
+            message: if text.trim().is_empty() {
+                "Claude's usage limit is reached.".into()
+            } else {
+                text
+            },
+        });
+        Some(out)
+    }
+}
+
 impl EventParser for ClaudeParser {
     fn parse_line(&mut self, line: &str) -> Vec<AgentEvent> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -391,6 +483,10 @@ impl EventParser for ClaudeParser {
                 }
             }
             "assistant" if !from_subagent => {
+                if let Some(events) = self.quota_message(&v) {
+                    out.extend(events);
+                    return out;
+                }
                 if let Some(model) = v["message"]["model"].as_str()
                     && model != "<synthetic>"
                 {
@@ -440,7 +536,13 @@ impl EventParser for ClaudeParser {
                 }
             }
             "rate_limit_event" => {
-                let windows = claude_limits(&v["rate_limit_info"]);
+                let info = &v["rate_limit_info"];
+                self.rejected = (info["status"] == "rejected").then(|| info.clone());
+                let windows = if self.rejected.is_some() {
+                    rejected_limits(info)
+                } else {
+                    claude_limits(info)
+                };
                 if !windows.is_empty() {
                     out.push(AgentEvent::Limits { windows });
                 }
@@ -481,7 +583,9 @@ impl EventParser for ClaudeParser {
                     || v["subtype"]
                         .as_str()
                         .is_some_and(|s| s.starts_with("error"));
-                if is_error {
+                let shown = std::mem::take(&mut self.quota_shown);
+                let rejected = self.rejected.take().is_some();
+                if is_error && !shown {
                     let mut message = str_of(&v["result"]);
                     if message.is_empty() {
                         message = content_text(&v["errors"]);
@@ -489,9 +593,14 @@ impl EventParser for ClaudeParser {
                     if message.is_empty() {
                         message = format!("Claude exited with {}", str_of(&v["subtype"]));
                     }
-                    out.push(error(message));
+                    out.push(AgentEvent::Error {
+                        quota: rejected || looks_like_quota_error(&message),
+                        message,
+                    });
                 }
-                out.push(AgentEvent::Finished { ok: !is_error });
+                out.push(AgentEvent::Finished {
+                    ok: !is_error && !shown,
+                });
             }
             _ => {}
         }
@@ -1126,6 +1235,97 @@ mod tests {
 {"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}
 {"type":"result","subtype":"success","is_error":false,"result":"Innehållet är hej","session_id":"aaa66c6e","total_cost_usd":0.003,"usage":{"input_tokens":4,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":254}}
 "#;
+
+    fn claude(lines: &[&str]) -> Vec<AgentEvent> {
+        let mut parser = ClaudeParser::default();
+        lines
+            .iter()
+            .flat_map(|line| parser.parse_line(line))
+            .collect()
+    }
+
+    fn errors(events: &[AgentEvent]) -> Vec<(bool, &str)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Error { quota, message } => Some((*quota, message.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn last_limits(events: &[AgentEvent]) -> &[LimitWindow] {
+        events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                AgentEvent::Limits { windows } => Some(windows.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    const HIT: &str = "You've hit your 5-hour limit · resets 2:20am (Europe/Stockholm)";
+
+    #[test]
+    fn a_usage_limit_answer_is_one_quota_error_with_the_exact_reset() {
+        let assistant = format!(
+            r#"{{"type":"assistant","message":{{"model":"<synthetic>","content":[{{"type":"text","text":"{HIT}"}}]}},"error":"rate_limit","apiError":"usage_limit_reached","apiErrorStatus":429,"quotaLimits":{{"status":"rejected","resetsAt":1798149600,"rateLimitType":"five_hour"}}}}"#
+        );
+        let result =
+            format!(r#"{{"type":"result","subtype":"success","is_error":true,"result":"{HIT}"}}"#);
+        let events = claude(&[&assistant, &result]);
+        assert_eq!(errors(&events), [(true, HIT)]);
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Text { .. })));
+        assert_eq!(events.last(), Some(&AgentEvent::Finished { ok: false }));
+        assert_eq!(
+            last_limits(&events),
+            [LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 100.0,
+                resets_at: Some(1_798_149_600),
+            }]
+        );
+        // Utan `result` (processen dog) finns felet ändå.
+        assert_eq!(errors(&claude(&[&assistant])), [(true, HIT)]);
+    }
+
+    #[test]
+    fn a_rejected_window_makes_the_error_result_a_quota_error() {
+        let rejected = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798149600,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.99,"resetsAt":1798149000},"seven_day":{"utilization":0.97,"resetsAt":1798500000}}}}"#;
+        let result = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Request failed"}"#;
+        let events = claude(&[rejected, result]);
+        assert_eq!(errors(&events), [(true, "Request failed")]);
+        let windows = last_limits(&events);
+        assert_eq!(
+            (windows[0].used_percent, windows[0].resets_at),
+            (100.0, Some(1_798_149_600))
+        );
+        let now = 1_798_140_000;
+        assert_eq!(
+            sc_core::wakeup::quota_resume_at(windows, now),
+            Some((1_798_149_600, 1_798_149_660)),
+            "a nearly full week must not delay the five hour reset"
+        );
+    }
+
+    #[test]
+    fn a_passing_429_is_not_quota() {
+        for text in [
+            "API Error: 529 Overloaded",
+            "API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited",
+        ] {
+            let assistant = format!(
+                r#"{{"type":"assistant","message":{{"model":"<synthetic>","content":[{{"type":"text","text":"{text}"}}]}},"error":"rate_limit","apiErrorStatus":429}}"#
+            );
+            let result = format!(
+                r#"{{"type":"result","subtype":"success","is_error":true,"result":"{text}"}}"#
+            );
+            let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#;
+            let events = claude(&[allowed, &assistant, &result]);
+            assert_eq!(errors(&events), [(false, text)]);
+        }
+    }
 
     #[test]
     fn claude_cost_is_counted_once_per_turn() {

@@ -70,6 +70,7 @@ impl Side {
                 delegation: false,
                 effort: Some(side::EFFORT.into()),
                 instructions: None,
+                continue_on_reset: None,
                 edits_only: true,
                 hidden: true,
                 mode: Default::default(),

@@ -51,6 +51,9 @@ impl EventLog {
         if let Some(yolo) = s.yolo {
             spec.yolo = yolo;
         }
+        if let Some(on) = s.continue_on_reset {
+            spec.continue_on_reset = Some(on);
+        }
         if instructions.is_some() {
             spec.instructions = instructions;
         }
@@ -117,6 +120,7 @@ impl EventLog {
                 edits_only: false,
                 hidden: false,
                 mode: RunMode::Manual,
+                continue_on_reset: None,
             }
         };
         spec.yolo |= yolo;

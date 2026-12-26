@@ -150,6 +150,7 @@ fn detects_local_runs_helpers_wakeups_and_ignores_vm_and_paused_queues() {
         .add_task_request(&TaskRequest {
             task_id: helper_id,
             spec: RunSpec {
+                continue_on_reset: None,
                 session_id: local_id,
                 provider: Provider::Claude,
                 model: None,

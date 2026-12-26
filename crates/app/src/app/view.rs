@@ -221,6 +221,13 @@ impl App {
             self.plan_done.remove(&id);
             self.set_mode(id, mode);
         }
+        if let Some(on) = new.continue_on_reset {
+            // Telefonens val får inte ge väckningen mer än telefonen själv får.
+            if on && !s.continue_on_reset {
+                let _ = self.store.set_last_turn_from_phone(id, true);
+            }
+            self.set_continue_on_reset(id, on);
+        }
         if self.current == Some(id) {
             self.show_toolbar();
             self.show_chat();

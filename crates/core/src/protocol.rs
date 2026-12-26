@@ -97,6 +97,9 @@ pub struct ChatSettings {
     pub workflow: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yolo: Option<bool>,
+    /// "Continue when usage resets". Får alltid ändras från telefonen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continue_on_reset: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +149,9 @@ pub struct RunSpec {
     pub hidden: bool,
     #[serde(default)]
     pub mode: RunMode,
+    /// "Continue when usage resets" för chatten. `None` = behåll det daemonen har sparat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_on_reset: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -802,6 +808,12 @@ pub struct SessionInfo {
     pub used_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_effort: Option<String>,
+    /// "Continue when usage resets". `None` = avsändaren är för gammal för det.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_on_reset: Option<bool>,
+    /// Unix-sekunder då en väntande väckning startar chatten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wakeup_at: Option<i64>,
 }
 
 #[cfg(test)]
@@ -907,6 +919,7 @@ mod tests {
         );
         for mode in [RunMode::Manual, RunMode::Plan, RunMode::Auto] {
             let run = RunSpec {
+                continue_on_reset: None,
                 mode,
                 ..run.clone()
             };
@@ -1068,6 +1081,8 @@ mod tests {
         for msg in [
             ServerMsg::Sessions {
                 sessions: vec![SessionInfo {
+                    continue_on_reset: None,
+                    wakeup_at: None,
                     needs_approval: false,
                     session_id: id,
                     workdir: "/repo".into(),
@@ -1178,6 +1193,51 @@ mod tests {
                 }],
                 error: None,
             }
+        );
+    }
+
+    #[test]
+    fn continue_on_reset_is_backward_compatible_both_ways() {
+        // Det en äldre avsändare skickar: fältet saknas och betyder "ändra inget" / "för gammal".
+        let settings: ChatSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.continue_on_reset, None);
+        let info: SessionInfo = serde_json::from_value(serde_json::json!({
+            "session_id": Uuid::nil(),
+            "workdir": "/repo",
+            "provider": "claude",
+            "title": "hello",
+            "updated_at": 100,
+            "running": false,
+        }))
+        .unwrap();
+        assert_eq!((info.continue_on_reset, info.wakeup_at), (None, None));
+        // Utan val skrivs inget, så en äldre mottagare ser samma JSON som förut.
+        let json = serde_json::to_string(&ChatSettings::default()).unwrap();
+        assert!(!json.contains("continue_on_reset"), "{json}");
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(
+            !json.contains("continue_on_reset") && !json.contains("wakeup_at"),
+            "{json}"
+        );
+
+        // En äldre mottagare hoppar över de nya fälten.
+        #[derive(Deserialize)]
+        struct Old {
+            effort: Option<String>,
+        }
+        let new = ChatSettings {
+            continue_on_reset: Some(false),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<ChatSettings>(&json).unwrap(), new);
+        assert_eq!(
+            serde_json::from_str::<Old>(&json)
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("high")
         );
     }
 

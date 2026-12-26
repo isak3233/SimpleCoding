@@ -173,6 +173,8 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
         workflow: None,
         used_model: None,
         used_effort: None,
+        continue_on_reset: None,
+        wakeup_at: None,
     }
 }
 /// The last part of a path, from this computer or from a Windows one.
@@ -2261,6 +2263,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_pick, |a, ui, field, index| {
         a.pick(ui, &field, index)?;
+    });
+    callback!(on_set_continue, |a, ui, on| {
+        a.set_continue(ui, on)?;
     });
     callback!(on_custom_model, |a, ui| {
         a.custom_done(ui)?;

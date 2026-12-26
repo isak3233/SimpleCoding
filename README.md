@@ -300,6 +300,8 @@ mörka/ljusa tema.
   direkt från leverantörernas egna (inofficiella) API:er med CLI:ernas inloggningar på den datorn,
   och Antigravity med `agy usage --json` (ett par sekunder). Appen förnyar aldrig token. Svarar ett
   API inte används `claude -p … /usage` och `codex app-server`, och sist `~/.codex/sessions`.
+- **Continue when usage resets** (reglage i sidfoten och i telefonens chattinställningar, eller
+  `/continue`): tar kvoten slut fortsätter chatten av sig själv när den återställs. Av från början.
 - **Andra agenter i samma mapp:** när du öppnar en chat letar appen efter andra `claude`,
   `codex` eller `agy`-processer vars arbetsmapp är projektmappen (lokalt på Linux/macOS, och på
   VM:en via SSH) och visar en varning, t.ex. en interaktiv Claude i tmux. Inte på Windows.

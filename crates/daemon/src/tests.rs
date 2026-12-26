@@ -155,6 +155,7 @@ fn until_done(ws: &mut Client<MaybeTlsStream<TcpStream>>) -> (Vec<(u64, AgentEve
 
 fn spec(prompt: &str) -> RunSpec {
     RunSpec {
+        continue_on_reset: None,
         session_id: Uuid::new_v4(),
         provider: Provider::Claude,
         model: None,
@@ -2492,6 +2493,76 @@ fn usage_streams_each_provider_and_skips_fresh_ones() {
 #[cfg(unix)]
 mod push_tests;
 
+/// "Continue when usage resets" utan att någon CLI startas, så att det körs överallt.
+mod continue_setting {
+    use super::*;
+    use sc_core::protocol::{ChatSettings, SessionInfo};
+    use sc_store::{QuotaStop, Store};
+
+    fn info(d: &Daemon, id: Uuid) -> SessionInfo {
+        let ServerMsg::Sessions { sessions, .. } = d.sessions_msg() else {
+            panic!("no sessions")
+        };
+        sessions.into_iter().find(|s| s.session_id == id).unwrap()
+    }
+
+    fn choose(d: &Daemon, id: Uuid, on: bool) {
+        let settings = ChatSettings {
+            continue_on_reset: Some(on),
+            ..Default::default()
+        };
+        d.set_settings(id, settings).unwrap();
+    }
+
+    #[test]
+    fn off_by_default_and_set_settings_schedules_and_cancels_a_stopped_chat() {
+        let dir = tmp("continue-setting");
+        let d = Daemon::new(&dir, None).unwrap();
+        let run = spec("hej");
+        let id = run.session_id;
+        d.log.lock().unwrap().record_start(&run).unwrap();
+        assert_eq!(info(&d, id).continue_on_reset, Some(false));
+        assert_eq!(info(&d, id).wakeup_at, None);
+
+        let store = Store::open(&d.db_path).unwrap();
+        let reset = sc_core::now() + 3600;
+        store
+            .set_quota_stop(
+                id,
+                &QuotaStop {
+                    provider: Provider::Claude,
+                    model: None,
+                    reset_at: Some(reset),
+                },
+            )
+            .unwrap();
+        choose(&d, id, true);
+        assert_eq!(info(&d, id).continue_on_reset, Some(true));
+        assert_eq!(info(&d, id).wakeup_at, Some(reset + 60));
+        assert_eq!(store.wakeup(id).unwrap().unwrap().source, "quota");
+        assert!(store.continue_default());
+
+        // Både valet och väckningen finns kvar efter en omstart av tjänsten.
+        drop(d);
+        let d = Daemon::new(&dir, None).unwrap();
+        assert_eq!(info(&d, id).continue_on_reset, Some(true));
+        assert_eq!(info(&d, id).wakeup_at, Some(reset + 60));
+
+        choose(&d, id, false);
+        assert_eq!(info(&d, id).continue_on_reset, Some(false));
+        assert_eq!(info(&d, id).wakeup_at, None);
+        assert!(!store.continue_default());
+
+        // En väckning som agenten själv lagt rörs inte.
+        store
+            .set_wakeup(id, reset + 600, "handover", "agent", sc_core::now())
+            .unwrap();
+        choose(&d, id, true);
+        choose(&d, id, false);
+        assert_eq!(info(&d, id).wakeup_at, Some(reset + 600));
+    }
+}
+
 #[cfg(unix)]
 mod wakeup_tests {
     use super::*;
@@ -2547,6 +2618,7 @@ mod wakeup_tests {
                 workflow: None,
                 mode: Some(RunMode::Manual),
                 yolo: Some(false),
+                continue_on_reset: None,
             },
         )
         .unwrap();
@@ -2806,6 +2878,66 @@ mod wakeup_tests {
         }));
     }
 
+    /// En körning i en chat där "Continue when usage resets" är på.
+    fn continuing(prompt: &str) -> RunSpec {
+        RunSpec {
+            continue_on_reset: Some(true),
+            ..spec(prompt)
+        }
+    }
+
+    #[test]
+    fn continue_off_only_says_how_and_new_runs_inherit_the_last_choice() {
+        fake_agents();
+        let d = Daemon::new(&tmp("quota-off"), None).unwrap();
+        let reset = sc_core::now() + 3600;
+        set_probe(
+            &d,
+            vec![LimitWindow {
+                name: "5 hours".into(),
+                used_percent: 100.0,
+                resets_at: Some(reset),
+            }],
+        );
+        let run = spec("QUOTA");
+        let id = run.session_id;
+        d.start(run).unwrap();
+        let said = |d: &Daemon, id, needle: &str| {
+            events(d, id).iter().any(|m| {
+                matches!(
+                    m,
+                    ServerMsg::Event { event: AgentEvent::Text { text }, .. }
+                        if text.contains(needle)
+                )
+            })
+        };
+        wait_for(|| {
+            d.running().is_empty() && said(&d, id, "Turn on \"Continue when usage resets\"")
+        });
+        let store = Store::open(&d.db_path).unwrap();
+        assert!(store.wakeup(id).unwrap().is_none());
+
+        // Slås det på medan chatten står stoppad schemaläggs den direkt.
+        d.set_settings(
+            id,
+            sc_core::protocol::ChatSettings {
+                continue_on_reset: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(store.wakeup(id).unwrap().unwrap().wake_at, reset + 60);
+        assert!(said(&d, id, "Will continue automatically at "));
+
+        // En ny chat utan eget val ärver det senaste.
+        let next = spec("hej");
+        let next_id = next.session_id;
+        d.start(next).unwrap();
+        wait_for(|| d.running().is_empty());
+        let template = d.log.lock().unwrap().template(next_id).unwrap().unwrap();
+        assert_eq!(template.continue_on_reset, Some(true));
+    }
+
     #[test]
     fn quota_safety_net_schedules_and_delivers_resume_before_queue() {
         fake_agents();
@@ -2829,7 +2961,7 @@ mod wakeup_tests {
             ],
         );
 
-        let run = spec("QUOTA");
+        let run = continuing("QUOTA");
         let id = run.session_id;
         d.start(run).unwrap();
         // Köa ett meddelande som ska levereras EFTER den automatiska återupptagningen.
@@ -2937,7 +3069,7 @@ mod wakeup_tests {
                 resets_at: Some(reset),
             }],
         );
-        let run = spec("QUOTA");
+        let run = continuing("QUOTA");
         let id = run.session_id;
         d.start(run).unwrap();
         let store = Store::open(&d.db_path).unwrap();
@@ -2962,11 +3094,11 @@ mod wakeup_tests {
         assert_eq!(w.note, "agent handover");
         assert_eq!(w.source, "agent");
 
-        // Fall 2: Ingen återställningstid känd -> schemalägg inget, säg att chatten inte fortsätter.
+        // Fall 2: Ingen återställningstid känd -> schemalägg inget än, läs av kvoten igen senare.
         let dir2 = tmp("quota-noreset");
         let d2 = Daemon::new(&dir2, None).unwrap();
         set_failing_probe(&d2);
-        let run2 = spec("QUOTA");
+        let run2 = continuing("QUOTA");
         let id2 = run2.session_id;
         d2.start(run2).unwrap();
         wait_for(|| {
@@ -2977,7 +3109,7 @@ mod wakeup_tests {
                         ServerMsg::Event {
                             event: AgentEvent::Text { text },
                             ..
-                        } if text.contains("Will not continue automatically")
+                        } if text.contains("Checking usage again")
                     )
                 })
         });
@@ -3000,7 +3132,7 @@ mod wakeup_tests {
                 resets_at: Some(sc_core::now() + 9 * 86_400),
             }],
         );
-        let run3 = spec("QUOTA");
+        let run3 = continuing("QUOTA");
         let id3 = run3.session_id;
         d3.start(run3).unwrap();
         wait_for(|| {
@@ -3011,7 +3143,7 @@ mod wakeup_tests {
                         ServerMsg::Event {
                             event: AgentEvent::Text { text },
                             ..
-                        } if text.contains("Will not continue automatically")
+                        } if text.contains("Checking usage again")
                     )
                 })
         });
@@ -3040,7 +3172,7 @@ mod wakeup_tests {
         );
         // Lägg in en session vars väcknings-handover innehåller "QUOTA" så att FAKE_CLAUDE
         // slutar i kvotfel varje gång.
-        let run = spec("QUOTA");
+        let run = continuing("QUOTA");
         let id = run.session_id;
         let wait_safety = |d: &Daemon, store: &Store, prev_notices: usize| {
             wait_for(|| {
@@ -3136,7 +3268,7 @@ mod wakeup_tests {
             }
         }));
 
-        let run = spec("QUOTA");
+        let run = continuing("QUOTA");
         let id = run.session_id;
         d.start(run).unwrap();
         // Kvotläsningen kör på en egen tråd, men chatten är redan ledig med Done.
@@ -3188,7 +3320,7 @@ mod wakeup_tests {
             }
         }));
 
-        let run = spec("QUOTA");
+        let run = continuing("QUOTA");
         let id = run.session_id;
         d.start(run).unwrap();
         entered_rx
@@ -3241,7 +3373,7 @@ mod wakeup_tests {
         let d = Daemon::new(&dir, None).unwrap();
         set_failing_probe(&d);
 
-        let run = spec("QUOTA");
+        let run = continuing("QUOTA");
         let id = run.session_id;
         d.start(run).unwrap();
         let store = Store::open(&d.db_path).unwrap();
@@ -3293,7 +3425,7 @@ mod wakeup_tests {
             }],
         );
 
-        let run = spec("QUOTA_SLOW");
+        let run = continuing("QUOTA_SLOW");
         let id = run.session_id;
         d.start(run).unwrap();
         // Vänta tills kvotfelet har kommit men processen fortfarande lever.
@@ -3498,6 +3630,8 @@ mod chat_link_tests {
 
     fn sample_computer_session(title: &str, yolo: bool, archived: bool) -> SessionInfo {
         SessionInfo {
+            continue_on_reset: None,
+            wakeup_at: None,
             needs_approval: false,
             session_id: Uuid::new_v4(),
             workdir: "/Users/dev/my-app".into(),

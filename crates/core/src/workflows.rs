@@ -402,6 +402,7 @@ pub fn ai_run(
         return Err("Describe what the workflow should do first.".into());
     }
     Ok(RunSpec {
+        continue_on_reset: None,
         session_id,
         provider,
         model: None,

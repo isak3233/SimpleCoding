@@ -3,14 +3,17 @@
 use super::*;
 use sc_core::LimitWindow;
 use sc_core::wakeup::{
-    MAX_START_ATTEMPTS, STALE_CLAIM_SECS, quota_notice, quota_resume_at, resume_prompt,
-    retry_backoff_secs,
+    MAX_START_ATTEMPTS, QUOTA_PROBE_LEASE_SECS, QuotaResumeOutcome, STALE_CLAIM_SECS, format_clock,
+    quota_notice, quota_resume_at, relevant_windows, resume_prompt, retry_backoff_secs,
 };
-use sc_store::Wakeup;
+use sc_store::{PendingQuotaSafety, Wakeup};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const HOST: &str = "app";
+
+/// Visas vid reglaget när VM:ens agenttjänst inte känner till det.
+pub(crate) const NO_CONTINUE: &str = "Update the agent service on the VM to use this.";
 
 /// Håller räknaren över pågående kvotavläsningar uppe tills UI-tråden har sparat resultatet.
 struct QuotaProbeGuard(Arc<AtomicUsize>);
@@ -42,6 +45,7 @@ impl App {
     pub(crate) fn user_intervened_local(&mut self, id: Uuid) {
         self.bump_wakeup_gen(id);
         let _ = self.store.cancel_wakeup(id);
+        let _ = self.store.clear_quota_state(id);
         let _ = self.store.set_auto_quota_streak(id, 0);
     }
 
@@ -49,6 +53,8 @@ impl App {
     pub(crate) fn cancel_local_wakeup(&mut self, id: Uuid) {
         self.bump_wakeup_gen(id);
         let _ = self.store.cancel_wakeup(id);
+        let _ = self.store.clear_quota_state(id);
+        self.show_footer();
     }
 
     /// Avbokar eventuell väntande väckning för chatten (lokalt eller på VM:en).
@@ -75,8 +81,12 @@ impl App {
         let Ok(wakeups) = self.store.pending_wakeups() else {
             return false;
         };
-        wakeups.into_iter().any(|w| {
-            let id = w.session_id;
+        let retries = self.store.all_pending_quota_safety().unwrap_or_default();
+        let mut ids = wakeups
+            .into_iter()
+            .map(|w| w.session_id)
+            .chain(retries.into_iter().map(|(id, _)| id));
+        ids.any(|id| {
             if self.store.session_deleted(id).unwrap_or(false) {
                 return false;
             }
@@ -94,6 +104,7 @@ impl App {
         let _ = self
             .store
             .release_stale_wakeups(now.saturating_sub(STALE_CLAIM_SECS));
+        self.run_quota_retries(now);
         let due = self.store.due_wakeups(now).unwrap_or_default();
         for w in due {
             let id = w.session_id;
@@ -124,6 +135,22 @@ impl App {
                 continue;
             };
             self.start_wakeup_turn(&session, &claimed, now);
+        }
+        self.show_footer();
+    }
+
+    /// Kvotavläsningar vars tid är inne: nya försök, och de som en omstart avbröt.
+    fn run_quota_retries(&mut self, now: i64) {
+        let due = self.store.claim_due_quota_retries(now).unwrap_or_default();
+        for (id, job) in due {
+            let main = self
+                .session(id)
+                .is_some_and(|s| s.parent.is_none() && s.target == Target::Local);
+            if !main {
+                let _ = self.store.clear_pending_quota_safety(id);
+            } else if !self.runs.contains_key(&id) {
+                self.check_quota(id, self.wakeup_gen_of(id), job);
+            }
         }
     }
 
@@ -162,6 +189,7 @@ impl App {
         match self.start_local(spec, from_phone) {
             Ok((ctl, bridge_lease)) => {
                 let _ = self.store.complete_wakeup(id, HOST);
+                let _ = self.store.clear_quota_state(id);
                 // Kedjade automatiska återupptagningar behåller samma telefonbegränsning.
                 let _ = self.store.set_last_turn_from_phone(id, from_phone);
                 self.bump_wakeup_gen(id);
@@ -239,21 +267,36 @@ impl App {
         id: Uuid,
         epoch: u64,
         turn_limits: Vec<LimitWindow>,
+        model: Option<String>,
         auto_resume: bool,
     ) {
-        let Some(session) = self.session(id).cloned() else {
+        let Some(session) = self.session(id) else {
             return;
         };
-        let provider = session.leader;
-        let now = sc_core::now();
-        if quota_resume_at(&turn_limits, now).is_some() {
-            self.finish_local_quota_safety_net(id, epoch, provider, Some(turn_limits), auto_resume);
+        let job = PendingQuotaSafety {
+            provider: session.leader,
+            auto_resume,
+            turn_limits,
+            model: model.or_else(|| session.model.clone()),
+            attempts: 0,
+            next_at: sc_core::now() + QUOTA_PROBE_LEASE_SECS,
+        };
+        // Sparat innan kvoten läses, så att en omstart gör om det.
+        let _ = self.store.set_pending_quota_safety(id, &job);
+        self.check_quota(id, epoch, job);
+    }
+
+    fn check_quota(&mut self, id: Uuid, epoch: u64, job: PendingQuotaSafety) {
+        let provider = job.provider;
+        let known = relevant_windows(&job.turn_limits, provider, job.model.as_deref());
+        if quota_resume_at(&known, sc_core::now()).is_some() {
+            self.finish_local_quota_safety_net(id, epoch, job, Some(known));
             return;
         }
         #[cfg(test)]
         if let Some(probe) = self.quota_probe.clone() {
             let windows = probe(provider);
-            self.finish_local_quota_safety_net(id, epoch, provider, windows, auto_resume);
+            self.finish_local_quota_safety_net(id, epoch, job, windows);
             return;
         }
         // Kör färsk kvotavläsning på en bakgrundstråd så att UI-tråden aldrig blockeras.
@@ -262,7 +305,7 @@ impl App {
             let reading = sc_adapters::usage::probe_one(provider);
             let windows = reading.result.ok().filter(|w| !w.is_empty());
             post(move |app| {
-                app.finish_local_quota_safety_net(id, epoch, provider, windows, auto_resume);
+                app.finish_local_quota_safety_net(id, epoch, job, windows);
                 drop(guard);
             });
         });
@@ -272,29 +315,36 @@ impl App {
         &mut self,
         id: Uuid,
         epoch: u64,
-        provider: Provider,
+        job: PendingQuotaSafety,
         probed: Option<Vec<LimitWindow>>,
-        auto_resume: bool,
     ) {
-        if self.wakeup_gen_of(id) != epoch
-            || self.runs.contains_key(&id)
-            || self.session(id).is_none()
-        {
+        if self.wakeup_gen_of(id) != epoch || self.runs.contains_key(&id) {
+            return;
+        }
+        let Some(enabled) = self.session(id).map(|s| s.continue_on_reset) else {
+            return;
+        };
+        // Har användaren gjort något sedan dess är markören borttagen.
+        if self.store.pending_quota_safety(id).ok().flatten().is_none() {
             return;
         }
         if let Some(windows) = &probed
             && !windows.is_empty()
         {
-            crate::usage::save_limits(self, provider, &Target::Local, windows.clone());
+            crate::usage::save_limits(self, job.provider, &Target::Local, windows.clone());
         }
         let windows = probed
             .filter(|w| !w.is_empty())
-            .or_else(|| crate::usage::limits(self, provider, &Target::Local).map(|s| s.windows))
+            .or_else(|| crate::usage::limits(self, job.provider, &Target::Local).map(|s| s.windows))
             .unwrap_or_default();
         let now = sc_core::now();
         let outcome = self
             .store
-            .apply_quota_safety_net(id, auto_resume, &windows, now);
+            .apply_quota_safety_net(id, &job, enabled, &windows, now);
+        self.quota_note(id, outcome, now);
+    }
+
+    fn quota_note(&mut self, id: Uuid, outcome: QuotaResumeOutcome, now: i64) {
         let notice = quota_notice(outcome, now);
         self.info(id, &notice);
         crate::remote::publish(
@@ -302,5 +352,93 @@ impl App {
             id,
             &RunOutput::Event(AgentEvent::Text { text: notice }),
         );
+        self.show_footer();
+    }
+
+    // ---- "Continue when usage resets" ----
+
+    pub fn continue_toggled(&mut self, on: bool) {
+        if let Some(id) = self.current {
+            self.set_continue_on_reset(id, on);
+        }
+    }
+
+    pub(crate) fn set_continue_on_reset(&mut self, id: Uuid, on: bool) {
+        let Some(session) = self.session(id).cloned() else {
+            return;
+        };
+        if session.parent.is_some() {
+            self.status("Not available in a helper chat.");
+            return;
+        }
+        if !self.continue_supported(&session) {
+            self.status(NO_CONTINUE);
+            self.show_footer();
+            return;
+        }
+        let _ = self.store.set_continue_default(on);
+        if session.continue_on_reset == on {
+            self.show_footer();
+            return;
+        }
+        self.update_session(id, |s| s.continue_on_reset = on);
+        match &session.target {
+            Target::Remote { name } => crate::remote::continue_changed(self, name, id),
+            Target::Local if !on => {
+                if let Err(e) = self.store.continue_turned_off(id) {
+                    self.status(e.to_string());
+                }
+            }
+            Target::Local => {
+                let now = sc_core::now();
+                if !self.runs.contains_key(&id)
+                    && let Some(outcome) = self.store.continue_turned_on(id, now)
+                {
+                    self.quota_note(id, outcome, now);
+                    self.run_quota_retries(now);
+                }
+            }
+        }
+        self.show_footer();
+        self.refresh_sidebar();
+        crate::remote::refresh_relay(self);
+    }
+
+    /// Kan chattens värd fortsätta av sig själv? En äldre agenttjänst på en VM kan inte.
+    pub(crate) fn continue_supported(&self, session: &Session) -> bool {
+        match &session.target {
+            Target::Local => true,
+            Target::Remote { name } => self.remote.supports_continue(name, session.id),
+        }
+    }
+
+    /// Texten vid reglaget: när en väntande väckning startar chatten.
+    pub(crate) fn continue_note(&self, session: &Session) -> String {
+        if !self.continue_supported(session) {
+            return NO_CONTINUE.into();
+        }
+        let id = session.id;
+        let wake_at = match &session.target {
+            Target::Local => self.store.wakeup(id).ok().flatten().map(|w| w.wake_at),
+            Target::Remote { name } => self
+                .remote
+                .remote_session_info(name, id)
+                .and_then(|i| i.wakeup_at),
+        };
+        let now = sc_core::now();
+        match wake_at {
+            Some(at) if at <= now => "Continuing now…".into(),
+            Some(at) => format!("Continues at {}", format_clock(at, now)),
+            None if self
+                .store
+                .pending_quota_safety(id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.attempts > 0) =>
+            {
+                "Checking when usage resets…".into()
+            }
+            None => String::new(),
+        }
     }
 }

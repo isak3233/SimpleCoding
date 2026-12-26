@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS wakeups (
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
 /// `owned` synkas aldrig: raden skapades eller togs över på den här datorn, se `sync`.
-const ADDED_COLUMNS: [(&str, &str, &str); 7] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
     ("projects", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -116,6 +116,11 @@ const ADDED_COLUMNS: [(&str, &str, &str); 7] = [
     ("sessions", "workflow", "TEXT"),
     ("sessions", "mode", "TEXT"),
     ("sessions", "parent", "TEXT"),
+    (
+        "sessions",
+        "continue_on_reset",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
 ];
 
 /// Tokens per leverantör och modell under en period.
@@ -184,6 +189,30 @@ pub struct PendingQuotaSafety {
     pub auto_resume: bool,
     #[serde(default)]
     pub turn_limits: Vec<sc_core::LimitWindow>,
+    /// Modellen turen körde på, så att bara dess kvotfönster räknas.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Antal nya avläsningar som beställts för att ingen återställningstid var känd.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Unix-sekunder då nästa avläsning får göras.
+    #[serde(default)]
+    pub next_at: i64,
+}
+
+/// Chatten står stoppad på slut kvot och inget har skickats sedan dess.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QuotaStop {
+    pub provider: Provider,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reset_at: Option<i64>,
+}
+
+/// Lagd med `resume_later`, även om säkerhetsnätet sedan har flyttat den.
+fn is_agents(w: &Wakeup) -> bool {
+    w.source == "agent" || w.note.contains(sc_core::wakeup::AGENT_NOTE_HEADER)
 }
 
 const WAKEUP_COLS: &str = "session_id, wake_at, note, source, state, claimed_by, claimed_at, \
@@ -217,7 +246,8 @@ fn provider_col(row: &Row, i: usize) -> Result<Provider> {
 }
 
 const SESSION_COLS: &str = "id, project_id, title, leader, model, workdir, target, yolo, \
-     remote_control, conversation_id, status, updated_at, archived, effort, workflow, mode, parent";
+     remote_control, conversation_id, status, updated_at, archived, effort, workflow, mode, parent, \
+     continue_on_reset";
 
 fn session_row(row: &Row) -> Result<Session> {
     Ok(Session {
@@ -243,6 +273,7 @@ fn session_row(row: &Row) -> Result<Session> {
         parent: row
             .get::<_, Option<String>>(16)?
             .and_then(|s| Uuid::parse_str(&s).ok()),
+        continue_on_reset: row.get(17)?,
     })
 }
 
@@ -488,13 +519,13 @@ impl Store {
         self.0.execute(
             "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
                  remote_control, conversation_id, status, updated_at, archived, effort, workflow,
-                 mode, dirty, owned, parent)
+                 mode, dirty, owned, parent, continue_on_reset)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?17,1,
-                 substr(?7,1,7) <> 'remote:', ?18)
+                 substr(?7,1,7) <> 'remote:', ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
                  workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
                  status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15, mode=?17,
-                 deleted_at=NULL, dirty=1 WHERE ?16",
+                 continue_on_reset=?19, deleted_at=NULL, dirty=1 WHERE ?16",
             params![
                 s.id.to_string(),
                 s.project_id.to_string(),
@@ -514,6 +545,7 @@ impl Store {
                 overwrite,
                 s.mode.id(),
                 s.parent.map(|p| p.to_string()),
+                s.continue_on_reset,
             ],
         )?;
         Ok(())
@@ -594,6 +626,7 @@ impl Store {
             "DELETE FROM wakeups WHERE session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent=?1)",
             [id.to_string()],
         )?;
+        self.clear_quota_state(id)?;
         self.0.execute(
             "DELETE FROM meta WHERE key IN (?1,?2,?3)",
             params![
@@ -1110,18 +1143,23 @@ impl Store {
         Ok(out)
     }
 
-    /// Tillämpar kvotsäkerhetsnätet efter att en huvudchatt slutat i kvotfel.
+    /// Tillämpar kvotsäkerhetsnätet efter att en huvudchatt slutat i kvotfel, även vid en ny
+    /// avläsning (`job.attempts > 0`). `enabled` är chattens "Continue when usage resets".
+    /// En väckning som agenten själv lagt behandlas lika oavsett inställningen.
     pub fn apply_quota_safety_net(
         &self,
         session_id: Uuid,
-        auto_resume: bool,
+        job: &PendingQuotaSafety,
+        enabled: bool,
         windows: &[sc_core::LimitWindow],
         now: i64,
     ) -> sc_core::wakeup::QuotaResumeOutcome {
         use sc_core::wakeup::{
-            MAX_CONSECUTIVE_AUTO_QUOTA, QUOTA_SAFETY_NOTE, QuotaResumeOutcome, quota_resume_at,
+            AGENT_NOTE_HEADER, MAX_CONSECUTIVE_AUTO_QUOTA, QUOTA_PROBE_DELAYS, QUOTA_SAFETY_NOTE,
+            QuotaResumeOutcome, quota_resume_at, relevant_windows,
         };
-        let streak = if auto_resume {
+        let _ = self.clear_pending_quota_safety(session_id);
+        let streak = if job.auto_resume && job.attempts == 0 {
             let next = self.auto_quota_streak(session_id).saturating_add(1);
             let _ = self.set_auto_quota_streak(session_id, next);
             next
@@ -1131,40 +1169,168 @@ impl Store {
         if streak >= MAX_CONSECUTIVE_AUTO_QUOTA {
             // Även en väckning som agenten själv lagt, så att meddelandet i chatten stämmer.
             let _ = self.cancel_wakeup(session_id);
+            let _ = self.clear_quota_state(session_id);
             return QuotaResumeOutcome::LoopLimitReached;
         }
+        let windows = relevant_windows(windows, job.provider, job.model.as_deref());
+        let reset = quota_resume_at(&windows, now);
+        let _ = self.set_quota_stop(
+            session_id,
+            &QuotaStop {
+                provider: job.provider,
+                model: job.model.clone(),
+                reset_at: reset.map(|(at, _)| at),
+            },
+        );
         let existing = self.wakeup(session_id).ok().flatten();
-        if let Some((reset_at, wake_at)) = quota_resume_at(windows, now) {
+        let agents = existing
+            .as_ref()
+            .filter(|w| w.state == "pending" && is_agents(w));
+        if let Some(w) = agents {
+            // En väckning som redan har förfallit kommer att köras, även utan känd tid.
+            let Some((reset_at, wake_at)) = reset else {
+                return QuotaResumeOutcome::Scheduled(w.wake_at);
+            };
             // En väckning som agenten själv lagt efter återställningen behålls oförändrad.
-            if let Some(w) = &existing
-                && w.source == "agent"
-                && w.state == "pending"
-                && w.wake_at > reset_at
-            {
+            if w.wake_at > reset_at {
                 return QuotaResumeOutcome::Scheduled(w.wake_at);
             }
-            let note = match &existing {
-                Some(w) if w.source == "agent" && w.state == "pending" => {
-                    format!("{QUOTA_SAFETY_NOTE}\n\nPrevious handover note:\n{}", w.note)
-                }
-                _ => QUOTA_SAFETY_NOTE.to_string(),
+            let own = w
+                .note
+                .split_once(AGENT_NOTE_HEADER)
+                .map_or(w.note.as_str(), |(_, own)| own.trim_start());
+            let note = format!("{QUOTA_SAFETY_NOTE}\n\n{AGENT_NOTE_HEADER}\n{own}");
+            return match self.set_wakeup(session_id, wake_at, &note, "quota", now) {
+                Ok(()) => QuotaResumeOutcome::Scheduled(wake_at),
+                Err(_) => QuotaResumeOutcome::NoResetTime,
             };
-            if self
-                .set_wakeup(session_id, wake_at, &note, "quota", now)
-                .is_ok()
-            {
-                return QuotaResumeOutcome::Scheduled(wake_at);
+        }
+        match reset {
+            Some((_, wake_at)) if enabled => {
+                match self.set_wakeup(session_id, wake_at, QUOTA_SAFETY_NOTE, "quota", now) {
+                    Ok(()) => QuotaResumeOutcome::Scheduled(wake_at),
+                    Err(_) => QuotaResumeOutcome::NoResetTime,
+                }
             }
-            return QuotaResumeOutcome::NoResetTime;
+            Some((_, wake_at)) => QuotaResumeOutcome::Off(Some(wake_at)),
+            None if !enabled => QuotaResumeOutcome::Off(None),
+            None => match QUOTA_PROBE_DELAYS.get(job.attempts as usize) {
+                Some(delay) => {
+                    let next = PendingQuotaSafety {
+                        attempts: job.attempts + 1,
+                        next_at: now.saturating_add(*delay),
+                        ..job.clone()
+                    };
+                    match self.set_pending_quota_safety(session_id, &next) {
+                        Ok(()) => QuotaResumeOutcome::Retrying(next.next_at),
+                        Err(_) => QuotaResumeOutcome::NoResetTime,
+                    }
+                }
+                None => QuotaResumeOutcome::NoResetTime,
+            },
         }
-        // Även en väntande agentväckning som redan har förfallit kommer att köras.
-        if let Some(w) = existing
-            && w.source == "agent"
-            && w.state == "pending"
+    }
+
+    /// "Continue when usage resets" slogs på. Står chatten stoppad på slut kvot schemaläggs
+    /// fortsättningen nu. `None` = inget att göra.
+    pub fn continue_turned_on(
+        &self,
+        session_id: Uuid,
+        now: i64,
+    ) -> Option<sc_core::wakeup::QuotaResumeOutcome> {
+        use sc_core::wakeup::{
+            MAX_CONSECUTIVE_AUTO_QUOTA, QUOTA_RESUME_BUFFER_SECS, QUOTA_SAFETY_NOTE,
+            QuotaResumeOutcome,
+        };
+        let stop = self.quota_stop(session_id).ok().flatten()?;
+        if self.wakeup(session_id).ok().flatten().is_some() {
+            return None;
+        }
+        if self.auto_quota_streak(session_id) >= MAX_CONSECUTIVE_AUTO_QUOTA {
+            return Some(QuotaResumeOutcome::LoopLimitReached);
+        }
+        let Some(reset_at) = stop.reset_at else {
+            let job = PendingQuotaSafety {
+                provider: stop.provider,
+                auto_resume: false,
+                turn_limits: Vec::new(),
+                model: stop.model,
+                attempts: 1,
+                next_at: now,
+            };
+            self.set_pending_quota_safety(session_id, &job).ok()?;
+            return Some(QuotaResumeOutcome::Retrying(now));
+        };
+        let wake_at = reset_at.saturating_add(QUOTA_RESUME_BUFFER_SECS).max(now);
+        self.set_wakeup(session_id, wake_at, QUOTA_SAFETY_NOTE, "quota", now)
+            .ok()?;
+        Some(QuotaResumeOutcome::Scheduled(wake_at))
+    }
+
+    /// "Continue when usage resets" slogs av: avbokar säkerhetsnätets väckning, aldrig en som
+    /// agenten själv lagt. `true` om något avbokades.
+    pub fn continue_turned_off(&self, session_id: Uuid) -> Result<bool> {
+        let mut cancelled = false;
+        if self
+            .wakeup(session_id)?
+            .is_some_and(|w| w.state == "pending" && !is_agents(&w))
         {
-            return QuotaResumeOutcome::Scheduled(w.wake_at);
+            cancelled = self.cancel_wakeup(session_id)?;
         }
-        QuotaResumeOutcome::NoResetTime
+        if self
+            .pending_quota_safety(session_id)?
+            .is_some_and(|job| job.attempts > 0)
+        {
+            self.clear_pending_quota_safety(session_id)?;
+            cancelled = true;
+        }
+        Ok(cancelled)
+    }
+
+    pub fn set_quota_stop(&self, session_id: Uuid, stop: &QuotaStop) -> Result<()> {
+        let json = serde_json::to_string(stop).unwrap_or_default();
+        self.set_meta(&format!("quota-stop:{session_id}"), &json)
+    }
+
+    pub fn quota_stop(&self, session_id: Uuid) -> Result<Option<QuotaStop>> {
+        Ok(self
+            .meta(&format!("quota-stop:{session_id}"))?
+            .and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// Chatten står inte längre stoppad på kvot: ny tur, Stopp, /clear eller radering.
+    pub fn clear_quota_state(&self, session_id: Uuid) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM meta WHERE key=?1",
+            [format!("quota-stop:{session_id}")],
+        )?;
+        self.clear_pending_quota_safety(session_id)
+    }
+
+    /// Tar över en avläsning vars tid är inne, så att ingen annan gör den samtidigt.
+    pub fn claim_due_quota_retries(&self, now: i64) -> Result<Vec<(Uuid, PendingQuotaSafety)>> {
+        let mut due = self.all_pending_quota_safety()?;
+        due.retain(|(_, job)| job.next_at <= now);
+        for (id, job) in &due {
+            let leased = PendingQuotaSafety {
+                next_at: now + sc_core::wakeup::QUOTA_PROBE_LEASE_SECS,
+                ..job.clone()
+            };
+            self.set_pending_quota_safety(*id, &leased)?;
+        }
+        Ok(due)
+    }
+
+    /// Valet som en ny chat ärver: det användaren gjorde senast.
+    pub fn continue_default(&self) -> bool {
+        self.meta("continue-on-reset")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1")
+    }
+
+    pub fn set_continue_default(&self, on: bool) -> Result<()> {
+        self.set_meta("continue-on-reset", if on { "1" } else { "0" })
     }
 
     // ---- Användning ----
@@ -1971,10 +2137,19 @@ pub(crate) mod tests {
             }]
         };
 
+        let job = |auto_resume: bool| PendingQuotaSafety {
+            provider: Provider::Claude,
+            auto_resume,
+            turn_limits: Vec::new(),
+            model: None,
+            attempts: 0,
+            next_at: 0,
+        };
+
         // Vanligt kvotfel utan agentväckning -> schemalägg reset + 60s.
         let id = Uuid::new_v4();
         assert_eq!(
-            store.apply_quota_safety_net(id, false, &exhausted(Some(now + 3600)), now),
+            store.apply_quota_safety_net(id, &job(false), true, &exhausted(Some(now + 3600)), now),
             QuotaResumeOutcome::Scheduled(now + 3660)
         );
         let w = store.wakeup(id).unwrap().unwrap();
@@ -1987,7 +2162,7 @@ pub(crate) mod tests {
             .set_wakeup(id, now + 4000, "agent later", "agent", now)
             .unwrap();
         assert_eq!(
-            store.apply_quota_safety_net(id, false, &exhausted(Some(now + 3600)), now),
+            store.apply_quota_safety_net(id, &job(false), true, &exhausted(Some(now + 3600)), now),
             QuotaResumeOutcome::Scheduled(now + 4000)
         );
         let w = store.wakeup(id).unwrap().unwrap();
@@ -1999,19 +2174,40 @@ pub(crate) mod tests {
             .set_wakeup(id, now + 1200, "agent earlier", "agent", now)
             .unwrap();
         assert_eq!(
-            store.apply_quota_safety_net(id, false, &exhausted(Some(now + 3600)), now),
+            store.apply_quota_safety_net(id, &job(false), true, &exhausted(Some(now + 3600)), now),
             QuotaResumeOutcome::Scheduled(now + 3660)
         );
         let w = store.wakeup(id).unwrap().unwrap();
         assert_eq!(w.source, "quota");
         assert!(w.note.contains("agent earlier"), "{}", w.note);
 
-        // Ingen känd återställningstid utan agentväckning -> NoResetTime.
-        let id2 = Uuid::new_v4();
+        // Ett nytt kvotfel efter flytten behåller agentens anteckning, och att stänga av
+        // inställningen avbokar den inte.
         assert_eq!(
-            store.apply_quota_safety_net(id2, false, &[], now),
+            store.apply_quota_safety_net(id, &job(false), false, &exhausted(Some(now + 7200)), now),
+            QuotaResumeOutcome::Scheduled(now + 7260)
+        );
+        let w = store.wakeup(id).unwrap().unwrap();
+        assert_eq!(w.note.matches("Previous handover note:").count(), 1);
+        assert!(w.note.ends_with("agent earlier"), "{}", w.note);
+        assert!(!store.continue_turned_off(id).unwrap());
+        assert!(store.wakeup(id).unwrap().is_some());
+
+        // Ingen känd återställningstid utan agentväckning -> nya avläsningar, sedan ger vi upp.
+        let id2 = Uuid::new_v4();
+        let mut next = job(false);
+        for delay in sc_core::wakeup::QUOTA_PROBE_DELAYS {
+            assert_eq!(
+                store.apply_quota_safety_net(id2, &next, true, &[], now),
+                QuotaResumeOutcome::Retrying(now + delay)
+            );
+            next = store.pending_quota_safety(id2).unwrap().unwrap();
+        }
+        assert_eq!(
+            store.apply_quota_safety_net(id2, &next, true, &[], now),
             QuotaResumeOutcome::NoResetTime
         );
+        assert_eq!(store.pending_quota_safety(id2).unwrap(), None);
         assert!(store.wakeup(id2).unwrap().is_none());
 
         // Ingen känd återställningstid, men agentväckning som REDAN har förfallit -> Scheduled.
@@ -2019,7 +2215,7 @@ pub(crate) mod tests {
             .set_wakeup(id2, now - 15, "already due", "agent", now - 60)
             .unwrap();
         assert_eq!(
-            store.apply_quota_safety_net(id2, false, &[], now),
+            store.apply_quota_safety_net(id2, &job(false), true, &[], now),
             QuotaResumeOutcome::Scheduled(now - 15)
         );
         let w = store.wakeup(id2).unwrap().unwrap();
@@ -2031,7 +2227,7 @@ pub(crate) mod tests {
             .set_auto_quota_streak(id2, MAX_CONSECUTIVE_AUTO_QUOTA - 1)
             .unwrap();
         assert_eq!(
-            store.apply_quota_safety_net(id2, true, &[], now),
+            store.apply_quota_safety_net(id2, &job(true), true, &[], now),
             QuotaResumeOutcome::LoopLimitReached
         );
         assert_eq!(store.auto_quota_streak(id2), MAX_CONSECUTIVE_AUTO_QUOTA);
@@ -2042,10 +2238,93 @@ pub(crate) mod tests {
             .set_wakeup(id2, now + 5000, "future agent", "agent", now)
             .unwrap();
         assert_eq!(
-            store.apply_quota_safety_net(id2, false, &exhausted(Some(now + 3600)), now),
+            store.apply_quota_safety_net(id2, &job(false), true, &exhausted(Some(now + 3600)), now),
             QuotaResumeOutcome::LoopLimitReached
         );
         assert!(store.wakeup(id2).unwrap().is_none());
+    }
+
+    #[test]
+    fn continue_on_reset_off_and_on_while_stopped() {
+        use sc_core::LimitWindow;
+        use sc_core::wakeup::QuotaResumeOutcome;
+
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        let id = session.id;
+        assert!(!session.continue_on_reset && !store.continue_default());
+        store
+            .update_session(id, |s| s.continue_on_reset = true)
+            .unwrap();
+        assert!(store.session(id).unwrap().unwrap().continue_on_reset);
+        store.set_continue_default(true).unwrap();
+        assert!(store.continue_default());
+
+        let now = 1_700_000_000;
+        let job = PendingQuotaSafety {
+            provider: Provider::Antigravity,
+            auto_resume: false,
+            turn_limits: Vec::new(),
+            model: None,
+            attempts: 0,
+            next_at: 0,
+        };
+        let window = |name: &str, reset: i64| LimitWindow {
+            name: name.into(),
+            used_percent: 100.0,
+            resets_at: Some(reset),
+        };
+        let windows = [
+            window("Gemini · 5 hours", now + 3600),
+            window("Claude and GPT · Week", now + 3 * 86_400),
+        ];
+        // Inget stopp än.
+        assert_eq!(store.continue_turned_on(id, now), None);
+        // Av: inget schemaläggs. Bara Gemini-fönstret räknas för standardmodellen.
+        assert_eq!(
+            store.apply_quota_safety_net(id, &job, false, &windows, now),
+            QuotaResumeOutcome::Off(Some(now + 3660))
+        );
+        assert!(store.wakeup(id).unwrap().is_none());
+        // På: direkt till samma tid. Av igen: avbokad.
+        assert_eq!(
+            store.continue_turned_on(id, now),
+            Some(QuotaResumeOutcome::Scheduled(now + 3660))
+        );
+        assert_eq!(store.wakeup(id).unwrap().unwrap().source, "quota");
+        assert_eq!(store.continue_turned_on(id, now), None);
+        assert!(store.continue_turned_off(id).unwrap());
+        assert!(store.wakeup(id).unwrap().is_none());
+        // Har återställningen redan varit startar den genast.
+        assert_eq!(
+            store.continue_turned_on(id, now + 7200),
+            Some(QuotaResumeOutcome::Scheduled(now + 7200))
+        );
+        // Något har skickats sedan dess.
+        store.cancel_wakeup(id).unwrap();
+        store.clear_quota_state(id).unwrap();
+        assert_eq!(store.continue_turned_on(id, now), None);
+        // En väckning från resume_later rörs aldrig.
+        store
+            .set_wakeup(id, now + 60, "mine", "agent", now)
+            .unwrap();
+        assert!(!store.continue_turned_off(id).unwrap());
+        assert!(store.wakeup(id).unwrap().is_some());
+
+        // Utan känd tid läses kvoten av igen, även efter en omstart (sparat i databasen).
+        store.cancel_wakeup(id).unwrap();
+        assert_eq!(
+            store.apply_quota_safety_net(id, &job, false, &[], now),
+            QuotaResumeOutcome::Off(None)
+        );
+        assert_eq!(
+            store.continue_turned_on(id, now),
+            Some(QuotaResumeOutcome::Retrying(now))
+        );
+        let due = store.claim_due_quota_retries(now).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1.attempts, 1);
+        assert!(store.claim_due_quota_retries(now).unwrap().is_empty());
     }
 
     #[test]
@@ -2067,6 +2346,9 @@ pub(crate) mod tests {
                 used_percent: 100.0,
                 resets_at: Some(2000),
             }],
+            model: Some("opus".into()),
+            attempts: 2,
+            next_at: 1000,
         };
         store.set_pending_quota_safety(id, &pending).unwrap();
         assert_eq!(

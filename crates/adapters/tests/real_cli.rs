@@ -16,6 +16,7 @@ fn run(
     dir: &std::path::Path,
 ) -> (Vec<AgentEvent>, RunStatus) {
     let spec = RunSpec {
+        continue_on_reset: None,
         session_id: uuid::Uuid::new_v4(),
         provider,
         model: model.map(str::to_string),
@@ -104,6 +105,7 @@ fn claude_plan_is_approved_and_carried_out() {
     let file = dir.path().join("hello.txt");
     std::fs::write(&file, "old\n").unwrap();
     let spec = RunSpec {
+        continue_on_reset: None,
         session_id: uuid::Uuid::new_v4(),
         provider: Provider::Claude,
         model: Some("sonnet".into()),
@@ -160,6 +162,7 @@ fn claude_plan_is_approved_and_carried_out() {
 fn claude_reads_queued_messages_between_steps() {
     let dir = tempfile::tempdir().unwrap();
     let spec = RunSpec {
+        continue_on_reset: None,
         session_id: uuid::Uuid::new_v4(),
         provider: Provider::Claude,
         model: Some("haiku".into()),

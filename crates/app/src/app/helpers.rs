@@ -313,6 +313,7 @@ impl App {
             workflow: None,
             mode: RunMode::Manual,
             parent: Some(parent.id),
+            continue_on_reset: false,
         }
     }
 

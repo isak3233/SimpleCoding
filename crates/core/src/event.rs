@@ -96,6 +96,13 @@ pub struct LimitWindow {
 /// Känner igen kvotfel från alla tre CLI:erna.
 pub fn looks_like_quota_error(text: &str) -> bool {
     let lower = text.to_lowercase();
+    // Claudes tillfälliga 429-fel säger uttryckligen att kvoten inte är slut.
+    if lower.contains("not your usage limit") {
+        return false;
+    }
+    if hit_a_limit(&lower) {
+        return true;
+    }
     [
         "resource_exhausted",
         "quota",
@@ -108,6 +115,21 @@ pub fn looks_like_quota_error(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// "You've hit your 5-hour limit", "hit your weekly limit", "hit your Opus limit" …
+/// Högst tre ord mellan "hit your" och "limit", i samma mening.
+fn hit_a_limit(lower: &str) -> bool {
+    lower.match_indices("hit your ").any(|(at, needle)| {
+        let sentence = lower[at + needle.len()..]
+            .split(['.', '!', '?', ',', ';', ':', '\n', '·'])
+            .next()
+            .unwrap_or_default();
+        sentence
+            .split_whitespace()
+            .take(4)
+            .any(|word| word == "limit")
+    })
 }
 
 #[cfg(test)]
@@ -135,5 +157,23 @@ mod tests {
             "You've hit your usage limit. Try again later."
         ));
         assert!(!looks_like_quota_error("file not found"));
+        for text in [
+            "You've hit your 5-hour limit · resets 2:20am (Europe/Stockholm)",
+            "You've hit your weekly limit · resets Dec 30, 9am",
+            "You've hit your Opus limit",
+            "You've hit your session limit · resets 3pm",
+            "You've hit your limit · resets 3pm",
+        ] {
+            assert!(looks_like_quota_error(text), "{text}");
+        }
+        for text in [
+            "The upload failed: file size limit is 5 MB",
+            "You hit your head. There is no limit to this.",
+            "Check whether you hit your rate of change before the recursion depth limit",
+            "API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited",
+            "API Error: 529 Overloaded",
+        ] {
+            assert!(!looks_like_quota_error(text), "{text}");
+        }
     }
 }

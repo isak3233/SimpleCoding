@@ -959,6 +959,7 @@ impl Server {
             ));
         }
         let spec = RunSpec {
+            continue_on_reset: None,
             session_id: self.ctx.session_id,
             provider,
             model,

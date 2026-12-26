@@ -47,6 +47,7 @@ fn create(store: &Store, target: Target, info: &SessionInfo) -> Result<()> {
     s.model.clone_from(&info.model);
     s.yolo = info.yolo;
     s.mode = info.mode;
+    s.continue_on_reset = info.continue_on_reset.unwrap_or(false);
     s.archived = info.archived;
     s.conversation_id.clone_from(&info.conversation_id);
     s.updated_at = info.updated_at.saturating_mul(1000);
@@ -573,6 +574,8 @@ mod tests {
             workflow: None,
             used_model: None,
             used_effort: None,
+            continue_on_reset: None,
+            wakeup_at: None,
         };
         discover(&store, "vm", &info, false).unwrap();
         for interrupted in [true, false] {
@@ -631,6 +634,8 @@ mod tests {
             workflow: None,
             used_model: None,
             used_effort: None,
+            continue_on_reset: None,
+            wakeup_at: None,
         };
         // Archived chat on daemon that desktop never saw is not created/resurrected.
         let unseen = Uuid::new_v4();
@@ -723,6 +728,8 @@ mod tests {
             workflow: None,
             used_model: None,
             used_effort: None,
+            continue_on_reset: None,
+            wakeup_at: None,
         };
 
         // Initial discovery creates the VM session locally.

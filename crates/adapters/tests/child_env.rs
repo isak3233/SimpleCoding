@@ -9,6 +9,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::
 
 fn spec(provider: Provider, workdir: &Path) -> RunSpec {
     RunSpec {
+        continue_on_reset: None,
         session_id: uuid::Uuid::new_v4(),
         provider,
         model: None,

@@ -1403,6 +1403,51 @@ pub fn run(dir: &Path) -> Result<()> {
     mode_and_plan_views(&mut app, &w, &save)?;
     app.select_chat(id);
 
+    // "Continue when usage resets" påslaget, med tiden för en väntande väckning.
+    {
+        let mut projects = app.store.projects()?.into_iter();
+        let project = projects
+            .rfind(|p| p.target == sc_core::Target::Local)
+            .unwrap();
+        let chat = Session::new(&project, Provider::Claude);
+        let cid = chat.id;
+        app.insert_chat(chat)?;
+        app.store.add_message(&Message::new(
+            cid,
+            Role::User,
+            "",
+            "Finish the refactor and run the tests.",
+        ))?;
+        app.store.set_quota_stop(
+            cid,
+            &sc_store::QuotaStop {
+                provider: Provider::Claude,
+                model: None,
+                reset_at: Some(sc_core::now() + 2 * 3600),
+            },
+        )?;
+        app.select_chat(cid);
+        app.set_continue_on_reset(cid, true);
+        ensure!(w.get_continue_on_reset(), "toggle should be on");
+        ensure!(
+            w.get_continue_note().starts_with("Continues at "),
+            "pending time should show"
+        );
+        for (name, zoom, width, height) in
+            [("", 1.0, 1160, 900), ("-zoom-150-narrow", 1.5, 900, 640)]
+        {
+            w.invoke_apply_zoom(zoom);
+            w.window().set_size(PhysicalSize::new(width, height));
+            for theme in ["light", "dark"] {
+                w.invoke_set_dark(theme == "dark");
+                save(&format!("continue-on-reset{name}-{theme}.png"))?;
+            }
+        }
+        w.invoke_apply_zoom(1.0);
+        w.window().set_size(PhysicalSize::new(1160, 900));
+    }
+    app.select_chat(id);
+
     w.invoke_set_dark(false);
     w.set_search_text("missing".into());
     app.search("missing");

@@ -125,6 +125,22 @@ impl Remotes {
         self.connections.contains_key(name)
     }
 
+    /// Känner VM:ens agenttjänst till "Continue when usage resets"? Före första svaret
+    /// antas det.
+    pub fn supports_continue(&self, name: &str, id: Uuid) -> bool {
+        self.connections.get(name).is_none_or(|c| {
+            !c.lacks_settings
+                && c.remote_sessions.get(&id).map_or_else(
+                    || {
+                        c.remote_sessions
+                            .values()
+                            .all(|i| i.continue_on_reset.is_some())
+                    },
+                    |i| i.continue_on_reset.is_some(),
+                )
+        })
+    }
+
     pub fn remote_session_info(
         &self,
         name: &str,
@@ -224,12 +240,30 @@ fn settings_saved(app: &mut App, id: Uuid) {
 /// Ett byte som gäller köade meddelanden. Går det inte att skicka nu görs det vid nästa
 /// anslutning.
 pub fn settings_changed(app: &mut App, name: &str, id: Uuid, workflow: bool) {
-    let workflow = workflow || unsaved_settings(app, id).as_deref() == Some("w");
-    let value = if workflow { "w" } else { "1" };
-    if let Err(e) = app.store.set_meta(&settings_key(id), value) {
-        app.status(e.to_string());
+    mark_unsaved(app, id, if workflow { "w" } else { "" });
+    send_settings(app, name, id);
+}
+
+/// "Continue when usage resets" ändrades: VM:en schemalägger, så den ska få det direkt.
+pub fn continue_changed(app: &mut App, name: &str, id: Uuid) {
+    mark_unsaved(app, id, "c");
+    if let Err(e) = connection(app, name) {
+        app.status(format!(
+            "{e} The change is sent when the VM can be reached."
+        ));
     }
     send_settings(app, name, id);
+}
+
+/// Värdet är flaggor: "w" = workflowet är med, "c" = "Continue when usage resets".
+fn mark_unsaved(app: &mut App, id: Uuid, flag: &str) {
+    let mut value = unsaved_settings(app, id).unwrap_or_else(|| "1".into());
+    if !value.contains(flag) {
+        value.push_str(flag);
+    }
+    if let Err(e) = app.store.set_meta(&settings_key(id), &value) {
+        app.status(e.to_string());
+    }
 }
 
 fn send_settings(app: &mut App, name: &str, id: Uuid) {
@@ -243,8 +277,9 @@ fn send_settings(app: &mut App, name: &str, id: Uuid) {
         model: Some(s.model.unwrap_or_default()),
         effort: Some(s.effort.unwrap_or_default()),
         yolo: Some(s.yolo),
-        workflow: (value == "w").then(|| s.workflow.unwrap_or_default()),
+        workflow: value.contains('w').then(|| s.workflow.unwrap_or_default()),
         mode: None,
+        continue_on_reset: value.contains('c').then_some(s.continue_on_reset),
     };
     if let Some(c) = app.remote.connections.get_mut(name) {
         let msg = ClientMsg::SetSettings {
@@ -1248,6 +1283,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                         continue;
                     }
                 }
+                sync_continue(app, name, &info);
                 if was_archived.is_some()
                     && app
                         .store
@@ -1260,6 +1296,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     app.remote.imported = true;
                 }
             }
+            app.show_footer();
             Ok(())
         }
         ServerMsg::Event {
@@ -1512,6 +1549,31 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
     }
 }
 
+/// Valet kan ha ändrats på VM:en, t.ex. från telefonen. Ett eget byte som inte nått fram
+/// går före.
+fn sync_continue(app: &mut App, name: &str, info: &sc_core::protocol::SessionInfo) {
+    let id = info.session_id;
+    let Some(on) = info.continue_on_reset else {
+        return;
+    };
+    if unsaved_settings(app, id).is_some_and(|v| v.contains('c')) {
+        return;
+    }
+    let Ok(Some(mut s)) = app.store.session(id) else {
+        return;
+    };
+    if s.continue_on_reset == on
+        || !matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
+    {
+        return;
+    }
+    s.continue_on_reset = on;
+    match app.store.upsert_session(&s) {
+        Ok(()) => app.reload(),
+        Err(e) => app.status(e.to_string()),
+    }
+}
+
 fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_store::Result<()> {
     if !import::belongs_to(&app.store, name, id, app.helper_run_owner(id))? {
         return Ok(());
@@ -1672,6 +1734,12 @@ pub fn refresh_relay(app: &mut App) {
         let (total, running) = app.task_counts_for(s.session_id);
         s.helper_total = total as u32;
         s.helper_running = running as u32;
+        s.wakeup_at = app
+            .store
+            .wakeup(s.session_id)
+            .ok()
+            .flatten()
+            .map(|w| w.wake_at);
     }
     let mut computed_caps: Option<sc_core::protocol::ComputerCapabilities> = None;
     for name in connected {
@@ -1875,7 +1943,7 @@ fn create_phone_chat(
     else {
         return reject("Phone access is disabled");
     };
-    let session = match relay::prepare_session(
+    let mut session = match relay::prepare_session(
         &app.store,
         advertised,
         &app.catalog,
@@ -1885,6 +1953,7 @@ fn create_phone_chat(
         Ok(s) => s,
         Err(e) => return reject(e),
     };
+    session.continue_on_reset = app.store.continue_default();
     let id = session.id;
     if let Err(e) = app.insert_chat(session) {
         return reject(&format!("Could not create chat: {e}"));

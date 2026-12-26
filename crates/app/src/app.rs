@@ -176,6 +176,8 @@ pub struct App {
     shown_plan: String,
     /// Kvotfönster från den pågående lokala turen, för kvotsäkerhetsnätet.
     turn_limits: HashMap<Uuid, Vec<sc_core::LimitWindow>>,
+    /// Modellen den pågående lokala turen kör på, för kvotfönstren per modell.
+    turn_models: HashMap<Uuid, String>,
     /// Ökas vid användaringripande/stopp så att en pågående kvotläsning inte skriver över det.
     wakeup_gen: HashMap<Uuid, u64>,
     /// Antal pågående bakgrundstrådar som läser kvot för lokala chattars säkerhetsnät.
@@ -274,6 +276,7 @@ impl App {
             plan_done: HashSet::new(),
             shown_plan: String::new(),
             turn_limits: HashMap::new(),
+            turn_models: HashMap::new(),
             wakeup_gen: HashMap::new(),
             quota_probes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             background: Default::default(),
@@ -541,6 +544,7 @@ impl App {
             session.effort = cur.effort.clone();
             session.workflow = cur.workflow.clone();
         }
+        session.continue_on_reset = self.store.continue_default();
         let id = session.id;
         match self.insert_chat(session) {
             Ok(()) => self.select_chat(id),
@@ -577,6 +581,7 @@ impl App {
         self.restart.remove(&id);
         self.side_notes.remove(&id);
         self.turn_limits.remove(&id);
+        self.turn_models.remove(&id);
         self.bump_wakeup_gen(id);
         if let Err(e) = crate::remote::outbox::clear(&self.store, id) {
             self.status(e.to_string());
@@ -1387,6 +1392,9 @@ impl App {
                 }
             }
             RunOutput::Event(AgentEvent::Model { model, effort }) => {
+                if seq.is_none() {
+                    self.turn_models.insert(id, model.clone());
+                }
                 self.save_model(id, &model, effort.as_deref());
             }
             RunOutput::Event(e) => {
@@ -1476,6 +1484,7 @@ impl App {
                 let auto_resume = removed.as_ref().is_some_and(|r| r.auto_resume);
                 let quota_gen = removed.and_then(|r| r.quota_gen);
                 let turn_limits = self.turn_limits.remove(&id).unwrap_or_default();
+                let turn_model = self.turn_models.remove(&id);
                 self.unsend(id);
                 self.update_session(id, |s| s.status = status);
                 crate::chat_link::notify_turn_done(self, id, status);
@@ -1487,7 +1496,13 @@ impl App {
                     if self.transcript(id).quota_hit && status != RunStatus::Cancelled {
                         let epoch = quota_gen.unwrap_or_else(|| self.wakeup_gen_of(id));
                         if self.wakeup_gen_of(id) == epoch {
-                            self.handle_local_quota_exit(id, epoch, turn_limits, auto_resume);
+                            self.handle_local_quota_exit(
+                                id,
+                                epoch,
+                                turn_limits,
+                                turn_model,
+                                auto_resume,
+                            );
                         }
                     } else if !self.transcript(id).quota_hit && status == RunStatus::Done {
                         let _ = self.store.set_auto_quota_streak(id, 0);

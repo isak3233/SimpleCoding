@@ -1,6 +1,7 @@
 //! En ny chat som utkast, och raden vid textfältet med agent, modell, nivå och läge.
 
 use super::*;
+use sc_core::wakeup::format_clock;
 use sc_core::{
     RunMode, models,
     protocol::{ChatSettings, ComputerInfo, NewComputerChat},
@@ -62,6 +63,9 @@ pub(crate) struct Pending {
     /// Byte av workflow; `""` är inget.
     #[serde(default)]
     workflow: Option<String>,
+    /// Byte av "Continue when usage resets".
+    #[serde(default)]
+    continue_on_reset: Option<bool>,
     /// Skickade `SetSettings` utan svar. En äldre app skickade aldrig något.
     #[serde(default = "one")]
     pub(crate) unsaved: u32,
@@ -74,6 +78,9 @@ impl Pending {
         s.model.clone_from(&self.model);
         s.effort.clone_from(&self.effort);
         s.yolo = self.yolo;
+        if let Some(on) = self.continue_on_reset {
+            s.continue_on_reset = Some(on);
+        }
     }
 }
 
@@ -272,6 +279,7 @@ impl App {
             w.set_cfg_open(false);
             return;
         };
+        self.show_continue(w, target);
         let name = |id: &str| models::display_name(&o.models, id);
         let used = self.running_on(target);
         let default_effort = o.default.1.clone().filter(|_| choice.model.is_none());
@@ -286,6 +294,9 @@ impl App {
         line.extend(effort);
         if o.modes.len() > 1 {
             line.push(choice.mode.label().into());
+        }
+        if let Some(at) = self.wakeup_at(target) {
+            line.push(format!("continues {}", format_clock(at, sc_core::now())));
         }
         w.set_cfg_line(line.join(" · ").into());
         w.set_cfg_full(choice.yolo);
@@ -357,6 +368,84 @@ impl App {
             .workflow
             .and_then(|id| flows.iter().position(|f| f.0 == id));
         w.set_cfg_workflow(index.map_or(0, |i| i as i32 + 1));
+    }
+
+    /// När en väntande väckning startar den öppna chatten.
+    fn wakeup_at(&self, target: Target) -> Option<i64> {
+        match target {
+            Target::Draft => None,
+            _ => self.chat.as_ref()?.info.wakeup_at,
+        }
+    }
+
+    /// Reglaget "Continue when usage resets". Ett utkast ärver värdens senaste val, och en
+    /// hjälpagents chat väcks aldrig.
+    fn show_continue(&self, w: &Phone, target: Target) {
+        let chat = self
+            .chat
+            .as_ref()
+            .filter(|c| c.helper.is_none() && !matches!(target, Target::Draft));
+        let Some(c) = chat else {
+            w.set_cfg_continue_shown(false);
+            return;
+        };
+        let supported = c.info.continue_on_reset.is_some();
+        w.set_cfg_continue_shown(true);
+        w.set_cfg_can_continue(supported);
+        w.set_cfg_continue(c.info.continue_on_reset == Some(true));
+        let note = match (target, self.wakeup_at(target)) {
+            (Target::Computer(..), _) if !supported => {
+                "Update SimpleCoding on the computer to use this.".into()
+            }
+            _ if !supported => "Update the agent service on the VM to use this.".into(),
+            (_, Some(at)) => format!("Continues at {}", format_clock(at, sc_core::now())),
+            _ => "If usage runs out, the chat continues by itself when it resets.".into(),
+        };
+        w.set_cfg_continue_note(note.into());
+    }
+
+    pub(super) fn set_continue(&mut self, w: &Phone, on: bool) -> Result<()> {
+        let Some((target, choice, _)) = self.configured() else {
+            return Ok(());
+        };
+        let now = self.chat.as_ref().and_then(|c| c.info.continue_on_reset);
+        if matches!(target, Target::Draft) || now.is_none_or(|now| now == on) {
+            self.show_config(w);
+            return Ok(());
+        }
+        anyhow::ensure!(w.get_online(), "Offline: cannot change the chat");
+        match target {
+            Target::Draft => {}
+            Target::Vm(id) => {
+                let old = self.settings.pending.get(&id);
+                let pending = Pending {
+                    model: choice.model,
+                    effort: choice.effort,
+                    yolo: choice.yolo,
+                    workflow: old.and_then(|p| p.workflow.clone()),
+                    continue_on_reset: Some(on),
+                    unsaved: old.map_or(0, |p| p.unsaved),
+                };
+                self.set_chat_info(None, id, |s| pending.apply(s));
+                self.settings.pending.insert(id, pending);
+                self.send_settings(id);
+                self.settings.save(&self.path)?;
+            }
+            Target::Computer(computer_id, id) => {
+                self.set_chat_info(Some(computer_id), id, |s| s.continue_on_reset = Some(on));
+                self.settings_pending = Some(computer_id);
+                self.send(ClientMsg::ComputerSettings {
+                    computer_id,
+                    session_id: id,
+                    settings: ChatSettings {
+                        continue_on_reset: Some(on),
+                        ..Default::default()
+                    },
+                });
+            }
+        }
+        self.show_config(w);
+        Ok(())
     }
 
     /// Ett val i arket, som index i listorna som visas.
@@ -467,6 +556,7 @@ impl App {
                         effort: choice.effort,
                         yolo: choice.yolo,
                         workflow: Some(flow),
+                        continue_on_reset: old.and_then(|p| p.continue_on_reset),
                         unsaved: old.map_or(0, |p| p.unsaved),
                     };
                     self.settings.pending.insert(id, pending);
@@ -480,6 +570,7 @@ impl App {
                         effort: choice.effort,
                         yolo: choice.yolo,
                         workflow: old.and_then(|p| p.workflow.clone()),
+                        continue_on_reset: old.and_then(|p| p.continue_on_reset),
                         unsaved: old.map_or(0, |p| p.unsaved),
                     };
                     self.set_chat_info(None, id, |s| pending.apply(s));
@@ -552,6 +643,7 @@ impl App {
             yolo: Some(p.yolo),
             workflow: p.workflow.clone(),
             mode: None,
+            continue_on_reset: p.continue_on_reset,
         };
         self.send(ClientMsg::SetSettings {
             session_id: id,
@@ -1269,6 +1361,70 @@ mod tests {
                 if run.prompt == CARRY_OUT && run.mode == RunMode::Manual
         ));
         assert!(!w.get_plan_strip());
+    }
+
+    #[test]
+    fn continue_when_usage_resets_is_a_chat_setting() {
+        let (w, mut a, mut rx, _dir) = setup();
+        let mut vm = session("/repo", 0, "", false);
+        let id = vm.session_id;
+        a.daemon = vec![vm.clone()];
+        a.render(&w);
+        a.open(&w, Chat::new(vm.clone(), None, None));
+        sent(&mut rx);
+        // En äldre agenttjänst: reglaget går inte att använda.
+        assert!(w.get_cfg_continue_shown() && !w.get_cfg_can_continue());
+        assert!(
+            w.get_cfg_continue_note()
+                .contains("Update the agent service")
+        );
+        a.set_continue(&w, true).unwrap();
+        assert!(sent(&mut rx).is_empty());
+
+        vm.continue_on_reset = Some(false);
+        a.daemon = vec![vm.clone()];
+        a.open(&w, Chat::new(vm.clone(), None, None));
+        sent(&mut rx);
+        assert!(w.get_cfg_can_continue() && !w.get_cfg_continue());
+        a.set_continue(&w, true).unwrap();
+        assert!(w.get_cfg_continue());
+        assert!(matches!(
+            &sent(&mut rx)[..],
+            [ClientMsg::SetSettings { session_id, settings }]
+                if *session_id == id && settings.continue_on_reset == Some(true)
+        ));
+        // Väntan syns både i arket och på raden.
+        a.chat.as_mut().unwrap().info.wakeup_at = Some(sc_core::now() + 3600);
+        a.show_config(&w);
+        assert!(w.get_cfg_continue_note().starts_with("Continues at "));
+        assert!(w.get_cfg_line().contains("continues "));
+
+        let computer_id = Uuid::new_v4();
+        let mut pc = session("/demo", 0, "", true);
+        pc.continue_on_reset = Some(false);
+        a.computers.hosts = vec![computer(computer_id, true)];
+        a.computers.sessions.insert(computer_id, vec![pc.clone()]);
+        a.list(&w);
+        a.open_computer(
+            &w,
+            Chat::new(pc.clone(), None, None),
+            a.computers.hosts[0].clone(),
+        );
+        w.set_readonly("".into());
+        sent(&mut rx);
+        // Får ändras även i en Full access-chat på en dator som inte tillåter det.
+        a.set_continue(&w, true).unwrap();
+        assert_eq!(
+            sent(&mut rx),
+            [ClientMsg::ComputerSettings {
+                computer_id,
+                session_id: pc.session_id,
+                settings: ChatSettings {
+                    continue_on_reset: Some(true),
+                    ..Default::default()
+                },
+            }]
+        );
     }
 
     #[test]

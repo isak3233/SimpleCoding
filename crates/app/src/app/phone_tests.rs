@@ -152,6 +152,8 @@ fn vm_queue_outbox_and_deletes() {
     assert_eq!(app.texts(id).len(), 1);
 
     let info = |session_id| SessionInfo {
+        continue_on_reset: None,
+        wakeup_at: None,
         needs_approval: false,
         session_id,
         workdir: "/srv/repo".into(),

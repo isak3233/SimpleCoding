@@ -424,13 +424,31 @@ impl App {
             return;
         };
         match name {
-            "/side" | "/workflow" | "/agent" | "/archive" if session.parent.is_some() => {
+            "/side" | "/workflow" | "/agent" | "/archive" | "/continue"
+                if session.parent.is_some() =>
+            {
                 self.status("Not available in a helper chat.");
             }
             "/clear" | "/compact" | "/agent" | "/model" | "/effort" if running => {
                 self.status("Stop the run first, or wait for it to finish.");
             }
             "/clear" => self.clear(id, None),
+            "/continue" => {
+                let on = match arg.to_lowercase().as_str() {
+                    "" => !session.continue_on_reset,
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        self.status("Use /continue, /continue on or /continue off.");
+                        return;
+                    }
+                };
+                if self.continue_supported(&session) {
+                    let word = if on { "on" } else { "off" };
+                    self.status(format!("Continue when usage resets: {word}."));
+                }
+                self.set_continue_on_reset(id, on);
+            }
             "/compact" => {
                 if session.conversation_id.is_none()
                     && !self
@@ -881,8 +899,13 @@ impl App {
             w.set_context_label("".into());
             w.set_context_percent(0.0);
             w.set_limits_label("".into());
+            w.set_continue_on_reset(false);
+            w.set_continue_note("".into());
             return;
         };
+        w.set_continue_on_reset(s.continue_on_reset);
+        w.set_continue_supported(self.continue_supported(s));
+        w.set_continue_note(self.continue_note(s).into());
         let (used, window) = usage::context(&self.store, s.id).unwrap_or((0, 0));
         w.set_context_label(usage::context_label(used, window).into());
         w.set_context_percent(if window > 0 {
@@ -972,6 +995,7 @@ impl App {
             .collect();
         let context = side::context(session.leader, lines.into_iter());
         let spec = RunSpec {
+            continue_on_reset: None,
             session_id: side::side_id(id),
             provider: session.leader,
             model: side::model(session.leader),

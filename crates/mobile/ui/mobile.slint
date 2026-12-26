@@ -799,6 +799,11 @@ export component Phone inherits Window {
     in-out property <bool> cfg-open;
     in property <bool> cfg-full;
     in property <bool> cfg-can-full;
+    in property <bool> cfg-continue-shown;
+    in property <bool> cfg-continue;
+    in property <bool> cfg-can-continue;
+    in property <string> cfg-continue-note;
+    callback set-continue(bool);
     in property <[string]> cfg-agents;
     in property <int> cfg-agent;
     in property <[string]> cfg-models;
@@ -2861,6 +2866,30 @@ export component Phone inherits Window {
                             wrap: word-wrap;
                             font-size: 13px;
                             color: Theme.danger;
+                        }
+                        if root.cfg-continue-shown: HorizontalLayout {
+                            spacing: 8px;
+                            Label {
+                                text: "Continue when usage resets";
+                                font-size: 14px;
+                                font-weight: 600;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                            Switch {
+                                height: 46px;
+                                accessible-label: "Continue when usage resets";
+                                enabled: root.cfg-can-continue;
+                                checked: root.cfg-continue;
+                                toggled => { root.set-continue(self.checked); }
+                            }
+                        }
+                        if root.cfg-continue-shown: Hint {
+                            text: root.cfg-continue-note;
+                            wrap: word-wrap;
+                            font-size: 13px;
                         }
                         if root.running && !root.draft-open: Hint {
                             text: "Applies from the next message.";

@@ -1,7 +1,7 @@
 //! Snedstreckskommandon i chattfältet, t.ex. `/clear`.
 
 /// (namn, argument, beskrivning)
-pub const COMMANDS: [(&str, &str, &str); 15] = [
+pub const COMMANDS: [(&str, &str, &str); 16] = [
     ("/clear", "", "Clear the chat and start a fresh context"),
     (
         "/compact",
@@ -35,6 +35,11 @@ pub const COMMANDS: [(&str, &str, &str); 15] = [
     ),
     ("/usage", "", "Show usage limits for all agents"),
     ("/context", "", "Show how much context the chat uses"),
+    (
+        "/continue",
+        "<on|off>",
+        "Continue by itself when usage resets",
+    ),
     ("/queue", "", "Show or clear queued messages: /queue clear"),
     ("/help", "", "List commands"),
 ];
@@ -118,7 +123,7 @@ mod tests {
     #[test]
     fn hints_follow_the_prefix() {
         let names: Vec<_> = hints("/c").iter().map(|h| h.0).collect();
-        assert_eq!(names, ["/clear", "/compact", "/context"]);
+        assert_eq!(names, ["/clear", "/compact", "/context", "/continue"]);
         assert_eq!(hints("/").len(), COMMANDS.len());
         assert!(hints("/clear now").is_empty());
         assert!(hints("hej").is_empty());

@@ -215,6 +215,8 @@ impl Chat {
             } else {
                 RunMode::Manual
             },
+            // Värden behåller chattens val.
+            continue_on_reset: None,
         })
     }
     fn push(&mut self, role: Role, label: &str, text: String, error: bool, at: i64) {

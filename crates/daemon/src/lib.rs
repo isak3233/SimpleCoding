@@ -245,6 +245,12 @@ impl EventLog {
             title: row.get(4)?,
             yolo: row.get(5)?,
             mode: field("mode").map(RunMode::from_id).unwrap_or_default(),
+            continue_on_reset: Some(
+                template
+                    .as_ref()
+                    .is_some_and(|t| t["continue_on_reset"] == true),
+            ),
+            wakeup_at: None,
             effort: field("effort").map(Into::into),
             workflow: None,
             used_model: None,
@@ -537,6 +543,17 @@ impl Daemon {
             return Err(DELETED.into());
         }
         let store = sc_store::Store::open(&self.db_path).map_err(|e| e.to_string())?;
+        // Utan besked behålls chattens val. En ny chat får det senaste valet.
+        if run.continue_on_reset.is_none() && !run.edits_only && !run.hidden {
+            run.continue_on_reset = match self.log.lock().unwrap().template(id) {
+                Ok(Some(saved)) => saved.continue_on_reset,
+                _ => Some(store.continue_default()),
+            };
+        }
+        // Varje ny tur avslutar ett tidigare kvotstopp.
+        if !run.edits_only && !run.hidden {
+            let _ = store.clear_quota_state(id);
+        }
         // Det användaren skrev, även om agenten får med uppgiften också.
         let shown = run.prompt.clone();
         let helper = self.helper_turn(&store, &mut run)?;
@@ -584,6 +601,8 @@ impl Daemon {
         let mut quota = false;
         let mut quota_gen: Option<u64> = None;
         let mut turn_limits: Vec<sc_core::LimitWindow> = Vec::new();
+        // Modellen turen faktiskt körde på, för kvotfönstren per modell.
+        let mut turn_model = run.model.clone();
         // Antigravity frågar inte om planen: en klar tur i plan-läge är en färdig plan.
         let planning = run.provider == sc_core::Provider::Antigravity && run.mode == RunMode::Plan;
         let me = self.clone();
@@ -676,6 +695,7 @@ impl Daemon {
                         AgentEvent::Limits { windows } if !windows.is_empty() => {
                             turn_limits.clone_from(windows);
                         }
+                        AgentEvent::Model { model, .. } => turn_model = Some(model.clone()),
                         AgentEvent::Error { quota: true, .. } => {
                             quota = true;
                             if main_chat {
@@ -768,13 +788,16 @@ impl Daemon {
                             let expected_gen = quota_gen.unwrap_or_else(|| me.wakeup_gen_of(id));
                             let deleted = me.log.lock().unwrap().is_deleted(id);
                             if !deleted && me.wakeup_gen_of(id) == expected_gen {
-                                me.save_pending_quota_safety(
-                                    id,
+                                let job = sc_store::PendingQuotaSafety {
                                     provider,
-                                    was_auto_resume,
-                                    &turn_limits,
-                                );
-                                Some((expected_gen, turn_limits.clone()))
+                                    auto_resume: was_auto_resume,
+                                    turn_limits: turn_limits.clone(),
+                                    model: turn_model.clone(),
+                                    attempts: 0,
+                                    next_at: 0,
+                                };
+                                me.save_pending_quota_safety(id, &job);
+                                Some((expected_gen, job))
                             } else {
                                 None
                             }
@@ -803,14 +826,8 @@ impl Daemon {
                     // Börjar nästa köade meddelande direkt är arbetet inte klart än.
                     let finished = main && !stopping && !from_leader && !runs.contains_key(&id);
                     drop(runs);
-                    if let Some((expected_gen, limits)) = safety_job {
-                        me.spawn_quota_safety_net(
-                            id,
-                            provider,
-                            expected_gen,
-                            was_auto_resume,
-                            limits,
-                        );
+                    if let Some((expected_gen, job)) = safety_job {
+                        me.spawn_quota_safety_net(id, expected_gen, job);
                     }
                     if finished {
                         me.notify_finished(id, status, planning, quota);
@@ -930,15 +947,62 @@ impl Daemon {
             Err(e) => (None, Some(e)),
         };
         let runs = self.runs.lock().unwrap();
+        let before = self.log.lock().unwrap().template(session)?;
         self.log
             .lock()
             .unwrap()
             .set_settings(session, &settings, instructions)?;
+        if let (Some(on), Some(before)) = (settings.continue_on_reset, before) {
+            let changed = before.continue_on_reset.unwrap_or(false) != on;
+            self.continue_changed(session, before.provider, on, changed, &runs)?;
+        }
         // Utan Full access får kön inte in i en tur med det, men annars kan den.
         self.hand_over_queued(&runs, session)?;
         match failed {
             Some(e) => Err(anyhow::Error::msg(e)),
             None => Ok(()),
+        }
+    }
+
+    /// "Continue when usage resets" valdes: en chat som står stoppad på kvot schemaläggs
+    /// eller avbokas direkt.
+    fn continue_changed(
+        &self,
+        session: Uuid,
+        provider: sc_core::Provider,
+        on: bool,
+        changed: bool,
+        runs: &HashMap<Uuid, Run>,
+    ) -> anyhow::Result<()> {
+        let store = sc_store::Store::open(&self.db_path)?;
+        store.set_continue_default(on)?;
+        if !changed || self.log.lock().unwrap().is_helper(session) {
+            return Ok(());
+        }
+        if !on {
+            store.continue_turned_off(session)?;
+        } else if !runs.contains_key(&session) {
+            let now = sc_core::now();
+            if let Some(outcome) = store.continue_turned_on(session, now) {
+                self.quota_note(session, provider, outcome, now);
+            }
+        }
+        Ok(())
+    }
+
+    /// När väntande väckningar startar chattarna, för klienternas listor.
+    fn attach_wakeups(&self, sessions: &mut [SessionInfo]) {
+        let Some(store) = self.store() else {
+            return;
+        };
+        let pending: HashMap<Uuid, i64> = store
+            .pending_wakeups()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| (w.session_id, w.wake_at))
+            .collect();
+        for s in sessions {
+            s.wakeup_at = pending.get(&s.session_id).copied();
         }
     }
 
@@ -992,6 +1056,7 @@ impl Daemon {
         match read() {
             Ok((mut sessions, deleted)) => {
                 self.attach_helper_counts(&mut sessions);
+                self.attach_wakeups(&mut sessions);
                 ServerMsg::Sessions { sessions, deleted }
             }
             Err(e) => ServerMsg::Error {
@@ -1001,10 +1066,16 @@ impl Daemon {
     }
 
     pub fn cancel(&self, session: Uuid) {
+        let waiting = self
+            .store()
+            .is_some_and(|s| s.wakeup(session).ok().flatten().is_some());
         self.cancel_wakeup_only(session);
         if let Some(run) = self.runs.lock().unwrap().get_mut(&session) {
             run.restart = None;
             run.handle.cancel();
+        }
+        if waiting {
+            let _ = self.tx.send(self.sessions_msg());
         }
     }
 

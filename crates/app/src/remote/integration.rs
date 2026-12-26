@@ -103,6 +103,7 @@ echo '{"type":"result","is_error":false,"usage":{}}'
             &mut phone,
             ClientMsg::Start {
                 run: RunSpec {
+                    continue_on_reset: None,
                     session_id: id,
                     provider: Provider::Claude,
                     model: Some("sonnet".into()),

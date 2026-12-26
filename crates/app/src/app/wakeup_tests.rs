@@ -311,7 +311,8 @@ fn local_quota_exit_schedules_skips_on_cancel_and_post_done_vm_text_stays_idle()
     let store = Store::in_memory().unwrap();
     let local_proj = Project::new(dir.path().to_str().unwrap(), Target::Local);
     store.upsert_project(&local_proj).unwrap();
-    let local = Session::new(&local_proj, Provider::Claude);
+    let mut local = Session::new(&local_proj, Provider::Claude);
+    local.continue_on_reset = true;
     let id = local.id;
     store.upsert_session(&local).unwrap();
 
@@ -477,4 +478,64 @@ fn local_quota_exit_schedules_skips_on_cancel_and_post_done_vm_text_stays_idle()
             .iter()
             .any(|m| m.body.contains("Will continue automatically at "))
     );
+}
+
+#[test]
+fn continue_toggle_is_off_by_default_and_follows_a_stopped_chat() {
+    if !in_child("continue_toggle_is_off_by_default_and_follows_a_stopped_chat") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("app.db");
+    let store = Store::open(&db_path).unwrap();
+    let proj = Project::new(dir.path().to_str().unwrap(), Target::Local);
+    store.upsert_project(&proj).unwrap();
+    let chat = Session::new(&proj, Provider::Claude);
+    let id = chat.id;
+    store.upsert_session(&chat).unwrap();
+    let mut app = App::new(MainWindow::new().unwrap(), store, Default::default());
+    app.select_chat(id);
+    assert!(!app.session(id).unwrap().continue_on_reset);
+    assert!(!app.window.get_continue_on_reset());
+
+    let reset = sc_core::now() + 3600;
+    app.store
+        .set_quota_stop(
+            id,
+            &sc_store::QuotaStop {
+                provider: Provider::Claude,
+                model: None,
+                reset_at: Some(reset),
+            },
+        )
+        .unwrap();
+    app.set_continue_on_reset(id, true);
+    let w = app.store.wakeup(id).unwrap().unwrap();
+    assert_eq!((w.wake_at, w.source.as_str()), (reset + 60, "quota"));
+    assert!(app.window.get_continue_on_reset());
+    assert!(app.window.get_continue_note().starts_with("Continues at "));
+    assert!(app.store.continue_default());
+
+    app.set_continue_on_reset(id, false);
+    assert!(app.store.wakeup(id).unwrap().is_none());
+    assert_eq!(app.window.get_continue_note(), "");
+
+    // En väckning som agenten själv lagt rörs inte.
+    app.store
+        .set_wakeup(id, reset + 600, "handover", "agent", sc_core::now())
+        .unwrap();
+    app.set_continue_on_reset(id, true);
+    app.set_continue_on_reset(id, false);
+    assert_eq!(app.store.wakeup(id).unwrap().unwrap().source, "agent");
+
+    // Valet och väckningen finns kvar efter omstart, och en förfallen väckning körs då.
+    app.store.cancel_wakeup(id).unwrap();
+    app.set_continue_on_reset(id, true);
+    drop(app);
+    let store = Store::open(&db_path).unwrap();
+    let mut app = App::new(MainWindow::new().unwrap(), store, Default::default());
+    assert!(app.session(id).unwrap().continue_on_reset);
+    app.poll_wakeups_at(reset + 60);
+    assert!(app.has_run(id));
+    end_run(&mut app, id);
 }

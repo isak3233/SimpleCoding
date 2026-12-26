@@ -468,6 +468,7 @@ fn helpers_inherit_auto_but_never_plan() {
         (RunMode::Auto, "auto"),
     ] {
         let run = RunSpec {
+            continue_on_reset: None,
             session_id: session,
             provider: Provider::Claude,
             model: None,
@@ -647,6 +648,7 @@ fn server_for_with_bridge_sets_bridge_env_only_when_provided() {
     let work = tmp("bridge-env");
     let db = tmp("bridge-db").join("data.db");
     let run = RunSpec {
+        continue_on_reset: None,
         session_id: Uuid::new_v4(),
         provider: Provider::Claude,
         model: None,
@@ -693,6 +695,7 @@ fn server_for_with_bridge_writes_config_file_only_for_claude() {
     for provider in Provider::ALL {
         let session_id = Uuid::new_v4();
         let run = RunSpec {
+            continue_on_reset: None,
             session_id,
             provider,
             model: None,
@@ -905,6 +908,7 @@ fn real_leader_delegates_to_helper() {
     let session = Session::new(&project, leader);
     store.upsert_session(&session).unwrap();
     let run = RunSpec {
+        continue_on_reset: None,
         session_id: session.id,
         provider: leader,
         model: std::env::var("SC_LEADER_MODEL").ok(),
