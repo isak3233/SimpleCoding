@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor/*"]
 
 [workspace.package]
 version = "0.28.0"
@@ -29,3 +30,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [profile.release]
 strip = true
 lto = "thin"
+
+# ClearType-like text; see vendor/README.md.
+[patch.crates-io]
+i-slint-renderer-software = { path = "vendor/i-slint-renderer-software" }
