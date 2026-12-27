@@ -10,8 +10,17 @@ use sc_mcp::host::{self, HelperTurn};
 use sc_store::TaskRequest;
 
 const AGENT_EXITED: &str = "Agent exited";
+pub(crate) const APP_CLOSED_HELPER: &str = "SimpleCoding was closed while this helper was running.";
 pub(crate) const OLD_AGENT_SERVICE: &str =
     "Update the agent service on the VM to write to this helper.";
+
+/// Markerar lokala hjälpagenter som körde när appen stängdes eller kraschade som avbrutna,
+/// och låter deras rapportrader ligga kvar så att ledaren får besked vid start.
+pub(crate) fn recover_startup(store: &Store) {
+    let _ = store.reset_running();
+    let _ = store.fail_local_running_tasks(APP_CLOSED_HELPER);
+    let _ = store.remove_task_requests(None);
+}
 
 /// Mappen för en hjälpagent som saknar chat. Uppgiftsraden kan vara synkad från en annan
 /// dator, så den får bara peka in i projektet eller på ett av våra egna worktrees.
@@ -190,7 +199,17 @@ impl App {
     }
 
     pub(crate) fn sync_task_counts(&mut self) -> bool {
-        let counts = self.store.task_counts().unwrap_or_default();
+        let mut counts = self.store.task_counts().unwrap_or_default();
+        for s in &self.sessions {
+            if let Target::Remote { name } = &s.target
+                && let Some(info) = self.remote.remote_session_info(name, s.id)
+                && (info.helper_total > 0 || info.helper_running > 0)
+            {
+                counts
+                    .entry(s.id)
+                    .or_insert((info.helper_total as usize, info.helper_running as usize));
+            }
+        }
         if counts != self.task_counts {
             self.chat_helpers
                 .reconcile_counts(&self.task_counts, &counts);
@@ -218,6 +237,9 @@ impl App {
     pub(crate) fn poll_helpers(&mut self) {
         if self.sync_task_counts() {
             self.refresh_sidebar();
+            if self.current.is_some() {
+                self.show_chat();
+            }
         }
     }
 
@@ -419,7 +441,7 @@ impl App {
         }
         self.sync_task_counts();
         self.refresh_sidebar();
-        if self.current == Some(id) {
+        if self.current == Some(id) || self.current == Some(parent.id) {
             self.show_chat();
         }
     }
@@ -451,13 +473,22 @@ impl App {
         true
     }
 
-    /// Ledaren är slut: dess hjälpagenter stoppas. Turer som användaren startat får gå klart.
-    pub(crate) fn end_helpers(&mut self, leader: Uuid) {
+    /// Stoppar en lokal ledarchats hjälpagenter (t.ex. när användaren stoppar chatten).
+    /// Turer som användaren startat får gå klart. Returnerar `true` om något stoppades.
+    pub(crate) fn end_helpers(&mut self, leader: Uuid) -> bool {
+        if self
+            .session(leader)
+            .is_some_and(|s| s.target != Target::Local)
+        {
+            return false;
+        }
+        let mut stopped = false;
         let mut keep = Vec::new();
         for id in self.helpers_of(leader) {
             match self.helper_turns.get_mut(&id) {
                 Some(turn) if turn.from_leader => {
                     turn.stopping(AGENT_EXITED);
+                    stopped = true;
                     if let Some(run) = self.runs.get(&id) {
                         run.ctl.cancel();
                     }
@@ -466,15 +497,25 @@ impl App {
                 _ => {}
             }
         }
+        if self.store.has_running_tasks(leader).unwrap_or(false)
+            || self.store.active_task_requests(leader).unwrap_or(0) > 0
+        {
+            stopped = true;
+        }
         let _ = self
             .store
             .fail_running_tasks_except(leader, AGENT_EXITED, &keep);
         let _ = self.store.remove_task_requests(Some(leader));
+        let _ = self.store.clear_task_reports(leader);
+        self.report_attempts.remove(&leader);
+        stopped
     }
 
     /// Glömmer hjälpagenterna till en chat som tas bort.
     pub(crate) fn forget_helpers(&mut self, parent: Uuid) {
         let _ = self.store.remove_task_requests(Some(parent));
+        let _ = self.store.clear_task_reports(parent);
+        self.report_attempts.remove(&parent);
         for id in self.helpers_of(parent) {
             if let Some(run) = self.runs.remove(&id) {
                 run.ctl.cancel();

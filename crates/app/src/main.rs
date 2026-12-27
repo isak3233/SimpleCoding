@@ -69,9 +69,7 @@ fn main() -> anyhow::Result<()> {
     let store_path = delegation::db_path();
     let store = sc_store::Store::open(&store_path)
         .map_err(|e| anyhow::anyhow!("could not open {}: {e}", store_path.display()))?;
-    let _ = store.reset_running();
-    let _ = store.fail_local_running_tasks("App restarted");
-    let _ = store.remove_task_requests(None);
+    app::helpers::recover_startup(&store);
     let (config, config_error) = match sc_core::config::load() {
         Ok(c) => (c, None),
         Err(e) => (Default::default(), Some(format!("{e:#}"))),
@@ -120,8 +118,9 @@ fn main() -> anyhow::Result<()> {
     agents::fetch_models();
     sc_adapters::update::keep_current(agents::fetch_models);
     with_app(remote::reattach);
-    // Förfallna lokala väckningar körs direkt vid start.
+    // Förfallna lokala väckningar och hjälparrapporter körs direkt vid start.
     with_app(App::poll_wakeups);
+    with_app(App::poll_helper_reports);
 
     let tasks_timer = slint::Timer::default();
     tasks_timer.start(

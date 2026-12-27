@@ -3490,7 +3490,8 @@ echo '{"type":"result","is_error":false,"usage":{}}'
             .any(|m| m.role == Role::User && m.body == "more")
     );
 
-    // Ledaren tar sina egna hjälpagenter, men inte en tur som användaren startat.
+    // En ledare som blir klar (Done) låter sina hjälpagenter fortsätta.
+    // Bara ett stopp (Cancelled) stoppar ledarens egna hjälpagenter, men inte användarens tur.
     app.select_task(helper);
     app.send("SOV");
     let call = delegate("SOV", 0);
@@ -3503,6 +3504,12 @@ echo '{"type":"result","is_error":false,"usage":{}}'
     app.on_output(
         chat.id,
         sc_adapters::process::RunOutput::Exit(RunStatus::Done),
+    );
+    assert!(app.has_run(third));
+    assert_eq!(app.store.task(third)?.unwrap().status, RunStatus::Running);
+    app.on_output(
+        chat.id,
+        sc_adapters::process::RunOutput::Exit(RunStatus::Cancelled),
     );
     pump(&mut app, &|app| !app.has_run(third));
     let cancelled = app.store.task(third)?.unwrap();

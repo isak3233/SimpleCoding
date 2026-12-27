@@ -199,7 +199,7 @@ impl App {
         if self.runs.contains_key(&id) {
             self.enqueue_from(id, text, sc_core::queue::Source::User, true);
         } else {
-            self.start_turn_from(id, &text, &text, true);
+            self.start_turn_from(id, &text, &text, true, true);
         }
     }
     /// Turen räknas som telefonens, även om användaren skrev meddelandet.
@@ -224,7 +224,9 @@ impl App {
         if let (Some((i, item)), _) = taken {
             let item_id = item.id;
             let before_msg_count = self.transcript(id).items.len();
-            self.start_turn_from(id, &item.text, &item.text, item.from_phone);
+            let from_user = item.source == sc_core::queue::Source::User
+                && !item.text.starts_with(sc_core::chat_link::INCOMING_PREFIX);
+            self.start_turn_from(id, &item.text, &item.text, item.from_phone, from_user);
             if !self.runs.contains_key(&id) {
                 self.queued.entry(id).or_default().0.insert(i, item);
                 crate::chat_link::notify_queued_failed(self, id, item_id, before_msg_count);

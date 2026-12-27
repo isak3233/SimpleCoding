@@ -666,7 +666,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
 }
 
 /// En anslutning utan daemon: testet läser det som skulle skickas.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn connect_for_test(app: &mut App, name: &str) -> mpsc::Receiver<ClientMsg> {
     let (tx, rx) = mpsc::channel();
     let tunnel = Tunnel {
@@ -1215,7 +1215,7 @@ pub(crate) fn reports_activity(app: &App, name: &str) -> bool {
     !app.remote.connections[name].activity.is_off()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn handle_for_test(app: &mut App, name: &str, msg: ServerMsg) {
     handle(app, name, msg);
 }
@@ -1314,10 +1314,11 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     }
                     Ok(None) => {
                         if !app.has_run(info.session_id)
-                            && app
-                                .store
-                                .has_running_tasks(info.session_id)
-                                .unwrap_or(false)
+                            && (info.helper_running > 0
+                                || app
+                                    .store
+                                    .has_running_tasks(info.session_id)
+                                    .unwrap_or(false))
                             && import::belongs_to(&app.store, name, info.session_id, None)
                                 .unwrap_or(false)
                             && let Some(c) = app.remote.connections.get_mut(name)
@@ -1347,6 +1348,12 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                         != was_archived
                 {
                     app.remote.imported = true;
+                }
+            }
+            if app.sync_task_counts() {
+                app.refresh_sidebar();
+                if app.current_session().is_some() {
+                    app.show_chat();
                 }
             }
             app.show_footer();
@@ -1405,6 +1412,12 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                 }
                 if app.sync_task_counts() {
                     app.refresh_sidebar();
+                    if app
+                        .current_session()
+                        .is_some_and(|s| s.id == task.session_id)
+                    {
+                        app.show_chat();
+                    }
                 }
                 if task.status != sc_core::RunStatus::Running {
                     crate::sync::start_with(app, true);
@@ -1743,6 +1756,7 @@ fn output(app: &mut App, name: &str, id: Uuid, seq: u64, out: RunOutput) -> sc_s
             && app.may_notify(id)
             && let Some(status) = exit
             && app.queued.get(&id).is_none_or(|q| q.is_empty())
+            && !(status == sc_core::RunStatus::Done && app.suppresses_done_notice(id, false))
         {
             crate::desktop::notify_run(app, id, status);
         }
