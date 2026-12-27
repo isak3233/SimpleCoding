@@ -109,7 +109,9 @@ CREATE TABLE IF NOT EXISTS task_reports (
     session_id TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
-    retry_after INTEGER NOT NULL DEFAULT 0
+    retry_after INTEGER NOT NULL DEFAULT 0,
+    status TEXT,
+    result TEXT
 );
 CREATE INDEX IF NOT EXISTS task_reports_by_session ON task_reports(session_id);
 CREATE TRIGGER IF NOT EXISTS clear_task_report_on_task_delete
@@ -121,7 +123,7 @@ END;
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
 /// `owned` synkas aldrig: raden skapades eller togs över på den här datorn, se `sync`.
-const ADDED_COLUMNS: [(&str, &str, &str); 9] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 11] = [
     ("projects", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -135,6 +137,8 @@ const ADDED_COLUMNS: [(&str, &str, &str); 9] = [
         "continue_on_reset",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("task_reports", "status", "TEXT"),
+    ("task_reports", "result", "TEXT"),
 ];
 
 /// Tokens per leverantör och modell under en period.
@@ -760,6 +764,93 @@ impl Store {
         Ok(())
     }
 
+    /// Sparar en avslutad tur som ledaren beställt och låser dess status och resultat i
+    /// rapportraden i samma transaktion, så att en följdfråga från användaren inte skriver över dem.
+    pub fn finish_leader_task(&self, t: &Task) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO tasks (id, session_id, provider, model, prompt, workdir, worktree, status,
+                 result, log, created_at, updated_at, dirty)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1)
+             ON CONFLICT(id) DO UPDATE SET status=?8, result=?9, log=?10, worktree=?7,
+                 updated_at=?12, dirty=1",
+            params![
+                t.id.to_string(),
+                t.session_id.to_string(),
+                t.provider.id(),
+                t.model,
+                t.prompt,
+                t.workdir,
+                t.worktree,
+                t.status.id(),
+                t.result,
+                t.log,
+                t.created_at,
+                t.updated_at
+            ],
+        )?;
+        if t.status != RunStatus::Running {
+            tx.execute(
+                "UPDATE task_reports SET status=?2, result=?3
+                 WHERE task_id=?1 AND status IS NULL",
+                params![t.id.to_string(), t.status.id(), t.result],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Startar en följdfråga från användaren i en hjälpagents chat. Om uppgiften har ett
+    /// osparat slutresultat i `task_reports` sparas det först i samma transaktion.
+    pub fn start_follow_up_task(&self, id: Uuid) -> Result<Option<Task>> {
+        let tx = self.0.unchecked_transaction()?;
+        let Some(mut task) = tx
+            .query_row(
+                &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
+                [id.to_string()],
+                task_row,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if task.status != RunStatus::Running {
+            tx.execute(
+                "UPDATE task_reports SET status=?2, result=?3
+                 WHERE task_id=?1 AND status IS NULL",
+                params![task.id.to_string(), task.status.id(), task.result],
+            )?;
+        }
+        task.status = RunStatus::Running;
+        task.result.clear();
+        task.updated_at = sc_core::now_millis().max(task.updated_at + 1);
+        tx.execute(
+            "UPDATE tasks SET status=?2, result=?3, updated_at=?4, dirty=1 WHERE id=?1",
+            params![
+                task.id.to_string(),
+                task.status.id(),
+                task.result,
+                task.updated_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(task))
+    }
+
+    /// Sparat slutresultat i rapportraden för en uppgift, om ledarens tur är avslutad.
+    pub fn task_report_snapshot(&self, task_id: Uuid) -> Result<Option<(RunStatus, String)>> {
+        self.0
+            .query_row(
+                "SELECT status, result FROM task_reports WHERE task_id=?1 AND status IS NOT NULL",
+                [task_id.to_string()],
+                |r| {
+                    let status: String = r.get(0)?;
+                    let result: Option<String> = r.get(1)?;
+                    Ok((RunStatus::from_id(&status), result.unwrap_or_default()))
+                },
+            )
+            .optional()
+    }
+
     pub fn task(&self, id: Uuid) -> Result<Option<Task>> {
         self.0
             .query_row(
@@ -1040,13 +1131,22 @@ impl Store {
             .collect::<Vec<_>>()
             .join(", ");
         let mut q = self.0.prepare(&format!(
-            "SELECT {cols}, r.session_id, r.retry_after
+            "SELECT {cols}, r.session_id, r.retry_after, r.status, r.result
              FROM task_reports r
              JOIN tasks t ON t.id = r.task_id
              ORDER BY t.created_at ASC, t.id ASC"
         ))?;
         let rows: Vec<(Uuid, i64, Task)> = q
-            .query_map([], |r| Ok((uuid_col(r, 12)?, r.get(13)?, task_row(r)?)))?
+            .query_map([], |r| {
+                let mut task = task_row(r)?;
+                if let Some(status) = r.get::<_, Option<String>>(14)? {
+                    task.status = RunStatus::from_id(&status);
+                }
+                if let Some(result) = r.get::<_, Option<String>>(15)? {
+                    task.result = result;
+                }
+                Ok((uuid_col(r, 12)?, r.get(13)?, task))
+            })?
             .collect::<Result<_>>()?;
 
         let mut order: Vec<Uuid> = Vec::new();
@@ -1123,15 +1223,30 @@ impl Store {
         Ok(max_attempts)
     }
 
-    /// Antal orapporterade hjälpagenter för en ledarchat som fortfarande kör.
+    /// Antal orapporterade hjälpagenter för en ledarchat som fortfarande kör sin beställda tur.
     pub fn waiting_helpers(&self, session_id: Uuid) -> Result<usize> {
         self.0.query_row(
             "SELECT COUNT(*) FROM task_reports r
              JOIN tasks t ON t.id = r.task_id
-             WHERE r.session_id=?1 AND t.status='running'",
+             WHERE r.session_id=?1 AND r.status IS NULL AND t.status='running'",
             [session_id.to_string()],
             |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
         )
+    }
+
+    /// Antal orapporterade hjälpagenter som kör sin beställda tur, grupperat per ledarchat.
+    pub fn waiting_helper_counts(&self) -> Result<std::collections::HashMap<Uuid, usize>> {
+        let mut q = self.0.prepare(
+            "SELECT r.session_id, COUNT(*)
+             FROM task_reports r
+             JOIN tasks t ON t.id = r.task_id
+             WHERE r.status IS NULL AND t.status='running'
+             GROUP BY r.session_id",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok((uuid_col(r, 0)?, r.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        rows.collect()
     }
 
     // ---- Schemalagda väckningar ----
@@ -2853,6 +2968,112 @@ pub(crate) mod tests {
         assert_eq!(loaded.title, "Renamed");
         assert_eq!(loaded.created_by, Some(creator_id));
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_report_snapshot_migrates_survives_follow_up_and_excludes_from_waiting() {
+        let dir = std::env::temp_dir().join(format!("sc-report-snap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+
+        // 1. Gammal databas utan `status`/`result` på `task_reports` migreras vid `Store::open`.
+        let leader_id = {
+            let store = Store::open(&path).unwrap();
+            let (_, session) = sample(&store);
+            store
+                .0
+                .execute_batch(
+                    "DROP TABLE task_reports;
+                     CREATE TABLE task_reports (
+                         task_id TEXT PRIMARY KEY,
+                         session_id TEXT NOT NULL,
+                         created_at INTEGER NOT NULL,
+                         attempts INTEGER NOT NULL DEFAULT 0,
+                         retry_after INTEGER NOT NULL DEFAULT 0
+                     );",
+                )
+                .unwrap();
+            session.id
+        };
+        let store = Store::open(&path).unwrap();
+
+        // 2. Två hjälpagenter: t1 avslutar ledarens tur och får en följdfråga medan t2 kör.
+        let mut t1 = sample_task(leader_id, RunStatus::Running, 100);
+        let mut t2 = sample_task(leader_id, RunStatus::Running, 200);
+        for t in [&t1, &t2] {
+            store.upsert_task(t).unwrap();
+            store.add_task_request(&sample_request(t)).unwrap();
+        }
+        assert_eq!(store.waiting_helpers(leader_id).unwrap(), 2);
+        assert_eq!(
+            store.waiting_helper_counts().unwrap().get(&leader_id),
+            Some(&2)
+        );
+
+        t1.status = RunStatus::Done;
+        t1.result = "leader answer".into();
+        t1.updated_at += 1;
+        store.finish_leader_task(&t1).unwrap();
+        assert_eq!(
+            store.task_report_snapshot(t1.id).unwrap(),
+            Some((RunStatus::Done, "leader answer".into()))
+        );
+
+        // Användarens följdfråga sätter t1 tillbaka till Running och tömmer tasks.result.
+        let follow = store.start_follow_up_task(t1.id).unwrap().unwrap();
+        assert_eq!(follow.status, RunStatus::Running);
+        assert_eq!(follow.result, "");
+        // t1 har sparat snapshot: bara t2 räknas som väntande, men båda syns i task_counts.
+        assert_eq!(store.waiting_helpers(leader_id).unwrap(), 1);
+        assert_eq!(
+            store.waiting_helper_counts().unwrap().get(&leader_id),
+            Some(&1)
+        );
+        assert_eq!(store.task_counts().unwrap().get(&leader_id), Some(&(2, 2)));
+        assert!(store.due_task_reports(1000).unwrap().is_empty());
+
+        // När t2 blir klar blockerar INTE t1:s pågående följdfråga leveransen, och ledaren
+        // får t1:s sparade svar.
+        t2.status = RunStatus::Done;
+        t2.result = "sibling answer".into();
+        t2.updated_at += 1;
+        store.finish_leader_task(&t2).unwrap();
+        assert_eq!(store.waiting_helpers(leader_id).unwrap(), 0);
+        assert!(
+            !store
+                .waiting_helper_counts()
+                .unwrap()
+                .contains_key(&leader_id)
+        );
+        let due = store.due_task_reports(1000).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, leader_id);
+        assert_eq!(due[0].1.len(), 2);
+        assert_eq!(due[0].1[0].id, t1.id);
+        assert_eq!(due[0].1[0].status, RunStatus::Done);
+        assert_eq!(due[0].1[0].result, "leader answer");
+        assert_eq!(due[0].1[1].id, t2.id);
+        assert_eq!(due[0].1[1].result, "sibling answer");
+
+        // Även om följdfrågan avslutas med ett annat resultat behåller rapporten ledarens svar.
+        let mut follow_done = store.task(t1.id).unwrap().unwrap();
+        follow_done.status = RunStatus::Error;
+        follow_done.result = "follow-up failed".into();
+        follow_done.updated_at += 1;
+        store.upsert_task(&follow_done).unwrap();
+        let due = store.due_task_reports(1000).unwrap();
+        assert_eq!(due[0].1[0].status, RunStatus::Done);
+        assert_eq!(due[0].1[0].result, "leader answer");
+
+        // Rapporterad uppgift med ny följdfråga räknas inte i waiting_helpers / waiting_helper_counts.
+        store.complete_task_reports(&[t1.id, t2.id]).unwrap();
+        store.start_follow_up_task(t2.id).unwrap();
+        assert_eq!(store.waiting_helpers(leader_id).unwrap(), 0);
+        assert!(store.waiting_helper_counts().unwrap().is_empty());
+        assert_eq!(store.task_counts().unwrap().get(&leader_id), Some(&(2, 1)));
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

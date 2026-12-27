@@ -175,7 +175,7 @@ pub(super) fn counts(live: &[Task], synced: Option<&sync::Marks>) -> (usize, usi
 /// the chat, else what we have loaded. Older ones send no counts.
 pub(super) fn shown_counts(s: &SessionInfo, stale: bool, loaded: (usize, usize)) -> (usize, usize) {
     if loaded.0 == 0 || (stale && s.helper_total > 0) {
-        (s.helper_total as usize, s.helper_running as usize)
+        (s.helper_total as usize, s.active_helpers() as usize)
     } else {
         loaded
     }
@@ -998,7 +998,13 @@ mod tests {
 
         // Stopp skickar Cancel trots att chatten själv inte kör.
         t.a.stop_chat(&t.w);
-        assert_eq!(t.sent(), [ClientMsg::Cancel { session_id: id }]);
+        assert_eq!(
+            t.sent(),
+            [ClientMsg::Cancel {
+                session_id: id,
+                wakeup_only: false,
+            }]
+        );
 
         // Textfältet skickar direkt som en vanlig tur (inte köat).
         let sent = t.send("Continue now");
@@ -1070,5 +1076,34 @@ mod tests {
             .unwrap();
         assert!(!row.active);
         assert_eq!(row.waiting_label, "");
+    }
+
+    #[test]
+    fn running_follow_up_keeps_helper_counts_without_waiting_state() {
+        let mut t = Test::on_vm(RunStatus::Done);
+        let id = t.parent.session_id;
+        let mut s = t.parent.clone();
+        s.running = false;
+        s.helper_total = 1;
+        s.helper_running = 0;
+        s.helper_active = 1;
+        t.get(ServerMsg::Sessions {
+            can_create_chat: false,
+            sessions: vec![s],
+            deleted: vec![],
+        });
+        let rows = t.w.get_rows();
+        let row = (0..rows.row_count())
+            .filter_map(|i| rows.row_data(i))
+            .find(|r| r.kind == "chat" && r.id == id.to_string().as_str())
+            .unwrap();
+        assert_eq!(row.waiting_label, "");
+        assert_eq!(row.helper_total, 1);
+        assert_eq!(row.helper_running, 1);
+        assert_eq!(row.helper_summary, "1 running");
+
+        t.a.open_chat(&t.w, id);
+        assert_eq!(t.w.get_waiting_helpers(), 0);
+        assert_eq!(t.w.get_waiting_label(), "");
     }
 }

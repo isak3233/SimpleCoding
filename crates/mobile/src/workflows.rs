@@ -469,7 +469,10 @@ impl App {
 
     fn wf_cancel_ai(&mut self, w: &Phone) {
         if let Some(run) = self.wf.ai_run.take() {
-            self.send(ClientMsg::Cancel { session_id: run.id });
+            self.send(ClientMsg::Cancel {
+                session_id: run.id,
+                wakeup_only: false,
+            });
         }
         w.set_wf_ai_busy(false);
     }

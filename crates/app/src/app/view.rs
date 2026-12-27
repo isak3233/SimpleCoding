@@ -322,7 +322,8 @@ impl App {
         w.set_deleting_chat_running(
             self.has_run(id)
                 || self.helper_run_owner(id).is_some()
-                || self.is_waiting_for_helpers(id),
+                || self.is_waiting_for_helpers(id)
+                || self.task_counts_for(id).1 > 0,
         );
         w.set_deleting_chat(id.to_string().into());
     }

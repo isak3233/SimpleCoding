@@ -170,6 +170,7 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
         archived_at: None,
         helper_total: 0,
         helper_running: 0,
+        helper_active: 0,
         effort: None,
         workflow: None,
         used_model: None,
@@ -1227,7 +1228,10 @@ impl App {
                     session_id,
                 }
             } else {
-                ClientMsg::Cancel { session_id }
+                ClientMsg::Cancel {
+                    session_id,
+                    wakeup_only: false,
+                }
             });
         }
     }
@@ -1342,6 +1346,7 @@ impl App {
                 let mut ro = Chat::new(s, None, None);
                 ro.info.running = false;
                 ro.info.helper_running = 0;
+                ro.info.helper_active = 0;
                 ro.items = items;
                 ro.dirty_from = 0;
                 w.set_chat_archived(archived);
@@ -1717,6 +1722,7 @@ impl App {
                         } else if c.helper.is_none() {
                             c.info.running = false;
                             c.info.helper_running = 0;
+                            c.info.helper_active = 0;
                             changed = true;
                         }
                     }
@@ -1876,6 +1882,7 @@ impl App {
                         } else if c.helper.is_none() {
                             c.info.running = false;
                             c.info.helper_running = 0;
+                            c.info.helper_active = 0;
                         }
                         changed = true;
                     }

@@ -267,6 +267,7 @@ impl App {
             c.items = items;
             c.info.running = false;
             c.info.helper_running = 0;
+            c.info.helper_active = 0;
             c.dirty_from = 0;
             show_chat(w, &mut c);
         }

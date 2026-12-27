@@ -49,22 +49,30 @@ impl App {
         let _ = self.store.set_auto_quota_streak(id, 0);
     }
 
-    /// Användaren stoppade eller tog bort en lokal chat: avboka eventuell väckning.
+    /// Användaren stoppade, bytte agent, rensade eller tog bort en lokal chat: avboka
+    /// eventuell väckning och återställ kvotläget.
     pub(crate) fn cancel_local_wakeup(&mut self, id: Uuid) {
         self.bump_wakeup_gen(id);
         let _ = self.store.cancel_wakeup(id);
         let _ = self.store.clear_quota_state(id);
+        let _ = self.store.set_auto_quota_streak(id, 0);
+        if let Some(t) = self.transcripts.get_mut(&id) {
+            t.quota_hit = false;
+        }
         self.show_footer();
     }
 
     /// Avbokar eventuell väntande väckning för chatten (lokalt eller på VM:en).
     pub(crate) fn cancel_wakeup_for_chat(&mut self, id: Uuid) {
         if let Some(vm) = self.vm_of(id) {
-            // `Cancel` på en ledig chat avbokar väckningen och tolereras tyst av äldre daemoner.
+            // `wakeup_only: true` rör varken pågående tur eller hjälpagenter.
             crate::remote::queue_request(
                 self,
                 &vm,
-                sc_core::protocol::ClientMsg::Cancel { session_id: id },
+                sc_core::protocol::ClientMsg::Cancel {
+                    session_id: id,
+                    wakeup_only: true,
+                },
             );
         } else {
             self.cancel_local_wakeup(id);
@@ -81,11 +89,12 @@ impl App {
         self.poll_helper_reports_at(sc_core::now());
     }
 
-    /// Står chatten stoppad på kvotfel (väntar på kvotavläsning, återställning eller byte)?
+    /// Står chatten stoppad på kvotfel (väntar på kvotavläsning, återställning, tak eller byte)?
     pub(crate) fn is_quota_stopped(&self, id: Uuid) -> bool {
         self.transcripts.get(&id).is_some_and(|t| t.quota_hit)
             || self.store.quota_stop(id).ok().flatten().is_some()
             || self.store.pending_quota_safety(id).ok().flatten().is_some()
+            || self.store.auto_quota_streak(id) >= sc_core::wakeup::MAX_CONSECUTIVE_AUTO_QUOTA
     }
 
     /// Väntar chatten på svar på en fråga eller en plan? En automatisk tur skulle ta bort den.
@@ -249,11 +258,13 @@ impl App {
 
     /// Gemensam start av en automatisk lokal tur (schemalagd väckning eller hjälparrapport).
     /// Anroparen ansvarar för att slutföra väckningen/rapporten och eventuell kvotstatus.
+    /// Med `keep_paused` behålls en redan pausad kö pausad (som för hjälparrapporter).
     fn start_auto_turn(
         &mut self,
         session: &Session,
         shown: String,
         auto_resume: bool,
+        keep_paused: bool,
     ) -> Result<(), String> {
         let id = session.id;
         let prompt = if session.conversation_id.is_none() {
@@ -321,7 +332,16 @@ impl App {
                 _bridge_lease: bridge_lease,
             },
         );
-        self.hand_over(id);
+        if keep_paused {
+            if self.queued.get(&id).is_some_and(|q| !q.is_empty()) {
+                self.paused_queues.insert(id);
+            }
+        } else {
+            self.paused_queues.remove(&id);
+        }
+        if !self.paused_queues.contains(&id) {
+            self.hand_over(id);
+        }
         Ok(())
     }
 
@@ -345,7 +365,7 @@ impl App {
     fn start_wakeup_turn(&mut self, session: &Session, wakeup: &Wakeup, now: i64) {
         let id = session.id;
         let shown = resume_prompt(&wakeup.note);
-        match self.start_auto_turn(session, shown, true) {
+        match self.start_auto_turn(session, shown, true, false) {
             Ok(()) => {
                 let _ = self.store.complete_wakeup(id, HOST);
                 let _ = self.store.clear_quota_state(id);
@@ -384,7 +404,7 @@ impl App {
         let still_running = self.store.waiting_helpers(id).unwrap_or(0);
         let shown = sc_core::helper_report::prompt(tasks, still_running);
         let task_ids: Vec<Uuid> = tasks.iter().map(|t| t.id).collect();
-        match self.start_auto_turn(session, shown, false) {
+        match self.start_auto_turn(session, shown, false, true) {
             Ok(()) => {
                 let _ = self.store.complete_task_reports(&task_ids);
                 self.report_attempts.remove(&id);

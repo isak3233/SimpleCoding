@@ -1166,10 +1166,16 @@ impl Server {
         let deadline = Instant::now() + wait;
         let store = self.store()?;
         loop {
-            let task = store
+            let mut task = store
                 .task(id)?
                 .filter(|t| t.session_id == self.ctx.session_id)
                 .ok_or_else(|| anyhow::anyhow!("task {id} not found in this chat"))?;
+            if let Some((status, result)) = store.task_report_snapshot(id)? {
+                task.status = status;
+                task.result = result;
+                store.mark_task_reported(id)?;
+                return Ok(describe(&task));
+            }
             if task.status != RunStatus::Running {
                 store.mark_task_reported(id)?;
                 return Ok(describe(&task));

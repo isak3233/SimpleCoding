@@ -56,7 +56,7 @@ impl App {
     /// Lokala köade meddelanden som kommer att skickas automatiskt (inte pausade/fastnade köer).
     fn has_auto_local_queue(&self) -> bool {
         self.queued.iter().any(|(&id, q)| {
-            if q.is_empty() {
+            if q.is_empty() || self.paused_queues.contains(&id) {
                 return false;
             }
             let Some(session) = self.session(id) else {

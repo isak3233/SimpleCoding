@@ -200,24 +200,34 @@ impl App {
 
     pub(crate) fn sync_task_counts(&mut self) -> bool {
         let mut counts = self.store.task_counts().unwrap_or_default();
+        let mut waiting = self.store.waiting_helper_counts().unwrap_or_default();
         for s in &self.sessions {
-            if let Target::Remote { name } = &s.target
-                && let Some(info) = self.remote.remote_session_info(name, s.id)
-                && (info.helper_total > 0 || info.helper_running > 0)
-            {
-                counts
-                    .entry(s.id)
-                    .or_insert((info.helper_total as usize, info.helper_running as usize));
+            if let Target::Remote { name } = &s.target {
+                if let Some(info) = self.remote.remote_session_info(name, s.id) {
+                    let active = info.active_helpers() as usize;
+                    if info.helper_total > 0 || active > 0 {
+                        counts
+                            .entry(s.id)
+                            .or_insert((info.helper_total as usize, active));
+                    }
+                    if info.helper_running > 0 {
+                        waiting.insert(s.id, info.helper_running as usize);
+                    }
+                } else if let Some(&(_, running)) = counts.get(&s.id)
+                    && running > 0
+                {
+                    waiting.insert(s.id, running);
+                }
             }
         }
+        let changed = counts != self.task_counts || waiting != self.waiting_counts;
         if counts != self.task_counts {
             self.chat_helpers
                 .reconcile_counts(&self.task_counts, &counts);
             self.task_counts = counts;
-            true
-        } else {
-            false
         }
+        self.waiting_counts = waiting;
+        changed
     }
 
     pub fn toggle_chat_tasks(&mut self, id: Uuid) {
@@ -526,6 +536,7 @@ impl App {
             self.restart.remove(&id);
             let _ = crate::remote::outbox::clear(&self.store, id);
             self.queued.remove(&id);
+            self.paused_queues.remove(&id);
             self.save_queue(id);
             self.flows.remove(&id);
             self.transcripts.remove(&id);

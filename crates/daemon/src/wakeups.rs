@@ -47,12 +47,14 @@ impl Daemon {
         }
     }
 
-    /// Användaren stoppade eller raderade chatten: avboka eventuell väckning.
+    /// Användaren stoppade, bytte agent, rensade eller raderade chatten: avboka eventuell
+    /// väckning och återställ kvotläget.
     pub(super) fn cancel_wakeup_only(&self, id: Uuid) {
         self.bump_wakeup_gen(id);
         if let Some(store) = self.store() {
             let _ = store.cancel_wakeup(id);
             let _ = store.clear_quota_state(id);
+            let _ = store.set_auto_quota_streak(id, 0);
         }
     }
 
@@ -231,10 +233,11 @@ impl Daemon {
         AutoTarget::Ready(spec)
     }
 
-    /// Sant om chatten står stoppad på kvot eller väntar på kvotsäkerhetsnätet.
+    /// Sant om chatten står stoppad på kvot, väntar på kvotsäkerhetsnätet eller nått taket.
     pub(super) fn is_quota_stopped(&self, store: &Store, id: Uuid) -> bool {
         store.quota_stop(id).ok().flatten().is_some()
             || store.pending_quota_safety(id).ok().flatten().is_some()
+            || store.auto_quota_streak(id) >= sc_core::wakeup::MAX_CONSECUTIVE_AUTO_QUOTA
     }
 
     /// Gemensam start av en automatisk tur (schemalagd väckning eller hjälparrapport).

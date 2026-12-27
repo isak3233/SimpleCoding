@@ -21,7 +21,7 @@ impl App {
             s.title.as_str()
         };
         w.set_confirm_delete_title(title.into());
-        w.set_confirm_delete_running(s.running || s.helper_running > 0);
+        w.set_confirm_delete_running(s.running || s.active_helpers() > 0);
         w.set_confirm_delete(true);
         self.delete_asked = Some(id);
     }

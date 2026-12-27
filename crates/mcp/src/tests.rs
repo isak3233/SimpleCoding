@@ -1623,3 +1623,86 @@ fn create_chat_refuses_free_paths_unknown_fields_and_roundtrips_over_bridge() {
     assert!(text.contains("chat_id:"), "{text}");
     handle.join().unwrap();
 }
+
+#[test]
+fn get_task_result_returns_saved_snapshot_while_follow_up_is_running() {
+    use sc_adapters::process::RunOutput;
+    use sc_core::AgentEvent;
+
+    let work = tmp("snapshot-wait-for");
+    let (s, session) = hostless(&work, 0);
+    let store = Store::open(&s.ctx.db).unwrap();
+
+    // Skapa en delegerad uppgift och låt ledarens tur avslutas via HelperTurn::apply.
+    let task_id = Uuid::new_v4();
+    let now = sc_core::now_millis();
+    let task = Task {
+        id: task_id,
+        session_id: session,
+        provider: Provider::Claude,
+        model: None,
+        prompt: "inspect code".into(),
+        workdir: work.display().to_string(),
+        worktree: None,
+        status: RunStatus::Running,
+        result: String::new(),
+        log: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_task(&task).unwrap();
+    store
+        .add_task_request(&TaskRequest {
+            task_id,
+            spec: RunSpec {
+                continue_on_reset: None,
+                session_id: session,
+                provider: Provider::Claude,
+                model: None,
+                workdir: work.display().to_string(),
+                prompt: task.prompt.clone(),
+                resume: None,
+                yolo: false,
+                delegation: false,
+                effort: None,
+                instructions: None,
+                edits_only: false,
+                hidden: true,
+                mode: RunMode::Manual,
+            },
+            trusted: false,
+            timeout: Duration::from_secs(60),
+        })
+        .unwrap();
+
+    let mut leader_turn = host::HelperTurn::delegated(&store, task_id, Duration::from_secs(60))
+        .expect("delegated turn");
+    leader_turn.apply(
+        &store,
+        &RunOutput::Event(AgentEvent::Text {
+            text: "leader original result".into(),
+        }),
+    );
+    leader_turn.apply(&store, &RunOutput::Exit(RunStatus::Done));
+    store.remove_task_request(task_id).unwrap();
+
+    // Användaren startar en följdfråga i hjälpagenten (tasks.status blir Running och result töms).
+    let _follow_up = host::HelperTurn::follow_up(&store, task_id)
+        .unwrap()
+        .expect("follow-up turn");
+    let live_task = store.task(task_id).unwrap().unwrap();
+    assert_eq!(live_task.status, RunStatus::Running);
+    assert!(live_task.result.is_empty());
+
+    // `get_task_result` returnerar ändå det sparade resultatet och markerar uppgiften rapporterad.
+    let (text, is_error) = call(
+        &s,
+        "get_task_result",
+        json!({"task_id": task_id.to_string(), "wait_seconds": 0}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("status: done"), "{text}");
+    assert!(text.contains("leader original result"), "{text}");
+    assert!(store.task_report_snapshot(task_id).unwrap().is_none());
+    assert!(store.due_task_reports(sc_core::now()).unwrap().is_empty());
+}

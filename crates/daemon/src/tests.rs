@@ -297,7 +297,13 @@ fn run_survives_disconnect_and_cancel_stops_it() {
             after_seq: 0,
         },
     );
-    send(&mut ws, &ClientMsg::Cancel { session_id: id });
+    send(
+        &mut ws,
+        &ClientMsg::Cancel {
+            session_id: id,
+            wakeup_only: false,
+        },
+    );
     let start = std::time::Instant::now();
     let (_, status) = until_done(&mut ws);
     assert_eq!(status, RunStatus::Cancelled);
@@ -2083,7 +2089,13 @@ fn daemon_exit_cancels_only_main_chat_running_tasks_and_notifies_followers() {
         assert!(std::time::Instant::now() < until);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    send(&mut ws, &ClientMsg::Cancel { session_id: chat_a });
+    send(
+        &mut ws,
+        &ClientMsg::Cancel {
+            session_id: chat_a,
+            wakeup_only: false,
+        },
+    );
     let (_, status) = until_done(&mut ws);
     assert_eq!(status, RunStatus::Cancelled);
 
@@ -2611,6 +2623,7 @@ mod helper_chats {
             &mut ws,
             &ClientMsg::Cancel {
                 session_id: s.leader,
+                wakeup_only: false,
             },
         );
         // Klienten får en ny sessionslista med helper_running == 0.
@@ -3217,6 +3230,281 @@ mod helper_report_logic_tests {
                 ..
             } if message.contains("Helper report failed")
         )));
+    }
+
+    #[test]
+    fn cancel_wakeup_only_clears_wakeup_and_quota_without_stopping_run_or_helpers() {
+        let dir = tmp("cancel-wakeup-only");
+        let d = Daemon::new(&dir, None).unwrap();
+        let leader = seed_leader(&d, "/tmp");
+        let store = Store::open(&d.db_path).unwrap();
+        let now = sc_core::now();
+        let helper = add_task_with_report(&store, leader, RunStatus::Running, "/tmp");
+        store
+            .set_wakeup(leader, now + 600, "resume later", "agent", now)
+            .unwrap();
+        store
+            .set_quota_stop(
+                leader,
+                &QuotaStop {
+                    provider: Provider::Claude,
+                    model: None,
+                    reset_at: Some(now + 3600),
+                },
+            )
+            .unwrap();
+        store
+            .set_auto_quota_streak(leader, sc_core::wakeup::MAX_CONSECUTIVE_AUTO_QUOTA)
+            .unwrap();
+        let run = dummy_run();
+        let handle = run.handle.clone();
+        d.runs.lock().unwrap().insert(leader, run);
+
+        let mut rx = d.tx.subscribe();
+        d.cancel_with(leader, true);
+
+        assert!(store.wakeup(leader).unwrap().is_none());
+        assert!(store.quota_stop(leader).unwrap().is_none());
+        assert_eq!(store.auto_quota_streak(leader), 0);
+        assert!(!handle.is_cancelled(), "wakeup_only får inte stoppa turen");
+        assert_eq!(
+            store.task(helper.id).unwrap().unwrap().status,
+            RunStatus::Running,
+            "wakeup_only får inte stoppa hjälpagenter"
+        );
+        assert_eq!(store.active_task_requests(leader).unwrap(), 1);
+        assert_eq!(store.waiting_helpers(leader).unwrap(), 1);
+        assert!(matches!(rx.try_recv(), Ok(ServerMsg::Sessions { .. })));
+
+        // Riktigt Stopp (`wakeup_only: false`) stoppar både tur och hjälpagenter.
+        d.cancel_with(leader, false);
+        assert!(handle.is_cancelled());
+        assert_eq!(
+            store.task(helper.id).unwrap().unwrap().status,
+            RunStatus::Cancelled
+        );
+        assert_eq!(store.active_task_requests(leader).unwrap(), 0);
+        assert_eq!(store.waiting_helpers(leader).unwrap(), 0);
+        d.runs.lock().unwrap().remove(&leader);
+    }
+
+    #[test]
+    fn delete_session_keep_history_stops_helpers_and_preserves_histories() {
+        let dir = tmp("delete-keep-history-helpers");
+        let d = Daemon::new(&dir, None).unwrap();
+        let leader = seed_leader(&d, "/tmp");
+        let store = Store::open(&d.db_path).unwrap();
+        let helper = add_task_with_report(&store, leader, RunStatus::Running, "/tmp");
+
+        // Lägg in historik för både ledaren och hjälpagenten samt en pågående hjälparkörning.
+        d.emit(leader, Provider::Claude, |seq| ServerMsg::Event {
+            at: 100,
+            session_id: leader,
+            seq,
+            event: AgentEvent::User {
+                during_work: false,
+                text: "leader prompt".into(),
+            },
+        });
+        d.emit(helper.id, Provider::Claude, |seq| ServerMsg::Event {
+            at: 101,
+            session_id: helper.id,
+            seq,
+            event: AgentEvent::Text {
+                text: "helper progress".into(),
+            },
+        });
+        let helper_run = dummy_run();
+        let helper_handle = helper_run.handle.clone();
+        d.runs.lock().unwrap().insert(helper.id, helper_run);
+        let turn = sc_mcp::host::HelperTurn::delegated(
+            &store,
+            helper.id,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        d.helpers.lock().unwrap().insert(helper.id, turn);
+
+        d.delete_session(leader, true).unwrap();
+
+        assert!(helper_handle.is_cancelled());
+        assert!(!d.helpers.lock().unwrap().contains_key(&helper.id));
+        let task = store.task(helper.id).unwrap().unwrap();
+        assert_eq!(task.status, RunStatus::Cancelled);
+        assert_eq!(task.result, "Chat deleted");
+        assert_eq!(store.active_task_requests(leader).unwrap(), 0);
+        assert!(store.due_task_reports(sc_core::now()).unwrap().is_empty());
+        // Med keep_history=true behålls både ledarens och hjälpagentens historik samt sessionen i store.
+        assert!(!store.session_deleted(leader).unwrap());
+        assert!(!d.log.lock().unwrap().after(leader, 0).is_empty());
+        assert!(!d.log.lock().unwrap().after(helper.id, 0).is_empty());
+        d.runs.lock().unwrap().remove(&helper.id);
+    }
+
+    #[test]
+    fn loop_limit_streak_blocks_report_until_user_acts() {
+        let dir = tmp("loop-limit-report");
+        let d = Daemon::new(&dir, None).unwrap();
+        let missing = dir.join("missing").display().to_string();
+        let leader = seed_leader(&d, &missing);
+        let store = Store::open(&d.db_path).unwrap();
+        let task = add_task_with_report(&store, leader, RunStatus::Done, &missing);
+        let now = sc_core::now();
+
+        // Nå LoopLimitReached via apply_quota_safety_net (som anropar clear_quota_state).
+        store
+            .set_auto_quota_streak(leader, sc_core::wakeup::MAX_CONSECUTIVE_AUTO_QUOTA - 1)
+            .unwrap();
+        let job = PendingQuotaSafety {
+            provider: Provider::Claude,
+            auto_resume: true,
+            turn_limits: Vec::new(),
+            model: None,
+            attempts: 0,
+            next_at: 0,
+        };
+        assert_eq!(
+            store.apply_quota_safety_net(leader, &job, true, &[], now),
+            sc_core::wakeup::QuotaResumeOutcome::LoopLimitReached
+        );
+        assert!(store.quota_stop(leader).unwrap().is_none());
+        assert!(d.is_quota_stopped(&store, leader));
+
+        d.poll_task_reports_at(now);
+        assert_eq!(d.report_attempts(&[task.id]), 0);
+
+        // Agentbyte/rensning (wakeup_only cancel) återställer räknaren så att rapporter släpps fram.
+        d.cancel_with(leader, true);
+        assert!(!d.is_quota_stopped(&store, leader));
+        d.poll_task_reports_at(now);
+        assert_eq!(d.report_attempts(&[task.id]), 1);
+
+        // Även användarmeddelande återställer räknaren.
+        store
+            .set_auto_quota_streak(leader, sc_core::wakeup::MAX_CONSECUTIVE_AUTO_QUOTA)
+            .unwrap();
+        assert!(d.is_quota_stopped(&store, leader));
+        d.user_intervened(leader);
+        assert!(!d.is_quota_stopped(&store, leader));
+    }
+
+    #[test]
+    fn session_info_helper_running_excludes_reported_follow_up_but_keeps_helper_active() {
+        let dir = tmp("session-info-followup");
+        let d = Daemon::new(&dir, None).unwrap();
+        let leader = seed_leader(&d, "/tmp");
+        let store = Store::open(&d.db_path).unwrap();
+
+        // Avslutad och redan rapporterad uppgift som användaren skickar följdfråga till.
+        let mut reported = add_task_with_report(&store, leader, RunStatus::Done, "/tmp");
+        reported.result = "done".into();
+        store.finish_leader_task(&reported).unwrap();
+        store.mark_task_reported(reported.id).unwrap();
+        store.start_follow_up_task(reported.id).unwrap();
+
+        let ServerMsg::Sessions { sessions, .. } = d.sessions_msg() else {
+            panic!("no sessions");
+        };
+        let info = sessions.iter().find(|s| s.session_id == leader).unwrap();
+        assert_eq!(info.helper_total, 1);
+        assert_eq!(info.helper_running, 0);
+        assert_eq!(info.helper_active, 1);
+        assert_eq!(info.active_helpers(), 1);
+    }
+
+    #[test]
+    fn unanswered_since_handles_text_deltas_and_antigravity_plan() {
+        let dir = tmp("unanswered-deltas-plan");
+        let d = Daemon::new(&dir, None).unwrap();
+        let missing = dir.join("missing").display().to_string();
+        let leader = seed_leader(&d, &missing);
+        let store = Store::open(&d.db_path).unwrap();
+        let task = add_task_with_report(&store, leader, RunStatus::Done, &missing);
+        let t0 = 1_700_000_000i64;
+
+        // 1. Fråga uppdelad över flera TextDelta-händelser (som Antigravity skickar).
+        d.emit(leader, Provider::Antigravity, |seq| ServerMsg::Event {
+            at: t0,
+            session_id: leader,
+            seq,
+            event: AgentEvent::User {
+                during_work: false,
+                text: "ask me".into(),
+            },
+        });
+        for (i, chunk) in ["Need choice:\n```ques", "tions\n[]\n```"]
+            .into_iter()
+            .enumerate()
+        {
+            d.emit(leader, Provider::Antigravity, |seq| ServerMsg::Event {
+                at: t0 + 1 + i as i64,
+                session_id: leader,
+                seq,
+                event: AgentEvent::TextDelta { text: chunk.into() },
+            });
+        }
+        assert_eq!(d.log.lock().unwrap().unanswered_since(leader), Some(t0 + 2));
+
+        // Håller rapporten under QUESTION_HOLD_SECS men släpper efteråt.
+        d.poll_task_reports_at(t0 + 2 + 100);
+        assert_eq!(d.report_attempts(&[task.id]), 0);
+        d.poll_task_reports_at(t0 + 2 + 30 * 60);
+        assert_eq!(d.report_attempts(&[task.id]), 1);
+
+        // 2. Avslutad Antigravity-tur i RunMode::Plan håller rapporten som en färdig plan.
+        let mut agy = spec("make a plan");
+        agy.provider = Provider::Antigravity;
+        agy.mode = RunMode::Plan;
+        agy.workdir = missing.clone();
+        let plan_leader = agy.session_id;
+        d.log.lock().unwrap().record_start(&agy).unwrap();
+        let project = Project::new(&missing, Target::Local);
+        store.upsert_project(&project).unwrap();
+        let mut session = Session::new(&project, Provider::Antigravity);
+        session.id = plan_leader;
+        session.mode = RunMode::Plan;
+        store.upsert_session(&session).unwrap();
+        let plan_task = add_task_with_report(&store, plan_leader, RunStatus::Done, &missing);
+
+        d.emit(plan_leader, Provider::Antigravity, |seq| ServerMsg::Event {
+            at: t0,
+            session_id: plan_leader,
+            seq,
+            event: AgentEvent::User {
+                during_work: false,
+                text: "plan it".into(),
+            },
+        });
+        d.emit(plan_leader, Provider::Antigravity, |seq| ServerMsg::Event {
+            at: t0 + 5,
+            session_id: plan_leader,
+            seq,
+            event: AgentEvent::TextDelta {
+                text: "1. Do X\n2. Do Y".into(),
+            },
+        });
+        d.emit(plan_leader, Provider::Antigravity, |seq| ServerMsg::Done {
+            at: t0 + 10,
+            session_id: plan_leader,
+            seq,
+            status: RunStatus::Done,
+        });
+        assert_eq!(
+            d.log.lock().unwrap().unanswered_since(plan_leader),
+            Some(t0 + 10)
+        );
+        d.poll_task_reports_at(t0 + 10 + 60);
+        assert_eq!(d.report_attempts(&[plan_task.id]), 0);
+
+        // Byte till Manual (t.ex. Carry out plan) släpper planen direkt.
+        d.log
+            .lock()
+            .unwrap()
+            .set_mode(plan_leader, RunMode::Manual)
+            .unwrap();
+        assert_eq!(d.log.lock().unwrap().unanswered_since(plan_leader), None);
+        d.poll_task_reports_at(t0 + 10 + 60);
+        assert_eq!(d.report_attempts(&[plan_task.id]), 1);
     }
 }
 
@@ -4522,6 +4810,7 @@ mod chat_link_tests {
             used_effort: None,
             helper_total: 0,
             helper_running: 0,
+            helper_active: 0,
         }
     }
 

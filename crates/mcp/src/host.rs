@@ -74,14 +74,9 @@ impl HelperTurn {
 
     /// Användaren skriver i en avslutad hjälpagents chat: uppgiften kör igen.
     pub fn follow_up(store: &Store, id: Uuid) -> sc_store::Result<Option<HelperTurn>> {
-        let Some(mut task) = store.task(id)? else {
-            return Ok(None);
-        };
-        task.status = RunStatus::Running;
-        task.result.clear();
-        task.updated_at = sc_core::now_millis().max(task.updated_at + 1);
-        store.upsert_task(&task)?;
-        Ok(Some(HelperTurn::new(task, None)))
+        Ok(store
+            .start_follow_up_task(id)?
+            .map(|task| HelperTurn::new(task, None)))
     }
 
     pub fn task_id(&self) -> Uuid {
@@ -168,6 +163,8 @@ impl HelperTurn {
             t.updated_at = sc_core::now_millis().max(t.updated_at + 1);
             let _ = if t.status == RunStatus::Running {
                 store.save_task_progress(t)
+            } else if self.from_leader && matches!(out, RunOutput::Exit(_)) {
+                store.finish_leader_task(t)
             } else {
                 store.upsert_task(t)
             };

@@ -135,7 +135,7 @@ WebSocket på `127.0.0.1:7879`, JSON, `Authorization: Bearer`.
 → {"type":"start","run":{…}}
 → {"type":"sessions"}
 ← {"type":"sessions","sessions":[{…}]}
-→ {"type":"cancel","session_id":"…"}
+→ {"type":"cancel","session_id":"…","wakeup_only":false}
 → {"type":"attach","session_id":"…","after_seq":41}
 ← {"type":"event","session_id":"…","seq":42,"event":{…}}
 ← {"type":"done","session_id":"…","status":"ok|error|cancelled"}
@@ -179,7 +179,8 @@ Stängs Full access av under en tur lämnas inget mer från kön till den turen.
 
 `{"type":"delete_session","session_id":"…"}` stoppar chatten och dess hjälpare, raderar
 historiken och lämnar en gravsten: den listas, startas och återupplivas aldrig igen. Med
-`"keep_history":true` göms chatten bara; det används för chattar som raderats i äldre appar. `sessions` har
+`"keep_history":true` stoppas chatten och dess hjälpare men historiken behålls (både chattens
+och hjälparnas); det används för chattar som raderats i äldre appar. `sessions` har
 `"deleted":[…]` (de 500 senaste), så att alla klienter tar bort den. Telefonen tar bort
 en chat på datorn med `computer_delete`.
 

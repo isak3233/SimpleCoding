@@ -171,6 +171,7 @@ fn vm_queue_outbox_and_deletes() {
         archived_at: None,
         helper_total: 0,
         helper_running: 0,
+        helper_active: 0,
         effort: None,
         workflow: None,
         used_model: None,

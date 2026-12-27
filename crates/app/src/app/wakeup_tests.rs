@@ -168,12 +168,15 @@ fn local_wakeup_fires_when_due_waits_when_busy_skips_vm_and_cancels() {
 
     rx.try_iter().count();
     app.clear(vm_id, None);
-    assert!(
-        rx.try_iter()
-            .any(|m| matches!(m, ClientMsg::Cancel { session_id } if session_id == vm_id))
-    );
+    assert!(rx.try_iter().any(|m| matches!(
+        m,
+        ClientMsg::Cancel {
+            session_id,
+            wakeup_only: true,
+        } if session_id == vm_id
+    )));
 
-    // Byte av ledare avbokar lokal väckning och skickar Cancel till VM:en.
+    // Byte av ledare avbokar lokal väckning och skickar Cancel (wakeup_only) till VM:en.
     app.select_chat(id);
     app.store
         .set_wakeup(id, now + 600, "cancel by leader", "agent", now)
@@ -184,10 +187,13 @@ fn local_wakeup_fires_when_due_waits_when_busy_skips_vm_and_cancels() {
     app.select_chat(vm_id);
     rx.try_iter().count();
     app.leader_changed(Provider::Codex.index());
-    assert!(
-        rx.try_iter()
-            .any(|m| matches!(m, ClientMsg::Cancel { session_id } if session_id == vm_id))
-    );
+    assert!(rx.try_iter().any(|m| matches!(
+        m,
+        ClientMsg::Cancel {
+            session_id,
+            wakeup_only: true,
+        } if session_id == vm_id
+    )));
 }
 
 #[test]

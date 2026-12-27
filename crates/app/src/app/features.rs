@@ -52,8 +52,11 @@ impl App {
             self.show_extras();
             return;
         }
-        if source == sc_core::queue::Source::User && self.parent_of(id).is_none() {
-            self.user_intervened_local(id);
+        if source == sc_core::queue::Source::User {
+            self.paused_queues.remove(&id);
+            if self.parent_of(id).is_none() {
+                self.user_intervened_local(id);
+            }
         }
         let q = self.queued.entry(id).or_default();
         let key = q.add(text, source);
@@ -62,9 +65,10 @@ impl App {
         }
         self.save_queue(id);
         if !self.runs.contains_key(&id) {
-            if self
-                .session(id)
-                .is_some_and(|s| s.status != RunStatus::Cancelled)
+            if !self.paused_queues.contains(&id)
+                && self
+                    .session(id)
+                    .is_some_and(|s| s.status != RunStatus::Cancelled)
                 && !self.transcript(id).quota_hit
             {
                 self.advance(id)
@@ -78,7 +82,8 @@ impl App {
     /// kön tills `RunOutput::Delivered`. VM-chattarnas kö sköter daemonen.
     pub(crate) fn hand_over(&mut self, id: Uuid) {
         // En /compact-tur sammanfattar bara; det som lades in där skulle försvinna med den.
-        if self.compacting.contains(&id) {
+        // En pausad kö får inte heller lämnas in förrän användaren agerar.
+        if self.compacting.contains(&id) || self.paused_queues.contains(&id) {
             return;
         }
         let Some(s) = self.session(id).filter(|s| s.leader == Provider::Claude) else {
@@ -152,6 +157,9 @@ impl App {
         };
         if m.from_phone && self.vm_of(id).is_none() && self.parent_of(id).is_none() {
             let _ = self.store.set_last_turn_from_phone(id, true);
+        }
+        if self.queued.get(&id).is_none_or(|q| q.is_empty()) {
+            self.paused_queues.remove(&id);
         }
         self.save_queue(id);
         // Den som väntar på svaret följer turen från hit.
@@ -229,6 +237,7 @@ impl App {
             self.start_turn_from(id, &item.text, &item.text, item.from_phone, from_user);
             if !self.runs.contains_key(&id) {
                 self.queued.entry(id).or_default().0.insert(i, item);
+                self.paused_queues.insert(id);
                 crate::chat_link::notify_queued_failed(self, id, item_id, before_msg_count);
             } else {
                 crate::chat_link::mark_queued_started(self, id, item_id, before_msg_count, None);
@@ -240,8 +249,11 @@ impl App {
                 self.show_extras();
             }
             if !taken.1 {
+                self.paused_queues.insert(id);
                 self.status(crate::relay::HELD);
                 crate::chat_link::notify_queued_paused(self, id);
+            } else {
+                self.paused_queues.remove(&id);
             }
         }
     }
@@ -307,23 +319,36 @@ impl App {
                 }
                 crate::chat_link::notify_queued_removed(self, session_id, id);
             }
-        } else if !self.runs.contains_key(&session_id) {
-            if q.force(id) {
-                self.advance(session_id);
+            if self.queued.get(&session_id).is_none_or(|q| q.is_empty()) {
+                self.paused_queues.remove(&session_id);
             }
-        } else if claude {
-            self.hand_over(session_id);
-            // Kunde det inte läggas in står det först i kön.
-            if let Some(q) = self.queued.get_mut(&session_id)
-                && q.0
-                    .iter()
-                    .any(|m| m.id == id && !m.sent && m.source == sc_core::queue::Source::User)
+        } else {
+            self.paused_queues.remove(&session_id);
+            if self.parent_of(session_id).is_none() {
+                self.user_intervened_local(session_id);
+            }
+            if !self.runs.contains_key(&session_id) {
+                if let Some(q) = self.queued.get_mut(&session_id)
+                    && q.force(id)
+                {
+                    self.advance(session_id);
+                }
+            } else if claude {
+                self.hand_over(session_id);
+                // Kunde det inte läggas in står det först i kön.
+                if let Some(q) = self.queued.get_mut(&session_id)
+                    && q.0
+                        .iter()
+                        .any(|m| m.id == id && !m.sent && m.source == sc_core::queue::Source::User)
+                {
+                    q.force(id);
+                }
+            } else if let Some(q) = self.queued.get_mut(&session_id)
+                && q.force(id)
             {
-                q.force(id);
+                self.restart.insert(session_id, id);
+                self.runs[&session_id].ctl.cancel();
             }
-        } else if q.force(id) {
-            self.restart.insert(session_id, id);
-            self.runs[&session_id].ctl.cancel();
         }
         self.save_queue(session_id);
         self.show_extras();
@@ -361,9 +386,10 @@ impl App {
                     })
                 && !q.is_empty()
             {
-                // Turen som de lämnats till dog med appen.
+                // Turen som de lämnats till dog med appen: kön förblir pausad tills användaren agerar.
                 q.reset_sent();
                 self.queued.insert(s.id, q);
+                self.paused_queues.insert(s.id);
             }
         }
     }
@@ -377,10 +403,14 @@ impl App {
         let helper = self.parent_of(id).is_some();
         if self.session(id).is_some_and(|s| s.target == Target::Local) {
             let forced = self.restart.remove(&id).is_some();
-            if (forced || status != RunStatus::Cancelled)
-                && !self.transcript(id).quota_hit
-                && self.queued.get(&id).is_some_and(|q| !q.is_empty())
-            {
+            let pause =
+                (!forced && status == RunStatus::Cancelled) || self.transcript(id).quota_hit;
+            let has_queued = self.queued.get(&id).is_some_and(|q| !q.is_empty());
+            if !has_queued {
+                self.paused_queues.remove(&id);
+            } else if pause {
+                self.paused_queues.insert(id);
+            } else if !self.paused_queues.contains(&id) {
                 self.advance(id);
                 return;
             }
@@ -1207,6 +1237,7 @@ impl App {
             self.controls.stop(*chat);
             self.transcripts.remove(chat);
             self.queued.remove(chat);
+            self.paused_queues.remove(chat);
             self.save_queue(*chat);
             self.flows.remove(chat);
             self.chat_waiters.remove(chat);

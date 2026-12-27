@@ -298,8 +298,13 @@ fn leader_done_keeps_helpers_running_and_stop_restart_and_vm_rules() {
     rx.try_iter().count();
     app.stop_chat(vm_id);
     assert!(
-        rx.try_iter()
-            .any(|m| matches!(m, ClientMsg::Cancel { session_id } if session_id == vm_id)),
+        rx.try_iter().any(|m| matches!(
+            m,
+            ClientMsg::Cancel {
+                session_id,
+                wakeup_only: false,
+            } if session_id == vm_id
+        )),
         "Stop på väntande VM-chat ska skicka ClientMsg::Cancel"
     );
 
@@ -336,6 +341,7 @@ fn leader_done_keeps_helpers_running_and_stop_restart_and_vm_rules() {
                 archived_at: None,
                 helper_total: 2,
                 helper_running: 2,
+                helper_active: 2,
             }],
             deleted: vec![],
         },
@@ -783,4 +789,294 @@ fn background_update_and_startup_recovery_for_helpers() {
         "{body}"
     );
     app2.stop_all();
+}
+
+#[test]
+fn vm_switch_leader_clear_and_compact_send_wakeup_only_cancel() {
+    if !in_child("vm_switch_leader_clear_and_compact_send_wakeup_only_cancel") {
+        return;
+    }
+    let store = Store::in_memory().unwrap();
+    let vm_proj = Project::new("/srv/repo", Target::Remote { name: "vm".into() });
+    store.upsert_project(&vm_proj).unwrap();
+    let vm_chat = Session::new(&vm_proj, Provider::Claude);
+    let vm_id = vm_chat.id;
+    store.upsert_session(&vm_chat).unwrap();
+
+    let config = Config {
+        targets: sc_core::config::targets_from_text("vm -").unwrap(),
+        ..Default::default()
+    };
+    let mut app = App::new(MainWindow::new().unwrap(), store, config);
+    let rx = crate::remote::connect_for_test(&mut app, "vm");
+    app.select_chat(vm_id);
+    rx.try_iter().count();
+
+    // Byte av ledare skickar Cancel med wakeup_only=true (stoppar inte hjälpagenter).
+    app.leader_changed(Provider::Codex.index());
+    assert!(rx.try_iter().any(|m| matches!(
+        m,
+        ClientMsg::Cancel {
+            session_id,
+            wakeup_only: true,
+        } if session_id == vm_id
+    )));
+
+    // `/clear` och `/compact` (via `clear`) skickar också wakeup_only=true.
+    app.clear(vm_id, None);
+    assert!(rx.try_iter().any(|m| matches!(
+        m,
+        ClientMsg::Cancel {
+            session_id,
+            wakeup_only: true,
+        } if session_id == vm_id
+    )));
+
+    app.clear(vm_id, Some("compacted summary".into()));
+    assert!(rx.try_iter().any(|m| matches!(
+        m,
+        ClientMsg::Cancel {
+            session_id,
+            wakeup_only: true,
+        } if session_id == vm_id
+    )));
+    app.stop_all();
+}
+
+#[test]
+fn report_turn_keeps_paused_local_queue_paused_while_user_actions_and_wakeups_work() {
+    if !in_child("report_turn_keeps_paused_local_queue_paused_while_user_actions_and_wakeups_work")
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().to_str().unwrap();
+    let db_path = dir.path().join("app.db");
+    let store = Store::open(&db_path).unwrap();
+    let proj = Project::new(workdir, Target::Local);
+    store.upsert_project(&proj).unwrap();
+    let leader = Session::new(&proj, Provider::Claude);
+    let id = leader.id;
+    store.upsert_session(&leader).unwrap();
+    store.set_last_turn_from_phone(id, false).unwrap();
+
+    let mut app = App::new(MainWindow::new().unwrap(), store, Default::default());
+    app.select_chat(id);
+    let now = sc_core::now();
+
+    // 1. Pausad kö efter Stopp släpps varken in i eller skickas efter en hjälparrapport.
+    app.send("first turn");
+    app.send("paused after stop");
+    assert_eq!(app.queued[&id].0.len(), 1);
+    app.on_output(id, RunOutput::Exit(RunStatus::Cancelled));
+    assert!(!app.has_run(id));
+    assert_eq!(app.queued[&id].0.len(), 1);
+
+    let t1 = add_helper_task(&app.store, id, workdir, "helper 1", now);
+    finish_helper_in_store(&app.store, t1, RunStatus::Done, "res 1");
+    app.poll_helper_reports_at(now + 5);
+    assert!(app.has_run(id));
+    assert!(
+        !app.queued[&id].0[0].sent,
+        "rapportturen får inte lämna in pausad kö"
+    );
+    app.on_output(id, RunOutput::Exit(RunStatus::Done));
+    assert!(
+        !app.has_run(id),
+        "after_run får inte starta pausad kö efter rapporttur"
+    );
+    assert_eq!(app.queued[&id].0.len(), 1);
+    assert_eq!(app.queued[&id].0[0].text, "paused after stop");
+
+    // 2. Efter omstart av appen är en laddad kö pausad och hålls pausad över en rapporttur.
+    app.stop_all();
+    drop(app);
+    let store2 = Store::open(&db_path).unwrap();
+    let mut app = App::new(MainWindow::new().unwrap(), store2, Default::default());
+    app.select_chat(id);
+    assert_eq!(app.queued[&id].0.len(), 1);
+    let t2 = add_helper_task(&app.store, id, workdir, "helper 2", now + 10);
+    finish_helper_in_store(&app.store, t2, RunStatus::Done, "res 2");
+    app.poll_helper_reports_at(now + 15);
+    assert!(app.has_run(id));
+    assert!(!app.queued[&id].0[0].sent);
+    app.on_output(id, RunOutput::Exit(RunStatus::Done));
+    assert!(!app.has_run(id));
+    assert_eq!(app.queued[&id].0.len(), 1);
+
+    // 3. Schemalagd väckning behåller sitt nuvarande beteende (avpausar kön).
+    app.store
+        .set_wakeup(id, now + 20, "continue", "quota", now + 15)
+        .unwrap();
+    app.poll_wakeups_at(now + 20);
+    assert!(app.has_run(id));
+    app.on_output(id, RunOutput::Exit(RunStatus::Done));
+    assert!(app.has_run(id), "väckningen ska släppa kön efter turen");
+    assert!(app.queued.get(&id).is_none_or(|q| q.is_empty()));
+    app.on_output(id, RunOutput::Exit(RunStatus::Done));
+
+    // 4. Meddelande som användaren köar UNDER en rapporttur skickas som vanligt.
+    let t3 = add_helper_task(&app.store, id, workdir, "helper 3", now + 30);
+    finish_helper_in_store(&app.store, t3, RunStatus::Done, "res 3");
+    app.poll_helper_reports_at(now + 35);
+    assert!(app.has_run(id));
+    app.send("queued during report");
+    app.on_output(id, RunOutput::Exit(RunStatus::Done));
+    assert!(
+        app.has_run(id),
+        "meddelande köat under rapportturen ska starta"
+    );
+    app.on_output(id, RunOutput::Exit(RunStatus::Done));
+
+    // 5. Explicit "Send now" startar ett pausat kömeddelande.
+    app.send("before cancel");
+    app.send("manual send now");
+    let key = app.queued[&id].0[0].id;
+    app.on_output(id, RunOutput::Exit(RunStatus::Cancelled));
+    assert!(!app.has_run(id));
+    app.queue_action(id, key, true);
+    assert!(app.has_run(id));
+    app.stop_all();
+}
+
+#[test]
+fn loop_limit_streak_blocks_report_until_user_acts() {
+    if !in_child("loop_limit_streak_blocks_report_until_user_acts") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().to_str().unwrap();
+    let store = Store::in_memory().unwrap();
+    let proj = Project::new(workdir, Target::Local);
+    store.upsert_project(&proj).unwrap();
+    let leader = Session::new(&proj, Provider::Claude);
+    let id = leader.id;
+    store.upsert_session(&leader).unwrap();
+    store.set_last_turn_from_phone(id, false).unwrap();
+
+    let mut app = App::new(MainWindow::new().unwrap(), store, Default::default());
+    app.select_chat(id);
+    let now = sc_core::now();
+
+    let t = add_helper_task(&app.store, id, workdir, "helper", now);
+    finish_helper_in_store(&app.store, t, RunStatus::Done, "done");
+
+    // LoopLimitReached anropar clear_quota_state, men auto_quota_streak >= taket håller kvar rapporten.
+    app.store
+        .set_auto_quota_streak(id, sc_core::wakeup::MAX_CONSECUTIVE_AUTO_QUOTA - 1)
+        .unwrap();
+    let job = PendingQuotaSafety {
+        provider: Provider::Claude,
+        auto_resume: true,
+        turn_limits: Vec::new(),
+        model: None,
+        attempts: 0,
+        next_at: 0,
+    };
+    assert_eq!(
+        app.store.apply_quota_safety_net(id, &job, true, &[], now),
+        sc_core::wakeup::QuotaResumeOutcome::LoopLimitReached
+    );
+    assert!(app.store.quota_stop(id).unwrap().is_none());
+    assert!(app.is_quota_stopped(id));
+    assert!(!app.has_deliverable_helper_reports(now + 10));
+    app.poll_helper_reports_at(now + 10);
+    assert!(!app.has_run(id));
+
+    // Stopp återställer räknaren (så chatten fastnar inte).
+    app.stop_chat(id);
+    assert_eq!(app.store.auto_quota_streak(id), 0);
+    assert!(!app.is_quota_stopped(id));
+
+    // Byte av agent släpper kvotstoppet och låter väntande rapport levereras.
+    let t2 = add_helper_task(&app.store, id, workdir, "helper 2", now + 20);
+    finish_helper_in_store(&app.store, t2, RunStatus::Done, "after switch");
+    app.store
+        .set_auto_quota_streak(id, sc_core::wakeup::MAX_CONSECUTIVE_AUTO_QUOTA)
+        .unwrap();
+    app.transcript(id).quota_hit = true;
+    assert!(app.is_quota_stopped(id));
+    app.leader_changed(Provider::Codex.index());
+    assert_eq!(app.store.auto_quota_streak(id), 0);
+    assert!(!app.is_quota_stopped(id));
+    // Byt tillbaka till Claude (som har falsk CLI i testet) och leverera rapporten.
+    app.leader_changed(Provider::Claude.index());
+    app.poll_helper_reports_at(now + 30);
+    assert!(app.has_run(id));
+    let body = app.transcript(id).items.last().unwrap().msg.body.clone();
+    assert!(body.contains("after switch"), "{body}");
+    app.stop_all();
+}
+
+#[test]
+fn follow_up_in_reported_helper_does_not_put_leader_in_waiting_state() {
+    if !in_child("follow_up_in_reported_helper_does_not_put_leader_in_waiting_state") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().to_str().unwrap();
+    let store = Store::in_memory().unwrap();
+    let proj = Project::new(workdir, Target::Local);
+    store.upsert_project(&proj).unwrap();
+    let leader = Session::new(&proj, Provider::Claude);
+    let leader_id = leader.id;
+    store.upsert_session(&leader).unwrap();
+    store.adopt_session(leader_id).unwrap();
+    store.set_last_turn_from_phone(leader_id, false).unwrap();
+
+    let mut app = App::new(MainWindow::new().unwrap(), store, Default::default());
+    app.background.enter();
+    app.select_chat(leader_id);
+    let now = sc_core::now();
+
+    // Starta en hjälpagent, avsluta och leverera rapporten.
+    let h = add_helper_task(&app.store, leader_id, workdir, "initial task", now);
+    app.host_helpers();
+    app.on_output(
+        h.id,
+        RunOutput::Event(AgentEvent::Text {
+            text: "initial done".into(),
+        }),
+    );
+    app.on_output(h.id, RunOutput::Exit(RunStatus::Done));
+    app.poll_helper_reports_at(now + 5);
+    assert!(app.has_run(leader_id));
+    app.on_output(leader_id, RunOutput::Exit(RunStatus::Done));
+    assert!(!app.store.has_task_reports().unwrap());
+
+    // Användaren skriver en följdfråga i den redan rapporterade hjälpagentens chat.
+    app.select_task(h.id);
+    app.send("user follow-up");
+    assert!(app.has_run(h.id));
+    assert_eq!(app.task_counts_for(leader_id), (1, 1));
+
+    // Ledarchatten är INTE i vänteläge, men sidopanelen visar fortfarande den körande hjälpagenten.
+    app.select_chat(leader_id);
+    assert_eq!(app.waiting_helper_count(leader_id), 0);
+    assert!(!app.is_waiting_for_helpers(leader_id));
+    assert_eq!(app.window.get_waiting_helpers(), 0);
+    let side_row = app
+        .window
+        .get_side_rows()
+        .iter()
+        .find(|r| r.kind == "chat" && r.id == leader_id.to_string())
+        .unwrap();
+    assert_ne!(side_row.status, "waiting");
+    assert_eq!(side_row.running_tasks, 1);
+    assert!(
+        app.window
+            .get_side_rows()
+            .iter()
+            .any(|r| r.kind == "task" && r.id == h.id.to_string() && r.status == "running")
+    );
+
+    // En ny tur i ledarchatten ger fortfarande "Run complete"-notis trots följdfrågan.
+    app.send("leader work");
+    crate::desktop::SENT.with(|s| s.borrow_mut().clear());
+    app.on_output(leader_id, RunOutput::Exit(RunStatus::Done));
+    crate::desktop::SENT.with(|s| {
+        assert_eq!(s.borrow().len(), 1);
+        assert_eq!(s.borrow()[0].1, "Run complete");
+    });
+    app.stop_all();
 }

@@ -451,6 +451,9 @@ pub enum ClientMsg {
     },
     Cancel {
         session_id: Uuid,
+        /// Bara avboka väckning och kvotstopp; rör varken pågående tur eller hjälpagenter.
+        #[serde(default, skip_serializing_if = "is_false")]
+        wakeup_only: bool,
     },
     /// Skicka om alla händelser efter `after_seq`, och sedan nya live.
     Attach {
@@ -859,6 +862,10 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -891,8 +898,12 @@ pub struct SessionInfo {
     pub archived_at: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub helper_total: u32,
+    /// Antal körande hjälpagenter som ledaren väntar på (orapporterade).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub helper_running: u32,
+    /// Antal hjälpagenter som kör totalt, inklusive användarens följdfrågor.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub helper_active: u32,
     /// Vald nivå och valt workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -909,6 +920,13 @@ pub struct SessionInfo {
     /// Unix-sekunder då en väntande väckning startar chatten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wakeup_at: Option<i64>,
+}
+
+impl SessionInfo {
+    /// Antal körande hjälpagenter inklusive följdfrågor. Äldre värdar skickar bara `helper_running`.
+    pub fn active_helpers(&self) -> u32 {
+        self.helper_active.max(self.helper_running)
+    }
 }
 
 #[cfg(test)]
@@ -1197,6 +1215,7 @@ mod tests {
                     archived_at: None,
                     helper_total: 3,
                     helper_running: 1,
+                    helper_active: 2,
                     effort: Some("high".into()),
                     workflow: Some("leader".into()),
                     used_model: None,
@@ -1742,6 +1761,58 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cancel_wakeup_only_defaults_false_and_is_backward_compatible() {
+        let id = Uuid::nil();
+        // Utan `wakeup_only` (äldre klienter) tolkas Cancel som ett riktigt stopp.
+        let old = serde_json::json!({"type": "cancel", "session_id": id});
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(old).unwrap(),
+            ClientMsg::Cancel {
+                session_id: id,
+                wakeup_only: false,
+            }
+        );
+
+        // `wakeup_only: false` skrivs inte på tråden så att äldre daemoner ser samma JSON.
+        let stop_json = serde_json::to_value(ClientMsg::Cancel {
+            session_id: id,
+            wakeup_only: false,
+        })
+        .unwrap();
+        assert!(stop_json.get("wakeup_only").is_none(), "{stop_json}");
+
+        // `wakeup_only: true` skickas och rundresas.
+        let wake_only = ClientMsg::Cancel {
+            session_id: id,
+            wakeup_only: true,
+        };
+        let wake_json = serde_json::to_value(&wake_only).unwrap();
+        assert_eq!(wake_json["wakeup_only"], true);
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(wake_json).unwrap(),
+            wake_only
+        );
+
+        // Äldre daemon utan `helper_active` använder `helper_running`; nyare skiljer dem åt.
+        let old_info: SessionInfo = serde_json::from_value(serde_json::json!({
+            "session_id": id,
+            "workdir": "/repo",
+            "provider": "claude",
+            "helper_total": 2,
+            "helper_running": 1,
+        }))
+        .unwrap();
+        assert_eq!(old_info.helper_active, 0);
+        assert_eq!(old_info.active_helpers(), 1);
+        let new_info = SessionInfo {
+            helper_running: 0,
+            helper_active: 2,
+            ..old_info
+        };
+        assert_eq!(new_info.active_helpers(), 2);
     }
 }
 

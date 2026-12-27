@@ -44,8 +44,16 @@ pub fn authorized(header: Option<&str>, token: &str) -> bool {
         .is_some_and(|given| same(given.as_bytes(), token.as_bytes()))
 }
 
+/// Cachad sammanfattning av senaste turen i `EventLog` för billig `unanswered_since`.
+#[derive(Clone, Copy)]
+struct TurnState {
+    seq: u64,
+    question_at: Option<i64>,
+    done_at: Option<i64>,
+}
+
 /// Händelselogg i SQLite: (session, seq) → JSON.
-struct EventLog(Connection);
+struct EventLog(Connection, std::cell::RefCell<HashMap<Uuid, TurnState>>);
 
 impl EventLog {
     fn open(path: &Path) -> rusqlite::Result<EventLog> {
@@ -108,7 +116,7 @@ impl EventLog {
         c.execute_batch("CREATE TABLE IF NOT EXISTS update_resume(id INTEGER PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS update_starts(session_id TEXT PRIMARY KEY, spec TEXT NOT NULL)")?;
         c.execute_batch(push::TABLE)?;
-        Ok(EventLog(c))
+        Ok(EventLog(c, Default::default()))
     }
 
     fn record_start(&self, run: &RunSpec) -> rusqlite::Result<()> {
@@ -300,6 +308,7 @@ impl EventLog {
             running: runs.contains_key(&session_id),
             helper_total: 0,
             helper_running: 0,
+            helper_active: 0,
         })
     }
 
@@ -389,7 +398,86 @@ impl EventLog {
         );
     }
 
-    /// När chattens senaste svar ställde frågor som användaren inte har besvarat (Unix-sekunder).
+    /// Läser och cachar `(question_at, done_at)` efter senaste `User`-händelsen.
+    fn last_turn_state(&self, session: Uuid, last_seq: u64) -> (Option<i64>, Option<i64>) {
+        if let Some(&state) = self.1.borrow().get(&session)
+            && state.seq == last_seq
+        {
+            return (state.question_at, state.done_at);
+        }
+        let mut question_at = None;
+        let mut done_at = None;
+        let mut saw_done = false;
+        let mut saw_text = false;
+        let mut delta_at = None;
+        let mut deltas: Vec<String> = Vec::new();
+        if let Ok(mut q) = self.0.prepare(
+            "SELECT json, created_at FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT 2000",
+        ) && let Ok(rows) = q.query_map([session.to_string()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            for (json, created_at) in rows.flatten() {
+                let Ok(msg) = serde_json::from_str::<ServerMsg>(&json) else {
+                    continue;
+                };
+                match msg {
+                    ServerMsg::Done { status, .. } => {
+                        if !saw_done {
+                            saw_done = true;
+                            if status == RunStatus::Done {
+                                done_at = Some(created_at);
+                            }
+                        }
+                    }
+                    ServerMsg::Event {
+                        event: AgentEvent::User { .. },
+                        ..
+                    } => break,
+                    ServerMsg::Event {
+                        event: AgentEvent::Text { text },
+                        ..
+                    } if !saw_text && deltas.is_empty() => {
+                        saw_text = true;
+                        if text.contains("```questions") {
+                            question_at = Some(created_at);
+                        }
+                        break;
+                    }
+                    ServerMsg::Event {
+                        event: AgentEvent::TextDelta { text },
+                        ..
+                    } if !saw_text => {
+                        delta_at.get_or_insert(created_at);
+                        deltas.push(text);
+                    }
+                    ServerMsg::Event {
+                        event: AgentEvent::ToolCall { .. },
+                        ..
+                    } if !deltas.is_empty() => break,
+                    _ => {}
+                }
+            }
+        }
+        if !saw_text && !deltas.is_empty() {
+            deltas.reverse();
+            let answer = deltas.concat();
+            if answer.contains("```questions") {
+                question_at = delta_at;
+            }
+        }
+        self.1.borrow_mut().insert(
+            session,
+            TurnState {
+                seq: last_seq,
+                question_at,
+                done_at,
+            },
+        );
+        (question_at, done_at)
+    }
+
+    /// När chattens senaste svar ställde frågor, eller gav en färdig Antigravity-plan som
+    /// väntar på användaren (Unix-sekunder).
     fn unanswered_since(&self, session: Uuid) -> Option<i64> {
         let last = self
             .0
@@ -398,23 +486,23 @@ impl EventLog {
                 [session.to_string()],
                 |r| r.get::<_, i64>(0),
             )
-            .ok()?;
-        self.after(session, last.saturating_sub(20).max(0) as u64)
-            .into_iter()
-            .rev()
-            .find_map(|msg| match msg {
-                ServerMsg::Event {
-                    at,
-                    event: AgentEvent::Text { text },
-                    ..
-                } => Some(text.contains("```questions").then_some(at)),
-                ServerMsg::Event {
-                    event: AgentEvent::User { .. },
-                    ..
-                } => Some(None),
-                _ => None,
+            .ok()?
+            .max(0) as u64;
+        if last == 0 {
+            return None;
+        }
+        let (question_at, done_at) = self.last_turn_state(session, last);
+        if question_at.is_some() {
+            return question_at;
+        }
+        if done_at.is_some()
+            && self.template(session).ok().flatten().is_some_and(|t| {
+                t.provider == sc_core::Provider::Antigravity && t.mode == RunMode::Plan
             })
-            .flatten()
+        {
+            return done_at;
+        }
+        None
     }
 
     fn after(&self, session: Uuid, after: u64) -> Vec<ServerMsg> {
@@ -1158,7 +1246,7 @@ impl Daemon {
     fn delete_session(&self, session: Uuid, keep_history: bool) -> anyhow::Result<()> {
         let mut runs = self.runs.lock().unwrap();
         self.cancel_wakeup_only(session);
-        let store = self.store().filter(|_| !keep_history);
+        let store = self.store();
         let helpers: Vec<Uuid> = match &store {
             Some(store) => store.tasks(session)?.iter().map(|t| t.id).collect(),
             None => Vec::new(),
@@ -1166,7 +1254,9 @@ impl Daemon {
         self.log.lock().unwrap().delete(session, !keep_history)?;
         for &id in &helpers {
             self.helpers.lock().unwrap().remove(&id);
-            self.log.lock().unwrap().delete(id, true)?;
+            if !keep_history {
+                self.log.lock().unwrap().delete(id, true)?;
+            }
         }
         for id in [
             session,
@@ -1188,11 +1278,9 @@ impl Daemon {
             store.fail_running_tasks(session, "Chat deleted")?;
             store.remove_task_requests(Some(session))?;
             store.clear_task_reports(session)?;
-            if store.session(session)?.is_some() {
+            if !keep_history && store.session(session)?.is_some() {
                 store.delete_session(session)?;
             }
-        } else if let Some(store) = self.store() {
-            let _ = store.clear_task_reports(session);
         }
         Ok(())
     }
@@ -1224,10 +1312,20 @@ impl Daemon {
     }
 
     pub fn cancel(&self, session: Uuid) {
+        self.cancel_with(session, false);
+    }
+
+    pub fn cancel_with(&self, session: Uuid, wakeup_only: bool) {
         let waiting = self
             .store()
             .is_some_and(|s| s.wakeup(session).ok().flatten().is_some());
         self.cancel_wakeup_only(session);
+        if wakeup_only {
+            if waiting {
+                let _ = self.tx.send(self.sessions_msg());
+            }
+            return;
+        }
         let mut runs = self.runs.lock().unwrap();
         if self.updater.restarting() {
             let _ = self.log.lock().unwrap().0.execute(
@@ -1314,10 +1412,14 @@ impl Daemon {
         if let Ok(store) = sc_store::Store::open(&self.db_path)
             && let Ok(counts) = store.task_counts()
         {
+            let waiting = store.waiting_helper_counts().unwrap_or_default();
             for s in sessions {
-                if let Some(&(total, running)) = counts.get(&s.session_id) {
+                if let Some(&(total, active)) = counts.get(&s.session_id) {
                     s.helper_total = total as u32;
-                    s.helper_running = running as u32;
+                    s.helper_active = active as u32;
+                }
+                if let Some(&w) = waiting.get(&s.session_id) {
+                    s.helper_running = w as u32;
                 }
             }
         }
@@ -1593,7 +1695,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     ClientMsg::ApprovalAnswer{session_id,answer} => {
                         if let Some(run)=daemon.runs.lock().unwrap().get(&session_id){run.handle.answer(answer,client);}
                     }
-                    ClientMsg::Cancel { session_id } => daemon.cancel(session_id),
+                    ClientMsg::Cancel {
+                        session_id,
+                        wakeup_only,
+                    } => daemon.cancel_with(session_id, wakeup_only),
                     ClientMsg::SetMode { session_id, mode } => {
                         if let Err(e) = daemon.set_mode(session_id, mode) {
                             send(&mut socket, &ServerMsg::Error { message: e.to_string() }).await;

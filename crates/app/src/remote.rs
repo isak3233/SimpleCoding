@@ -215,6 +215,7 @@ impl RemoteRun {
     pub fn cancel(&self) {
         let _ = self.tx.send(ClientMsg::Cancel {
             session_id: self.session_id,
+            wakeup_only: false,
         });
     }
 }
@@ -1333,7 +1334,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     }
                     Ok(None) => {
                         if !app.has_run(info.session_id)
-                            && (info.helper_running > 0
+                            && (info.active_helpers() > 0
                                 || app
                                     .store
                                     .has_running_tasks(info.session_id)
@@ -1833,7 +1834,8 @@ pub fn refresh_relay(app: &mut App) {
         s.needs_approval = app.needs_approval(s.session_id);
         let (total, running) = app.task_counts_for(s.session_id);
         s.helper_total = total as u32;
-        s.helper_running = running as u32;
+        s.helper_active = running as u32;
+        s.helper_running = app.waiting_count_for(s.session_id) as u32;
         s.wakeup_at = app
             .store
             .wakeup(s.session_id)

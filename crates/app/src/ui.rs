@@ -547,12 +547,13 @@ pub fn chat_row(
     selected: bool,
     project_name: Option<&str>,
     running_helpers: usize,
+    waiting_helpers: usize,
 ) -> SideRow {
-    let waiting = s.status != sc_core::RunStatus::Running && running_helpers > 0;
+    let waiting = s.status != sc_core::RunStatus::Running && waiting_helpers > 0;
     let mut subtitle = if let Some(p) = project_name {
         p.to_string()
     } else if waiting {
-        waiting_helpers_label(running_helpers)
+        waiting_helpers_label(waiting_helpers)
     } else if s.status == sc_core::RunStatus::Idle {
         "Idle".to_string()
     } else {
@@ -584,6 +585,8 @@ pub fn chat_row(
 /// Hjälpagenter i sidopanelen.
 pub struct Helpers<'a> {
     pub counts: &'a std::collections::HashMap<uuid::Uuid, (usize, usize)>,
+    /// Antal orapporterade körande hjälpagenter som ledaren väntar på, per chat.
+    pub waiting: &'a std::collections::HashMap<uuid::Uuid, usize>,
     /// Utfällda chattar och deras uppgifter.
     pub expanded: &'a std::collections::HashMap<uuid::Uuid, Vec<Task>>,
     pub groups: &'a GroupOpenState,
@@ -727,12 +730,10 @@ pub fn sidebar(
                     .any(|s| s.status == sc_core::RunStatus::Running)
                 {
                     project.status = "running".into();
-                } else if chats.iter().any(|s| {
-                    helpers
-                        .counts
-                        .get(&s.id)
-                        .is_some_and(|&(_, running)| running > 0)
-                }) {
+                } else if chats
+                    .iter()
+                    .any(|s| helpers.waiting.get(&s.id).copied().unwrap_or(0) > 0)
+                {
                     project.status = "waiting".into();
                 }
             }
@@ -742,11 +743,13 @@ pub fn sidebar(
             }
             for s in chats {
                 let (total, running) = helpers.counts.get(&s.id).copied().unwrap_or((0, 0));
+                let waiting = helpers.waiting.get(&s.id).copied().unwrap_or(0);
                 let mut row = chat_row(
                     s,
                     Some(s.id) == current && helpers.selected.is_none(),
                     None,
                     running,
+                    waiting,
                 );
                 row.tasks = total as i32;
                 let tasks = helpers.expanded.get(&s.id);
@@ -783,6 +786,7 @@ mod tests {
 
     type Empty = (
         std::collections::HashMap<uuid::Uuid, (usize, usize)>,
+        std::collections::HashMap<uuid::Uuid, usize>,
         std::collections::HashMap<uuid::Uuid, Vec<Task>>,
         GroupOpenState,
     );
@@ -791,8 +795,9 @@ mod tests {
         static EMPTY: std::sync::LazyLock<Empty> = std::sync::LazyLock::new(Default::default);
         Helpers {
             counts: &EMPTY.0,
-            expanded: &EMPTY.1,
-            groups: &EMPTY.2,
+            waiting: &EMPTY.1,
+            expanded: &EMPTY.2,
+            groups: &EMPTY.3,
             selected: None,
         }
     }
@@ -816,10 +821,12 @@ mod tests {
             updated_at: 0,
         };
         let counts = [(s.id, (1, 1))].into_iter().collect();
+        let waiting = [(s.id, 1)].into_iter().collect();
         let expanded = [(s.id, vec![task.clone()])].into_iter().collect();
         let groups = GroupOpenState::default();
         let h = Helpers {
             counts: &counts,
+            waiting: &waiting,
             expanded: &expanded,
             groups: &groups,
             selected: Some(task.id),
@@ -869,10 +876,12 @@ mod tests {
         let mut running_chat = Session::new(&p, Provider::Codex);
         running_chat.status = sc_core::RunStatus::Running;
         let counts = [(waiting_chat.id, (2, 2))].into_iter().collect();
+        let waiting = [(waiting_chat.id, 2)].into_iter().collect();
         let expanded = Default::default();
         let groups = GroupOpenState::default();
         let h = Helpers {
             counts: &counts,
+            waiting: &waiting,
             expanded: &expanded,
             groups: &groups,
             selected: None,
@@ -905,13 +914,19 @@ mod tests {
         assert_eq!(rows[1].status, "running");
 
         // En körande chat med körande hjälpagenter visar fortfarande "running", inte "waiting".
-        let running_row = chat_row(&running_chat, false, None, 2);
+        let running_row = chat_row(&running_chat, false, None, 2, 2);
         assert_eq!(running_row.status, "running");
 
-        // En ledig/klar chat med 2 körande hjälpagenter visar "waiting" och pluraltext.
-        let waiting_row = chat_row(&waiting_chat, false, None, 2);
+        // En ledig/klar chat med 2 väntande hjälpagenter visar "waiting" och pluraltext.
+        let waiting_row = chat_row(&waiting_chat, false, None, 2, 2);
         assert_eq!(waiting_row.status, "waiting");
         assert_eq!(waiting_row.subtitle, "Waiting for 2 helpers");
+
+        // En följdfråga (körande men inte väntande) visar inte "waiting" men behåller räknaren.
+        let follow_up_row = chat_row(&waiting_chat, false, None, 1, 0);
+        assert_eq!(follow_up_row.status, "done");
+        assert_eq!(follow_up_row.subtitle, "done");
+        assert_eq!(follow_up_row.running_tasks, 1);
     }
 
     #[test]
@@ -936,11 +951,13 @@ mod tests {
         let t_run = mk("Active task", sc_core::RunStatus::Running);
         let t_err = mk("Failed task", sc_core::RunStatus::Error);
         let counts = [(s.id, (3, 1))].into_iter().collect();
+        let waiting = [(s.id, 1)].into_iter().collect();
         let expanded = [(s.id, vec![t_done, t_run, t_err])].into_iter().collect();
         let mut groups = GroupOpenState::default();
 
         let h = Helpers {
             counts: &counts,
+            waiting: &waiting,
             expanded: &expanded,
             groups: &groups,
             selected: None,
@@ -974,6 +991,7 @@ mod tests {
         groups.toggle(s.id, HelperGroup::Done);
         let h2 = Helpers {
             counts: &counts,
+            waiting: &waiting,
             expanded: &expanded,
             groups: &groups,
             selected: None,

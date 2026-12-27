@@ -464,7 +464,7 @@ fn create_chat_local_access_limits_workflow_ui_and_send_wakeup() {
     end_run(&mut app, caller_id);
 
     // 7. UI text: sidebar subtitle + creator label for existing and deleted creator.
-    let row = ui::chat_row(app.session(created_id).unwrap(), false, None, 0);
+    let row = ui::chat_row(app.session(created_id).unwrap(), false, None, 0, 0);
     assert!(
         row.subtitle.contains(" · Created by an agent"),
         "{}",
@@ -637,6 +637,7 @@ fn vm_too_old_and_vm_create_chat_sidebar_import() {
                 archived_at: None,
                 helper_total: 0,
                 helper_running: 0,
+                helper_active: 0,
             }],
             deleted: vec![],
         },
@@ -644,7 +645,7 @@ fn vm_too_old_and_vm_create_chat_sidebar_import() {
     crate::remote::poll(&mut app);
     let imported = app.session(vm_chat_id).expect("imported VM chat in app");
     assert_eq!(imported.created_by, Some(caller_id));
-    let row = ui::chat_row(imported, false, None, 0);
+    let row = ui::chat_row(imported, false, None, 0, 0);
     assert!(
         row.subtitle.contains(" · Created by an agent"),
         "{}",

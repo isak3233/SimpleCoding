@@ -146,6 +146,8 @@ pub struct App {
     dismissed: HashSet<Uuid>,
     /// Meddelanden som skickas när chattens körning är klar.
     pub(crate) queued: HashMap<Uuid, sc_core::queue::Queue>,
+    /// Lokala chattar vars kö är pausad (efter stopp, kvotfel eller omstart).
+    paused_queues: HashSet<Uuid>,
     restart: HashMap<Uuid, Uuid>,
     /// Sidoagenter per chat, och anteckningar som väntar på dem.
     side_runs: HashMap<Uuid, SideRun>,
@@ -158,6 +160,8 @@ pub struct App {
     workflows: Vec<crate::workflow::Workflow>,
     /// Uppgifter per chat: (antal, kör).
     task_counts: HashMap<Uuid, (usize, usize)>,
+    /// Antal orapporterade körande hjälpagenter som ledaren väntar på, per chat.
+    waiting_counts: HashMap<Uuid, usize>,
     /// Chattar som användaren fällt ut eller ihop i sidopanelen.
     chat_helpers: helpers::ChatHelperExpansion,
     /// Grupptillstånd ("In progress" / "Done") per chat i sidopanelen.
@@ -274,6 +278,7 @@ impl App {
             flow_message: HashMap::new(),
             dismissed: HashSet::new(),
             queued: HashMap::new(),
+            paused_queues: HashSet::new(),
             restart: HashMap::new(),
             side_runs: HashMap::new(),
             side_notes: HashMap::new(),
@@ -281,6 +286,7 @@ impl App {
             compacting: HashSet::new(),
             workflows: Vec::new(),
             task_counts: HashMap::new(),
+            waiting_counts: HashMap::new(),
             chat_helpers: Default::default(),
             sidebar_groups: Default::default(),
             helper_sessions: HashMap::new(),
@@ -309,6 +315,7 @@ impl App {
         let _ = app.store.release_claimed_wakeups(wakeups::HOST);
         app.restore_zoom();
         app.task_counts = app.store.task_counts().unwrap_or_default();
+        app.waiting_counts = app.store.waiting_helper_counts().unwrap_or_default();
         if let Some(dir) = crate::workflow::global_dir() {
             crate::workflow::ensure_defaults(&dir);
         }
@@ -390,6 +397,7 @@ impl App {
             &self.folded_projects,
             &ui::Helpers {
                 counts: &self.task_counts,
+                waiting: &self.waiting_counts,
                 expanded: &self.expanded_tasks(),
                 groups: &self.sidebar_groups,
                 selected: self.current.filter(|id| self.parent_of(*id).is_some()),
@@ -426,7 +434,11 @@ impl App {
         self.task_counts.get(&id).copied().unwrap_or((0, 0))
     }
 
-    /// Antal körande hjälpagenter för en chat som inte själv kör (vänteläge).
+    pub(crate) fn waiting_count_for(&self, id: Uuid) -> usize {
+        self.waiting_counts.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Antal orapporterade körande hjälpagenter för en chat som inte själv kör (vänteläge).
     pub(crate) fn waiting_helper_count(&self, id: Uuid) -> usize {
         if self.runs.contains_key(&id)
             || self
@@ -435,7 +447,7 @@ impl App {
         {
             return 0;
         }
-        self.task_counts_for(id).1
+        self.waiting_count_for(id)
     }
 
     pub(crate) fn is_waiting_for_helpers(&self, id: Uuid) -> bool {
@@ -516,6 +528,7 @@ impl App {
                     Some(s.id) == self.current,
                     project,
                     self.task_counts_for(s.id).1,
+                    self.waiting_count_for(s.id),
                 )
             })
             .collect();
@@ -686,6 +699,7 @@ impl App {
             self.status(e.to_string());
         }
         self.queued.remove(&id);
+        self.paused_queues.remove(&id);
         self.save_queue(id);
         self.flows.remove(&id);
         self.chat_waiters.remove(&id);
@@ -701,6 +715,7 @@ impl App {
         self.controls.stop(id);
         self.transcripts.remove(&id);
         self.task_counts.remove(&id);
+        self.waiting_counts.remove(&id);
         self.chat_helpers.remove_chat(id);
         self.sidebar_groups.remove_chat(id);
         self.sessions.retain(|s| s.id != id);
@@ -1349,6 +1364,7 @@ impl App {
                         _bridge_lease: bridge_lease,
                     },
                 );
+                self.paused_queues.remove(&id);
                 self.hand_over(id);
             }
             Err(e) => {
@@ -1770,13 +1786,14 @@ impl App {
             if let Some(run) = self.runs.get(&id) {
                 run.ctl.cancel();
                 self.status("Stopping...");
-            } else if self.is_waiting_for_helpers(id)
-                || self.store.has_running_tasks(id).unwrap_or(false)
-            {
+            } else if self.is_waiting_for_helpers(id) {
                 crate::remote::queue_request(
                     self,
                     &vm,
-                    sc_core::protocol::ClientMsg::Cancel { session_id: id },
+                    sc_core::protocol::ClientMsg::Cancel {
+                        session_id: id,
+                        wakeup_only: false,
+                    },
                 );
                 self.status("Stopping...");
             }
