@@ -1,3 +1,18 @@
+# SimpleCoding v0.30.1: rättningar för hjälpare som överlever ledarens tur
+
+Senast uppdaterad 2026-12-27. Kod: Antigravity. Granskning: Codex, Antigravity och Opus.
+- En hjälpares resultat går inte längre förlorat när användaren skriver i hjälparens chat före rapporten.
+- Att byta ledare, `/clear` och `/compact` på en VM stoppar inte längre hjälparna (`cancel` med `wakeup_only`).
+- En pausad kö i datorappen förblir pausad när en hjälparrapport kommer.
+- Tas en VM-chatt bort från en annan dator stoppas även dess hjälpare.
+- Ingen hjälparrapport startar när automatisk fortsättning gett upp på grund av kvoten.
+- Ledaren visas bara som väntande för hjälpare som faktiskt ska rapportera.
+- VM:en väntar med rapporten även vid frågor och planer från Antigravity.
+Känt men inte rättat: en VM-chatt som arkiveras medan hjälpare kör kan förbli arkiverad i datorappen.
+Ej verifierat: en riktig VM. På VM:en krävs daemon v0.30.1 för rättningarna där.
+
+---
+
 # SimpleCoding v0.30.0: hjälpare som överlever ledarens tur och agenter som skapar chattar
 
 Senast uppdaterad 2026-12-27. Kod: Codex och Antigravity. Planering, granskning och sammanslagning: Opus.
