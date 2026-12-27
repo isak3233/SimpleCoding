@@ -6,6 +6,37 @@ use std::collections::HashSet;
 /// Visas i stället för textfältet tills VM:en har svarat.
 pub(super) const LOADING: &str = "Loading…";
 
+/// Härledd status för en chatt i listan och i chattvyn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChatState {
+    NeedsApproval,
+    Running,
+    Waiting(u32),
+    Idle,
+}
+
+/// Prioritetsordning: godkännande, kör, väntar på hjälpagenter, annars vilande.
+pub(super) fn chat_state(needs_approval: bool, running: bool, helper_running: u32) -> ChatState {
+    if needs_approval {
+        ChatState::NeedsApproval
+    } else if running {
+        ChatState::Running
+    } else if helper_running > 0 {
+        ChatState::Waiting(helper_running)
+    } else {
+        ChatState::Idle
+    }
+}
+
+/// Etikett för en chatt som väntar på sina hjälpagenter.
+pub(super) fn waiting_label(count: u32) -> String {
+    if count == 1 {
+        "Waiting for 1 helper".into()
+    } else {
+        format!("Waiting for {count} helpers")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Group {
     InProgress,
@@ -898,5 +929,140 @@ mod tests {
         t.a.list(&t.w);
         t.open();
         assert_eq!(t.w.get_readonly(), "Computer offline · read-only");
+    }
+
+    #[test]
+    fn waiting_state_priority_and_singular_plural() {
+        assert_eq!(chat_state(true, true, 2), ChatState::NeedsApproval);
+        assert_eq!(chat_state(true, false, 2), ChatState::NeedsApproval);
+        assert_eq!(chat_state(false, true, 2), ChatState::Running);
+        assert_eq!(chat_state(false, false, 1), ChatState::Waiting(1));
+        assert_eq!(chat_state(false, false, 3), ChatState::Waiting(3));
+        assert_eq!(chat_state(false, false, 0), ChatState::Idle);
+        assert_eq!(waiting_label(1), "Waiting for 1 helper");
+        assert_eq!(waiting_label(2), "Waiting for 2 helpers");
+        assert_eq!(waiting_label(5), "Waiting for 5 helpers");
+    }
+
+    #[test]
+    fn waiting_chat_updates_live_sends_directly_and_can_be_stopped() {
+        let mut t = Test::on_vm(RunStatus::Running);
+        let id = t.parent.session_id;
+        let mut s = t.parent.clone();
+        s.running = false;
+        s.helper_total = 2;
+        s.helper_running = 2;
+
+        // Listan visar vänteläget och uppdateras när enbart helper_running ändras.
+        t.get(ServerMsg::Sessions {
+            sessions: vec![s.clone()],
+            deleted: vec![],
+        });
+        let row_label = |w: &Phone| {
+            let rows = w.get_rows();
+            (0..rows.row_count())
+                .filter_map(|i| rows.row_data(i))
+                .find(|r| r.kind == "chat" && r.id == id.to_string().as_str())
+                .unwrap()
+                .waiting_label
+                .to_string()
+        };
+        assert_eq!(row_label(&t.w), "Waiting for 2 helpers");
+
+        s.helper_running = 1;
+        t.get(ServerMsg::Sessions {
+            sessions: vec![s.clone()],
+            deleted: vec![],
+        });
+        assert_eq!(row_label(&t.w), "Waiting for 1 helper");
+
+        // Med chatten öppen uppdateras räknaren och etiketten direkt.
+        t.a.open_chat(&t.w, id);
+        t.sent();
+        assert!(!t.w.get_running());
+        assert_eq!(t.w.get_waiting_helpers(), 1);
+        assert_eq!(t.w.get_waiting_label(), "Waiting for 1 helper");
+
+        s.helper_running = 2;
+        t.get(ServerMsg::Sessions {
+            sessions: vec![s.clone()],
+            deleted: vec![],
+        });
+        assert_eq!(t.w.get_waiting_helpers(), 2);
+        assert_eq!(t.w.get_waiting_label(), "Waiting for 2 helpers");
+
+        // Stopp skickar Cancel trots att chatten själv inte kör.
+        t.a.stop_chat(&t.w);
+        assert_eq!(t.sent(), [ClientMsg::Cancel { session_id: id }]);
+
+        // Textfältet skickar direkt som en vanlig tur (inte köat).
+        let sent = t.send("Continue now");
+        assert!(
+            matches!(
+                &sent[..],
+                [ClientMsg::Start { run }] if run.session_id == id && run.prompt == "Continue now"
+            ),
+            "expected Start, got {sent:?}"
+        );
+        assert!(t.w.get_running());
+        assert_eq!(t.w.get_waiting_helpers(), 0);
+        assert_eq!(t.w.get_waiting_label(), "");
+
+        // När sista hjälpagenten blir klar försvinner vänteläget.
+        t.a.sending_state = None;
+        t.w.set_sending(false);
+        s.running = false;
+        s.helper_running = 0;
+        t.get(ServerMsg::Sessions {
+            sessions: vec![s],
+            deleted: vec![],
+        });
+        assert!(!t.w.get_running());
+        assert_eq!(t.w.get_waiting_helpers(), 0);
+        assert_eq!(t.w.get_waiting_label(), "");
+        assert_eq!(row_label(&t.w), "");
+    }
+
+    #[test]
+    fn cached_offline_chat_does_not_show_stale_waiting_state() {
+        let mut t = Test::new(RunStatus::Running);
+        let id = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+        let cache: sync::Cache = serde_json::from_value(serde_json::json!({
+            "rev": 2,
+            "projects": {},
+            "sessions": {
+                id.to_string(): {"title": "Cached", "leader": "claude", "workdir": "/repo"}
+            },
+            "messages": {},
+            "tasks": {
+                task_id.to_string(): {
+                    "id": task_id,
+                    "session_id": id,
+                    "status": "running",
+                    "updated_at": 10
+                }
+            }
+        }))
+        .unwrap();
+        t.a.cache = cache;
+        t.w.set_online(false);
+        let merged = t.a.cache.merged(&[]);
+        show_sessions(
+            &t.w,
+            merged,
+            &[],
+            &Computers::default(),
+            &t.a.tasks,
+            &t.a.cache,
+            &t.a.list_helpers,
+        );
+        let rows = t.w.get_rows();
+        let row = (0..rows.row_count())
+            .filter_map(|i| rows.row_data(i))
+            .find(|r| r.kind == "chat" && r.id == id.to_string().as_str())
+            .unwrap();
+        assert!(!row.active);
+        assert_eq!(row.waiting_label, "");
     }
 }

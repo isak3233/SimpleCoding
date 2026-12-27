@@ -433,6 +433,11 @@ fn show_sessions(
                 None => s.workdir.as_str().into(),
             },
             active: s.running,
+            waiting_label: match helpers::chat_state(s.needs_approval, s.running, s.helper_running)
+            {
+                helpers::ChatState::Waiting(n) => helpers::waiting_label(n).into(),
+                _ => SharedString::new(),
+            },
             archived: false,
             can_archive: can_archive(s.session_id, daemon, computers),
             can_delete: can_delete(s.session_id, daemon, computers),
@@ -532,6 +537,11 @@ fn show_chat(w: &Phone, c: &mut Chat) {
     sync_chat(w, c, false);
 }
 
+fn clear_waiting(w: &Phone) {
+    w.set_waiting_helpers(0);
+    w.set_waiting_label("".into());
+}
+
 fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     w.set_approval(
         c.approvals
@@ -562,6 +572,18 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     w.set_context_use(usage::context(c.context.0, c.context.1).into());
     let running = c.info.running || c.seq < c.info.last_seq;
     w.set_running(running);
+    // Väntande hjälpagenter visas bara när själva chatten inte kör och inte är arkiverad.
+    let waiting = if running || c.info.archived || c.helper.is_some() {
+        0
+    } else {
+        c.info.helper_running
+    };
+    w.set_waiting_helpers(waiting as i32);
+    w.set_waiting_label(if waiting > 0 {
+        helpers::waiting_label(waiting).into()
+    } else {
+        SharedString::new()
+    });
     w.set_plan_strip(!running && c.plan_ready());
     let model = w.get_bubbles();
     let rows = model
@@ -1152,6 +1174,22 @@ impl App {
             let _ = l.send.send(msg);
         }
     }
+    /// Stoppar den öppna chatten eller dess väntande hjälpagenter.
+    fn stop_chat(&self, w: &Phone) {
+        if let Some(c) = &self.chat
+            && w.get_online()
+        {
+            let session_id = c.info.session_id;
+            self.send(if let Some(computer_id) = self.computers.current {
+                ClientMsg::ComputerCancel {
+                    computer_id,
+                    session_id,
+                }
+            } else {
+                ClientMsg::Cancel { session_id }
+            });
+        }
+    }
     fn list(&mut self, w: &Phone) {
         self.keep_draft(w);
         self.drafting = false;
@@ -1162,6 +1200,7 @@ impl App {
         w.set_plan_strip(false);
         w.set_chat_id("".into());
         w.set_helper_title("".into());
+        clear_waiting(w);
         w.set_chat_can_delete(false);
         if let Some(computer_id) = self.computers.current.take()
             && let Some(chat) = &self.chat
@@ -1259,6 +1298,7 @@ impl App {
                 let archived = s.archived;
                 let mut ro = Chat::new(s, None, None);
                 ro.info.running = false;
+                ro.info.helper_running = 0;
                 ro.items = items;
                 ro.dirty_from = 0;
                 w.set_chat_archived(archived);
@@ -1624,11 +1664,17 @@ impl App {
                     self.computer_listed(computer_id, &sessions);
                     if self.computers.current == Some(computer_id)
                         && let Some(c) = &mut self.chat
-                        && let Some(s) = sessions.iter().find(|s| s.session_id == c.info.session_id)
                     {
-                        c.info = s.clone();
-                        w.set_chat_archived(c.info.archived);
-                        changed = true;
+                        if let Some(s) = sessions.iter().find(|s| s.session_id == c.info.session_id)
+                        {
+                            c.info = s.clone();
+                            w.set_chat_archived(c.info.archived);
+                            changed = true;
+                        } else if c.helper.is_none() {
+                            c.info.running = false;
+                            c.info.helper_running = 0;
+                            changed = true;
+                        }
                     }
                     self.computers.sessions.insert(computer_id, sessions);
                     self.subscribe_expanded_computers(w);
@@ -1757,6 +1803,7 @@ impl App {
                 {
                     w.set_readonly("Computer offline – reconnects automatically".into());
                     w.set_running(false);
+                    clear_waiting(w);
                 }
                 Update::Data(ServerMsg::Sessions { sessions, deleted }) => {
                     if let Some(r) = &mut self.refresh_state {
@@ -1782,6 +1829,7 @@ impl App {
                             w.set_chat_archived(c.info.archived);
                         } else if c.helper.is_none() {
                             c.info.running = false;
+                            c.info.helper_running = 0;
                         }
                         changed = true;
                     }
@@ -1893,6 +1941,7 @@ impl App {
                 {
                     w.set_readonly(message.into());
                     w.set_running(false);
+                    clear_waiting(w);
                 }
                 Update::Data(ServerMsg::Error { message }) => {
                     if self.wf_on_error(w, &message) {
@@ -2448,19 +2497,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
     });
     callback!(on_stop, |a, ui| {
-        if let Some(c) = &a.chat
-            && ui.get_online()
-        {
-            let session_id = c.info.session_id;
-            a.send(if let Some(computer_id) = a.computers.current {
-                ClientMsg::ComputerCancel {
-                    computer_id,
-                    session_id,
-                }
-            } else {
-                ClientMsg::Cancel { session_id }
-            })
-        }
+        a.stop_chat(ui);
     });
     callback!(on_back, |a, ui| {
         if ui.get_starting() {
