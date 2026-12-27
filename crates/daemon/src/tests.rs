@@ -29,6 +29,10 @@ case "$*" in
     exit 0;;
 esac
 case "$prompt" in
+  "[Helper results]"*) ;;
+  *HELPER_FAIL*)
+    echo '{"type":"result","is_error":true,"result":"boom"}'
+    exit 1;;
   *EXITPLAN*)
     case "$*" in *"--permission-mode plan"*) ;; *) exit 1;; esac
     echo '{"type":"control_request","request_id":"plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"# P"}}}'
@@ -1943,6 +1947,16 @@ fn daemon_start_cancels_running_tasks_and_handles_missing_db() {
     let (running1, done1, running2) = {
         let store = sc_store::Store::open(&dir.join("simplecoding.db")).unwrap();
         let t1 = seed_task(&store, s1, RunStatus::Running, 500);
+        let mut req_spec = spec("helper work");
+        req_spec.session_id = s1;
+        store
+            .add_task_request(&sc_store::TaskRequest {
+                task_id: t1.id,
+                spec: req_spec,
+                trusted: false,
+                timeout: std::time::Duration::from_secs(60),
+            })
+            .unwrap();
         let t2 = seed_task(&store, s1, RunStatus::Done, 500);
         let t3 = seed_task(&store, s2, RunStatus::Running, 500);
         (t1, t2, t3)
@@ -1953,10 +1967,17 @@ fn daemon_start_cancels_running_tasks_and_handles_missing_db() {
     for orig in [&running1, &running2] {
         let got = store.task(orig.id).unwrap().unwrap();
         assert_eq!(got.status, RunStatus::Cancelled);
-        assert_eq!(got.result, "The VM service restarted");
+        assert_eq!(got.result, helpers::RESTARTED_HELPER);
         assert!(got.updated_at > orig.updated_at);
     }
     assert_eq!(store.task(done1.id).unwrap().unwrap(), done1);
+    assert_eq!(store.active_task_requests(s1).unwrap(), 0);
+    // Rapportraden finns kvar så att ledaren meddelas efter omstarten.
+    let due = store.due_task_reports(sc_core::now()).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, s1);
+    assert_eq!(due[0].1.len(), 1);
+    assert_eq!(due[0].1[0].id, running1.id);
 }
 
 #[cfg(unix)]
@@ -2021,12 +2042,28 @@ fn daemon_exit_cancels_only_main_chat_running_tasks_and_notifies_followers() {
         );
     }
 
-    // Main run exit cancels chat_a's running task and sends the update to followers.
+    // Main run finishing Done keeps chat_a's running helpers alive.
     let mut main_run = spec("hej");
     main_run.session_id = chat_a;
     send(&mut ws, &ClientMsg::Start { run: main_run });
     let (_, status) = until_done(&mut ws);
     assert_eq!(status, RunStatus::Done);
+    {
+        let store = sc_store::Store::open(&dir.join("simplecoding.db")).unwrap();
+        assert_eq!(
+            store.task(a_running.id).unwrap().unwrap().status,
+            RunStatus::Running
+        );
+    }
+
+    // Cancelling the running main chat stops chat_a's running task and notifies followers.
+    let mut stop_run = spec("SOV");
+    stop_run.session_id = chat_a;
+    send(&mut ws, &ClientMsg::Start { run: stop_run });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    send(&mut ws, &ClientMsg::Cancel { session_id: chat_a });
+    let (_, status) = until_done(&mut ws);
+    assert_eq!(status, RunStatus::Cancelled);
 
     // Follower receives the cancelled task right after Done (plus the done task).
     let mut received = HashMap::new();
@@ -2406,6 +2443,755 @@ mod helper_chats {
         assert_eq!(status, RunStatus::Done);
         assert_eq!(users(&events), ["old task"]);
         assert_eq!(events.len(), 4, "{events:?}");
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !ready() {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn leader_users(d: &Daemon, id: Uuid) -> Vec<String> {
+        d.log
+            .lock()
+            .unwrap()
+            .after(id, 0)
+            .into_iter()
+            .filter_map(|m| match m {
+                ServerMsg::Event {
+                    event: AgentEvent::User { text, .. },
+                    ..
+                } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn session_info(d: &Daemon, id: Uuid) -> SessionInfo {
+        let ServerMsg::Sessions { sessions, .. } = d.sessions_msg() else {
+            panic!("no sessions");
+        };
+        sessions.into_iter().find(|s| s.session_id == id).unwrap()
+    }
+
+    #[test]
+    fn leader_done_keeps_helpers_running_and_reports_when_all_finish() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(60));
+        let mut ws = connect(&s.addr, "hemlig").unwrap();
+        // Barriär så att klienten tar emot utsändningar.
+        send(&mut ws, &ClientMsg::List);
+        let _ = recv(&mut ws);
+
+        // Starta ledaren med `LATE` (väntar på `go`) och beställ två hjälpagenter.
+        let mut leader = spec("LATE");
+        leader.session_id = s.leader;
+        leader.workdir = s.work.clone();
+        s.daemon.start(leader).unwrap();
+        let t1 = s.delegate(&mcp, "hello", 0);
+        let t2 = s.delegate(&mcp, "WAIT", 0);
+        // Släpp ledaren så att den slutar Done.
+        std::fs::write(Path::new(&s.work).join("go"), "").unwrap();
+
+        // Ledaren slutar Done: båda hjälpagenterna går klart och rapportturen startar först när båda är klara.
+        wait_until(|| !s.daemon.running().contains(&s.leader));
+        wait_until(|| {
+            let reports: Vec<_> = leader_users(&s.daemon, s.leader)
+                .into_iter()
+                .filter(|t| sc_core::helper_report::is_report(t))
+                .collect();
+            !reports.is_empty() && s.daemon.running().is_empty()
+        });
+
+        assert_eq!(
+            s.store().task(t1.id).unwrap().unwrap().status,
+            RunStatus::Done
+        );
+        assert_eq!(
+            s.store().task(t2.id).unwrap().unwrap().status,
+            RunStatus::Done
+        );
+        let reports: Vec<_> = leader_users(&s.daemon, s.leader)
+            .into_iter()
+            .filter(|t| sc_core::helper_report::is_report(t))
+            .collect();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains(&t1.id.to_string()), "{}", reports[0]);
+        assert!(reports[0].contains(&t2.id.to_string()), "{}", reports[0]);
+        assert!(!reports[0].contains("still running"), "{}", reports[0]);
+        assert!(
+            s.store()
+                .due_task_reports(sc_core::now())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(session_info(&s.daemon, s.leader).helper_running, 0);
+    }
+
+    #[test]
+    fn unclaimed_request_from_finished_leader_still_starts_and_reports() {
+        let s = setup();
+        let mut leader = spec("hej");
+        leader.session_id = s.leader;
+        leader.workdir = s.work.clone();
+        s.daemon.start(leader).unwrap();
+        wait_until(|| s.daemon.running().is_empty());
+
+        // Beställning inlagd precis när ledaren redan avslutat: `serve` plockar ändå upp den.
+        let mcp = s.mcp(Duration::from_secs(60));
+        let reply = mcp
+            .handle(
+                &serde_json::json!({"id": 1, "method": "tools/call", "params": {
+                    "name": "delegate_to_claude",
+                    "arguments": {"task": "hello", "readonly": true, "wait_seconds": 0}
+                }}),
+            )
+            .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let task = s.store().tasks(s.leader).unwrap().pop().unwrap();
+
+        wait_until(|| {
+            s.store().task(task.id).unwrap().unwrap().status == RunStatus::Done
+                && leader_users(&s.daemon, s.leader)
+                    .iter()
+                    .any(|t| sc_core::helper_report::is_report(t))
+                && s.daemon.running().is_empty()
+        });
+    }
+
+    #[test]
+    fn cancel_on_waiting_leader_stops_helpers_clears_reports_and_broadcasts_sessions() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(60));
+        let mut leader = spec("LATE");
+        leader.session_id = s.leader;
+        leader.workdir = s.work.clone();
+        s.daemon.start(leader).unwrap();
+        let helper = s.delegate(&mcp, "SOV", 0);
+        std::fs::write(Path::new(&s.work).join("go"), "").unwrap();
+
+        // Vänta tills ledaren är ledig men hjälpagenten fortfarande kör.
+        wait_until(|| {
+            !s.daemon.running().contains(&s.leader) && s.daemon.running().contains(&helper.id)
+        });
+        let info = session_info(&s.daemon, s.leader);
+        assert!(!info.running);
+        assert_eq!(info.helper_running, 1);
+
+        let mut ws = connect(&s.addr, "hemlig").unwrap();
+        send(&mut ws, &ClientMsg::List);
+        let _ = recv(&mut ws);
+
+        send(
+            &mut ws,
+            &ClientMsg::Cancel {
+                session_id: s.leader,
+            },
+        );
+        // Klienten får en ny sessionslista med helper_running == 0.
+        loop {
+            if let ServerMsg::Sessions { sessions, .. } = recv(&mut ws)
+                && let Some(i) = sessions.iter().find(|i| i.session_id == s.leader)
+                && i.helper_running == 0
+            {
+                break;
+            }
+        }
+        wait_until(|| s.daemon.running().is_empty());
+        assert_eq!(
+            s.store().task(helper.id).unwrap().unwrap().status,
+            RunStatus::Cancelled
+        );
+        assert!(
+            s.store()
+                .due_task_reports(sc_core::now())
+                .unwrap()
+                .is_empty()
+        );
+        s.daemon.poll_task_reports();
+        assert!(
+            !leader_users(&s.daemon, s.leader)
+                .iter()
+                .any(|t| sc_core::helper_report::is_report(t))
+        );
+    }
+
+    #[test]
+    fn pending_restart_on_leader_does_not_stop_helpers() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(60));
+        let mut leader = spec("SOV");
+        leader.session_id = s.leader;
+        leader.provider = Provider::Codex;
+        leader.workdir = s.work.clone();
+        s.daemon.start(leader).unwrap();
+        wait_until(|| {
+            s.daemon
+                .log
+                .lock()
+                .unwrap()
+                .after(s.leader, 0)
+                .iter()
+                .any(|m| {
+                    matches!(
+                        m,
+                        ServerMsg::Event {
+                            event: AgentEvent::Started { .. },
+                            ..
+                        }
+                    )
+                })
+        });
+        let helper = s.delegate(&mcp, "SOV", 0);
+        wait_until(|| s.daemon.running().contains(&helper.id));
+
+        // QueueSendNow på Codex sätter `run.restart` och startar om ledaren med `--resume`.
+        s.daemon
+            .change(ClientMsg::QueueAdd {
+                session_id: s.leader,
+                text: "next".into(),
+                source: sc_core::queue::Source::User,
+                id: None,
+            })
+            .unwrap();
+        let key = s.daemon.log.lock().unwrap().queue(s.leader).unwrap().0[0].id;
+        s.daemon
+            .change(ClientMsg::QueueSendNow {
+                session_id: s.leader,
+                id: key,
+            })
+            .unwrap();
+        wait_until(|| !s.daemon.running().contains(&s.leader));
+        // Hjälpagenten fortsätter köra trots omstarten.
+        assert!(s.daemon.running().contains(&helper.id));
+        assert_eq!(
+            s.store().task(helper.id).unwrap().unwrap().status,
+            RunStatus::Running
+        );
+        s.daemon.cancel(s.leader);
+        wait_until(|| s.daemon.running().is_empty());
+    }
+
+    #[test]
+    fn report_starts_on_first_error_then_reports_remaining_helper() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(60));
+        let mut leader = spec("LATE");
+        leader.session_id = s.leader;
+        leader.workdir = s.work.clone();
+        s.daemon.start(leader).unwrap();
+        let failing = s.delegate(&mcp, "HELPER_FAIL", 0);
+        let slow = s.delegate(&mcp, "SOV", 0);
+        std::fs::write(Path::new(&s.work).join("go"), "").unwrap();
+
+        // Första rapporten kommer så fort den felande hjälpagenten är klar, medan `slow` kör.
+        wait_until(|| {
+            leader_users(&s.daemon, s.leader)
+                .iter()
+                .any(|t| sc_core::helper_report::is_report(t))
+                && !s.daemon.running().contains(&s.leader)
+        });
+        assert!(s.daemon.running().contains(&slow.id));
+        let reports: Vec<_> = leader_users(&s.daemon, s.leader)
+            .into_iter()
+            .filter(|t| sc_core::helper_report::is_report(t))
+            .collect();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains(&failing.id.to_string()));
+        assert!(reports[0].contains("status: error"));
+        assert!(reports[0].contains("1 helper is still running"));
+        assert!(!reports[0].contains(&slow.id.to_string()));
+
+        // Stoppa den kvarvarande hjälpagenten själv -> andra rapporten kommer till ledaren.
+        s.daemon.cancel(slow.id);
+        wait_until(|| {
+            leader_users(&s.daemon, s.leader)
+                .iter()
+                .filter(|t| sc_core::helper_report::is_report(t))
+                .count()
+                == 2
+                && s.daemon.running().is_empty()
+        });
+        let reports: Vec<_> = leader_users(&s.daemon, s.leader)
+            .into_iter()
+            .filter(|t| sc_core::helper_report::is_report(t))
+            .collect();
+        assert!(reports[1].contains(&slow.id.to_string()));
+        assert!(reports[1].contains("status: stopped"));
+        assert!(!reports[1].contains("still running"));
+    }
+
+    #[test]
+    fn user_can_write_while_waiting_and_wakeup_and_paused_survive_report() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(60));
+        let gate_dir = tmp("helper-wait-gate");
+        let mut leader = spec("WAIT");
+        leader.session_id = s.leader;
+        leader.workdir = gate_dir.display().to_string();
+        s.daemon.start(leader).unwrap();
+        // Låt hjälpagenten använda samma låsta mapp via `LATE` som väntar på `go`.
+        let mut gated_task = seed_task(&s.store(), s.leader, RunStatus::Running, 10);
+        gated_task.workdir = gate_dir.display().to_string();
+        gated_task.prompt = "LATE".into();
+        s.store().upsert_task(&gated_task).unwrap();
+        let mut req_spec = spec("LATE");
+        req_spec.session_id = s.leader;
+        req_spec.workdir = gate_dir.display().to_string();
+        s.store()
+            .add_task_request(&sc_store::TaskRequest {
+                task_id: gated_task.id,
+                spec: req_spec,
+                trusted: false,
+                timeout: Duration::from_secs(60),
+            })
+            .unwrap();
+        wait_until(|| !s.daemon.running().contains(&s.leader));
+        wait_until(|| s.daemon.running().contains(&gated_task.id));
+
+        // Användaren skriver medan hjälpagenten fortfarande kör -> normal tur kör, hjälpagenten fortsätter.
+        let mut user_turn = spec("WAIT");
+        user_turn.session_id = s.leader;
+        user_turn.workdir = gate_dir.display().to_string();
+        s.daemon.start(user_turn).unwrap();
+        // Släpp hjälpagenten medan användarturen kör: rapporten väntar tills ledaren är ledig.
+        std::fs::write(gate_dir.join("go"), "").unwrap();
+        wait_until(|| {
+            s.store().task(gated_task.id).unwrap().unwrap().status == RunStatus::Done
+                && leader_users(&s.daemon, s.leader)
+                    .iter()
+                    .any(|t| sc_core::helper_report::is_report(t))
+                && s.daemon.running().is_empty()
+        });
+        let users = leader_users(&s.daemon, s.leader);
+        let user_idx = users.iter().rposition(|t| t == "WAIT").unwrap();
+        let report_idx = users
+            .iter()
+            .position(|t| sc_core::helper_report::is_report(t))
+            .unwrap();
+        assert!(user_idx < report_idx, "{users:?}");
+
+        // En väntande väckning och `paused`-flaggan överlever en rapporttur.
+        let now = sc_core::now();
+        s.store()
+            .set_wakeup(s.leader, now + 3600, "later handover", "agent", now)
+            .unwrap();
+        s.daemon
+            .log
+            .lock()
+            .unwrap()
+            .0
+            .execute(
+                "UPDATE sessions SET paused=1 WHERE session_id=?",
+                [s.leader.to_string()],
+            )
+            .unwrap();
+        let mut q = sc_core::queue::Queue::default();
+        q.add("paused item".into(), sc_core::queue::Source::User);
+        s.daemon.save(s.leader, q).unwrap();
+
+        let _ = mcp; // håll setup-kontexten levande
+        let mut second = seed_task(&s.store(), s.leader, RunStatus::Done, 20);
+        second.result = "second done".into();
+        s.store().upsert_task(&second).unwrap();
+        let mut r2 = spec("second");
+        r2.session_id = s.leader;
+        s.store()
+            .add_task_request(&sc_store::TaskRequest {
+                task_id: second.id,
+                spec: r2,
+                trusted: false,
+                timeout: Duration::from_secs(60),
+            })
+            .unwrap();
+        s.store().remove_task_request(second.id).unwrap();
+
+        s.daemon.poll_task_reports();
+        wait_until(|| s.daemon.running().is_empty());
+        assert!(
+            leader_users(&s.daemon, s.leader)
+                .iter()
+                .any(|t| t.contains("second done"))
+        );
+        let w = s.store().wakeup(s.leader).unwrap().unwrap();
+        assert_eq!(w.note, "later handover");
+        assert!(s.daemon.log.lock().unwrap().is_paused(s.leader).unwrap());
+        assert_eq!(
+            s.daemon
+                .log
+                .lock()
+                .unwrap()
+                .queue(s.leader)
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn quota_error_keeps_helpers_running_and_defers_report_until_cleared() {
+        let s = setup();
+        let _ = s
+            .daemon
+            .usage
+            .probe
+            .set(Arc::new(|provider| sc_adapters::usage::Reading {
+                provider,
+                at: sc_core::now(),
+                result: Ok(vec![sc_core::LimitWindow {
+                    name: "5 hours".into(),
+                    used_percent: 100.0,
+                    resets_at: Some(sc_core::now() + 3600),
+                }]),
+            }));
+        let mcp = s.mcp(Duration::from_secs(60));
+        let mut leader = spec("QUOTA");
+        leader.session_id = s.leader;
+        leader.workdir = s.work.clone();
+        s.daemon.start(leader).unwrap();
+        let helper = s.delegate(&mcp, "hello", 0);
+
+        wait_until(|| {
+            s.daemon.running().is_empty()
+                && s.store().task(helper.id).unwrap().unwrap().status == RunStatus::Done
+                && s.store().quota_stop(s.leader).unwrap().is_some()
+        });
+        // Kvotstopp hindrar rapportturen från att starta.
+        s.daemon.poll_task_reports();
+        assert!(s.daemon.running().is_empty());
+        assert!(
+            !leader_users(&s.daemon, s.leader)
+                .iter()
+                .any(|t| sc_core::helper_report::is_report(t))
+        );
+
+        // När kvotstoppet försvinner levereras rapporten.
+        s.store().clear_quota_state(s.leader).unwrap();
+        s.daemon.poll_task_reports();
+        wait_until(|| {
+            s.daemon.running().is_empty()
+                && leader_users(&s.daemon, s.leader)
+                    .iter()
+                    .any(|t| sc_core::helper_report::is_report(t))
+        });
+    }
+
+    #[test]
+    fn restart_marks_dead_helpers_and_reports_them_to_leader() {
+        let s = setup();
+        let mcp = s.mcp(Duration::from_secs(60));
+        let mut leader = spec("LATE");
+        leader.session_id = s.leader;
+        leader.workdir = s.work.clone();
+        s.daemon.start(leader).unwrap();
+        let helper = s.delegate(&mcp, "SOV", 0);
+        std::fs::write(Path::new(&s.work).join("go"), "").unwrap();
+        wait_until(|| {
+            !s.daemon.running().contains(&s.leader) && s.daemon.running().contains(&helper.id)
+        });
+
+        // Stäng ned daemonen medan hjälpagenten kör.
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(s.daemon.shutdown());
+        let data = s.data.clone();
+        let leader_id = s.leader;
+        drop(mcp);
+        drop(s);
+
+        let d2 = Daemon::new(&data, Some(PathBuf::from("unused"))).unwrap();
+        let store = Store::open(&data.join("simplecoding.db")).unwrap();
+        let dead = store.task(helper.id).unwrap().unwrap();
+        assert_eq!(dead.status, RunStatus::Cancelled);
+        assert_eq!(dead.result, helpers::RESTARTED_HELPER);
+
+        d2.resume();
+        wait_until(|| {
+            d2.running().is_empty()
+                && leader_users(&d2, leader_id)
+                    .iter()
+                    .any(|t| t.contains(helpers::RESTARTED_HELPER))
+        });
+    }
+}
+
+/// Plattforms-oberoende tester för hjälparrapporter, stopp på ledig ledare och omförsök.
+mod helper_report_logic_tests {
+    use super::*;
+    use sc_store::{PendingQuotaSafety, QuotaStop, Store, TaskRequest};
+
+    fn seed_leader(d: &Daemon, workdir: &str) -> Uuid {
+        let mut run = spec("leader");
+        run.workdir = workdir.into();
+        let id = run.session_id;
+        d.log.lock().unwrap().record_start(&run).unwrap();
+        let store = Store::open(&d.db_path).unwrap();
+        let project = Project::new(workdir, Target::Local);
+        store.upsert_project(&project).unwrap();
+        let mut session = Session::new(&project, Provider::Claude);
+        session.id = id;
+        store.upsert_session(&session).unwrap();
+        id
+    }
+
+    fn add_task_with_report(
+        store: &Store,
+        leader: Uuid,
+        status: RunStatus,
+        workdir: &str,
+    ) -> sc_core::Task {
+        let mut t = seed_task(store, leader, status, 100);
+        t.workdir = workdir.into();
+        if status == RunStatus::Error {
+            t.result = "failed".into();
+        }
+        store.upsert_task(&t).unwrap();
+        let mut req_spec = spec("helper");
+        req_spec.session_id = leader;
+        req_spec.workdir = workdir.into();
+        store
+            .add_task_request(&TaskRequest {
+                task_id: t.id,
+                spec: req_spec,
+                trusted: false,
+                timeout: std::time::Duration::from_secs(60),
+            })
+            .unwrap();
+        if status != RunStatus::Running {
+            store.remove_task_request(t.id).unwrap();
+        }
+        t
+    }
+
+    fn dummy_run() -> Run {
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "exit 0"]);
+            c
+        };
+        #[cfg(unix)]
+        let cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "exit 0"]);
+            c
+        };
+        struct Noop;
+        impl sc_core::EventParser for Noop {
+            fn parse_line(&mut self, _: &str) -> Vec<AgentEvent> {
+                Vec::new()
+            }
+        }
+        Run {
+            handle: sc_adapters::process::spawn(cmd, Box::new(Noop), |_| {}).unwrap(),
+            provider: Provider::Claude,
+            restart: None,
+            mode: RunMode::Manual,
+            yolo: false,
+            compact: false,
+            auto_resume: false,
+        }
+    }
+
+    #[test]
+    fn cancel_on_idle_waiting_leader_stops_helpers_clears_reports_and_broadcasts_sessions() {
+        let dir = tmp("cancel-idle-leader");
+        let d = Daemon::new(&dir, None).unwrap();
+        let leader = seed_leader(&d, "/tmp");
+        let store = Store::open(&d.db_path).unwrap();
+        let task = add_task_with_report(&store, leader, RunStatus::Running, "/tmp");
+
+        let ServerMsg::Sessions { sessions, .. } = d.sessions_msg() else {
+            panic!("no sessions");
+        };
+        let info = sessions.iter().find(|s| s.session_id == leader).unwrap();
+        assert!(!info.running);
+        assert_eq!(info.helper_total, 1);
+        assert_eq!(info.helper_running, 1);
+
+        let mut rx = d.tx.subscribe();
+        d.cancel(leader);
+
+        let got = store.task(task.id).unwrap().unwrap();
+        assert_eq!(got.status, RunStatus::Cancelled);
+        assert_eq!(got.result, helpers::AGENT_EXITED);
+        assert_eq!(store.active_task_requests(leader).unwrap(), 0);
+        assert!(store.due_task_reports(sc_core::now()).unwrap().is_empty());
+
+        let msg = rx.try_recv().expect("expected Sessions broadcast");
+        let ServerMsg::Sessions { sessions, .. } = msg else {
+            panic!("expected Sessions, got {msg:?}");
+        };
+        let info = sessions.iter().find(|s| s.session_id == leader).unwrap();
+        assert!(!info.running);
+        assert_eq!(info.helper_running, 0);
+    }
+
+    #[test]
+    fn delete_session_clears_task_reports_with_and_without_keep_history() {
+        let dir = tmp("delete-clears-reports");
+        let d = Daemon::new(&dir, None).unwrap();
+        let l1 = seed_leader(&d, "/tmp");
+        let l2 = seed_leader(&d, "/tmp");
+        let store = Store::open(&d.db_path).unwrap();
+        add_task_with_report(&store, l1, RunStatus::Done, "/tmp");
+        add_task_with_report(&store, l2, RunStatus::Done, "/tmp");
+        assert_eq!(store.due_task_reports(sc_core::now()).unwrap().len(), 2);
+
+        d.delete_session(l1, false).unwrap();
+        d.delete_session(l2, true).unwrap();
+        assert!(store.due_task_reports(sc_core::now()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn poll_task_reports_guards_busy_restart_queue_quota_and_invalid_targets() {
+        let dir = tmp("report-guards");
+        let d = Daemon::new(&dir, None).unwrap();
+        // Ogiltig mapp så att en felaktig start skulle ha ökat attempts till 1.
+        let missing = dir.join("missing").display().to_string();
+        let leader = seed_leader(&d, &missing);
+        let store = Store::open(&d.db_path).unwrap();
+        let task = add_task_with_report(&store, leader, RunStatus::Done, &missing);
+        let now = sc_core::now();
+
+        let attempts = |id: Uuid| -> u32 { d.report_attempts(&[id]) };
+
+        // 1. Upptagen ledare: väntar.
+        d.runs.lock().unwrap().insert(leader, dummy_run());
+        d.poll_task_reports_at(now);
+        assert_eq!(attempts(task.id), 0);
+        d.runs.lock().unwrap().remove(&leader);
+
+        // 2. Väntande omstart (update_starts): väntar.
+        d.log
+            .lock()
+            .unwrap()
+            .0
+            .execute(
+                "INSERT INTO update_starts(session_id,spec) VALUES (?1,?2)",
+                params![leader.to_string(), "{}"],
+            )
+            .unwrap();
+        d.poll_task_reports_at(now);
+        assert_eq!(attempts(task.id), 0);
+        d.log
+            .lock()
+            .unwrap()
+            .0
+            .execute("DELETE FROM update_starts", [])
+            .unwrap();
+
+        // 3. Aktiv opausad kö som ska starta själv: väntar.
+        let mut q = sc_core::queue::Queue::default();
+        q.add("queued".into(), sc_core::queue::Source::User);
+        d.save(leader, q).unwrap();
+        d.poll_task_reports_at(now);
+        assert_eq!(attempts(task.id), 0);
+        d.save(leader, sc_core::queue::Queue::default()).unwrap();
+
+        // 4. Kvotstopp och väntande kvotsäkerhetsnät: väntar.
+        store
+            .set_quota_stop(
+                leader,
+                &QuotaStop {
+                    provider: Provider::Claude,
+                    model: None,
+                    reset_at: Some(now + 3600),
+                },
+            )
+            .unwrap();
+        d.poll_task_reports_at(now);
+        assert_eq!(attempts(task.id), 0);
+        store.clear_quota_state(leader).unwrap();
+
+        store
+            .set_pending_quota_safety(
+                leader,
+                &PendingQuotaSafety {
+                    provider: Provider::Claude,
+                    auto_resume: false,
+                    turn_limits: Vec::new(),
+                    model: None,
+                    attempts: 0,
+                    next_at: now + 60,
+                },
+            )
+            .unwrap();
+        d.poll_task_reports_at(now);
+        assert_eq!(attempts(task.id), 0);
+        store.clear_quota_state(leader).unwrap();
+
+        // 5. Dold chat och hjälpagent rensas; chat utan lokal mall lämnas orörd.
+        let mut hidden_spec = spec("hidden");
+        hidden_spec.hidden = true;
+        let hidden_id = hidden_spec.session_id;
+        d.log.lock().unwrap().record_start(&hidden_spec).unwrap();
+        add_task_with_report(&store, hidden_id, RunStatus::Done, &missing);
+
+        let foreign_id = Uuid::new_v4();
+        add_task_with_report(&store, foreign_id, RunStatus::Done, &missing);
+
+        // Håll kvar `leader` upptagen så att vi bara testar hidden och foreign.
+        d.runs.lock().unwrap().insert(leader, dummy_run());
+        d.poll_task_reports_at(now);
+        d.runs.lock().unwrap().remove(&leader);
+        let due_leaders: Vec<Uuid> = store
+            .due_task_reports(now)
+            .unwrap()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(!due_leaders.contains(&hidden_id));
+        assert!(due_leaders.contains(&foreign_id));
+    }
+
+    #[test]
+    fn failed_report_start_backs_off_and_reports_error_keeping_running_helper() {
+        let dir = tmp("report-retry");
+        let d = Daemon::new(&dir, None).unwrap();
+        let missing = dir.join("missing").display().to_string();
+        let leader = seed_leader(&d, &missing);
+        let store = Store::open(&d.db_path).unwrap();
+        let failed_task = add_task_with_report(&store, leader, RunStatus::Error, &missing);
+        let running_task = add_task_with_report(&store, leader, RunStatus::Running, &missing);
+        let now = 1_700_000_000i64;
+
+        // Försök 1 misslyckas -> väntar 60 s.
+        d.poll_task_reports_at(now);
+        assert_eq!(d.report_attempts(&[failed_task.id]), 1);
+        assert!(store.due_task_reports(now + 59).unwrap().is_empty());
+        assert_eq!(store.due_task_reports(now + 60).unwrap().len(), 1);
+
+        // Försök 2 misslyckas -> väntar 120 s.
+        d.poll_task_reports_at(now + 60);
+        assert_eq!(d.report_attempts(&[failed_task.id]), 2);
+        assert!(store.due_task_reports(now + 179).unwrap().is_empty());
+        assert_eq!(store.due_task_reports(now + 180).unwrap().len(), 1);
+
+        // Resterande försök upp till MAX_START_ATTEMPTS -> fel i chatten och bara den raden rensas.
+        let mut t = now + 180;
+        for step in 2..sc_core::wakeup::MAX_START_ATTEMPTS {
+            d.poll_task_reports_at(t);
+            t += sc_core::wakeup::retry_backoff_secs(step);
+        }
+        assert!(store.due_task_reports(t + 10_000).unwrap().is_empty());
+        // Den körande hjälpagentens rapportrad finns fortfarande kvar.
+        assert_eq!(store.waiting_helpers(leader).unwrap(), 1);
+        assert_eq!(
+            store.task(running_task.id).unwrap().unwrap().status,
+            RunStatus::Running
+        );
+        let log = d.log.lock().unwrap().after(leader, 0);
+        assert!(log.iter().any(|m| matches!(
+            m,
+            ServerMsg::Event {
+                event: AgentEvent::Error { message, .. },
+                ..
+            } if message.contains("Helper report failed")
+        )));
     }
 }
 
@@ -5561,5 +6347,138 @@ mod chat_link_tests {
             wait_seconds: 0,
         });
         assert!(!read.ok && read.text.contains("not found"), "{}", read.text);
+    }
+
+    #[test]
+    fn send_to_busy_chat_preserves_pending_wakeup() {
+        let (daemon, ws_addr) = start_daemon_with_handle();
+        let bridge_addr = daemon.bridge_addr().to_string();
+        let caller = seed_vm_session(&daemon, "Caller", false, false);
+        let target = seed_vm_session(&daemon, "Target", false, false);
+        let store = sc_store::Store::open(&daemon.db_path).unwrap();
+        let now = sc_core::now();
+        store
+            .set_wakeup(target, now + 3600, "keep me", "agent", now)
+            .unwrap();
+        daemon.runs.lock().unwrap().insert(target, dummy_run(false));
+
+        // 1. VM -> VM via bridge (queued while busy).
+        let token = daemon.chat_link.mint_token(caller, false);
+        let resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token,
+                op: BridgeOp::SendToChat {
+                    target_session_id: target,
+                    message: "ping from sibling".into(),
+                    wait_seconds: 0,
+                },
+            },
+        );
+        assert!(resp.ok, "{}", resp.text);
+        assert_eq!(store.wakeup(target).unwrap().unwrap().note, "keep me");
+
+        // 2. Desktop -> VM via ClientMsg::ChatSend (queued while busy).
+        let mut ws = connect(&ws_addr, "hemlig").unwrap();
+        let req_id = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::ChatSend {
+                request_id: req_id,
+                caller_session_id: Uuid::new_v4(),
+                caller_title: "Desktop".into(),
+                caller_location: "Local".into(),
+                caller_full_access: false,
+                target_session_id: target,
+                message: "ping from desktop".into(),
+                wait_seconds: 0,
+            },
+        );
+        match recv(&mut ws) {
+            ServerMsg::ChatReply {
+                request_id,
+                ok: true,
+                ..
+            } => assert_eq!(request_id, req_id),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(store.wakeup(target).unwrap().unwrap().note, "keep me");
+        daemon.runs.lock().unwrap().clear();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_to_idle_and_running_chat_preserves_pending_wakeup() {
+        fake_agents();
+        let (daemon, ws_addr) = start_daemon_with_handle();
+        let bridge_addr = daemon.bridge_addr().to_string();
+        let target_run = spec("initial");
+        let target = target_run.session_id;
+        let caller = seed_vm_session(&daemon, "Caller", false, false);
+        daemon.start(target_run).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !daemon.running().is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let store = sc_store::Store::open(&daemon.db_path).unwrap();
+        let now = sc_core::now();
+        store
+            .set_wakeup(target, now + 3600, "resume note", "agent", now)
+            .unwrap();
+
+        // 1. VM -> VM till ledig chat.
+        let token = daemon.chat_link.mint_token(caller, false);
+        let resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token,
+                op: BridgeOp::SendToChat {
+                    target_session_id: target,
+                    message: "FOLLOW from sibling".into(),
+                    wait_seconds: 15,
+                },
+            },
+        );
+        assert!(resp.ok, "{}", resp.text);
+        assert_eq!(store.wakeup(target).unwrap().unwrap().note, "resume note");
+
+        // 2. Desktop -> VM via ClientMsg::ChatSend till ledig chat.
+        let mut ws = connect(&ws_addr, "hemlig").unwrap();
+        let req_id = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::ChatSend {
+                request_id: req_id,
+                caller_session_id: Uuid::new_v4(),
+                caller_title: "Desktop".into(),
+                caller_location: "Local".into(),
+                caller_full_access: false,
+                target_session_id: target,
+                message: "FOLLOW from desktop".into(),
+                wait_seconds: 15,
+            },
+        );
+        match recv(&mut ws) {
+            ServerMsg::ChatReply {
+                request_id,
+                ok: true,
+                ..
+            } => assert_eq!(request_id, req_id),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(store.wakeup(target).unwrap().unwrap().note, "resume note");
+
+        // 3. Ett riktigt användarmeddelande avbokar väckningen.
+        let mut user_turn = spec("hej");
+        user_turn.session_id = target;
+        daemon.start(user_turn).unwrap();
+        assert!(store.wakeup(target).unwrap().is_none());
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !daemon.running().is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

@@ -165,6 +165,13 @@ impl EventLog {
         let ids = q.query_map([], |r| r.get::<_, String>(0))?;
         ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
     }
+    pub(super) fn has_update_start(&self, id: Uuid) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM update_starts WHERE session_id=?)",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+    }
 }
 impl Daemon {
     pub(super) fn snapshot(&self, session_id: Uuid) -> ServerMsg {
@@ -370,6 +377,8 @@ impl Daemon {
                 .0
                 .execute("DELETE FROM update_resume", []);
         }
+        drop(runs);
+        self.poll_task_reports();
     }
     /// Atomically enqueues a chat-to-chat message while the caller holds `self.runs`.
     pub(super) fn enqueue_chat_locked(

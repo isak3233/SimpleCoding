@@ -525,6 +525,24 @@ impl Daemon {
             return Ok(false);
         }
         let log = self.log.lock().unwrap();
+        // Pågående hjälpagenter (även när ledaren är ledig) blockerar omstart.
+        if store
+            .task_counts()?
+            .iter()
+            .any(|(&leader, &(_, running))| running > 0 && !log.is_deleted(leader))
+        {
+            return Ok(false);
+        }
+        // Levererbara hjälparrapporter blockerar omstart; kvotstoppade rapporter blockerar inte.
+        for (leader, _) in store.due_task_reports(until)? {
+            if matches!(
+                self.auto_target(&store, &log, leader),
+                super::wakeups::AutoTarget::Ready(_)
+            ) && !self.is_quota_stopped(&store, leader)
+            {
+                return Ok(false);
+            }
+        }
         for id in log.queued_sessions()? {
             // A helper's leftover queue is never sent by itself, so it must not block.
             if store.task(id)?.is_none()
@@ -651,6 +669,95 @@ mod tests {
                 updated_at: 1,
             })
             .unwrap();
+        assert!(d.update_idle().unwrap());
+    }
+
+    #[test]
+    fn running_helpers_and_deliverable_reports_delay_update_but_quota_stop_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = Daemon::new(temp.path(), None).unwrap();
+        let run: RunSpec = serde_json::from_value(serde_json::json!({
+            "session_id": Uuid::new_v4(), "provider": "claude", "workdir": "/test",
+            "prompt": "leader", "delegation": true, "yolo": false
+        }))
+        .unwrap();
+        let leader_id = run.session_id;
+        d.log.lock().unwrap().record_start(&run).unwrap();
+        let store = sc_store::Store::open(&d.db_path).unwrap();
+        let project = sc_core::Project::new("/test", sc_core::Target::Local);
+        store.upsert_project(&project).unwrap();
+        let mut session = sc_core::Session::new(&project, sc_core::Provider::Claude);
+        session.id = leader_id;
+        store.upsert_session(&session).unwrap();
+
+        let mut task = sc_core::Task {
+            id: Uuid::new_v4(),
+            session_id: leader_id,
+            provider: sc_core::Provider::Codex,
+            model: None,
+            prompt: "work".into(),
+            workdir: "/test".into(),
+            worktree: None,
+            status: sc_core::RunStatus::Running,
+            result: String::new(),
+            log: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_task(&task).unwrap();
+        store
+            .add_task_request(&sc_store::TaskRequest {
+                task_id: task.id,
+                spec: run.clone(),
+                trusted: false,
+                timeout: Duration::from_secs(60),
+            })
+            .unwrap();
+        // Pågående hjälpagent blockerar uppdatering även om beställningen tagits bort.
+        assert!(!d.update_idle().unwrap());
+        store.remove_task_request(task.id).unwrap();
+        assert!(!d.update_idle().unwrap());
+
+        // Avslutad hjälpagent med levererbar rapport blockerar uppdatering.
+        task.status = sc_core::RunStatus::Done;
+        task.result = "ready".into();
+        store.upsert_task(&task).unwrap();
+        assert!(!d.update_idle().unwrap());
+
+        // Kvotstoppad ledare kan inte ta emot rapporten och får inte blockera uppdatering.
+        store
+            .set_quota_stop(
+                leader_id,
+                &sc_store::QuotaStop {
+                    provider: sc_core::Provider::Claude,
+                    model: None,
+                    reset_at: Some(sc_core::now() + 3600),
+                },
+            )
+            .unwrap();
+        assert!(d.update_idle().unwrap());
+
+        // Väntande kvotsäkerhetsnät längre bort än 120 s blockerar inte heller.
+        store.clear_quota_state(leader_id).unwrap();
+        store
+            .set_pending_quota_safety(
+                leader_id,
+                &sc_store::PendingQuotaSafety {
+                    provider: sc_core::Provider::Claude,
+                    auto_resume: false,
+                    turn_limits: Vec::new(),
+                    model: None,
+                    attempts: 1,
+                    next_at: sc_core::now() + 600,
+                },
+            )
+            .unwrap();
+        assert!(d.update_idle().unwrap());
+
+        // När kvotläget rensas är rapporten levererbar igen, tills den slutförts.
+        store.clear_quota_state(leader_id).unwrap();
+        assert!(!d.update_idle().unwrap());
+        store.complete_task_reports(&[task.id]).unwrap();
         assert!(d.update_idle().unwrap());
     }
 

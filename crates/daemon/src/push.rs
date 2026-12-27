@@ -685,6 +685,14 @@ impl Daemon {
         } else {
             Kind::Done
         };
+        // Ingen "klar"-notis för ledaren medan hjälpagenter fortfarande kör; rapportturen notisar sen.
+        if kind == Kind::Done
+            && self
+                .store()
+                .is_some_and(|s| s.waiting_helpers(session).unwrap_or(0) > 0)
+        {
+            return;
+        }
         self.notify(session, kind, None);
     }
 }

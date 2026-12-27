@@ -519,3 +519,70 @@ fn a_chat_that_runs_again_is_not_reported_as_finished() {
     assert_eq!(s.google.count("messages:send"), 1);
     s.daemon.cancel(id);
 }
+
+#[test]
+fn no_done_push_while_helpers_run_but_errors_and_later_report_notify() {
+    let s = setup();
+    s.register(&device("phone"));
+    let _ = s
+        .daemon
+        .usage
+        .probe
+        .set(Arc::new(|provider| sc_adapters::usage::Reading {
+            provider,
+            at: sc_core::now(),
+            result: Err("probe unavailable".into()),
+        }));
+    let run = spec("hej");
+    let id = run.session_id;
+    let store = sc_store::Store::open(&s.data.join("simplecoding.db")).unwrap();
+    let project = sc_core::Project::new(&run.workdir, sc_core::Target::Local);
+    store.upsert_project(&project).unwrap();
+    let mut session = sc_core::Session::new(&project, sc_core::Provider::Claude);
+    session.id = id;
+    store.upsert_session(&session).unwrap();
+    let mut task = sc_core::Task {
+        id: Uuid::new_v4(),
+        session_id: id,
+        provider: sc_core::Provider::Codex,
+        model: None,
+        prompt: "helper work".into(),
+        workdir: run.workdir.clone(),
+        worktree: None,
+        status: RunStatus::Running,
+        result: String::new(),
+        log: String::new(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.upsert_task(&task).unwrap();
+    store
+        .add_task_request(&sc_store::TaskRequest {
+            task_id: task.id,
+            spec: run.clone(),
+            trusted: false,
+            timeout: Duration::from_secs(60),
+        })
+        .unwrap();
+
+    // Ledarens tur slutar Done medan hjälpagenten kör: ingen "done"-notis.
+    assert_eq!(s.run(run.clone()), RunStatus::Done);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(s.google.count("messages:send"), 0);
+
+    // Fel (t.ex. kvot) notisar fortfarande även om hjälpagenten kör.
+    let mut err_run = spec("QUOTA");
+    err_run.session_id = id;
+    assert_eq!(s.run(err_run), RunStatus::Error);
+    assert_eq!(s.google.kinds(1), ["failed"]);
+
+    // När hjälpagenten är klar och kvotstoppet borta notisar rapportturen som vanligt.
+    store.clear_quota_state(id).unwrap();
+    store.remove_task_request(task.id).unwrap();
+    task.status = RunStatus::Done;
+    task.result = "all good".into();
+    store.upsert_task(&task).unwrap();
+    s.daemon.poll_task_reports();
+    wait_for(|| s.daemon.running().is_empty());
+    assert_eq!(s.google.kinds(2), ["failed", "done"]);
+}
