@@ -583,6 +583,23 @@ pub fn run(dir: &Path) -> Result<()> {
     w.set_update_version("0.5.0".into());
     w.set_update_state("available".into());
     save("helpers.png")?;
+    // Ledaren är ledig medan hjälpagenten kör: vänteläget med egen färg.
+    let done = app.store.task(task)?.unwrap();
+    let mut running = done.clone();
+    running.status = RunStatus::Running;
+    running.updated_at += 1;
+    app.store.upsert_task(&running)?;
+    app.poll_helpers();
+    ensure!(app.is_waiting_for_helpers(id), "The chat is not waiting");
+    save("waiting-helpers-light.png")?;
+    w.invoke_set_dark(true);
+    save("waiting-helpers-dark.png")?;
+    w.invoke_set_dark(false);
+    app.store.upsert_task(&Task {
+        updated_at: running.updated_at + 1,
+        ..done
+    })?;
+    app.poll_helpers();
     app.select_task(task);
     for theme in ["light", "dark"] {
         w.invoke_set_dark(theme == "dark");
