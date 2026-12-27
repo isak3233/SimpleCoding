@@ -29,8 +29,11 @@ case "$*" in
     exit 0;;
 esac
 case "$prompt" in
-  "[Helper results]"*) ;;
+  # Raden är JSON, och rapporten nämner uppgifterna som annars skulle matcha nedan.
+  *"[Helper results]"*) ;;
+  *SLOWLY*) sleep 1.5;;
   *HELPER_FAIL*)
+    sleep 1.5
     echo '{"type":"result","is_error":true,"result":"boom"}'
     exit 1;;
   *EXITPLAN*)
@@ -2066,10 +2069,20 @@ fn daemon_exit_cancels_only_main_chat_running_tasks_and_notifies_followers() {
     }
 
     // Cancelling the running main chat stops chat_a's running task and notifies followers.
+    // Sidoagentens TO_AGENT-meddelande startar en egen tur i chat_a: vänta ut den först.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !daemon.running().is_empty() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut ws = connect(&addr, "hemlig").unwrap();
     let mut stop_run = spec("SOV");
     stop_run.session_id = chat_a;
     send(&mut ws, &ClientMsg::Start { run: stop_run });
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    while !daemon.running().contains(&chat_a) {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     send(&mut ws, &ClientMsg::Cancel { session_id: chat_a });
     let (_, status) = until_done(&mut ws);
     assert_eq!(status, RunStatus::Cancelled);
@@ -2499,8 +2512,9 @@ mod helper_chats {
         leader.session_id = s.leader;
         leader.workdir = s.work.clone();
         s.daemon.start(leader).unwrap();
-        let t1 = s.delegate(&mcp, "hello", 0);
-        let t2 = s.delegate(&mcp, "WAIT", 0);
+        // Långsamma, annars får ledaren resultatet redan i svaret på beställningen.
+        let t1 = s.delegate(&mcp, "SLOWLY one", 0);
+        let t2 = s.delegate(&mcp, "SLOWLY two", 0);
         // Släpp ledaren så att den slutar Done.
         std::fs::write(Path::new(&s.work).join("go"), "").unwrap();
 
@@ -2554,7 +2568,7 @@ mod helper_chats {
             .handle(
                 &serde_json::json!({"id": 1, "method": "tools/call", "params": {
                     "name": "delegate_to_claude",
-                    "arguments": {"task": "hello", "readonly": true, "wait_seconds": 0}
+                    "arguments": {"task": "SLOWLY", "readonly": true, "wait_seconds": 0}
                 }}),
             )
             .unwrap();
@@ -2861,7 +2875,7 @@ mod helper_chats {
         leader.session_id = s.leader;
         leader.workdir = s.work.clone();
         s.daemon.start(leader).unwrap();
-        let helper = s.delegate(&mcp, "hello", 0);
+        let helper = s.delegate(&mcp, "SLOWLY", 0);
 
         wait_until(|| {
             s.daemon.running().is_empty()

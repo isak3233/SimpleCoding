@@ -2499,7 +2499,7 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
     assert_eq!(
         summary2,
         [
-            ("chat", "Helper grouping", "idle"),
+            ("chat", "Helper grouping", "waiting"),
             ("group", "In progress (1)", "running"),
             ("task", "Active helper", "running"),
             ("group", "Done (2)", "done"),
