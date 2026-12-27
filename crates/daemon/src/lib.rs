@@ -108,6 +108,10 @@ impl EventLog {
     }
 
     fn record_start(&self, run: &RunSpec) -> rusqlite::Result<()> {
+        self.record_start_inner(run, true)
+    }
+
+    fn record_start_inner(&self, run: &RunSpec, unpause: bool) -> rusqlite::Result<()> {
         let mut template = run.clone();
         template.prompt.clear();
         let title: String = run
@@ -123,7 +127,8 @@ impl EventLog {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(),?7,?8)
              ON CONFLICT(session_id) DO UPDATE SET workdir=excluded.workdir,
              provider=excluded.provider, model=excluded.model, yolo=excluded.yolo,
-             updated_at=excluded.updated_at,template=excluded.template,paused=0,
+             updated_at=excluded.updated_at,template=excluded.template,
+             paused=CASE WHEN ?9 THEN 0 ELSE sessions.paused END,
              archived_at=CASE WHEN sessions.archived=1 THEN unixepoch() ELSE sessions.archived_at END,
              archived=0,conversation_id=excluded.conversation_id",
             params![
@@ -134,7 +139,8 @@ impl EventLog {
                 title,
                 run.yolo,
                 serde_json::to_string(&template).unwrap(),
-                run.resume
+                run.resume,
+                unpause,
             ],
         )?;
         Ok(())
@@ -390,6 +396,14 @@ impl EventLog {
     }
 }
 
+/// Vilken sorts start som körs i `start_locked_inner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnKind {
+    Normal,
+    Wakeup,
+    HelperReport,
+}
+
 struct Run {
     handle: RunHandle,
     provider: sc_core::Provider,
@@ -433,7 +447,7 @@ impl Daemon {
         if db_path.exists()
             && let Ok(store) = sc_store::Store::open(&db_path)
         {
-            let _ = store.fail_all_running_tasks("The VM service restarted");
+            let _ = store.fail_all_running_tasks(helpers::RESTARTED_HELPER);
             let _ = store.remove_task_requests(None);
             let _ = store.release_claimed_wakeups(wakeups::HOST);
         }
@@ -541,7 +555,7 @@ impl Daemon {
         runs: &mut HashMap<Uuid, Run>,
         ordered: Option<bool>,
     ) -> Result<(), String> {
-        self.start_locked_inner(run, runs, ordered, false)
+        self.start_locked_inner(run, runs, ordered, TurnKind::Normal)
     }
 
     fn start_locked_inner(
@@ -549,7 +563,7 @@ impl Daemon {
         mut run: RunSpec,
         runs: &mut HashMap<Uuid, Run>,
         ordered: Option<bool>,
-        auto_resume: bool,
+        kind: TurnKind,
     ) -> Result<(), String> {
         let id = run.session_id;
         if self.updater.restarting() {
@@ -569,8 +583,9 @@ impl Daemon {
                 _ => Some(store.continue_default()),
             };
         }
-        // Varje ny tur avslutar ett tidigare kvotstopp.
-        if !run.edits_only && !run.hidden {
+        // Varje ny vanlig tur eller väckning avslutar ett tidigare kvotstopp; en
+        // hjälparrapport rör inte kvotläget.
+        if !run.edits_only && !run.hidden && kind != TurnKind::HelperReport {
             let _ = store.clear_quota_state(id);
         }
         // Det användaren skrev, även om agenten får med uppgiften också.
@@ -779,6 +794,7 @@ impl Daemon {
                     // När tjänsten stängs pausas inget: `resume` levererar efter omstarten
                     // det som turen inte hann läsa.
                     let stopping = me.stopping.load(Ordering::SeqCst);
+                    let mut notify_sessions = false;
                     // Före kön, så att ett köat meddelande blir en ny tur i uppgiften.
                     // Stängs tjänsten står uppgiften kvar tills omstarten avslutar den.
                     if !stopping
@@ -787,11 +803,13 @@ impl Daemon {
                     {
                         turn.apply(store, &RunOutput::Exit(status));
                         let _ = store.remove_task_request(id);
+                        notify_sessions = true;
                     }
                     if !stopping && let Err(e) = me.unsend(id) {
                         eprintln!("Queue: {e}");
                     }
-                    let pause = quota || (status == RunStatus::Cancelled && !restart && !stopping);
+                    let user_stopped = status == RunStatus::Cancelled && !restart && !stopping;
+                    let pause = quota || user_stopped;
                     if main {
                         if pause {
                             let _ = me.log.lock().unwrap().0.execute(
@@ -799,7 +817,18 @@ impl Daemon {
                                 [id.to_string()],
                             );
                         }
-                        me.end_helpers(&mut runs, id);
+                        // Hjälpagenter stoppas bara när användaren verkligen stoppat ledaren.
+                        if user_stopped {
+                            notify_sessions |= me.end_helpers(&mut runs, id);
+                        } else if main_chat
+                            && !stopping
+                            && me
+                                .store()
+                                .is_some_and(|s| s.has_running_tasks(id).unwrap_or(false))
+                        {
+                            // Ledaren blev ledig medan hjälpagenter fortfarande kör.
+                            notify_sessions = true;
+                        }
                     }
                     // Kvotsäkerhetsnätet körs på en egen tråd efter Done, men aldrig vid Stopp.
                     let safety_job = if main_chat && !stopping {
@@ -829,6 +858,9 @@ impl Daemon {
                     } else {
                         None
                     };
+                    if notify_sessions {
+                        let _ = me.tx.send(me.sessions_msg_locked(&runs));
+                    }
                     me.emit(id, provider, |seq| ServerMsg::Done {
                         at: sc_core::now(),
                         session_id: id,
@@ -880,7 +912,7 @@ impl Daemon {
         if !run.edits_only && !run.hidden {
             let recorded = {
                 let log = self.log.lock().unwrap();
-                log.record_start(&run)
+                log.record_start_inner(&run, kind != TurnKind::HelperReport)
                     .and_then(|()| parent.map_or(Ok(0), |p| log.set_parent(id, p)))
             };
             if let Err(e) = recorded {
@@ -909,9 +941,13 @@ impl Daemon {
                 mode,
                 yolo,
                 compact,
-                auto_resume,
+                auto_resume: kind == TurnKind::Wakeup,
             },
         );
+        if parent.is_some() {
+            // Skickas före `ready`, så klienterna ser att hjälpagenten startat före den kan avslutas.
+            let _ = self.tx.send(self.sessions_msg_locked(runs));
+        }
         let _ = ready.send(());
         Ok(())
     }
@@ -1059,18 +1095,25 @@ impl Daemon {
         if let Some(store) = store {
             store.fail_running_tasks(session, "Chat deleted")?;
             store.remove_task_requests(Some(session))?;
+            store.clear_task_reports(session)?;
             if store.session(session)?.is_some() {
                 store.delete_session(session)?;
             }
+        } else if let Some(store) = self.store() {
+            let _ = store.clear_task_reports(session);
         }
         Ok(())
     }
 
     fn sessions_msg(&self) -> ServerMsg {
+        let runs = self.runs.lock().unwrap();
+        self.sessions_msg_locked(&runs)
+    }
+
+    fn sessions_msg_locked(&self, runs: &HashMap<Uuid, Run>) -> ServerMsg {
         let read = || -> anyhow::Result<(Vec<SessionInfo>, Vec<Uuid>)> {
-            let runs = self.runs.lock().unwrap();
             let log = self.log.lock().unwrap();
-            Ok((log.sessions(&runs)?, log.deleted()?))
+            Ok((log.sessions(runs)?, log.deleted()?))
         };
         match read() {
             Ok((mut sessions, deleted)) => {
@@ -1100,9 +1143,12 @@ impl Daemon {
             run.restart = None;
             run.handle.cancel();
         }
+        // Stoppar pågående hjälpagenter och rensar rapportrader även om ledaren är ledig.
+        let stopped_helpers = self.end_helpers(&mut runs, session);
+        let notify = (waiting || stopped_helpers).then(|| self.sessions_msg_locked(&runs));
         drop(runs);
-        if waiting {
-            let _ = self.tx.send(self.sessions_msg());
+        if let Some(msg) = notify {
+            let _ = self.tx.send(msg);
         }
     }
 

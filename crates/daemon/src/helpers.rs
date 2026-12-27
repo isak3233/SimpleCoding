@@ -3,23 +3,44 @@
 
 use super::*;
 use sc_core::Task;
+use sc_core::wakeup::{MAX_START_ATTEMPTS, retry_backoff_secs};
 use sc_mcp::host::{self, HelperTurn};
 use sc_store::{Store, TaskRequest};
 
 const POLL: std::time::Duration = std::time::Duration::from_millis(300);
 const WAKEUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const AGENT_EXITED: &str = "Agent exited";
+pub(super) const RESTARTED_HELPER: &str =
+    "The agent service was restarted while this helper was running.";
 
-/// Kör beställningar av hjälpagenter och schemalagda väckningar tills daemonen släpps.
+/// Billig skrivfri kontroll innan `due_task_reports` anropas.
+fn has_pending_reports(conn: &mut Option<Connection>, db_path: &Path) -> bool {
+    if conn.is_none() {
+        *conn = Connection::open(db_path).ok().inspect(|c| {
+            let _ = c.busy_timeout(std::time::Duration::from_secs(10));
+        });
+    }
+    let Some(c) = conn.as_ref() else {
+        return false;
+    };
+    c.query_row("SELECT EXISTS(SELECT 1 FROM task_reports)", [], |r| {
+        r.get::<_, bool>(0)
+    })
+    .unwrap_or(false)
+}
+
+/// Kör beställningar av hjälpagenter, hjälparrapporter och schemalagda väckningar tills
+/// daemonen släpps.
 pub(super) fn serve(daemon: std::sync::Weak<Daemon>, delegates: bool) {
     std::thread::spawn(move || {
         // Samma anslutning hela tiden, i stället för att öppna databasen vid varje varv.
         let mut store = None;
+        let mut report_check = None;
         let mut last_wakeup = std::time::Instant::now()
             .checked_sub(WAKEUP_POLL)
             .unwrap_or_else(std::time::Instant::now);
         while let Some(d) = daemon.upgrade() {
-            // Beställningar och avbrott kommer bara från en körande ledare.
+            // Beställningar, avbrott och tidsgränser när ledare eller hjälpagenter kör.
             if delegates && !d.runs.lock().unwrap().is_empty() {
                 store = store.or_else(|| d.store());
                 if let Some(store) = &store {
@@ -27,7 +48,20 @@ pub(super) fn serve(daemon: std::sync::Weak<Daemon>, delegates: bool) {
                 }
             }
             if last_wakeup.elapsed() >= WAKEUP_POLL {
-                d.poll_wakeups();
+                if d.db_path.exists() {
+                    store = store.or_else(|| d.store());
+                    if let Some(store) = &store {
+                        let now = sc_core::now();
+                        d.poll_wakeups_with(store, now);
+                        // Plocka även upp beställningar som kom in precis innan ledaren slutade.
+                        if delegates && store.has_task_requests().unwrap_or(false) {
+                            d.host_helpers(store);
+                        }
+                        if has_pending_reports(&mut report_check, &d.db_path) {
+                            d.poll_task_reports_with(store, now);
+                        }
+                    }
+                }
                 last_wakeup = std::time::Instant::now();
             }
             drop(d);
@@ -103,6 +137,7 @@ impl Daemon {
         if let Err(e) = self.start_locked(spec, runs, Some(request.trusted)) {
             self.end_turn(id, &e);
             start_failed(self, id, provider, e);
+            let _ = self.tx.send(self.sessions_msg_locked(runs));
         }
     }
 
@@ -123,10 +158,14 @@ impl Daemon {
         }
     }
 
-    /// Ledaren är slut: dess hjälpagenter stoppas. Turer som användaren startat får gå klart.
-    pub(super) fn end_helpers(&self, runs: &mut HashMap<Uuid, Run>, leader: Uuid) {
-        let Some(store) = self.store() else { return };
+    /// Ledaren stoppades: dess hjälpagenter stoppas och väntande rapporter rensas.
+    /// Turer som användaren startat får gå klart. Returnerar `true` om någon hjälpagent stoppades.
+    pub(super) fn end_helpers(&self, runs: &mut HashMap<Uuid, Run>, leader: Uuid) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
         let mut keep = Vec::new();
+        let mut stopped = false;
         for (id, turn) in self.helpers.lock().unwrap().iter_mut() {
             if turn.leader() != leader {
                 continue;
@@ -137,10 +176,142 @@ impl Daemon {
                 turn.stopping(AGENT_EXITED);
                 run.restart = None;
                 run.handle.cancel();
+                stopped = true;
             }
         }
+        let had_running = stopped
+            || store.tasks(leader).ok().is_some_and(|tasks| {
+                tasks
+                    .iter()
+                    .any(|t| t.status == RunStatus::Running && !keep.contains(&t.id))
+            })
+            || store.active_task_requests(leader).unwrap_or(0) > 0;
         let _ = store.fail_running_tasks_except(leader, AGENT_EXITED, &keep);
         let _ = store.remove_task_requests(Some(leader));
+        let _ = store.clear_task_reports(leader);
+        had_running
+    }
+
+    /// Läser högst antal tidigare misslyckade startförsök för de här rapportraderna.
+    pub(super) fn report_attempts(&self, task_ids: &[Uuid]) -> u32 {
+        let Ok(conn) = Connection::open(&self.db_path) else {
+            return 0;
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+        task_ids
+            .iter()
+            .filter_map(|id| {
+                conn.query_row(
+                    "SELECT attempts FROM task_reports WHERE task_id=?1",
+                    [id.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .map(|a| a.max(0) as u32)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Levererar förfallna hjälparrapporter till ledarchattar på den här daemonen.
+    pub fn poll_task_reports(self: &Arc<Self>) {
+        self.poll_task_reports_at(sc_core::now());
+    }
+
+    pub fn poll_task_reports_at(self: &Arc<Self>, now: i64) {
+        if self.updater.restarting() || self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(store) = self.store() else {
+            return;
+        };
+        self.poll_task_reports_with(&store, now);
+    }
+
+    pub(super) fn poll_task_reports_with(self: &Arc<Self>, store: &Store, now: i64) {
+        if self.updater.restarting() || self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let due = store.due_task_reports(now).unwrap_or_default();
+        for (id, _) in due {
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut runs = self.runs.lock().unwrap();
+            if self.updater.restarting() {
+                return;
+            }
+            if runs.contains_key(&id) {
+                continue;
+            }
+            let target = {
+                let log = self.log.lock().unwrap();
+                match self.auto_target(store, &log, id) {
+                    wakeups::AutoTarget::Ready(spec) => {
+                        let pending_restart = log.has_update_start(id).unwrap_or(false);
+                        let auto_queue = !log.is_paused(id).unwrap_or(false)
+                            && log.queue(id).ok().is_some_and(|q| {
+                                q.0.iter().any(|m| !spec.yolo || !m.no_full_access)
+                            });
+                        if pending_restart || auto_queue {
+                            wakeups::AutoTarget::Skip
+                        } else {
+                            wakeups::AutoTarget::Ready(spec)
+                        }
+                    }
+                    other => other,
+                }
+            };
+            let spec = match target {
+                wakeups::AutoTarget::Ready(spec) => spec,
+                wakeups::AutoTarget::Drop => {
+                    let _ = store.clear_task_reports(id);
+                    continue;
+                }
+                wakeups::AutoTarget::Skip => continue,
+            };
+            if self.is_quota_stopped(store, id) {
+                continue;
+            }
+            // Kontrollera under `runs`-låset så att ett samtidigt Cancel inte tävlar med starten.
+            let Some((_, finished)) = store
+                .due_task_reports(now)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|(leader, _)| *leader == id)
+            else {
+                continue;
+            };
+            let task_ids: Vec<Uuid> = finished.iter().map(|t| t.id).collect();
+            let still_running = store.waiting_helpers(id).unwrap_or(0);
+            let prompt = sc_core::helper_report::prompt(&finished, still_running);
+            let provider = spec.provider;
+            match self.start_auto_turn(spec, prompt, &mut runs, TurnKind::HelperReport) {
+                Ok(()) => {
+                    let _ = store.complete_task_reports(&task_ids);
+                    drop(runs);
+                    let _ = self.tx.send(self.sessions_msg());
+                }
+                Err(e) => {
+                    let prior = self.report_attempts(&task_ids);
+                    let backoff = retry_backoff_secs(prior);
+                    let attempts = store
+                        .fail_task_reports(&task_ids, now.saturating_add(backoff))
+                        .unwrap_or(MAX_START_ATTEMPTS);
+                    if attempts >= MAX_START_ATTEMPTS {
+                        let _ = store.complete_task_reports(&task_ids);
+                        start_failed(
+                            self,
+                            id,
+                            provider,
+                            format!("Helper report failed after {attempts} attempts: {e}"),
+                        );
+                    } else {
+                        eprintln!("Helper report start failed for {id} (attempt {attempts}): {e}");
+                    }
+                }
+            }
+        }
     }
 
     /// Gör en hjälpagents tur till en vanlig chattur: aldrig delegering, alltid i dess egen

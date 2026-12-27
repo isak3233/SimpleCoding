@@ -10,6 +10,16 @@ use sc_store::{PendingQuotaSafety, Store};
 
 pub(super) const HOST: &str = "daemon";
 
+/// Om en automatisk tur (schemalagd väckning eller hjälparrapport) får startas för chatten.
+pub(super) enum AutoTarget {
+    /// Huvudchat på den här daemonen med sin aktuella sparade mall.
+    Ready(RunSpec),
+    /// Borttagen, hjälpagent, sido- eller dold chat: raden kan tas bort.
+    Drop,
+    /// Tillhör inte den här daemonen: lämna raden orörd.
+    Skip,
+}
+
 impl Daemon {
     pub(super) fn wakeup_gen_of(&self, id: Uuid) -> u64 {
         self.wakeup_gen
@@ -199,21 +209,73 @@ impl Daemon {
         }
     }
 
+    /// Kontrollerar att `id` är en icke-borttagen huvudchat på den här daemonen.
+    pub(super) fn auto_target(&self, store: &Store, log: &EventLog, id: Uuid) -> AutoTarget {
+        let deleted = log.is_deleted(id) || store.session_deleted(id).unwrap_or(false);
+        let helper = log.is_helper(id)
+            || store.task(id).ok().flatten().is_some()
+            || store
+                .session(id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.parent.is_some());
+        if deleted || helper {
+            return AutoTarget::Drop;
+        }
+        let Some(spec) = log.template(id).ok().flatten() else {
+            return AutoTarget::Skip;
+        };
+        if spec.edits_only || spec.hidden {
+            return AutoTarget::Drop;
+        }
+        AutoTarget::Ready(spec)
+    }
+
+    /// Sant om chatten står stoppad på kvot eller väntar på kvotsäkerhetsnätet.
+    pub(super) fn is_quota_stopped(&self, store: &Store, id: Uuid) -> bool {
+        store.quota_stop(id).ok().flatten().is_some()
+            || store.pending_quota_safety(id).ok().flatten().is_some()
+    }
+
+    /// Gemensam start av en automatisk tur (schemalagd väckning eller hjälparrapport).
+    pub(super) fn start_auto_turn(
+        self: &Arc<Self>,
+        mut spec: RunSpec,
+        prompt: String,
+        runs: &mut HashMap<Uuid, Run>,
+        kind: TurnKind,
+    ) -> Result<(), String> {
+        let id = spec.session_id;
+        // En hjälparrapport får inte avpausa en pausad kö.
+        let hand_over = kind != TurnKind::HelperReport
+            || !self.log.lock().unwrap().is_paused(id).unwrap_or(false);
+        spec.prompt = prompt;
+        self.start_locked_inner(spec, runs, None, kind)?;
+        if hand_over && let Err(e) = self.hand_over_queued(runs, id) {
+            eprintln!("Queue: {e}");
+        }
+        Ok(())
+    }
+
     /// Kör förfallna väckningar för huvudchattar som ägs av den här daemonen.
     pub fn poll_wakeups(self: &Arc<Self>) {
         self.poll_wakeups_at(sc_core::now());
     }
 
     pub fn poll_wakeups_at(self: &Arc<Self>, now: i64) {
-        if self.updater.restarting() {
-            return;
-        }
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.updater.restarting() || self.stopping.load(Ordering::SeqCst) {
             return;
         }
         let Some(store) = self.store() else {
             return;
         };
+        self.poll_wakeups_with(&store, now);
+    }
+
+    pub(super) fn poll_wakeups_with(self: &Arc<Self>, store: &Store, now: i64) {
+        if self.updater.restarting() || self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = store.release_stale_wakeups(now.saturating_sub(STALE_CLAIM_SECS));
         for (id, job) in store.claim_due_quota_retries(now).unwrap_or_default() {
             if !self.runs.lock().unwrap().contains_key(&id) {
@@ -233,48 +295,32 @@ impl Daemon {
             if runs.contains_key(&id) {
                 continue;
             }
-            let (deleted, helper, template) = {
+            let target = {
                 let log = self.log.lock().unwrap();
-                let deleted = log.is_deleted(id) || store.session_deleted(id).unwrap_or(false);
-                let helper = log.is_helper(id)
-                    || store.task(id).ok().flatten().is_some()
-                    || store
-                        .session(id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|s| s.parent.is_some());
-                let template = if !deleted && !helper {
-                    log.template(id).ok().flatten()
-                } else {
-                    None
-                };
-                (deleted, helper, template)
+                self.auto_target(store, &log, id)
             };
-            if deleted || helper {
-                let _ = store.cancel_wakeup(id);
-                continue;
-            }
-            let Some(mut spec) = template else {
-                // Chatten tillhör inte den här daemonen.
-                continue;
+            let spec = match target {
+                AutoTarget::Ready(spec) => spec,
+                AutoTarget::Drop => {
+                    let _ = store.cancel_wakeup(id);
+                    continue;
+                }
+                AutoTarget::Skip => continue,
             };
-            if spec.edits_only || spec.hidden {
-                let _ = store.cancel_wakeup(id);
-                continue;
-            }
             let Ok(Some(claimed)) = store.claim_wakeup(id, HOST, now) else {
                 continue;
             };
-            spec.prompt = resume_prompt(&claimed.note);
             let provider = spec.provider;
-            match self.start_locked_inner(spec, &mut runs, None, true) {
+            match self.start_auto_turn(
+                spec,
+                resume_prompt(&claimed.note),
+                &mut runs,
+                TurnKind::Wakeup,
+            ) {
                 Ok(()) => {
                     let _ = store.complete_wakeup(id, HOST);
                     self.bump_wakeup_gen(id);
                     let _ = store.clear_quota_state(id);
-                    if let Err(e) = self.hand_over_queued(&runs, id) {
-                        eprintln!("Queue: {e}");
-                    }
                     drop(runs);
                     // Väntetiden vid chatten ska försvinna.
                     let _ = self.tx.send(self.sessions_msg());
