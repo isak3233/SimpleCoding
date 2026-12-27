@@ -19,6 +19,7 @@ export struct Row {
     project: string,
     path: string,
     active: bool,
+    waiting-label: string,
     helper-total: int,
     helper-running: int,
     helper-summary: string,
@@ -67,6 +68,7 @@ global Theme {
     out property <color> danger: dark ? #ff9999 : #af263d;
     out property <color> danger-soft: dark ? #ff9999.with-alpha(0.18) : #af263d.with-alpha(0.12);
     out property <color> success: dark ? #5ee29c : #15803d;
+    out property <color> waiting: dark ? #c084fc : #7e22ce;
 }
 
 component Spinner inherits Rectangle {
@@ -186,6 +188,7 @@ component ChatRowItem inherits Rectangle {
     callback toggle-helpers();
     private property <bool> held;
     private property <bool> long-triggered;
+    private property <bool> is-waiting: !root.item.archived && !root.item.needs-approval && !root.item.active && root.item.waiting-label != "";
     height: item.helper-total > 0 ? 119px : 76px;
     border-radius: 14px;
     clip: true;
@@ -207,7 +210,7 @@ component ChatRowItem inherits Rectangle {
         Rectangle {
             height: root.item.helper-total > 0 ? 74px : 76px;
             accessible-role: button;
-            accessible-label: item.title + (item.archived ? ", Archived" : "");
+            accessible-label: item.title + (item.archived ? ", Archived" : item.needs-approval ? ", Needs approval" : item.active ? ", Running" : item.waiting-label != "" ? ", " + item.waiting-label : "");
             accessible-action-default => { opened(); }
             HorizontalLayout {
                 padding-left: 14px;
@@ -262,6 +265,10 @@ component ChatRowItem inherits Rectangle {
                     text: "● Running";
                     color: Theme.accent;
                 }
+                if root.is-waiting: Hint {
+                    text: "● " + root.item.waiting-label;
+                    color: Theme.waiting;
+                }
             }
             touch := TouchArea {
                 pointer-event(e) => {
@@ -291,6 +298,7 @@ component ChatRowItem inherits Rectangle {
         if root.item.helper-total > 0: Rectangle {
             height: 44px;
             background: fold-touch.pressed ? Theme.accent-soft
+                : root.is-waiting ? Theme.waiting.with-alpha(Theme.dark ? 0.12 : 0.08)
                 : root.item.helper-running > 0 ? Theme.accent.with-alpha(Theme.dark ? 0.08 : 0.06)
                 : Theme.surface;
             animate background { duration: 100ms; }
@@ -306,13 +314,13 @@ component ChatRowItem inherits Rectangle {
                     height: 16px;
                     y: (parent.height - self.height) / 2;
                     source: root.item.helpers-expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
-                    colorize: root.item.helper-running > 0 ? Theme.accent : Theme.muted;
+                    colorize: root.is-waiting ? Theme.waiting : root.item.helper-running > 0 ? Theme.accent : Theme.muted;
                 }
                 Hint {
                     text: root.item.helper-summary;
                     font-size: 13px;
                     font-weight: 600;
-                    color: root.item.helper-running > 0 ? Theme.accent : Theme.muted;
+                    color: root.is-waiting ? Theme.waiting : root.item.helper-running > 0 ? Theme.accent : Theme.muted;
                     horizontal-stretch: 1;
                 }
             }
@@ -742,6 +750,8 @@ export component Phone inherits Window {
     // Satt i en hjälpagents chat: rubriken, och det som inte går där döljs.
     in property <string> helper-title;
     in property <bool> running;
+    in property <int> waiting-helpers;
+    in property <string> waiting-label;
     in property <string> computer;
     in property <string> agent;
     in property <string> quota;
@@ -997,17 +1007,18 @@ export component Phone inherits Window {
                             : "New chat";
                         font-size: 21px; font-weight: 700;
                     }
+                    property <bool> chat-waiting: root.page == 3 && root.online && !root.draft-open && !root.chat-archived && !root.running && root.readonly == "" && root.waiting-label != "";
                     property <string> subtitle: root.page == 9 ? root.host-name
                         : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "")
                         : root.page == 10 ? (root.wf-mode == 0 ? root.wf-source-label + " · Global workflows" : (root.wf-is-new ? root.wf-source-label : root.wf-selected-id + ".md · " + root.wf-source-label))
-                        : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer + (root.chat-archived ? " · Archived" : "")
+                        : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer + (root.chat-archived ? " · Archived" : self.chat-waiting ? " · " + root.waiting-label : "")
                         : !root.online ? "Connecting…"
                         : root.page == 3 && root.draft-open ? (root.cfg-agents.length > root.cfg-agent ? root.cfg-agents[root.cfg-agent] : "")
-                        : root.page == 3 ? root.agent + "  ·  " + (root.chat-archived ? "Archived" : root.running ? "Running" : "Connected")
+                        : root.page == 3 ? root.agent + "  ·  " + (root.chat-archived ? "Archived" : root.running ? "Running" : self.chat-waiting ? root.waiting-label : "Connected")
                         : root.page == 1 ? "Connected" : "";
                     if self.subtitle != "": Hint {
                         text: parent.subtitle;
-                        color: root.online ? Theme.accent : Theme.muted;
+                        color: parent.chat-waiting ? Theme.waiting : root.online ? Theme.accent : Theme.muted;
                     }
                 }
                 if root.page == 3 && (root.chat-can-archive || root.chat-can-delete): IconButton {
@@ -2010,14 +2021,15 @@ export component Phone inherits Window {
                     }
                 }
                 Action {
-                    property <bool> waiting: root.sending || root.starting;
-                    width: self.waiting ? 118px : 82px; height: 76px;
-                    caption: self.waiting ? "Sending…" : root.running ? (root.draft == "" ? "Stop" : "Queue") : "Send";
-                    primary: self.waiting || !root.running || root.draft != "";
-                    danger: !self.waiting && root.running && root.draft == "";
-                    busy: self.waiting;
-                    enabled: !self.waiting && root.online && (root.running || root.draft != "");
-                    tapped => { if root.running && root.draft == "" { root.stop(); } else { root.send(); } }
+                    property <bool> busy-send: root.sending || root.starting;
+                    property <bool> can-stop: root.running || root.waiting-helpers > 0;
+                    width: self.busy-send ? 118px : 82px; height: 76px;
+                    caption: self.busy-send ? "Sending…" : (self.can-stop && root.draft == "") ? "Stop" : root.running ? "Queue" : "Send";
+                    primary: self.busy-send || !self.can-stop || root.draft != "";
+                    danger: !self.busy-send && self.can-stop && root.draft == "";
+                    busy: self.busy-send;
+                    enabled: !self.busy-send && root.online && (self.can-stop || root.draft != "");
+                    tapped => { if self.can-stop && root.draft == "" { root.stop(); } else { root.send(); } }
                 }
             }
 

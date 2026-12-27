@@ -288,6 +288,10 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         s.updated_at -= [50, 720, 3600, 14400, 86400][i];
         s.running = i == 0;
         s.needs_approval = s.running;
+        if i == 1 {
+            s.helper_total = 2;
+            s.helper_running = 2;
+        }
         s
     })
     .collect();

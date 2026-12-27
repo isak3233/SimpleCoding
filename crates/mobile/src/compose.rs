@@ -884,6 +884,7 @@ impl App {
             .into(),
         );
         w.set_running(false);
+        clear_waiting(w);
         w.set_quota("".into());
         w.set_context_use("".into());
         w.set_approval(Default::default());
@@ -1032,6 +1033,7 @@ impl App {
         });
         w.set_sending(true);
         w.set_running(true);
+        clear_waiting(w);
         w.set_plan_strip(false);
         w.invoke_stick_to_bottom();
         Ok(())

@@ -142,6 +142,7 @@ impl App {
         {
             w.set_readonly("Computer offline – reconnects automatically".into());
             w.set_running(false);
+            clear_waiting(w);
         }
         new_chat::destinations(w, &hosts);
         if w.get_page() == 9 && !w.get_host_id().is_empty() {
@@ -265,6 +266,7 @@ impl App {
             w.set_readonly(format!("Computer offline – reconnects automatically. {note}").into());
             c.items = items;
             c.info.running = false;
+            c.info.helper_running = 0;
             c.dirty_from = 0;
             show_chat(w, &mut c);
         }
