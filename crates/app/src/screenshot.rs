@@ -1199,7 +1199,7 @@ pub fn run(dir: &Path) -> Result<()> {
         ensure!(
             expanded_slice
                 == [
-                    ("chat", "Grouped helpers", "idle", true),
+                    ("chat", "Grouped helpers", "waiting", true),
                     ("group", "In progress (1)", "running", true),
                     (
                         "task",
