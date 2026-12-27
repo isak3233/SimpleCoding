@@ -389,7 +389,9 @@ impl App {
                 // Turen som de lämnats till dog med appen: kön förblir pausad tills användaren agerar.
                 q.reset_sent();
                 self.queued.insert(s.id, q);
-                self.paused_queues.insert(s.id);
+                if !self.runs.contains_key(&s.id) {
+                    self.paused_queues.insert(s.id);
+                }
             }
         }
     }

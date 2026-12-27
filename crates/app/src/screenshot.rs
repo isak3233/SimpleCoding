@@ -89,6 +89,18 @@ fn seed(store: &Store) -> Result<(Uuid, Uuid)> {
     Ok((id, other_id))
 }
 
+/// Ledaren väntar på uppgiften: en rapportrad som från en riktig beställning.
+fn expect_report(store: &Store, leader: &Session, task_id: Uuid) -> Result<()> {
+    store.add_task_request(&sc_store::TaskRequest {
+        task_id,
+        spec: crate::relay::turn(leader, String::new(), String::new()),
+        trusted: false,
+        timeout: std::time::Duration::from_secs(60),
+    })?;
+    store.remove_task_request(task_id)?;
+    Ok(())
+}
+
 fn app_store_task(app: &App, chat: Uuid) -> Uuid {
     app.store.tasks(chat).unwrap()[0].id
 }
@@ -589,6 +601,8 @@ pub fn run(dir: &Path) -> Result<()> {
     running.status = RunStatus::Running;
     running.updated_at += 1;
     app.store.upsert_task(&running)?;
+    let leader = app.session(id).cloned().unwrap();
+    expect_report(&app.store, &leader, task)?;
     app.poll_helpers();
     ensure!(app.is_waiting_for_helpers(id), "The chat is not waiting");
     save("waiting-helpers-light.png")?;
@@ -599,6 +613,7 @@ pub fn run(dir: &Path) -> Result<()> {
         updated_at: running.updated_at + 1,
         ..done
     })?;
+    app.store.clear_task_reports(id)?;
     app.poll_helpers();
     // En chatt som en agent har skapat visar var den kommer ifrån.
     let source = app.session(id).cloned().unwrap();
@@ -1151,6 +1166,8 @@ pub fn run(dir: &Path) -> Result<()> {
         };
         app.store.upsert_task(&t_done_1)?;
         app.store.upsert_task(&t_run)?;
+        let leader = app.store.session(gid)?.unwrap();
+        expect_report(&app.store, &leader, t_run.id)?;
         app.store.upsert_task(&t_done_2)?;
         app.reload();
         app.select_chat(gid);
@@ -2463,6 +2480,7 @@ fn desktop_helpers_grouped_and_side_note_field() -> Result<()> {
     store.upsert_task(&t_done_1)?;
     store.upsert_task(&t_run)?;
     store.upsert_task(&t_done_2)?;
+    expect_report(&store, &chat, t_run.id)?;
 
     let w = MainWindow::new()?;
     w.show()?;
