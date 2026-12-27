@@ -82,6 +82,19 @@ pub struct NewComputerChat {
     pub text: String,
 }
 
+/// Resolved by the authenticated desktop before forwarding to a VM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VmChatCreation {
+    pub workdir: String,
+    pub chat: NewComputerChat,
+    pub title: String,
+    pub caller_id: Uuid,
+    pub caller_title: String,
+    pub caller_location: String,
+    pub restrict_approvals: bool,
+    pub wait_seconds: u64,
+}
+
 /// Ändringar i en chat på en dator. Bara det som ändras skickas; `""` betyder standard
 /// (modell och nivå) eller inget workflow.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -475,6 +488,10 @@ pub enum ClientMsg {
         id: String,
         content: String,
     },
+    CreateAgentChat {
+        request_id: Uuid,
+        creation: Box<VmChatCreation>,
+    },
     ChatSend {
         request_id: Uuid,
         caller_session_id: Uuid,
@@ -732,6 +749,8 @@ pub enum ServerMsg {
     },
     Sessions {
         #[serde(default)]
+        can_create_chat: bool,
+        #[serde(default)]
         sessions: Vec<SessionInfo>,
         /// Senast borttagna chattar, som klienterna ska glömma.
         #[serde(default)]
@@ -842,6 +861,8 @@ fn is_zero(n: &u32) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<Uuid>,
     #[serde(default)]
     pub needs_approval: bool,
     pub session_id: Uuid,
@@ -920,6 +941,7 @@ mod tests {
             Sessions { sessions: Vec<SessionInfo> },
         }
         let new = serde_json::to_string(&ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![],
             deleted: vec![id],
         })
@@ -1154,7 +1176,9 @@ mod tests {
         let id = Uuid::nil();
         for msg in [
             ServerMsg::Sessions {
+                can_create_chat: false,
                 sessions: vec![SessionInfo {
+                    created_by: None,
                     continue_on_reset: None,
                     wakeup_at: None,
                     needs_approval: false,

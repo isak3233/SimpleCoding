@@ -98,6 +98,10 @@ impl EventLog {
         if !c.column_exists(None, "sessions", "parent")? {
             c.execute_batch("ALTER TABLE sessions ADD COLUMN parent TEXT")?;
         }
+        // Ledarchatten som skapade denna vanliga chat via `create_chat`.
+        if !c.column_exists(None, "sessions", "created_by")? {
+            c.execute_batch("ALTER TABLE sessions ADD COLUMN created_by TEXT")?;
+        }
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS received(id TEXT PRIMARY KEY, session_id TEXT NOT NULL)",
         )?;
@@ -108,29 +112,39 @@ impl EventLog {
     }
 
     fn record_start(&self, run: &RunSpec) -> rusqlite::Result<()> {
-        self.record_start_inner(run, true)
+        self.record_start_inner(run, true, None, None)
     }
 
-    fn record_start_inner(&self, run: &RunSpec, unpause: bool) -> rusqlite::Result<()> {
+    fn record_start_inner(
+        &self,
+        run: &RunSpec,
+        unpause: bool,
+        title_override: Option<&str>,
+        created_by: Option<Uuid>,
+    ) -> rusqlite::Result<()> {
         let mut template = run.clone();
         template.prompt.clear();
-        let title: String = run
-            .prompt
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(80)
-            .collect();
+        let title: String = match title_override.filter(|t| !t.trim().is_empty()) {
+            Some(t) => t.to_string(),
+            None => run
+                .prompt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect(),
+        };
         self.0.execute(
-            "INSERT INTO sessions (session_id, workdir, provider, model, title, yolo, updated_at,template,conversation_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(),?7,?8)
+            "INSERT INTO sessions (session_id, workdir, provider, model, title, yolo, updated_at,template,conversation_id,created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(),?7,?8,?10)
              ON CONFLICT(session_id) DO UPDATE SET workdir=excluded.workdir,
              provider=excluded.provider, model=excluded.model, yolo=excluded.yolo,
              updated_at=excluded.updated_at,template=excluded.template,
              paused=CASE WHEN ?9 THEN 0 ELSE sessions.paused END,
              archived_at=CASE WHEN sessions.archived=1 THEN unixepoch() ELSE sessions.archived_at END,
-             archived=0,conversation_id=excluded.conversation_id",
+             archived=0,conversation_id=excluded.conversation_id,
+             created_by=COALESCE(sessions.created_by, excluded.created_by)",
             params![
                 run.session_id.to_string(),
                 run.workdir,
@@ -141,6 +155,7 @@ impl EventLog {
                 serde_json::to_string(&template).unwrap(),
                 run.resume,
                 unpause,
+                created_by.map(|id| id.to_string()),
             ],
         )?;
         Ok(())
@@ -252,6 +267,9 @@ impl EventLog {
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
         let field = |name| template.as_ref().and_then(|t| t[name].as_str());
         Ok(SessionInfo {
+            created_by: row
+                .get::<_, Option<String>>(12)?
+                .and_then(|s| Uuid::parse_str(&s).ok()),
             needs_approval: runs
                 .get(&session_id)
                 .is_some_and(|r| r.handle.needs_approval()),
@@ -294,7 +312,7 @@ impl EventLog {
         let mut stmt = self.0.prepare(
             "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
              (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id),
-             template
+             template, created_by
              FROM sessions s WHERE session_id=?1 AND deleted_at IS NULL AND parent IS NULL",
         )?;
         let mut rows = stmt.query([session_id.to_string()])?;
@@ -307,7 +325,7 @@ impl EventLog {
         let mut stmt = self.0.prepare(
             "SELECT session_id, workdir, provider, model, title, yolo, updated_at, conversation_id, archived, archived_at,
              (SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=s.session_id),
-             template
+             template, created_by
              FROM sessions s WHERE deleted_at IS NULL AND parent IS NULL
              ORDER BY updated_at DESC, rowid DESC",
         )?;
@@ -425,11 +443,22 @@ impl EventLog {
 }
 
 /// Vilken sorts start som körs i `start_locked_inner`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum TurnKind {
+    #[default]
     Normal,
     Wakeup,
     HelperReport,
+}
+
+#[derive(Default)]
+struct StartOptions {
+    ordered: Option<bool>,
+    kind: TurnKind,
+    title: Option<String>,
+    created_by: Option<Uuid>,
+    restrict_approvals: bool,
+    notify_sessions: bool,
 }
 
 struct Run {
@@ -444,6 +473,10 @@ struct Run {
     compact: bool,
     /// Startades turen automatiskt av en schemalagd väckning?
     auto_resume: bool,
+    /// Token som tillhör just denna pågående tur på chat-bryggan.
+    bridge_token: Option<String>,
+    /// Turen startades med telefonbegränsning (ingen Auto, inget ärvt Always allow).
+    restrict_approvals: bool,
 }
 
 pub struct Daemon {
@@ -588,10 +621,27 @@ impl Daemon {
 
     fn start_locked_inner(
         self: &Arc<Self>,
-        mut run: RunSpec,
+        run: RunSpec,
         runs: &mut HashMap<Uuid, Run>,
         ordered: Option<bool>,
         kind: TurnKind,
+    ) -> Result<(), String> {
+        self.start_locked_with(
+            run,
+            runs,
+            StartOptions {
+                ordered,
+                kind,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn start_locked_with(
+        self: &Arc<Self>,
+        mut run: RunSpec,
+        runs: &mut HashMap<Uuid, Run>,
+        opts: StartOptions,
     ) -> Result<(), String> {
         let id = run.session_id;
         if self.updater.restarting() {
@@ -603,6 +653,9 @@ impl Daemon {
         if self.log.lock().unwrap().is_deleted(id) {
             return Err(DELETED.into());
         }
+        if opts.restrict_approvals && run.mode == RunMode::Auto {
+            run.mode = RunMode::Manual;
+        }
         let store = sc_store::Store::open(&self.db_path).map_err(|e| e.to_string())?;
         // Utan besked behålls chattens val. En ny chat får det senaste valet.
         if run.continue_on_reset.is_none() && !run.edits_only && !run.hidden {
@@ -613,14 +666,14 @@ impl Daemon {
         }
         // Varje ny vanlig tur eller väckning avslutar ett tidigare kvotstopp; en
         // hjälparrapport rör inte kvotläget.
-        if !run.edits_only && !run.hidden && kind != TurnKind::HelperReport {
+        if !run.edits_only && !run.hidden && opts.kind != TurnKind::HelperReport {
             let _ = store.clear_quota_state(id);
         }
         // Det användaren skrev, även om agenten får med uppgiften också.
         let shown = run.prompt.clone();
         let helper = self.helper_turn(&store, &mut run)?;
         let parent = helper.as_ref().map(|t| t.session_id);
-        let trusted = ordered.unwrap_or_else(|| {
+        let trusted = opts.ordered.unwrap_or_else(|| {
             store.folder_trusted(&run.workdir)
                 || helper
                     .as_ref()
@@ -673,7 +726,11 @@ impl Daemon {
         let (ready, wait) = std::sync::mpsc::channel();
         let mut registered = false;
         let mut permissions = sc_adapters::process::Permissions {
-            allowed: store.allowed_tools(id),
+            allowed: if opts.restrict_approvals {
+                Vec::new()
+            } else {
+                store.allowed_tools(id)
+            },
             trusted,
             ..Default::default()
         };
@@ -940,8 +997,13 @@ impl Daemon {
         if !run.edits_only && !run.hidden {
             let recorded = {
                 let log = self.log.lock().unwrap();
-                log.record_start_inner(&run, kind != TurnKind::HelperReport)
-                    .and_then(|()| parent.map_or(Ok(0), |p| log.set_parent(id, p)))
+                log.record_start_inner(
+                    &run,
+                    opts.kind != TurnKind::HelperReport,
+                    opts.title.as_deref(),
+                    opts.created_by,
+                )
+                .and_then(|()| parent.map_or(Ok(0), |p| log.set_parent(id, p)))
             };
             if let Err(e) = recorded {
                 if let Some(tok) = &bridge_token {
@@ -969,11 +1031,13 @@ impl Daemon {
                 mode,
                 yolo,
                 compact,
-                auto_resume: kind == TurnKind::Wakeup,
+                auto_resume: opts.kind == TurnKind::Wakeup,
+                bridge_token,
+                restrict_approvals: opts.restrict_approvals,
             },
         );
-        if parent.is_some() {
-            // Skickas före `ready`, så klienterna ser att hjälpagenten startat före den kan avslutas.
+        if parent.is_some() || opts.notify_sessions {
+            // Skickas före `ready`, så klienterna ser att chatten startat före den kan avslutas.
             let _ = self.tx.send(self.sessions_msg_locked(runs));
         }
         let _ = ready.send(());
@@ -1147,7 +1211,11 @@ impl Daemon {
             Ok((mut sessions, deleted)) => {
                 self.attach_helper_counts(&mut sessions);
                 self.attach_wakeups(&mut sessions);
-                ServerMsg::Sessions { sessions, deleted }
+                ServerMsg::Sessions {
+                    sessions,
+                    deleted,
+                    can_create_chat: true,
+                }
             }
             Err(e) => ServerMsg::Error {
                 message: e.to_string(),
@@ -1608,6 +1676,24 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                                 .chat_link
                                 .deliver_computer_reply(computer_id, request_id, ok, text);
                         }
+                    }
+                    ClientMsg::CreateAgentChat {
+                        request_id,
+                        creation,
+                    } => {
+                        let d = daemon.clone();
+                        let tx = chat_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let (ok, text) = match d.handle_remote_create_chat(*creation) {
+                                Ok(text) => (true, text),
+                                Err(err) => (false, err),
+                            };
+                            let _ = tx.blocking_send(ServerMsg::ChatReply {
+                                request_id,
+                                ok,
+                                text,
+                            });
+                        });
                     }
                     ClientMsg::ChatSend {
                         request_id,

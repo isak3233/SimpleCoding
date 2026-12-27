@@ -295,9 +295,11 @@ mörka/ljusa tema.
 - **Kopiera text:** markera över flera rader, listor och kodblock i ett inlägg och tryck Ctrl/Cmd+C.
   Ikonen uppe till höger kopierar hela inlägget och *Copy code* kopierar ett kodblock.
 - **Chattar som pratar med varandra:** be agenten läsa eller skicka till en annan chatt, lokalt eller på
-  en VM, åt båda hållen (`list_chats`, `read_chat`, `send_to_chat`). En chatt utan **Full access** kan
-  aldrig läsa eller skicka till en chatt med Full access; slå då på det för chatten som ska skicka. Chattar
-  på en VM når datorns chattar bara när appen är igång och ansluten.
+  en VM, åt båda hållen (`list_chats`, `read_chat`, `send_to_chat`), eller starta en ny chatt i ett annat
+  projekt (`list_projects`, `create_chat`). En chatt utan **Full access** kan aldrig läsa eller skicka till
+  en chatt med Full access; slå då på det för chatten som ska skicka. Chattar som skapas av en agent får
+  alltid Full access av, aldrig ett friare körläge än anroparens pågående tur, högst 3 per tur, och kan inte
+  själva skapa nya chattar. Chattar på en VM når datorns chattar bara när appen är igång och ansluten.
 - **Hjälpagenter i sidopanelen:** när ledaren startar en annan agent (t.ex. med workflowet
   *Leader*) får chatten en pil i sidopanelen. Fäll ut den för att se varje hjälpagent
   (Codex, Claude, Antigravity) med status. Chattar med hjälpagenter som arbetar fälls ut av sig

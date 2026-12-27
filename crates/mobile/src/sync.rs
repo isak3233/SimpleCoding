@@ -131,6 +131,9 @@ impl Cache {
                 .unwrap_or("Computer");
             let mut s = session(folder, 0, "", false);
             s.session_id = id;
+            s.created_by = row["created_by"]
+                .as_str()
+                .and_then(|v| Uuid::parse_str(v).ok());
             s.title = row["title"].as_str().unwrap_or_default().into();
             s.provider = serde_json::from_value(row["leader"].clone()).unwrap_or(s.provider);
             s.updated_at = row["updated_at"].as_i64().unwrap_or_default();

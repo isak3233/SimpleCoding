@@ -1281,7 +1281,10 @@ mod queues {
         d.resume();
         assert!(d.running().is_empty());
         assert_eq!(d.start(run), Err(DELETED.into()));
-        let ServerMsg::Sessions { sessions, deleted } = d.sessions_msg() else {
+        let ServerMsg::Sessions {
+            sessions, deleted, ..
+        } = d.sessions_msg()
+        else {
             panic!("no sessions")
         };
         assert!(sessions.is_empty());
@@ -1321,7 +1324,10 @@ mod queues {
             late(id);
             assert!(events(&d, id).is_empty());
         }
-        let ServerMsg::Sessions { sessions, deleted } = d.sessions_msg() else {
+        let ServerMsg::Sessions {
+            sessions, deleted, ..
+        } = d.sessions_msg()
+        else {
             panic!("no sessions")
         };
         assert!(sessions.is_empty());
@@ -1428,7 +1434,10 @@ fn delete_is_broadcast_and_refuses_a_new_start() {
         },
     );
     for ws in [&mut phone, &mut desktop] {
-        let ServerMsg::Sessions { sessions, deleted } = recv(ws) else {
+        let ServerMsg::Sessions {
+            sessions, deleted, ..
+        } = recv(ws)
+        else {
             panic!("expected Sessions")
         };
         assert!(sessions.is_empty());
@@ -2993,6 +3002,8 @@ mod helper_report_logic_tests {
             yolo: false,
             compact: false,
             auto_resume: false,
+            bridge_token: None,
+            restrict_approvals: false,
         }
     }
 
@@ -4362,19 +4373,25 @@ mod chat_link_tests {
     use std::io::{BufRead, BufReader, Write};
     use std::time::Duration;
 
-    fn start_daemon_with_handle() -> (Arc<Daemon>, String) {
-        let daemon = Daemon::new(&tmp("chatlink"), None).unwrap();
+    fn serve_daemon(daemon: Arc<Daemon>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
-        let d = daemon.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                axum::serve(listener, router(d, "hemlig")).await.unwrap();
+                axum::serve(listener, router(daemon, "hemlig"))
+                    .await
+                    .unwrap();
             });
         });
+        addr
+    }
+
+    fn start_daemon_with_handle() -> (Arc<Daemon>, String) {
+        let daemon = Daemon::new(&tmp("chatlink"), None).unwrap();
+        let addr = serve_daemon(daemon.clone());
         (daemon, addr)
     }
 
@@ -4424,6 +4441,8 @@ mod chat_link_tests {
             mode: RunMode::Manual,
             compact: false,
             auto_resume: false,
+            bridge_token: None,
+            restrict_approvals: false,
         }
     }
 
@@ -4466,6 +4485,7 @@ mod chat_link_tests {
 
     fn sample_computer_session(title: &str, yolo: bool, archived: bool) -> SessionInfo {
         SessionInfo {
+            created_by: None,
             continue_on_reset: None,
             wakeup_at: None,
             needs_approval: false,
@@ -6480,5 +6500,548 @@ mod chat_link_tests {
             assert!(std::time::Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn event_log_migrates_and_persists_created_by_without_clearing() {
+        let dir = tmp("daemon-created-by-mig");
+        let path = dir.join("events.db");
+        let existing_id = Uuid::new_v4();
+        // Gammal databas utan `created_by`.
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions (
+                    session_id TEXT PRIMARY KEY, workdir TEXT NOT NULL, provider TEXT NOT NULL,
+                    model TEXT, title TEXT NOT NULL, yolo INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL, conversation_id TEXT
+                );
+                CREATE TABLE events (
+                    session_id TEXT NOT NULL, seq INTEGER NOT NULL, json TEXT NOT NULL,
+                    PRIMARY KEY (session_id, seq)
+                );",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sessions (session_id, workdir, provider, title, yolo, updated_at)
+                 VALUES (?1, '/old', 'claude', 'Old chat', 0, 1)",
+                [existing_id.to_string()],
+            )
+            .unwrap();
+        }
+
+        let runs = HashMap::new();
+        let creator_id = Uuid::new_v4();
+        let mut child_run = spec("[Message from chat]\nActual message");
+        child_run.workdir = dir.display().to_string();
+        let child_id = child_run.session_id;
+        {
+            let log = EventLog::open(&path).unwrap();
+            assert_eq!(
+                log.session(existing_id, &runs).unwrap().unwrap().created_by,
+                None
+            );
+            log.record_start_inner(&child_run, true, Some("Clean title"), Some(creator_id))
+                .unwrap();
+            // Senare tur utan `created_by` får aldrig rensa `created_by` eller skriva över titeln.
+            log.record_start(&child_run).unwrap();
+        }
+
+        // Efter omstart finns `created_by` och titeln kvar i `SessionInfo`.
+        let reopened = EventLog::open(&path).unwrap();
+        let info = reopened.session(child_id, &runs).unwrap().unwrap();
+        assert_eq!(info.created_by, Some(creator_id));
+        assert_eq!(info.title, "Clean title");
+    }
+
+    #[test]
+    fn create_agent_chat_validates_inputs_and_announces_capability() {
+        let (daemon, ws_addr) = start_daemon_with_handle();
+        let mut ws = connect(&ws_addr, "hemlig").unwrap();
+
+        // Daemon announces can_create_chat: true in Sessions.
+        send(&mut ws, &ClientMsg::Sessions);
+        match recv(&mut ws) {
+            ServerMsg::Sessions {
+                can_create_chat, ..
+            } => assert!(can_create_chat),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let existing_dir = tmp("create-validate");
+        let call_create =
+            |ws: &mut _, creation: sc_core::protocol::VmChatCreation| -> (bool, String) {
+                let req_id = Uuid::new_v4();
+                send(
+                    ws,
+                    &ClientMsg::CreateAgentChat {
+                        request_id: req_id,
+                        creation: Box::new(creation),
+                    },
+                );
+                loop {
+                    match recv(ws) {
+                        ServerMsg::ChatReply {
+                            request_id,
+                            ok,
+                            text,
+                        } if request_id == req_id => return (ok, text),
+                        ServerMsg::Sessions { .. } => continue,
+                        other => panic!("unexpected: {other:?}"),
+                    }
+                }
+            };
+
+        let make = |workdir: String, chat: sc_core::protocol::NewComputerChat| {
+            sc_core::protocol::VmChatCreation {
+                workdir,
+                chat,
+                title: "Task".into(),
+                caller_id: Uuid::new_v4(),
+                caller_title: "Caller".into(),
+                caller_location: "Local".into(),
+                restrict_approvals: false,
+                wait_seconds: 0,
+            }
+        };
+        let valid_chat = sc_core::protocol::NewComputerChat {
+            project_id: Uuid::new_v4(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            workflow: None,
+            mode: RunMode::Manual,
+            yolo: true,
+            text: "Hello".into(),
+        };
+
+        // 1. Non-existent or relative workdir rejected.
+        let (ok, text) = call_create(
+            &mut ws,
+            make(
+                existing_dir.join("does-not-exist").display().to_string(),
+                valid_chat.clone(),
+            ),
+        );
+        assert!(!ok, "{text}");
+        assert!(text.contains("does not exist"), "{text}");
+
+        let (ok, text) = call_create(&mut ws, make("relative/path".into(), valid_chat.clone()));
+        assert!(!ok, "{text}");
+
+        // 2. Unknown workflow rejected.
+        let mut bad_wf = valid_chat.clone();
+        bad_wf.workflow = Some("no-such-workflow-xyz".into());
+        let (ok, text) = call_create(&mut ws, make(existing_dir.display().to_string(), bad_wf));
+        assert!(!ok, "{text}");
+        assert!(
+            text.contains("Unknown workflow") || text.contains("Agent is not installed"),
+            "{text}"
+        );
+
+        // 3. Invalid model ID, effort, and mode (Codex + Plan) rejected.
+        let mut bad_model = valid_chat.clone();
+        bad_model.model = Some("--bad-flag".into());
+        let (ok, text) = call_create(&mut ws, make(existing_dir.display().to_string(), bad_model));
+        assert!(!ok, "{text}");
+
+        let mut bad_effort = valid_chat.clone();
+        bad_effort.effort = Some("extreme".into());
+        let (ok, text) = call_create(
+            &mut ws,
+            make(existing_dir.display().to_string(), bad_effort),
+        );
+        assert!(!ok, "{text}");
+
+        let mut bad_mode = valid_chat;
+        bad_mode.provider = Provider::Codex;
+        bad_mode.mode = RunMode::Plan;
+        let (ok, text) = call_create(&mut ws, make(existing_dir.display().to_string(), bad_mode));
+        assert!(!ok, "{text}");
+
+        drop(daemon);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vm_create_chat_and_remote_create_agent_chat_e2e() {
+        fake_agents();
+        let data_dir = tmp("vm-create-e2e-data");
+        let work_a = tmp("vm-create-work-a");
+        let work_b = tmp("vm-create-work-b");
+        let daemon = Daemon::new(&data_dir, None).unwrap();
+        let ws_addr = serve_daemon(daemon.clone());
+        let bridge_addr = daemon.bridge_addr().to_string();
+        let mut ws = connect(&ws_addr, "hemlig").unwrap();
+
+        // 1. Desktop -> VM via ClientMsg::CreateAgentChat:
+        //    forces Full access OFF even if yolo: true, restrict_approvals forces Auto -> Manual,
+        //    sets clean title, wraps message with format_incoming, saves created_by, broadcasts Sessions.
+        let caller_id = Uuid::new_v4();
+        let req_id = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::CreateAgentChat {
+                request_id: req_id,
+                creation: Box::new(sc_core::protocol::VmChatCreation {
+                    workdir: work_a.display().to_string(),
+                    chat: sc_core::protocol::NewComputerChat {
+                        project_id: Uuid::new_v4(),
+                        provider: Provider::Claude,
+                        model: Some("sonnet".into()),
+                        effort: Some("high".into()),
+                        workflow: Some("solo".into()),
+                        mode: RunMode::Auto,
+                        yolo: true,
+                        text: "FOLLOW build project".into(),
+                    },
+                    title: "Build project".into(),
+                    caller_id,
+                    caller_title: "Desktop Leader".into(),
+                    caller_location: "MyPC".into(),
+                    restrict_approvals: true,
+                    wait_seconds: 15,
+                }),
+            },
+        );
+        let mut saw_sessions_with_creator = false;
+        let reply_text = loop {
+            match recv(&mut ws) {
+                ServerMsg::Sessions {
+                    sessions,
+                    can_create_chat,
+                    ..
+                } => {
+                    assert!(can_create_chat);
+                    if sessions.iter().any(|s| {
+                        s.created_by == Some(caller_id)
+                            && s.title == "Build project"
+                            && !s.yolo
+                            && s.mode == RunMode::Manual
+                    }) {
+                        saw_sessions_with_creator = true;
+                    }
+                }
+                ServerMsg::ChatReply {
+                    request_id,
+                    ok,
+                    text,
+                } if request_id == req_id => {
+                    assert!(ok, "{text}");
+                    break text;
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        assert!(saw_sessions_with_creator);
+        let created_id = Uuid::parse_str(
+            reply_text
+                .lines()
+                .find_map(|l| l.strip_prefix("chat_id: "))
+                .expect("chat_id line"),
+        )
+        .unwrap();
+
+        // Returned chat_id works with ChatRead and first message was wrapped with format_incoming.
+        let read_req = Uuid::new_v4();
+        send(
+            &mut ws,
+            &ClientMsg::ChatRead {
+                request_id: read_req,
+                caller_session_id: caller_id,
+                caller_full_access: false,
+                target_session_id: created_id,
+                limit: 10,
+                wait_seconds: 0,
+            },
+        );
+        let read_text = loop {
+            match recv(&mut ws) {
+                ServerMsg::ChatReply {
+                    request_id,
+                    ok,
+                    text,
+                } if request_id == read_req => {
+                    assert!(ok, "{text}");
+                    break text;
+                }
+                ServerMsg::Sessions { .. } => continue,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        assert!(read_text.contains("[Message from chat"), "{read_text}");
+        assert!(read_text.contains("Desktop Leader"), "{read_text}");
+
+        // 2. VM agent ListProjects & CreateChat: seed a main chat in work_b.
+        let mut main_run = spec("seed");
+        main_run.workdir = work_b.display().to_string();
+        let main_id = main_run.session_id;
+        daemon.log.lock().unwrap().record_start(&main_run).unwrap();
+
+        // Attach a live running turn + bridge token to `main_id` in Plan + Full access mode.
+        let token = daemon.chat_link.mint_token(main_id, true);
+        {
+            let mut run = dummy_run(true);
+            run.mode = RunMode::Plan;
+            run.bridge_token = Some(token.clone());
+            daemon.runs.lock().unwrap().insert(main_id, run);
+        }
+
+        let list_resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: token.clone(),
+                op: BridgeOp::ListProjects,
+            },
+        );
+        assert!(list_resp.ok, "{}", list_resp.text);
+        let listed: Vec<serde_json::Value> = serde_json::from_str(&list_resp.text).unwrap();
+        let work_a_pid = listed
+            .iter()
+            .find(|p| p["path"] == work_a.display().to_string())
+            .expect("work_a listed")["project_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
+
+        // Create 3 chats in the same turn -> all succeed; 4th fails (limit of 3).
+        let mut last_created = None;
+        for i in 0..3 {
+            let resp = bridge_call(
+                &bridge_addr,
+                &BridgeRequest {
+                    token: token.clone(),
+                    op: BridgeOp::CreateChat(sc_core::chat_link::CreateChat {
+                        project_id: work_a_pid,
+                        message: format!("task {i}"),
+                        agent: None,
+                        model: None,
+                        effort: None,
+                        workflow: None,
+                        title: Some(format!("Sub {i}")),
+                        wait_seconds: 15,
+                    }),
+                },
+            );
+            assert!(resp.ok, "create {i}: {}", resp.text);
+            let id = Uuid::parse_str(
+                resp.text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("chat_id: "))
+                    .unwrap(),
+            )
+            .unwrap();
+            let runs = daemon.runs.lock().unwrap();
+            let info = daemon
+                .log
+                .lock()
+                .unwrap()
+                .session(id, &runs)
+                .unwrap()
+                .unwrap();
+            // Plan + Full access -> Plan, Full access OFF!
+            assert_eq!(info.mode, RunMode::Plan);
+            assert!(!info.yolo);
+            assert_eq!(info.created_by, Some(main_id));
+            last_created = Some(id);
+        }
+        let fourth = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: token.clone(),
+                op: BridgeOp::CreateChat(sc_core::chat_link::CreateChat {
+                    project_id: work_a_pid,
+                    message: "task 4".into(),
+                    agent: None,
+                    model: None,
+                    effort: None,
+                    workflow: None,
+                    title: None,
+                    wait_seconds: 0,
+                }),
+            },
+        );
+        assert!(!fourth.ok);
+        assert!(fourth.text.contains("at most three"), "{}", fourth.text);
+
+        // New turn mints a new token -> limit resets.
+        daemon.chat_link.revoke_token(&token);
+        let token2 = daemon.chat_link.mint_token(main_id, false);
+        daemon
+            .runs
+            .lock()
+            .unwrap()
+            .get_mut(&main_id)
+            .unwrap()
+            .bridge_token = Some(token2.clone());
+        let reset_resp = bridge_call(
+            &bridge_addr,
+            &BridgeRequest {
+                token: token2,
+                op: BridgeOp::CreateChat(sc_core::chat_link::CreateChat {
+                    project_id: work_a_pid,
+                    message: "after reset".into(),
+                    agent: None,
+                    model: None,
+                    effort: None,
+                    workflow: None,
+                    title: None,
+                    wait_seconds: 15,
+                }),
+            },
+        );
+        assert!(reset_resp.ok, "{}", reset_resp.text);
+        daemon.runs.lock().unwrap().clear();
+        drop(ws);
+        drop(daemon);
+
+        // 3. After daemon restart, an agent-created chat STILL cannot create chats!
+        let restarted = Daemon::new(&data_dir, None).unwrap();
+        let child_id = last_created.unwrap();
+        let child_tok = restarted.chat_link.mint_token(child_id, false);
+        {
+            let mut run = dummy_run(false);
+            run.bridge_token = Some(child_tok.clone());
+            restarted.runs.lock().unwrap().insert(child_id, run);
+        }
+        let blocked = bridge_call(
+            restarted.bridge_addr(),
+            &BridgeRequest {
+                token: child_tok,
+                op: BridgeOp::CreateChat(sc_core::chat_link::CreateChat {
+                    project_id: work_a_pid,
+                    message: "nested".into(),
+                    agent: None,
+                    model: None,
+                    effort: None,
+                    workflow: None,
+                    title: None,
+                    wait_seconds: 0,
+                }),
+            },
+        );
+        assert!(!blocked.ok);
+        assert!(
+            blocked
+                .text
+                .contains(sc_core::chat_link::CREATED_CHAT_LIMIT),
+            "{}",
+            blocked.text
+        );
+        restarted.runs.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn vm_bridge_list_projects_and_created_by_refusal_after_restart() {
+        let data_dir = tmp("vm-bridge-list-restart");
+        let work_a = tmp("vm-bridge-work-a");
+        let work_b = tmp("vm-bridge-work-b");
+        let daemon = Daemon::new(&data_dir, None).unwrap();
+
+        let mut s_a = spec("chat a");
+        s_a.workdir = work_a.display().to_string();
+        let id_a = s_a.session_id;
+        let mut s_b = spec("chat b");
+        s_b.workdir = work_b.display().to_string();
+        let id_b = s_b.session_id;
+        {
+            let log = daemon.log.lock().unwrap();
+            log.record_start(&s_a).unwrap();
+            log.record_start_inner(&s_b, true, Some("Agent child"), Some(id_a))
+                .unwrap();
+        }
+
+        // Token without a running turn is refused.
+        let idle_tok = daemon.chat_link.mint_token(id_a, false);
+        let idle_resp = bridge_call(
+            daemon.bridge_addr(),
+            &BridgeRequest {
+                token: idle_tok.clone(),
+                op: BridgeOp::ListProjects,
+            },
+        );
+        assert!(!idle_resp.ok);
+        daemon.chat_link.revoke_token(&idle_tok);
+
+        // Running main chat sees the folders of existing VM chats.
+        let tok_a = daemon.chat_link.mint_token(id_a, false);
+        {
+            let mut run = dummy_run(false);
+            run.bridge_token = Some(tok_a.clone());
+            daemon.runs.lock().unwrap().insert(id_a, run);
+        }
+        let list_resp = bridge_call(
+            daemon.bridge_addr(),
+            &BridgeRequest {
+                token: tok_a.clone(),
+                op: BridgeOp::ListProjects,
+            },
+        );
+        assert!(list_resp.ok, "{}", list_resp.text);
+        let projects: Vec<serde_json::Value> = serde_json::from_str(&list_resp.text).unwrap();
+        let pid_a = projects
+            .iter()
+            .find(|p| p["path"] == work_a.display().to_string())
+            .expect("work_a listed")["project_id"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
+        assert!(
+            projects
+                .iter()
+                .any(|p| p["path"] == work_b.display().to_string())
+        );
+
+        // Unknown project_id is refused with error mentioning list_projects.
+        let unknown = bridge_call(
+            daemon.bridge_addr(),
+            &BridgeRequest {
+                token: tok_a,
+                op: BridgeOp::CreateChat(sc_core::chat_link::CreateChat {
+                    project_id: Uuid::new_v4(),
+                    message: "hi".into(),
+                    agent: None,
+                    model: None,
+                    effort: None,
+                    workflow: None,
+                    title: None,
+                    wait_seconds: 0,
+                }),
+            },
+        );
+        assert!(!unknown.ok);
+        assert!(unknown.text.contains("list_projects"), "{}", unknown.text);
+        daemon.runs.lock().unwrap().clear();
+        drop(daemon);
+
+        // After daemon restart, agent-created chat `id_b` still cannot create chats.
+        let restarted = Daemon::new(&data_dir, None).unwrap();
+        let tok_b = restarted.chat_link.mint_token(id_b, false);
+        {
+            let mut run = dummy_run(false);
+            run.bridge_token = Some(tok_b.clone());
+            restarted.runs.lock().unwrap().insert(id_b, run);
+        }
+        let denied = bridge_call(
+            restarted.bridge_addr(),
+            &BridgeRequest {
+                token: tok_b,
+                op: BridgeOp::CreateChat(sc_core::chat_link::CreateChat {
+                    project_id: pid_a,
+                    message: "nested".into(),
+                    agent: None,
+                    model: None,
+                    effort: None,
+                    workflow: None,
+                    title: None,
+                    wait_seconds: 0,
+                }),
+            },
+        );
+        assert!(!denied.ok);
+        assert_eq!(denied.text, sc_core::chat_link::CREATED_CHAT_LIMIT);
+        restarted.runs.lock().unwrap().clear();
     }
 }

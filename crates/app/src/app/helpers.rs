@@ -335,6 +335,7 @@ impl App {
             workflow: None,
             mode: RunMode::Manual,
             parent: Some(parent.id),
+            created_by: None,
             continue_on_reset: false,
         }
     }

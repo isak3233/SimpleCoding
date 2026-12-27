@@ -78,6 +78,7 @@ const TABLES: [TableDef; 4] = [
             "effort",
             "workflow",
             "mode",
+            "created_by",
         ],
         stamp: "updated_at",
         append_only: false,
@@ -306,6 +307,7 @@ fn apply_one(c: &Connection, t: &TableDef, data: &Map<String, Value>) -> Result<
             .zip(1..)
             .map(|(c, i)| match *c {
                 // Ägda rader kan arkiveras och tas bort via sync, men aldrig komma tillbaka.
+                "created_by" => format!("created_by = COALESCE(created_by, ?{i})"),
                 "archived" if is_owned => format!("archived = MAX(archived, ?{i})"),
                 "deleted_at" if is_owned => format!("deleted_at = COALESCE(deleted_at, ?{i})"),
                 c => format!("{c} = ?{i}"),
@@ -1030,5 +1032,66 @@ mod tests {
         let page = server.changes_since(0, 10).unwrap();
         assert_eq!(page.changes.len(), 1);
         assert_eq!(page.changes[0].data["body"], "a");
+    }
+
+    #[test]
+    fn created_by_syncs_and_tolerates_older_payloads_without_clearing() {
+        let server = ServerStore::in_memory().unwrap();
+        let a = Store::in_memory().unwrap();
+        let b = Store::in_memory().unwrap();
+        let (project, mut session) = sample(&a);
+        let creator = uuid::Uuid::new_v4();
+        session.created_by = Some(creator);
+        a.upsert_session(&session).unwrap();
+
+        // `created_by` synkas till B.
+        sync(&a, &mut Direct(&server)).unwrap();
+        sync(&b, &mut Direct(&server)).unwrap();
+        assert_eq!(
+            b.session(session.id).unwrap().unwrap().created_by,
+            Some(creator)
+        );
+
+        // En äldre app utan `created_by` (fältet saknas eller är null) rensar inte `created_by`.
+        b.apply_remote(&[forge(
+            "sessions",
+            session.id,
+            serde_json::json!({
+                "project_id": project.id,
+                "title": "From older app",
+                "leader": "claude",
+                "workdir": project.path,
+                "target": "local",
+                "yolo": 0,
+                "remote_control": 0,
+                "archived": 0,
+            }),
+        )])
+        .unwrap();
+        let after = b.session(session.id).unwrap().unwrap();
+        assert_eq!(after.title, "From older app");
+        assert_eq!(after.created_by, Some(creator));
+
+        // En synk-payload med okända fält (t.ex. från en nyare app) tolereras.
+        a.apply_remote(&[forge(
+            "sessions",
+            session.id,
+            serde_json::json!({
+                "project_id": project.id,
+                "title": "From newer app",
+                "leader": "claude",
+                "workdir": project.path,
+                "target": "local",
+                "yolo": 0,
+                "remote_control": 0,
+                "archived": 0,
+                "created_by": serde_json::Value::Null,
+                "future_column": "ignored",
+            }),
+        )])
+        .unwrap();
+        let after_a = a.session(session.id).unwrap().unwrap();
+        assert_eq!(after_a.title, "From newer app");
+        assert_eq!(after_a.created_by, Some(creator));
     }
 }

@@ -5,8 +5,8 @@ use crate::app::{App, post};
 use crate::chat::Item;
 use sc_core::chat_link::{
     BridgeOp, BridgeRequest, BridgeResponse, ChatSummary, ChatTranscriptLine, DEFAULT_READ_LIMIT,
-    MAX_READ_LIMIT, MAX_TRANSCRIPT_CHARS, MAX_WAIT_SECS, check_access, constant_time_eq,
-    format_chat_list, format_chat_messages, format_incoming,
+    MAX_READ_LIMIT, MAX_TRANSCRIPT_CHARS, MAX_WAIT_SECS, check_access, format_chat_list,
+    format_chat_messages, format_incoming,
 };
 use sc_core::config::RemoteTarget;
 use sc_core::protocol::ClientMsg;
@@ -21,17 +21,16 @@ use uuid::Uuid;
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const UI_POST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Identity and privilege level bound to a per-turn bridge capability token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CallerAuth {
-    pub session_id: Uuid,
-    pub full_access: bool,
-}
+use sc_core::chat_link::{
+    BridgeTokens, CREATED_CHAT_LIMIT, CallerAuth, CreateChat, UNKNOWN_PROJECT, configure_session,
+    format_projects,
+};
 
 /// RAII lease that revokes a bridge capability token as soon as the owning run ends or fails.
 pub struct BridgeLease {
     bridge: Arc<ChatBridge>,
     token: String,
+    pub(crate) phone: bool,
 }
 
 impl BridgeLease {
@@ -46,12 +45,12 @@ impl Drop for BridgeLease {
     }
 }
 
-type BridgeHandler = Arc<dyn Fn(CallerAuth, BridgeOp) -> BridgeResponse + Send + Sync>;
+type BridgeHandler = Arc<dyn Fn(CallerAuth, BridgeOp, String) -> BridgeResponse + Send + Sync>;
 
 /// Loopback TCP server used by local `simplecoding mcp` child processes to talk to other chats.
 pub struct ChatBridge {
     addr: String,
-    tokens: Mutex<HashMap<String, CallerAuth>>,
+    tokens: BridgeTokens,
     handler: BridgeHandler,
 }
 
@@ -64,13 +63,13 @@ impl ChatBridge {
     /// Starts the loopback TCP bridge with a custom request handler (used in tests).
     pub fn start_with_handler<F>(handler: F) -> std::io::Result<Arc<ChatBridge>>
     where
-        F: Fn(CallerAuth, BridgeOp) -> BridgeResponse + Send + Sync + 'static,
+        F: Fn(CallerAuth, BridgeOp, String) -> BridgeResponse + Send + Sync + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?.to_string();
         let bridge = Arc::new(ChatBridge {
             addr,
-            tokens: Mutex::new(HashMap::new()),
+            tokens: BridgeTokens::default(),
             handler: Arc::new(handler),
         });
         let server = bridge.clone();
@@ -91,41 +90,32 @@ impl ChatBridge {
 
     /// Mints a random hex capability token (two UUIDv4 values; 244 random bits) for a running turn.
     pub fn mint(&self, session_id: Uuid, full_access: bool) -> String {
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        self.tokens.lock().unwrap().insert(
-            token.clone(),
-            CallerAuth {
-                session_id,
-                full_access,
-            },
-        );
-        token
+        self.tokens.mint(session_id, full_access)
     }
 
     /// Mints a token wrapped in an RAII lease that revokes it automatically on drop.
-    pub fn mint_lease(self: &Arc<Self>, session_id: Uuid, full_access: bool) -> BridgeLease {
+    pub fn mint_lease(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        full_access: bool,
+        phone: bool,
+    ) -> BridgeLease {
         let token = self.mint(session_id, full_access);
         BridgeLease {
             bridge: self.clone(),
+            phone,
             token,
         }
     }
 
     /// Verifies a capability token in constant time across all active tokens.
     pub fn verify(&self, token: &str) -> Option<CallerAuth> {
-        let guard = self.tokens.lock().unwrap();
-        let mut found = None;
-        for (k, v) in guard.iter() {
-            if constant_time_eq(k.as_bytes(), token.as_bytes()) {
-                found = Some(*v);
-            }
-        }
-        found
+        self.tokens.verify(token)
     }
 
     /// Revokes a previously minted capability token.
     pub fn revoke(&self, token: &str) {
-        self.tokens.lock().unwrap().remove(token);
+        self.tokens.revoke(token);
     }
 
     fn handle_connection(&self, mut stream: TcpStream) {
@@ -142,7 +132,7 @@ impl ChatBridge {
             Ok(0) => return,
             Ok(_) => match serde_json::from_str::<BridgeRequest>(&line) {
                 Ok(req) => match self.verify(&req.token) {
-                    Some(auth) => (self.handler)(auth, req.op),
+                    Some(auth) => (self.handler)(auth, req.op, req.token),
                     None => BridgeResponse {
                         ok: false,
                         text: "Unauthorized chat bridge token.".into(),
@@ -721,44 +711,15 @@ pub(crate) fn start_local_send(
     let wait_seconds = wait_seconds.min(MAX_WAIT_SECS);
 
     if !app.is_chat_running(target_id) {
-        let before_msg_count = app.transcript(target_id).items.len();
-        app.start_turn_from_chat(target_id, &formatted);
-        if !app.is_chat_running(target_id) {
-            let err = extract_reply_after(&app.transcript(target_id).items, before_msg_count, None);
-            let text = if err.is_empty() {
-                "Failed to start target chat.".into()
-            } else {
-                err
-            };
-            return LocalSendOutcome::Immediate(BridgeResponse { ok: false, text });
-        }
-        if wait_seconds == 0 {
-            return LocalSendOutcome::Immediate(BridgeResponse {
-                ok: true,
-                text: format_send_running(target_id, ""),
-            });
-        }
-        let (tx, rx) = mpsc::channel();
-        let waiter_id = Uuid::new_v4();
-        app.chat_waiters
-            .entry(target_id)
-            .or_default()
-            .push(ChatWaiter {
-                id: waiter_id,
-                pending_queue_id: None,
-                before_msg_count,
-                open_assistant_offset: None,
-                tx,
-            });
-        LocalSendOutcome::Wait(LocalSendWait {
+        start_idle_send(
+            app,
             caller_id,
             caller_full_access,
             target_id,
-            waiter_id,
-            before_msg_count,
+            &formatted,
             wait_seconds,
-            rx,
-        })
+            false,
+        )
     } else {
         let queue_item_id = {
             let q = app.queued.entry(target_id).or_default();
@@ -807,6 +768,55 @@ pub(crate) fn start_local_send(
             rx,
         })
     }
+}
+
+fn start_idle_send(
+    app: &mut App,
+    caller_id: Uuid,
+    caller_full_access: bool,
+    target_id: Uuid,
+    formatted: &str,
+    wait_seconds: u64,
+    phone: bool,
+) -> LocalSendOutcome {
+    let before_msg_count = app.transcript(target_id).items.len();
+    app.start_turn_from(target_id, formatted, formatted, phone, false);
+    if !app.is_chat_running(target_id) {
+        let err = extract_reply_after(&app.transcript(target_id).items, before_msg_count, None);
+        let text = if err.is_empty() {
+            "Failed to start target chat.".into()
+        } else {
+            err
+        };
+        return LocalSendOutcome::Immediate(BridgeResponse { ok: false, text });
+    }
+    if wait_seconds == 0 {
+        return LocalSendOutcome::Immediate(BridgeResponse {
+            ok: true,
+            text: format_send_running(target_id, ""),
+        });
+    }
+    let (tx, rx) = mpsc::channel();
+    let waiter_id = Uuid::new_v4();
+    app.chat_waiters
+        .entry(target_id)
+        .or_default()
+        .push(ChatWaiter {
+            id: waiter_id,
+            pending_queue_id: None,
+            before_msg_count,
+            open_assistant_offset: None,
+            tx,
+        });
+    LocalSendOutcome::Wait(LocalSendWait {
+        caller_id,
+        caller_full_access,
+        target_id,
+        waiter_id,
+        before_msg_count,
+        wait_seconds,
+        rx,
+    })
 }
 
 /// Blocks a background thread waiting for a local `send_to_chat` turn, then reads back the reply.
@@ -1134,14 +1144,15 @@ fn list_chats_on_ui(
     }
 }
 
-struct RemoteWait {
-    vm_name: String,
-    request_id: Uuid,
-    timeout_secs: u64,
-    rx: mpsc::Receiver<(bool, String)>,
+pub(crate) struct RemoteWait {
+    pub(crate) vm_name: String,
+    pub(crate) request_id: Uuid,
+    pub(crate) timeout_secs: u64,
+    pub(crate) rx: mpsc::Receiver<(bool, String)>,
+    pub(crate) release: Option<(Arc<ChatBridge>, String)>,
 }
 
-struct RemoteDial {
+pub(crate) struct RemoteDial {
     vm_name: String,
     target: RemoteTarget,
     token: String,
@@ -1150,7 +1161,7 @@ struct RemoteDial {
     timeout_secs: u64,
 }
 
-enum BridgeAction {
+pub(crate) enum BridgeAction {
     Immediate(BridgeResponse),
     WaitLocalSend(LocalSendWait),
     WaitLocalRead(LocalReadWait),
@@ -1175,6 +1186,7 @@ fn prepare_remote_action(
             request_id,
             timeout_secs,
             rx,
+            release: None,
         });
     }
     match crate::remote::dial_params(app, &vm_name) {
@@ -1195,7 +1207,12 @@ fn prepare_remote_action(
 
 fn await_remote_reply(wait: RemoteWait) -> BridgeResponse {
     match wait.rx.recv_timeout(Duration::from_secs(wait.timeout_secs)) {
-        Ok((ok, text)) => BridgeResponse { ok, text },
+        Ok((ok, text)) => {
+            if !ok && let Some((bridge, token)) = wait.release {
+                bridge.tokens.release_creation(&token);
+            }
+            BridgeResponse { ok, text }
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let request_id = wait.request_id;
             post(move |app| {
@@ -1243,6 +1260,7 @@ fn finish_remote_dial(dial: RemoteDial) -> BridgeResponse {
             request_id,
             timeout_secs,
             rx: reply_rx,
+            release: None,
         }),
         Ok(Err(err)) => BridgeResponse {
             ok: false,
@@ -1269,71 +1287,243 @@ fn post_ui(f: impl FnOnce(&mut App) -> BridgeResponse + Send + 'static) -> Bridg
     }
 }
 
-fn handle_bridge_op(auth: CallerAuth, op: BridgeOp) -> BridgeResponse {
-    match op {
-        BridgeOp::ListChats { include_archived } => post_ui(move |app| {
-            list_chats_on_ui(app, auth.session_id, auth.full_access, include_archived)
-        }),
-        BridgeOp::SendToChat {
-            target_session_id,
-            message,
-            wait_seconds,
-        } => {
-            let (tx, rx) = mpsc::channel();
-            post(move |app| {
-                let action =
-                    dispatch_local_bridge_send(app, auth, target_session_id, message, wait_seconds);
-                let _ = tx.send(action);
-            });
-            let action = match rx.recv_timeout(UI_POST_TIMEOUT) {
-                Ok(a) => a,
-                Err(_) => {
-                    return BridgeResponse {
-                        ok: false,
-                        text: "Desktop UI thread did not respond.".into(),
-                    };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchState {
+    Pending,
+    Started,
+    TimedOut,
+}
+
+fn handle_bridge_op(auth: CallerAuth, op: BridgeOp, token: String) -> BridgeResponse {
+    let is_create = matches!(op, BridgeOp::CreateChat(_));
+    let state = is_create.then(|| Arc::new(Mutex::new(DispatchState::Pending)));
+    let state_ui = state.clone();
+    let (tx, rx) = mpsc::channel();
+    post(move |app| {
+        if let Some(state) = &state_ui {
+            let mut s = state.lock().unwrap();
+            if *s == DispatchState::TimedOut {
+                return;
+            }
+            *s = DispatchState::Started;
+        }
+        let action = match op {
+            BridgeOp::ListProjects | BridgeOp::CreateChat(_) => {
+                project_action(app, auth, &token, op).unwrap_or_else(|text| {
+                    BridgeAction::Immediate(BridgeResponse { ok: false, text })
+                })
+            }
+            BridgeOp::ListChats { include_archived } => BridgeAction::Immediate(list_chats_on_ui(
+                app,
+                auth.session_id,
+                auth.full_access,
+                include_archived,
+            )),
+            BridgeOp::SendToChat {
+                target_session_id,
+                message,
+                wait_seconds,
+            } => dispatch_local_bridge_send(app, auth, target_session_id, message, wait_seconds),
+            BridgeOp::ReadChat {
+                target_session_id,
+                limit,
+                wait_seconds,
+            } => dispatch_local_bridge_read(app, auth, target_session_id, limit, wait_seconds),
+        };
+        let _ = tx.send(action);
+    });
+    let action = match rx.recv_timeout(UI_POST_TIMEOUT) {
+        Ok(a) => a,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // If create_chat already started on the UI thread, wait for its result so we
+            // never report a failure for a chat that was actually created.
+            let already_started = state.as_ref().is_some_and(|st| {
+                let mut s = st.lock().unwrap();
+                if *s == DispatchState::Pending {
+                    *s = DispatchState::TimedOut;
+                    false
+                } else {
+                    true
                 }
-            };
-            match action {
-                BridgeAction::Immediate(resp) => resp,
-                BridgeAction::WaitLocalSend(wait) => await_local_send(wait),
-                BridgeAction::WaitLocalRead(wait) => await_local_read(wait),
-                BridgeAction::WaitRemote(wait) => await_remote_reply(wait),
-                BridgeAction::DialRemote(dial) => finish_remote_dial(*dial),
+            });
+            if already_started {
+                match rx.recv() {
+                    Ok(a) => a,
+                    Err(_) => {
+                        return BridgeResponse {
+                            ok: false,
+                            text: "Desktop UI thread did not respond.".into(),
+                        };
+                    }
+                }
+            } else {
+                return BridgeResponse {
+                    ok: false,
+                    text: "Desktop UI thread did not respond.".into(),
+                };
             }
         }
-        BridgeOp::ReadChat {
-            target_session_id,
-            limit,
-            wait_seconds,
-        } => {
-            let (tx, rx) = mpsc::channel();
-            post(move |app| {
-                let action =
-                    dispatch_local_bridge_read(app, auth, target_session_id, limit, wait_seconds);
-                let _ = tx.send(action);
-            });
-            let action = match rx.recv_timeout(UI_POST_TIMEOUT) {
-                Ok(a) => a,
-                Err(_) => {
-                    return BridgeResponse {
-                        ok: false,
-                        text: "Desktop UI thread did not respond.".into(),
-                    };
-                }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return BridgeResponse {
+                ok: false,
+                text: "Desktop UI thread did not respond.".into(),
             };
-            match action {
-                BridgeAction::Immediate(resp) => resp,
-                BridgeAction::WaitLocalSend(wait) => await_local_send(wait),
-                BridgeAction::WaitLocalRead(wait) => await_local_read(wait),
-                BridgeAction::WaitRemote(wait) => await_remote_reply(wait),
-                BridgeAction::DialRemote(dial) => finish_remote_dial(*dial),
-            }
+        }
+    };
+    match action {
+        BridgeAction::Immediate(resp) => resp,
+        BridgeAction::WaitLocalSend(wait) => await_local_send(wait),
+        BridgeAction::WaitLocalRead(wait) => await_local_read(wait),
+        BridgeAction::WaitRemote(wait) => await_remote_reply(wait),
+        BridgeAction::DialRemote(dial) => finish_remote_dial(*dial),
+    }
+}
+
+pub(crate) fn project_action(
+    app: &mut App,
+    auth: CallerAuth,
+    token: &str,
+    op: BridgeOp,
+) -> Result<BridgeAction, String> {
+    let caller = app
+        .session(auth.session_id)
+        .filter(|s| s.parent.is_none() && s.target == Target::Local)
+        .cloned()
+        .ok_or("Only a running main chat can use project tools.")?;
+    let (mode, phone) = app.bridge_turn(caller.id, token)?;
+    let mut projects = crate::relay::own_projects(&app.store).map_err(|e| e.to_string())?;
+    projects.extend(
+        app.projects
+            .iter()
+            .filter(
+                |p| matches!(&p.target, Target::Remote { name } if app.remote.is_connected(name)),
+            )
+            .cloned(),
+    );
+    let BridgeOp::CreateChat(request) = op else {
+        return Ok(BridgeAction::Immediate(BridgeResponse {
+            ok: true,
+            text: format_projects(&projects),
+        }));
+    };
+    if caller.created_by.is_some() {
+        return Err(CREATED_CHAT_LIMIT.into());
+    }
+    if let Some(sc_core::Project {
+        target: Target::Remote { name },
+        ..
+    }) = app.projects.iter().find(|p| p.id == request.project_id)
+    {
+        app.remote.check_create_chat(name)?;
+    }
+    let project = projects
+        .into_iter()
+        .find(|p| p.id == request.project_id)
+        .ok_or(UNKNOWN_PROJECT)?;
+    let bridge = app.chat_bridge.clone().ok_or("Chat bridge unavailable.")?;
+    bridge.tokens.reserve_creation(token)?;
+    let result = create_in_project(
+        app,
+        &caller,
+        &project,
+        &request,
+        mode,
+        auth.full_access,
+        phone,
+        Some((bridge.clone(), token.to_string())),
+    );
+    if result.is_err() {
+        bridge.tokens.release_creation(token);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in_project(
+    app: &mut App,
+    caller: &Session,
+    project: &sc_core::Project,
+    request: &CreateChat,
+    mode: sc_core::RunMode,
+    full: bool,
+    phone: bool,
+    release: Option<(Arc<ChatBridge>, String)>,
+) -> Result<BridgeAction, String> {
+    let defaults = app.chat_defaults(project, Some(caller));
+    let approvals = !phone || app.config.allow_phone_approvals;
+    let mut chat = request.settings(&defaults, mode, full, approvals);
+    // An inherited caller workflow that does not exist in the target project falls back to none.
+    if request.workflow.is_none()
+        && chat
+            .workflow
+            .as_deref()
+            .is_some_and(|id| app.workflow_for(&defaults, id).is_none())
+    {
+        chat.workflow = None;
+    }
+    let wait = request.wait_seconds.min(MAX_WAIT_SECS);
+    if let Target::Remote { name } = &project.target {
+        let request_id = Uuid::new_v4();
+        let msg = ClientMsg::CreateAgentChat {
+            request_id,
+            creation: Box::new(sc_core::protocol::VmChatCreation {
+                workdir: project.path.clone(),
+                chat,
+                title: request.chat_title(),
+                caller_id: caller.id,
+                caller_title: caller.title.clone(),
+                caller_location: crate::relay::computer_name(),
+                restrict_approvals: !approvals,
+                wait_seconds: wait,
+            }),
+        };
+        let rx = app
+            .remote
+            .send_chat_if_connected(name, request_id, &msg)
+            .ok_or_else(|| format!("VM {name} is not connected."))?;
+        return Ok(BridgeAction::WaitRemote(RemoteWait {
+            vm_name: name.clone(),
+            request_id,
+            timeout_secs: wait + 20,
+            rx,
+            release,
+        }));
+    }
+    let mut session = configure_session(
+        project,
+        &chat,
+        sc_adapters::discover::is_installed(chat.provider.program()),
+        chat.workflow
+            .as_deref()
+            .is_none_or(|id| app.workflow_for(&defaults, id).is_some()),
+    )?;
+    session.title = request.chat_title();
+    session.continue_on_reset = defaults.continue_on_reset;
+    session.created_by = Some(caller.id);
+    let id = session.id;
+    app.insert_chat(session).map_err(|e| e.to_string())?;
+    let formatted = format_incoming(&caller.title, caller.id, "local", &chat.text);
+    if let Err(e) = app.store.set_last_turn_from_phone(id, phone) {
+        app.remove_chat(id);
+        return Err(e.to_string());
+    }
+    match start_idle_send(app, caller.id, full, id, &formatted, wait, phone) {
+        LocalSendOutcome::Immediate(resp) if !resp.ok => {
+            app.remove_chat(id);
+            Err(resp.text)
+        }
+        LocalSendOutcome::Immediate(resp) => {
+            crate::remote::refresh_relay(app);
+            Ok(BridgeAction::Immediate(resp))
+        }
+        LocalSendOutcome::Wait(wait) => {
+            crate::remote::refresh_relay(app);
+            Ok(BridgeAction::WaitLocalSend(wait))
         }
     }
 }
 
-fn dispatch_local_bridge_send(
+pub(crate) fn dispatch_local_bridge_send(
     app: &mut App,
     auth: CallerAuth,
     target_id: Uuid,
@@ -1411,7 +1601,7 @@ fn dispatch_local_bridge_send(
     }
 }
 
-fn dispatch_local_bridge_read(
+pub(crate) fn dispatch_local_bridge_read(
     app: &mut App,
     auth: CallerAuth,
     target_id: Uuid,
@@ -1496,7 +1686,7 @@ mod tests {
 
     #[test]
     fn bridge_token_mint_verify_revoke_and_tcp_roundtrip() {
-        let bridge = ChatBridge::start_with_handler(|auth, op| BridgeResponse {
+        let bridge = ChatBridge::start_with_handler(|auth, op, _| BridgeResponse {
             ok: true,
             text: format!("{}:{}:{:?}", auth.session_id, auth.full_access, op),
         })
@@ -1565,7 +1755,7 @@ mod tests {
 
         // BridgeLease revokes automatically on drop.
         let lease_token = {
-            let lease = bridge.mint_lease(id, false);
+            let lease = bridge.mint_lease(id, false, false);
             assert_eq!(
                 bridge.verify(lease.token()),
                 Some(CallerAuth {
@@ -2062,7 +2252,7 @@ mod tests {
 
     #[test]
     fn bridge_rejects_malformed_json_over_tcp() {
-        let bridge = ChatBridge::start_with_handler(|_, _| BridgeResponse {
+        let bridge = ChatBridge::start_with_handler(|_, _, _| BridgeResponse {
             ok: true,
             text: "ok".into(),
         })
@@ -2076,5 +2266,50 @@ mod tests {
         let resp: BridgeResponse = serde_json::from_str(&resp_line).unwrap();
         assert!(!resp.ok);
         assert!(resp.text.contains("Invalid"));
+    }
+
+    #[test]
+    fn create_chat_timeout_guard_prevents_late_creation() {
+        // Simulate bridge timeout firing before the UI closure runs: UI closure sees TimedOut and does not run.
+        let state = Arc::new(Mutex::new(DispatchState::Pending));
+        let already_started = {
+            let mut s = state.lock().unwrap();
+            if *s == DispatchState::Pending {
+                *s = DispatchState::TimedOut;
+                false
+            } else {
+                true
+            }
+        };
+        assert!(!already_started);
+        let mut created = false;
+        {
+            let mut s = state.lock().unwrap();
+            if *s != DispatchState::TimedOut {
+                *s = DispatchState::Started;
+                created = true;
+            }
+        }
+        assert!(
+            !created,
+            "timed-out create_chat must not create a chat later"
+        );
+
+        // Simulate UI closure already started before timeout: bridge waits instead of reporting failure.
+        let state2 = Arc::new(Mutex::new(DispatchState::Pending));
+        {
+            let mut s = state2.lock().unwrap();
+            *s = DispatchState::Started;
+        }
+        let already_started2 = {
+            let mut s = state2.lock().unwrap();
+            if *s == DispatchState::Pending {
+                *s = DispatchState::TimedOut;
+                false
+            } else {
+                true
+            }
+        };
+        assert!(already_started2);
     }
 }

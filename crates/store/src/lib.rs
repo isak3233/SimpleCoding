@@ -121,7 +121,7 @@ END;
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
 /// `owned` synkas aldrig: raden skapades eller togs över på den här datorn, se `sync`.
-const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 9] = [
     ("projects", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -129,6 +129,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 8] = [
     ("sessions", "workflow", "TEXT"),
     ("sessions", "mode", "TEXT"),
     ("sessions", "parent", "TEXT"),
+    ("sessions", "created_by", "TEXT"),
     (
         "sessions",
         "continue_on_reset",
@@ -260,7 +261,7 @@ fn provider_col(row: &Row, i: usize) -> Result<Provider> {
 
 const SESSION_COLS: &str = "id, project_id, title, leader, model, workdir, target, yolo, \
      remote_control, conversation_id, status, updated_at, archived, effort, workflow, mode, parent, \
-     continue_on_reset";
+     continue_on_reset, created_by";
 
 fn session_row(row: &Row) -> Result<Session> {
     Ok(Session {
@@ -287,6 +288,10 @@ fn session_row(row: &Row) -> Result<Session> {
             .get::<_, Option<String>>(16)?
             .and_then(|s| Uuid::parse_str(&s).ok()),
         continue_on_reset: row.get(17)?,
+        created_by: row
+            .get::<_, Option<String>>(18)?
+            .map(|_| uuid_col(row, 18))
+            .transpose()?,
     })
 }
 
@@ -536,13 +541,13 @@ impl Store {
         self.0.execute(
             "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
                  remote_control, conversation_id, status, updated_at, archived, effort, workflow,
-                 mode, dirty, owned, parent, continue_on_reset)
+                 mode, dirty, owned, parent, continue_on_reset, created_by)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?17,1,
-                 substr(?7,1,7) <> 'remote:', ?18, ?19)
+                 substr(?7,1,7) <> 'remote:', ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
                  workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
                  status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15, mode=?17,
-                 continue_on_reset=?19, deleted_at=NULL, dirty=1 WHERE ?16",
+                 created_by=COALESCE(sessions.created_by, ?20), continue_on_reset=?19, deleted_at=NULL, dirty=1 WHERE ?16",
             params![
                 s.id.to_string(),
                 s.project_id.to_string(),
@@ -563,6 +568,7 @@ impl Store {
                 s.mode.id(),
                 s.parent.map(|p| p.to_string()),
                 s.continue_on_reset,
+                s.created_by.map(|id| id.to_string()),
             ],
         )?;
         Ok(())
@@ -2796,5 +2802,57 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(leftover, 0);
+    }
+
+    #[test]
+    fn created_by_persists_migrates_from_old_db_and_cannot_be_cleared() {
+        let dir = std::env::temp_dir().join(format!("sc-store-created-by-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+
+        // 1. Gammal databas utan `created_by`-kolumn migreras rent vid `Store::open`.
+        let p_id = Uuid::new_v4();
+        let old_id = Uuid::new_v4();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.pragma_update(None, "user_version", 2).unwrap();
+            c.execute(
+                "INSERT INTO projects (id, name, path, target, updated_at, dirty)
+                 VALUES (?1, 'repo', '/repo', 'local', 1, 0)",
+                [p_id.to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sessions (id, project_id, title, leader, workdir, target, yolo,
+                    remote_control, status, updated_at, dirty)
+                 VALUES (?1, ?2, 'Old', 'claude', '/repo', 'local', 0, 0, 'idle', 1, 0)",
+                params![old_id.to_string(), p_id.to_string()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.session(old_id).unwrap().unwrap().created_by, None);
+
+        // 2. Spara en agent-skapad chatt; `created_by` överlever omstart och skrivs aldrig över med None.
+        let project = store.project(p_id).unwrap().unwrap();
+        let creator_id = Uuid::new_v4();
+        let mut child = Session::new(&project, Provider::Claude);
+        child.title = "Created".into();
+        child.created_by = Some(creator_id);
+        store.upsert_session(&child).unwrap();
+
+        let mut cleared = child.clone();
+        cleared.created_by = None;
+        cleared.title = "Renamed".into();
+        store.upsert_session(&cleared).unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        let loaded = reopened.session(child.id).unwrap().unwrap();
+        assert_eq!(loaded.title, "Renamed");
+        assert_eq!(loaded.created_by, Some(creator_id));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

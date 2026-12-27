@@ -203,6 +203,9 @@ pub struct Session {
     /// Chatten är en hjälpagent som `parent` startat. Visas aldrig som egen rad och synkas inte.
     #[serde(default)]
     pub parent: Option<Uuid>,
+    /// Ledarchatten som skapade denna vanliga chat.
+    #[serde(default)]
+    pub created_by: Option<Uuid>,
     /// "Continue when usage resets": fortsätt själv när kvoten återställts. Av som standard.
     #[serde(default)]
     pub continue_on_reset: bool,
@@ -228,6 +231,7 @@ impl Session {
             workflow: None,
             mode: RunMode::Manual,
             parent: None,
+            created_by: None,
             continue_on_reset: false,
         }
     }

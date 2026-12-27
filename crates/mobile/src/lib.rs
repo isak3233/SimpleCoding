@@ -150,6 +150,7 @@ impl Settings {
 }
 fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
     SessionInfo {
+        created_by: None,
         needs_approval: false,
         session_id: Uuid::new_v4(),
         provider: Provider::ALL
@@ -416,7 +417,13 @@ fn show_sessions(
             } else {
                 s.title.as_str().into()
             },
-            detail: format!("{}   ·   {time}", s.provider.label()).into(),
+            detail: {
+                let mut detail = format!("{}   ·   {time}", s.provider.label());
+                if s.created_by.is_some() {
+                    detail.push_str(" · Created by an agent");
+                }
+                detail.into()
+            },
             computer: host
                 .filter(|_| new_computer)
                 .map(|h| computers::heading(h).into())
@@ -462,16 +469,21 @@ fn show_sessions(
             } else {
                 s.title.as_str().into()
             },
-            detail: if let Some(h) = host {
-                format!(
-                    "{} · {} · {} · {time}",
-                    h.name,
-                    computers::project(h, &s.workdir).name,
-                    s.provider.label()
-                )
-                .into()
-            } else {
-                format!("{} · {} · {time}", basename(&s.workdir), s.provider.label()).into()
+            detail: {
+                let mut detail = if let Some(h) = host {
+                    format!(
+                        "{} · {} · {} · {time}",
+                        h.name,
+                        computers::project(h, &s.workdir).name,
+                        s.provider.label()
+                    )
+                } else {
+                    format!("{} · {} · {time}", basename(&s.workdir), s.provider.label())
+                };
+                if s.created_by.is_some() {
+                    detail.push_str(" · Created by an agent");
+                }
+                detail.into()
             },
             archived: true,
             can_archive: can_archive(s.session_id, daemon, computers),
@@ -898,6 +910,35 @@ impl App {
         w.set_folders(ModelRc::from(folders.as_slice()));
         show_rights(w, &self.computers);
         self.show_delete_rights(w);
+        self.show_creator(w);
+    }
+
+    pub(crate) fn show_creator(&self, w: &Phone) {
+        let creator = self
+            .chat
+            .as_ref()
+            .or(self.readonly_chat.as_ref())
+            .and_then(|c| c.info.created_by);
+        let source = creator.and_then(|id| self.sessions.iter().find(|s| s.session_id == id));
+        let label = match (creator, source) {
+            (_, Some(s)) => format!(
+                "Created by {}",
+                if s.title.is_empty() {
+                    "Untitled chat"
+                } else {
+                    s.title.as_str()
+                }
+            ),
+            (Some(_), None) => "Created by another chat".into(),
+            _ => String::new(),
+        };
+        w.set_creator_label(label.into());
+        w.set_creator_id(
+            source
+                .map(|s| s.session_id.to_string())
+                .unwrap_or_default()
+                .into(),
+        );
     }
     fn subscribe_chat_tasks(&mut self, w: &Phone, id: Uuid) {
         if !w.get_online() {
@@ -1213,6 +1254,7 @@ impl App {
         }
         self.chat = None;
         self.readonly_chat = None;
+        self.show_creator(w);
         show_rights(w, &self.computers);
         w.set_computer("".into());
         w.set_chat_archived(false);
@@ -1265,6 +1307,7 @@ impl App {
         show_rights(w, &self.computers);
         show_chat(w, &mut c);
         self.chat = Some(c);
+        self.show_creator(w);
         self.show_delete_rights(w);
         self.show_config(w);
         w.invoke_stick_to_bottom();
@@ -1310,6 +1353,7 @@ impl App {
                 w.set_bubbles(ModelRc::new(VecModel::default()));
                 show_chat(w, &mut ro);
                 self.readonly_chat = Some(ro);
+                self.show_creator(w);
                 w.invoke_stick_to_bottom();
                 w.set_page(3);
                 return;
@@ -1805,7 +1849,9 @@ impl App {
                     w.set_running(false);
                     clear_waiting(w);
                 }
-                Update::Data(ServerMsg::Sessions { sessions, deleted }) => {
+                Update::Data(ServerMsg::Sessions {
+                    sessions, deleted, ..
+                }) => {
                     if let Some(r) = &mut self.refresh_state {
                         r.got_sessions = true;
                     }
@@ -2705,5 +2751,56 @@ mod archive_list_tests {
             settings.workflow_text(Some("leader")).as_deref(),
             Some("# Custom Leader\nPlan carefully.")
         );
+    }
+
+    #[test]
+    fn creator_label_and_row_detail_for_existing_and_deleted_creator() {
+        let _ = slint::platform::set_platform(Box::new(crate::screenshot::Headless));
+        let w = Phone::new().unwrap();
+        w.set_online(true);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut a = App::new(
+            Settings::default(),
+            dir.path().join("settings.json"),
+            runtime,
+        );
+
+        let mut creator = session("/repo/a", 0, "", false);
+        creator.title = "Lead chat".into();
+        let mut child = session("/repo/b", 0, "", false);
+        child.title = "Follow-up".into();
+        child.created_by = Some(creator.session_id);
+
+        a.daemon = vec![creator.clone(), child.clone()];
+        a.render(&w);
+
+        // Row detail for agent-created chat includes " · Created by an agent".
+        let rows = w.get_rows();
+        let child_row = (0..rows.row_count())
+            .map(|i| rows.row_data(i).unwrap())
+            .find(|r| r.id == child.session_id.to_string())
+            .expect("child row");
+        assert!(
+            child_row.detail.contains(" · Created by an agent"),
+            "{}",
+            child_row.detail
+        );
+        let creator_row = (0..rows.row_count())
+            .map(|i| rows.row_data(i).unwrap())
+            .find(|r| r.id == creator.session_id.to_string())
+            .expect("creator row");
+        assert!(!creator_row.detail.contains("Created by an agent"));
+
+        // Opening the created chat shows "Created by Lead chat" and clickable creator_id.
+        a.open_chat(&w, child.session_id);
+        assert_eq!(w.get_creator_label(), "Created by Lead chat");
+        assert_eq!(w.get_creator_id(), creator.session_id.to_string());
+
+        // Deleting the creator updates the open chat to "Created by another chat", non-clickable.
+        a.daemon = vec![child.clone()];
+        a.render(&w);
+        assert_eq!(w.get_creator_label(), "Created by another chat");
+        assert_eq!(w.get_creator_id(), "");
     }
 }

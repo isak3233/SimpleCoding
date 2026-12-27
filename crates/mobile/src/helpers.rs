@@ -753,6 +753,7 @@ mod tests {
 
         // Listan har bara ledaren, och säger inget om hjälpagenten.
         let list = ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![t.parent.clone()],
             deleted: vec![],
         };
@@ -803,6 +804,7 @@ mod tests {
         t.a.list(&t.w);
         t.open();
         t.get(ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![],
             deleted: vec![parent],
         });
@@ -955,6 +957,7 @@ mod tests {
 
         // Listan visar vänteläget och uppdateras när enbart helper_running ändras.
         t.get(ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![s.clone()],
             deleted: vec![],
         });
@@ -971,6 +974,7 @@ mod tests {
 
         s.helper_running = 1;
         t.get(ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![s.clone()],
             deleted: vec![],
         });
@@ -985,6 +989,7 @@ mod tests {
 
         s.helper_running = 2;
         t.get(ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![s.clone()],
             deleted: vec![],
         });
@@ -1014,6 +1019,7 @@ mod tests {
         s.running = false;
         s.helper_running = 0;
         t.get(ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![s],
             deleted: vec![],
         });

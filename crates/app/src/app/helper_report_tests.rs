@@ -311,7 +311,9 @@ fn leader_done_keeps_helpers_running_and_stop_restart_and_vm_rules() {
         &mut app,
         "vm",
         ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![SessionInfo {
+                created_by: None,
                 session_id: vm_id2,
                 workdir: "/srv/repo".into(),
                 provider: Provider::Claude,

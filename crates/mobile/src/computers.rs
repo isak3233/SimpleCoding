@@ -271,6 +271,7 @@ impl App {
             show_chat(w, &mut c);
         }
         self.chat = Some(c);
+        self.show_creator(w);
         self.show_delete_rights(w);
         self.show_config(w);
         w.invoke_stick_to_bottom();

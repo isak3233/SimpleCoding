@@ -3054,6 +3054,7 @@ fn desktop_notifications_for_local_and_vm_chats() -> Result<()> {
         }))
         .unwrap();
         let msg = ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![info],
             deleted: Vec::new(),
         };

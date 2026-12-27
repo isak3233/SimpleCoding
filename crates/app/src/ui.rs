@@ -561,6 +561,9 @@ pub fn chat_row(
     if s.yolo {
         subtitle.push_str(" · Full access");
     }
+    if s.created_by.is_some() {
+        subtitle.push_str(" · Created by an agent");
+    }
     SideRow {
         kind: "chat".into(),
         id: s.id.to_string().into(),

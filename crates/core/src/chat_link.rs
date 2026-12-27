@@ -1,7 +1,9 @@
 //! Shared types, access control, and formatting helpers for chat-to-chat communication.
 
-use crate::{AgentEvent, Provider, Role};
+use crate::{AgentEvent, Project, Provider, Role, RunMode, Session, protocol::NewComputerChat};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use uuid::Uuid;
 
 /// Maximum time a bridge call may wait before returning (Codex times out MCP calls at 60 s).
@@ -85,6 +87,216 @@ pub fn format_incoming(
     )
 }
 
+/// Only the host resolves project IDs into directories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateChat {
+    pub project_id: Uuid,
+    pub message: String,
+    pub agent: Option<Provider>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub workflow: Option<String>,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub wait_seconds: u64,
+}
+
+pub const UNKNOWN_PROJECT: &str = "Unknown project. Use list_projects to choose a project_id.";
+pub const CREATED_CHAT_LIMIT: &str = "An agent-created chat cannot create chats.";
+
+impl CreateChat {
+    pub fn settings(
+        &self,
+        defaults: &Session,
+        mode: RunMode,
+        full: bool,
+        approvals: bool,
+    ) -> NewComputerChat {
+        let provider = self.agent.unwrap_or(defaults.leader);
+        let same = provider == defaults.leader;
+        NewComputerChat {
+            project_id: self.project_id,
+            provider,
+            model: self
+                .model
+                .clone()
+                .or_else(|| defaults.model.clone().filter(|_| same)),
+            effort: self
+                .effort
+                .clone()
+                .or_else(|| defaults.effort.clone().filter(|_| same)),
+            workflow: self.workflow.clone().or_else(|| defaults.workflow.clone()),
+            mode: match mode {
+                RunMode::Plan => RunMode::Plan,
+                RunMode::Auto
+                    if !full && approvals && provider.modes().contains(&RunMode::Auto) =>
+                {
+                    RunMode::Auto
+                }
+                _ => RunMode::Manual,
+            },
+            yolo: false,
+            text: self.message.clone(),
+        }
+    }
+
+    pub fn chat_title(&self) -> String {
+        title_from(
+            self.title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&self.message),
+        )
+    }
+}
+
+pub fn format_projects(projects: &[Project]) -> String {
+    let rows: Vec<_> = projects
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "project_id": p.id, "name": p.name, "path": p.path, "place": match &p.target {
+                    crate::Target::Local => "local", crate::Target::Remote { name } => name,
+                },
+            })
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap()
+}
+
+pub fn configure_session(
+    project: &Project,
+    chat: &NewComputerChat,
+    installed: bool,
+    workflow_known: bool,
+) -> Result<Session, &'static str> {
+    if !installed {
+        return Err("Agent is not installed");
+    }
+    if chat.text.trim().is_empty() {
+        return Err("Empty message");
+    }
+    if !workflow_known {
+        return Err("Unknown workflow");
+    }
+    if !chat.provider.modes().contains(&chat.mode) {
+        return Err("Invalid mode");
+    }
+    if let Some(level) = &chat.effort {
+        check_effort(chat.provider, level)?;
+    }
+    let mut s = Session::new(project, chat.provider);
+    s.model = chat
+        .model
+        .as_deref()
+        .map(check_model)
+        .transpose()?
+        .map(String::from);
+    s.effort.clone_from(&chat.effort);
+    s.workflow.clone_from(&chat.workflow);
+    s.yolo = chat.yolo;
+    s.mode = chat.mode;
+    Ok(s)
+}
+
+pub fn check_model(raw: &str) -> Result<&str, &'static str> {
+    let model = raw.trim();
+    if model.is_empty()
+        || model.chars().count() > 100
+        || raw.chars().any(char::is_control)
+        || model.starts_with('-')
+    {
+        return Err("Invalid model ID");
+    }
+    Ok(model)
+}
+
+pub fn check_effort(provider: Provider, level: &str) -> Result<(), &'static str> {
+    crate::models::efforts(provider)
+        .contains(&level)
+        .then_some(())
+        .ok_or("Invalid effort")
+}
+
+/// Första raden av prompten, högst 60 tecken.
+pub fn title_from(text: &str) -> String {
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        title.push('…');
+    }
+    if title.is_empty() {
+        "New chat".into()
+    } else {
+        title
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallerAuth {
+    pub session_id: Uuid,
+    pub full_access: bool,
+}
+
+#[derive(Default)]
+pub struct BridgeTokens(Mutex<HashMap<String, (CallerAuth, u8)>>);
+
+impl BridgeTokens {
+    pub fn mint(&self, session_id: Uuid, full_access: bool) -> String {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        self.0.lock().unwrap().insert(
+            token.clone(),
+            (
+                CallerAuth {
+                    session_id,
+                    full_access,
+                },
+                0,
+            ),
+        );
+        token
+    }
+
+    pub fn verify(&self, token: &str) -> Option<CallerAuth> {
+        let mut found = None;
+        for (key, (auth, _)) in self.0.lock().unwrap().iter() {
+            if constant_time_eq(key.as_bytes(), token.as_bytes()) {
+                found = Some(*auth);
+            }
+        }
+        found
+    }
+
+    /// Called only after verification, while dispatching the turn's request.
+    pub fn reserve_creation(&self, token: &str) -> Result<(), &'static str> {
+        let mut tokens = self.0.lock().unwrap();
+        let (_, count) = tokens.get_mut(token).ok_or("The caller turn has ended.")?;
+        if *count >= 3 {
+            return Err("A turn can create at most three chats.");
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    pub fn release_creation(&self, token: &str) {
+        if let Some((_, count)) = self.0.lock().unwrap().get_mut(token) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    pub fn revoke(&self, token: &str) {
+        self.0.lock().unwrap().remove(token);
+    }
+    pub fn active_count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
 /// Line-delimited JSON request sent over the loopback chat-to-chat TCP bridge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BridgeRequest {
@@ -96,6 +308,8 @@ pub struct BridgeRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BridgeOp {
+    ListProjects,
+    CreateChat(CreateChat),
     ListChats {
         #[serde(default)]
         include_archived: bool,
@@ -875,5 +1089,211 @@ mod tests {
         assert!(capped.ends_with("end-marker"));
 
         assert_eq!(cap_reply_chars("abcdef", 4), "cdef");
+    }
+
+    #[test]
+    fn create_chat_mode_and_full_access_rules() {
+        let project = Project::new("/repo", crate::Target::Local);
+        let mut defaults = Session::new(&project, Provider::Claude);
+        defaults.model = Some("opus".into());
+        defaults.effort = Some("high".into());
+        defaults.workflow = Some("leader".into());
+
+        let base = |agent: Option<Provider>| CreateChat {
+            project_id: project.id,
+            message: "Do the work".into(),
+            agent,
+            model: None,
+            effort: None,
+            workflow: None,
+            title: None,
+            wait_seconds: 0,
+        };
+
+        // Plan stays Plan, even when caller has Full access or phone limits.
+        for full in [false, true] {
+            for approvals in [false, true] {
+                let c = base(None).settings(&defaults, RunMode::Plan, full, approvals);
+                assert_eq!(c.mode, RunMode::Plan, "full={full} approvals={approvals}");
+                assert!(!c.yolo, "Full access is never inherited");
+            }
+        }
+
+        // Auto stays Auto only without Full access, with approvals allowed, and when agent supports it.
+        let c = base(None).settings(&defaults, RunMode::Auto, false, true);
+        assert_eq!(c.mode, RunMode::Auto);
+        assert!(!c.yolo);
+        assert_eq!(c.model.as_deref(), Some("opus"));
+        assert_eq!(c.effort.as_deref(), Some("high"));
+        assert_eq!(c.workflow.as_deref(), Some("leader"));
+
+        // Caller with Full access gives Manual (unless in Plan, tested above).
+        let c = base(None).settings(&defaults, RunMode::Auto, true, true);
+        assert_eq!(c.mode, RunMode::Manual);
+        assert!(!c.yolo);
+
+        // Phone without approvals: Auto becomes Manual.
+        let c = base(None).settings(&defaults, RunMode::Auto, false, false);
+        assert_eq!(c.mode, RunMode::Manual);
+
+        // Manual always stays Manual.
+        let c = base(None).settings(&defaults, RunMode::Manual, false, true);
+        assert_eq!(c.mode, RunMode::Manual);
+
+        // Switching agent drops caller's model/effort defaults, keeps workflow default.
+        let c = base(Some(Provider::Codex)).settings(&defaults, RunMode::Auto, false, true);
+        assert_eq!(c.provider, Provider::Codex);
+        assert_eq!(c.model, None);
+        assert_eq!(c.effort, None);
+        assert_eq!(c.workflow.as_deref(), Some("leader"));
+        assert_eq!(c.mode, RunMode::Auto);
+
+        // Plan caller asking for Codex yields Plan, which configure_session rejects as Invalid mode.
+        let c = base(Some(Provider::Codex)).settings(&defaults, RunMode::Plan, false, true);
+        assert_eq!(c.mode, RunMode::Plan);
+        assert_eq!(
+            configure_session(&project, &c, true, true),
+            Err("Invalid mode")
+        );
+    }
+
+    #[test]
+    fn create_chat_rejects_unknown_fields_and_computes_title() {
+        let id = Uuid::new_v4();
+        // No tool parameter can change mode, enable Full access, or pass a free path.
+        for extra in [
+            r#""mode":"auto""#,
+            r#""yolo":true"#,
+            r#""full_access":true"#,
+            r#""path":"/etc""#,
+            r#""workdir":"/etc""#,
+        ] {
+            let raw = format!(r#"{{"project_id":"{id}","message":"hi",{extra}}}"#);
+            assert!(
+                serde_json::from_str::<CreateChat>(&raw).is_err(),
+                "expected unknown field rejected: {extra}"
+            );
+        }
+
+        let no_title = CreateChat {
+            project_id: id,
+            message: "\n  Fix login bug\nmore details".into(),
+            agent: None,
+            model: None,
+            effort: None,
+            workflow: None,
+            title: None,
+            wait_seconds: 0,
+        };
+        assert_eq!(no_title.chat_title(), "Fix login bug");
+
+        let with_title = CreateChat {
+            title: Some("Custom title".into()),
+            ..no_title
+        };
+        assert_eq!(with_title.chat_title(), "Custom title");
+    }
+
+    #[test]
+    fn bridge_tokens_enforce_three_creations_per_turn_and_reset_on_new_turn() {
+        let tokens = BridgeTokens::default();
+        let id = Uuid::new_v4();
+        let t1 = tokens.mint(id, false);
+        assert_eq!(
+            tokens.verify(&t1),
+            Some(CallerAuth {
+                session_id: id,
+                full_access: false
+            })
+        );
+        assert!(tokens.reserve_creation(&t1).is_ok());
+        assert!(tokens.reserve_creation(&t1).is_ok());
+        assert!(tokens.reserve_creation(&t1).is_ok());
+        assert!(tokens.reserve_creation(&t1).is_err());
+
+        // Releasing a failed creation frees the slot.
+        tokens.release_creation(&t1);
+        assert!(tokens.reserve_creation(&t1).is_ok());
+        assert!(tokens.reserve_creation(&t1).is_err());
+
+        // New turn mints a fresh token with a fresh limit of 3.
+        tokens.revoke(&t1);
+        assert!(tokens.verify(&t1).is_none());
+        let t2 = tokens.mint(id, false);
+        assert!(tokens.reserve_creation(&t2).is_ok());
+    }
+
+    #[test]
+    fn configure_session_validates_inputs_and_format_projects_shows_places() {
+        let local = Project::new("/repo/api", crate::Target::Local);
+        let vm = Project::new(
+            "/srv/web",
+            crate::Target::Remote {
+                name: "prod-vm".into(),
+            },
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&format_projects(&[local.clone(), vm])).unwrap();
+        let arr = json.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["place"], "local");
+        assert_eq!(arr[0]["project_id"], local.id.to_string());
+        assert_eq!(arr[1]["place"], "prod-vm");
+
+        let valid = NewComputerChat {
+            project_id: local.id,
+            provider: Provider::Claude,
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
+            workflow: Some("leader".into()),
+            mode: RunMode::Manual,
+            yolo: false,
+            text: "Hello".into(),
+        };
+        assert!(configure_session(&local, &valid, true, true).is_ok());
+        assert_eq!(
+            configure_session(&local, &valid, false, true),
+            Err("Agent is not installed")
+        );
+        assert_eq!(
+            configure_session(&local, &valid, true, false),
+            Err("Unknown workflow")
+        );
+        assert_eq!(
+            configure_session(
+                &local,
+                &NewComputerChat {
+                    model: Some("--bad".into()),
+                    ..valid.clone()
+                },
+                true,
+                true
+            ),
+            Err("Invalid model ID")
+        );
+        assert_eq!(
+            configure_session(
+                &local,
+                &NewComputerChat {
+                    effort: Some("turbo".into()),
+                    ..valid.clone()
+                },
+                true,
+                true
+            ),
+            Err("Invalid effort")
+        );
+        assert_eq!(
+            configure_session(
+                &local,
+                &NewComputerChat {
+                    text: "   ".into(),
+                    ..valid
+                },
+                true,
+                true
+            ),
+            Err("Empty message")
+        );
     }
 }

@@ -299,6 +299,21 @@ fn tools() -> Value {
         }
     }));
     tools.push(json!({
+        "name": "list_projects",
+        "description": "List projects where you can create a chat, with their IDs, paths and locations.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+    }));
+    tools.push(json!({
+        "name": "create_chat",
+        "description": "Start a chat the user can see. Use it when asked or when work clearly belongs to another project. For helper tasks, use delegate_to_*.",
+        "inputSchema": {"type": "object", "additionalProperties": false, "required": ["project_id", "message"], "properties": {
+            "project_id": {"type":"string", "description":"Project ID from list_projects"},
+            "message": {"type":"string"}, "agent":{"type":"string","enum":["claude","codex","antigravity"]},
+            "model":{"type":"string"}, "effort":{"type":"string"}, "workflow":{"type":"string"},
+            "title":{"type":"string"}, "wait_seconds":{"type":"integer","minimum":0,"maximum":50,"default":0}
+        }}
+    }));
+    tools.push(json!({
         "name": "list_chats",
         "description": "List other SimpleCoding chats (both local and on connected VMs) with their chat_id, location, title, project, full_access status, running status, and whether this chat is allowed to talk to them.",
         "inputSchema": {
@@ -659,6 +674,11 @@ impl Server {
                 "list_agents" => self.list_agents(),
                 "get_task_result" => self.get_task_result(args),
                 "resume_later" => self.resume_later(args),
+                "list_projects" | "create_chat" if self.ctx.depth > 0 => {
+                    Err(anyhow::anyhow!("Helpers cannot talk to other chats."))
+                }
+                "list_projects" => self.call_bridge(BridgeOp::ListProjects, 0),
+                "create_chat" => self.create_chat(args),
                 "list_chats" => self.list_chats(args),
                 "send_to_chat" => self.send_to_chat(args),
                 "read_chat" => self.read_chat(args),
@@ -1037,6 +1057,17 @@ impl Server {
         let id = Uuid::parse_str(args["task_id"].as_str().unwrap_or_default())
             .map_err(|_| anyhow::anyhow!("invalid task_id"))?;
         self.wait_for(id, clamp_wait(&args["wait_seconds"]))
+    }
+
+    fn create_chat(&self, args: &Value) -> Result<String> {
+        Uuid::parse_str(args["project_id"].as_str().unwrap_or_default())
+            .map_err(|_| anyhow::anyhow!(sc_core::chat_link::UNKNOWN_PROJECT))?;
+        let chat: sc_core::chat_link::CreateChat = serde_json::from_value(args.clone())?;
+        if chat.message.trim().is_empty() {
+            anyhow::bail!("Missing message.");
+        }
+        let wait = chat.wait_seconds.min(BRIDGE_MAX_WAIT_SECS);
+        self.call_bridge(BridgeOp::CreateChat(chat), wait)
     }
 
     fn list_chats(&self, args: &Value) -> Result<String> {

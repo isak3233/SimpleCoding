@@ -152,6 +152,7 @@ fn vm_queue_outbox_and_deletes() {
     assert_eq!(app.texts(id).len(), 1);
 
     let info = |session_id| SessionInfo {
+        created_by: None,
         continue_on_reset: None,
         wakeup_at: None,
         needs_approval: false,
@@ -189,6 +190,7 @@ fn vm_queue_outbox_and_deletes() {
     // Raderad av en äldre version: bara gömd, historiken är kvar.
     for expected in [vec![(old, true)], vec![]] {
         let msg = ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![info(old)],
             deleted: vec![],
         };
@@ -218,6 +220,7 @@ fn vm_queue_outbox_and_deletes() {
 
     // Borttagen på telefonen: VM:en säger till, och chatten försvinner här.
     let msg = ServerMsg::Sessions {
+        can_create_chat: false,
         sessions: vec![],
         deleted: vec![id],
     };
@@ -247,6 +250,7 @@ fn vm_queue_outbox_and_deletes() {
     let rx = remote::connect_for_test(&mut app, "vm");
     for expected in [vec![(offline[0], false), (offline[1], false)], vec![]] {
         let msg = ServerMsg::Sessions {
+            can_create_chat: false,
             sessions: vec![info(offline[0])],
             deleted: vec![offline[1]],
         };

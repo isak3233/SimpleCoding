@@ -1124,6 +1124,8 @@ export component MainWindow inherits Window {
 
     // Chat
     in property <bool> has-chat;
+    in property <string> creator-label;
+    in property <string> creator-id;
     in property <string> chat-title;
     in property <[ChatItem]> messages;
     callback toggle-run(int);
@@ -1867,6 +1869,11 @@ export component MainWindow inherits Window {
                         spacing: Ui.xs;
                         horizontal-stretch: 1;
                         Text { text: root.chat-title; overflow: elide; font-size: Type.section; font-weight: 600; }
+                        if root.creator-label != "": Rectangle {
+                            height: creator-text.preferred-height;
+                            creator-text := Text { x: 0px; width: parent.width; text: root.creator-label; overflow: elide; font-size: Type.help; color: Ui.muted; }
+                            if root.creator-id != "": TouchArea { mouse-cursor: pointer; clicked => { root.select-chat(root.creator-id); } }
+                        }
                         HorizontalLayout {
                             alignment: start;
                             Text { text: root.target-label; overflow: elide; min-width: 0px; color: Ui.muted; font-size: Type.help; }

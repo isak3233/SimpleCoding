@@ -2,11 +2,13 @@
 
 use super::*;
 use sc_core::chat_link::{
-    BridgeOp, BridgeRequest, BridgeResponse, ChatSummary, DEFAULT_READ_LIMIT, MAX_READ_LIMIT,
-    MAX_TRANSCRIPT_CHARS, MAX_WAIT_SECS, cap_reply_chars, check_access, constant_time_eq,
-    extract_transcript_from_events, extract_turn_reply, format_chat_list, format_chat_messages,
-    format_incoming,
+    BridgeOp, BridgeRequest, BridgeResponse, BridgeTokens, CREATED_CHAT_LIMIT, CallerAuth,
+    ChatSummary, CreateChat, DEFAULT_READ_LIMIT, MAX_READ_LIMIT, MAX_TRANSCRIPT_CHARS,
+    MAX_WAIT_SECS, UNKNOWN_PROJECT, cap_reply_chars, check_access, configure_session,
+    constant_time_eq, extract_transcript_from_events, extract_turn_reply, format_chat_list,
+    format_chat_messages, format_incoming, format_projects, title_from,
 };
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,12 +17,6 @@ use std::time::{Duration, Instant};
 
 const MAX_BRIDGE_REQ_BYTES: usize = 2 * 1024 * 1024;
 const BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CallerAuth {
-    pub session_id: Uuid,
-    pub full_access: bool,
-}
 
 #[derive(Debug, Clone)]
 pub(super) enum WaitSignal {
@@ -56,7 +52,7 @@ pub(super) type PendingComputerMap = Mutex<HashMap<Uuid, (Uuid, mpsc::Sender<(bo
 pub(super) struct ChatLink {
     addr: String,
     shutdown: Arc<AtomicBool>,
-    tokens: Mutex<HashMap<String, CallerAuth>>,
+    tokens: BridgeTokens,
     waiters: Mutex<HashMap<Uuid, Vec<ChatWaiter>>>,
     pending_computer: Arc<PendingComputerMap>,
 }
@@ -69,7 +65,7 @@ impl ChatLink {
             ChatLink {
                 addr,
                 shutdown: Arc::new(AtomicBool::new(false)),
-                tokens: Mutex::new(HashMap::new()),
+                tokens: BridgeTokens::default(),
                 waiters: Mutex::new(HashMap::new()),
                 pending_computer: Arc::new(Mutex::new(HashMap::new())),
             },
@@ -95,38 +91,31 @@ impl ChatLink {
 
     /// Mints a per-run capability token with 244 random bits (two UUIDv4s, 64 hex chars).
     pub(super) fn mint_token(&self, session_id: Uuid, full_access: bool) -> String {
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        self.tokens.lock().unwrap().insert(
-            token.clone(),
-            CallerAuth {
-                session_id,
-                full_access,
-            },
-        );
-        token
+        self.tokens.mint(session_id, full_access)
     }
 
     pub(super) fn revoke_token(&self, token: &str) {
-        self.tokens.lock().unwrap().remove(token);
+        self.tokens.revoke(token);
     }
 
     #[cfg(test)]
     pub(super) fn active_token_count(&self) -> usize {
-        self.tokens.lock().unwrap().len()
+        self.tokens.active_count()
     }
 
     pub(super) fn authenticate(&self, token: &str) -> Option<CallerAuth> {
         if token.is_empty() {
             return None;
         }
-        let tokens = self.tokens.lock().unwrap();
-        let mut matched = None;
-        for (stored, auth) in tokens.iter() {
-            if constant_time_eq(stored.as_bytes(), token.as_bytes()) {
-                matched = Some(*auth);
-            }
-        }
-        matched
+        self.tokens.verify(token)
+    }
+
+    pub(super) fn reserve_creation(&self, token: &str) -> Result<(), &'static str> {
+        self.tokens.reserve_creation(token)
+    }
+
+    pub(super) fn release_creation(&self, token: &str) {
+        self.tokens.release_creation(token);
     }
 
     pub(super) fn register_waiter(
@@ -395,6 +384,20 @@ fn normalize_read_limit(limit: usize) -> usize {
     }
 }
 
+fn resolve_vm_workflow(workdir: &Path, id: &str) -> Result<String, &'static str> {
+    let proj_dir = sc_core::workflows::project_dir(workdir);
+    if sc_core::workflows::exists(&proj_dir, id) {
+        return sc_core::workflows::read(&proj_dir, id).map_err(|_| "Unknown workflow");
+    }
+    if let Some(global) = sc_core::workflows::global_dir() {
+        sc_core::workflows::ensure_defaults(&global);
+        if sc_core::workflows::exists(&global, id) {
+            return sc_core::workflows::read(&global, id).map_err(|_| "Unknown workflow");
+        }
+    }
+    Err("Unknown workflow")
+}
+
 impl Daemon {
     pub fn bridge_addr(&self) -> &str {
         self.chat_link.addr()
@@ -408,6 +411,10 @@ impl Daemon {
             };
         };
         let outcome = match req.op {
+            BridgeOp::ListProjects => self.handle_bridge_list_projects(auth, &req.token),
+            BridgeOp::CreateChat(request) => {
+                self.handle_bridge_create_chat(auth, &req.token, request)
+            }
             BridgeOp::ListChats { include_archived } => {
                 self.handle_bridge_list_chats(auth, include_archived)
             }
@@ -426,6 +433,264 @@ impl Daemon {
             Ok(text) => BridgeResponse { ok: true, text },
             Err(text) => BridgeResponse { ok: false, text },
         }
+    }
+
+    fn vm_caller(
+        &self,
+        auth: CallerAuth,
+        token: &str,
+    ) -> Result<(SessionInfo, RunMode, bool, bool), String> {
+        let runs = self.runs.lock().unwrap();
+        let run = runs
+            .get(&auth.session_id)
+            .ok_or_else(|| "The caller turn has ended.".to_string())?;
+        if !run
+            .bridge_token
+            .as_deref()
+            .is_some_and(|t| constant_time_eq(t.as_bytes(), token.as_bytes()))
+        {
+            return Err("The caller turn has ended.".into());
+        }
+        let session = self
+            .log
+            .lock()
+            .unwrap()
+            .session(auth.session_id, &runs)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Only a running main chat can use project tools.".to_string())?;
+        Ok((
+            session,
+            run.mode,
+            run.yolo || auth.full_access,
+            run.restrict_approvals,
+        ))
+    }
+
+    fn vm_projects(&self) -> Result<Vec<Project>, String> {
+        let runs = self.runs.lock().unwrap();
+        let sessions = self
+            .log
+            .lock()
+            .unwrap()
+            .sessions(&runs)
+            .map_err(|e| e.to_string())?;
+        let mut seen = HashSet::new();
+        let mut projects = Vec::new();
+        for s in sessions {
+            let path = s.workdir.trim();
+            if path.is_empty() || !seen.insert(path.to_string()) {
+                continue;
+            }
+            let mut project = Project::new(path, Target::Remote { name: "vm".into() });
+            project.id = Uuid::new_v5(&Uuid::NAMESPACE_URL, path.as_bytes());
+            projects.push(project);
+        }
+        Ok(projects)
+    }
+
+    fn handle_bridge_list_projects(&self, auth: CallerAuth, token: &str) -> Result<String, String> {
+        self.vm_caller(auth, token)?;
+        let projects = self.vm_projects()?;
+        Ok(format_projects(&projects))
+    }
+
+    fn handle_bridge_create_chat(
+        self: &Arc<Self>,
+        auth: CallerAuth,
+        token: &str,
+        request: CreateChat,
+    ) -> Result<String, String> {
+        let (caller, mode, full, restrict_approvals) = self.vm_caller(auth, token)?;
+        if caller.created_by.is_some() {
+            return Err(CREATED_CHAT_LIMIT.into());
+        }
+        let projects = self.vm_projects()?;
+        let project = projects
+            .into_iter()
+            .find(|p| p.id == request.project_id)
+            .ok_or(UNKNOWN_PROJECT)?;
+        self.chat_link.reserve_creation(token)?;
+        let mut defaults = Session::new(&project, caller.provider);
+        defaults.model.clone_from(&caller.model);
+        defaults.effort.clone_from(&caller.effort);
+        defaults.workflow.clone_from(&caller.workflow);
+        defaults.continue_on_reset = caller.continue_on_reset.unwrap_or(false);
+        let mut chat = request.settings(&defaults, mode, full, !restrict_approvals);
+        if request.workflow.is_none()
+            && chat
+                .workflow
+                .as_deref()
+                .is_some_and(|id| resolve_vm_workflow(Path::new(&project.path), id).is_err())
+        {
+            chat.workflow = None;
+        }
+        let creation = sc_core::protocol::VmChatCreation {
+            workdir: project.path.clone(),
+            chat,
+            title: request.chat_title(),
+            caller_id: caller.session_id,
+            caller_title: caller.title.clone(),
+            caller_location: "vm".into(),
+            restrict_approvals,
+            wait_seconds: request.wait_seconds.min(MAX_WAIT_SECS),
+        };
+        let result = self.create_vm_agent_chat(creation, full);
+        if result.is_err() {
+            self.chat_link.release_creation(token);
+        }
+        result
+    }
+
+    pub(super) fn handle_remote_create_chat(
+        self: &Arc<Self>,
+        creation: sc_core::protocol::VmChatCreation,
+    ) -> Result<String, String> {
+        self.create_vm_agent_chat(creation, false)
+    }
+
+    fn create_vm_agent_chat(
+        self: &Arc<Self>,
+        mut creation: sc_core::protocol::VmChatCreation,
+        caller_full_access: bool,
+    ) -> Result<String, String> {
+        let workdir = creation.workdir.trim().to_string();
+        let dir = Path::new(&workdir);
+        if workdir.is_empty() || !dir.is_absolute() || !dir.canonicalize().is_ok_and(|p| p.is_dir())
+        {
+            return Err("Project folder does not exist on the VM.".into());
+        }
+        // The daemon always enforces Full access OFF and approval restrictions itself.
+        creation.chat.yolo = false;
+        if creation.restrict_approvals && creation.chat.mode == RunMode::Auto {
+            creation.chat.mode = RunMode::Manual;
+        }
+        let (workflow_known, instructions) = match creation.chat.workflow.as_deref() {
+            None => (true, None),
+            Some(id) => match resolve_vm_workflow(dir, id) {
+                Ok(text) => (
+                    true,
+                    Some(sc_core::workflows::format_instructions(Some(&text))),
+                ),
+                Err(_) => (false, None),
+            },
+        };
+        let mut project = Project::new(&workdir, Target::Local);
+        project.id = Uuid::new_v5(&Uuid::NAMESPACE_URL, workdir.as_bytes());
+        let installed = sc_adapters::discover::is_installed(creation.chat.provider.program());
+        let session = configure_session(&project, &creation.chat, installed, workflow_known)?;
+        let title = if creation.title.trim().is_empty() {
+            title_from(&creation.chat.text)
+        } else {
+            title_from(&creation.title)
+        };
+        let formatted = format_incoming(
+            &creation.caller_title,
+            creation.caller_id,
+            &creation.caller_location,
+            &creation.chat.text,
+        );
+        let new_id = session.id;
+        let spec = RunSpec {
+            session_id: new_id,
+            workdir,
+            provider: session.leader,
+            model: session.model,
+            yolo: false,
+            prompt: formatted,
+            resume: None,
+            delegation: true,
+            effort: session.effort,
+            instructions,
+            edits_only: false,
+            hidden: false,
+            mode: session.mode,
+            continue_on_reset: None,
+        };
+        let wait = creation.wait_seconds.min(MAX_WAIT_SECS);
+        let (_guard, waiter_rx) = self.chat_link.register_waiter(new_id);
+        let start_seq = {
+            let mut runs = self.runs.lock().unwrap();
+            let start_seq = self.log.lock().unwrap().last_seq(new_id);
+            self.start_locked_with(
+                spec,
+                &mut runs,
+                StartOptions {
+                    title: Some(title),
+                    created_by: Some(creation.caller_id),
+                    restrict_approvals: creation.restrict_approvals,
+                    notify_sessions: true,
+                    ..Default::default()
+                },
+            )?;
+            start_seq
+        };
+        if wait == 0 {
+            return Ok(format!(
+                "chat_id: {new_id}\nstatus: running\n\nStill in progress. Call read_chat with chat_id \"{new_id}\" later to get the reply."
+            ));
+        }
+
+        let verify_access_now = || -> Result<(), String> {
+            let runs = self.runs.lock().unwrap();
+            let target = self
+                .log
+                .lock()
+                .unwrap()
+                .session(new_id, &runs)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Chat not found on VM.".to_string())?;
+            let target_full_access = target.yolo || runs.get(&new_id).is_some_and(|r| r.yolo);
+            check_access(
+                creation.caller_id,
+                caller_full_access,
+                new_id,
+                target_full_access,
+            )
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match waiter_rx.recv_timeout(remaining) {
+                Ok(WaitSignal::Deleted) => return Err(CHAT_DELETED.into()),
+                Ok(WaitSignal::ApprovalRequested { seq }) if seq > start_seq => {
+                    return Ok(format!(
+                        "chat_id: {new_id}\nstatus: waiting_for_approval\n\nTarget chat is waiting for user approval. Call read_chat later."
+                    ));
+                }
+                Ok(WaitSignal::Done { seq, status }) if seq > start_seq => {
+                    verify_access_now()?;
+                    let reply = self.turn_reply_between(new_id, start_seq, Some(seq));
+                    let reply_text = if reply.is_empty() {
+                        "(no text reply)".to_string()
+                    } else {
+                        reply
+                    };
+                    return Ok(format!(
+                        "chat_id: {new_id}\nstatus: {}\n\nreply:\n{reply_text}",
+                        status.id()
+                    ));
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Daemon is shutting down.".into());
+                }
+            }
+        }
+
+        verify_access_now()?;
+        let partial = self.turn_reply_between(new_id, start_seq, None);
+        let mut text = format!(
+            "chat_id: {new_id}\nstatus: running\n\nStill in progress. Call read_chat with chat_id \"{new_id}\" later to get the reply."
+        );
+        if !partial.is_empty() {
+            text.push_str(&format!("\n\npartial reply so far:\n{partial}"));
+        }
+        Ok(text)
     }
 
     fn session_title(&self, session_id: Uuid) -> String {

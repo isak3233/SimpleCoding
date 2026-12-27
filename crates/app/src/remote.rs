@@ -62,6 +62,7 @@ pub struct Connection {
     told_helpers: bool,
     wf: workflow_sync::State,
     /// Senaste `ServerMsg::Sessions`-snapshot från denna VM (för bl.a. `list_chats`).
+    can_create_chat: bool,
     remote_sessions: HashMap<Uuid, sc_core::protocol::SessionInfo>,
 }
 
@@ -112,6 +113,14 @@ pub struct FolderTrust {
     pub trusted: bool,
 }
 
+fn check_create_support(name: &str, supported: Option<bool>) -> Result<(), String> {
+    match supported {
+        None => Err(format!("VM {name} is not connected.")),
+        Some(false) => Err("Update the agent service on the VM to create chats there.".into()),
+        Some(true) => Ok(()),
+    }
+}
+
 impl Remotes {
     /// Stänger anslutningen (t.ex. efter att daemonen startats om), så att nästa körning
     /// ansluter på nytt.
@@ -139,6 +148,10 @@ impl Remotes {
                     |i| i.continue_on_reset.is_some(),
                 )
         })
+    }
+
+    pub(crate) fn check_create_chat(&self, name: &str) -> Result<(), String> {
+        check_create_support(name, self.connections.get(name).map(|c| c.can_create_chat))
     }
 
     pub fn remote_session_info(
@@ -641,6 +654,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             helper_waiting: Default::default(),
             told_helpers: false,
             wf: Default::default(),
+            can_create_chat: false,
             remote_sessions: Default::default(),
         },
     );
@@ -1274,13 +1288,18 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             }
             Ok(())
         }
-        ServerMsg::Sessions { sessions, deleted } => {
+        ServerMsg::Sessions {
+            sessions,
+            deleted,
+            can_create_chat,
+        } => {
             let first = app
                 .remote
                 .connections
                 .get_mut(name)
                 .is_some_and(|c| !std::mem::replace(&mut c.listed, true));
             if let Some(c) = app.remote.connections.get_mut(name) {
+                c.can_create_chat = can_create_chat;
                 c.remote_sessions = sessions.iter().map(|s| (s.session_id, s.clone())).collect();
             }
             reconcile_deleted(app, name, &sessions, &deleted);

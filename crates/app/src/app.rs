@@ -16,6 +16,8 @@ use uuid::Uuid;
 mod background;
 #[cfg(all(test, unix))]
 mod background_tests;
+#[cfg(test)]
+mod create_chat_tests;
 mod features;
 #[cfg(test)]
 mod helper_report_tests;
@@ -118,7 +120,7 @@ pub struct App {
     pub store: Store,
     pub config: Config,
     pub(crate) updated_program: Option<std::path::PathBuf>,
-    projects: Vec<Project>,
+    pub(crate) projects: Vec<Project>,
     sessions: Vec<Session>,
     current: Option<Uuid>,
     selected_project: Option<Uuid>,
@@ -624,15 +626,7 @@ impl App {
             self.select_chat(id);
             return;
         }
-        let mut session = Session::new(project, default_leader(&self.config));
-        if let Some(cur) = self.current_session() {
-            // Behåll valen från chatten man kom ifrån.
-            session.leader = cur.leader;
-            session.model = cur.model.clone();
-            session.effort = cur.effort.clone();
-            session.workflow = cur.workflow.clone();
-        }
-        session.continue_on_reset = self.store.continue_default();
+        let session = self.chat_defaults(project, self.current_session());
         let id = session.id;
         match self.insert_chat(session) {
             Ok(()) => {
@@ -641,6 +635,19 @@ impl App {
             }
             Err(e) => self.status(format!("Could not create chat: {e}")),
         }
+    }
+
+    pub(crate) fn chat_defaults(&self, project: &Project, previous: Option<&Session>) -> Session {
+        let mut session = Session::new(project, default_leader(&self.config));
+        if let Some(cur) = previous {
+            // Behåll valen från chatten man kom ifrån.
+            session.leader = cur.leader;
+            session.model = cur.model.clone();
+            session.effort = cur.effort.clone();
+            session.workflow = cur.workflow.clone();
+        }
+        session.continue_on_reset = self.store.continue_default();
+        session
     }
     pub(crate) fn insert_chat(&mut self, session: Session) -> sc_store::Result<()> {
         self.store.upsert_session(&session)?;
@@ -697,6 +704,7 @@ impl App {
         self.chat_helpers.remove_chat(id);
         self.sidebar_groups.remove_chat(id);
         self.sessions.retain(|s| s.id != id);
+        self.show_creator();
         self.helper_sessions.remove(&id);
         if self.current == Some(id) || helper_was_open {
             self.current = None;
@@ -852,6 +860,19 @@ impl App {
         self.sync_chat(false);
     }
 
+    fn show_creator(&self) {
+        let creator = self.current_session().and_then(|s| s.created_by);
+        let source = creator.and_then(|id| self.session(id));
+        let label = match (creator, source) {
+            (_, Some(s)) => format!("Created by {}", s.title),
+            (Some(_), None) => "Created by another chat".into(),
+            _ => String::new(),
+        };
+        self.window.set_creator_label(label.into());
+        self.window
+            .set_creator_id(source.map(|s| s.id.to_string()).unwrap_or_default().into());
+    }
+
     fn sync_chat(&mut self, reveal_earlier: bool) {
         self.show_toolbar();
         let Some(id) = self.current else {
@@ -859,6 +880,7 @@ impl App {
             self.window.set_running(false);
             self.window.set_waiting_helpers(0);
             self.window.set_chat_title("".into());
+            self.show_creator();
             self.chat_model.set_vec(Vec::new());
             self.chat_rows.clear();
             self.chat_window_start = None;
@@ -876,6 +898,7 @@ impl App {
         self.window
             .set_waiting_helpers(self.waiting_helper_count(id) as i32);
         self.window.set_chat_title(title.into());
+        self.show_creator();
         let approval = self
             .transcript(id)
             .approvals
@@ -1199,14 +1222,16 @@ impl App {
         self.start_turn_from(id, text, shown, false, true);
     }
 
-    /// Startar en tur från en annan chat (`send_to_chat`), som inte avbokar väntande väckningar.
-    pub(crate) fn start_turn_from_chat(&mut self, id: Uuid, text: &str) {
-        self.start_turn_from(id, text, text, false, false);
-    }
-
     /// `phone`: turen kommer från telefonen och får inte ärva *Always allow* utan lov.
     /// `from_user`: bara användarens egna meddelanden (app eller telefon) avbokar väckningar.
-    fn start_turn_from(&mut self, id: Uuid, text: &str, shown: &str, phone: bool, from_user: bool) {
+    pub(crate) fn start_turn_from(
+        &mut self,
+        id: Uuid,
+        text: &str,
+        shown: &str,
+        phone: bool,
+        from_user: bool,
+    ) {
         let Some(session) = self.session(id).cloned() else {
             return;
         };
@@ -1248,7 +1273,7 @@ impl App {
             self.save_card(id);
         }
         self.persist(&[m]);
-        let title = if session.title == "New chat" {
+        let title = if session.title == "New chat" && session.created_by.is_none() {
             title_from(shown)
         } else {
             session.title.clone()
@@ -1376,6 +1401,19 @@ impl App {
         }
     }
 
+    pub(crate) fn bridge_turn(&self, id: Uuid, token: &str) -> Result<(RunMode, bool), String> {
+        let run = self.runs.get(&id).ok_or("The caller turn has ended.")?;
+        let lease = run
+            ._bridge_lease
+            .as_ref()
+            .filter(|l| l.token() == token)
+            .ok_or("The caller turn has ended.")?;
+        Ok((
+            run.mode,
+            lease.phone || self.store.last_turn_from_phone(id).unwrap_or(true),
+        ))
+    }
+
     fn start_local(
         &mut self,
         spec: RunSpec,
@@ -1391,7 +1429,7 @@ impl App {
             let lease = self
                 .chat_bridge
                 .as_ref()
-                .map(|b| b.mint_lease(spec.session_id, spec.yolo));
+                .map(|b| b.mint_lease(spec.session_id, spec.yolo, phone));
             let bridge = match (&self.chat_bridge, &lease) {
                 (Some(b), Some(l)) => Some((b.addr(), l.token())),
                 _ => None,
@@ -2003,23 +2041,7 @@ fn expand_home(path: &str) -> String {
     path.to_string()
 }
 
-/// Första raden av prompten, högst 60 tecken.
-pub fn title_from(text: &str) -> String {
-    let line = text
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    let mut title: String = line.chars().take(60).collect();
-    if line.chars().count() > 60 {
-        title.push('…');
-    }
-    if title.is_empty() {
-        "New chat".into()
-    } else {
-        title
-    }
-}
+pub use sc_core::chat_link::title_from;
 
 #[cfg(test)]
 mod tests {

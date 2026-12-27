@@ -749,6 +749,8 @@ export component Phone inherits Window {
     callback open-helper(string);
     // Satt i en hjälpagents chat: rubriken, och det som inte går där döljs.
     in property <string> helper-title;
+    in property <string> creator-label;
+    in property <string> creator-id;
     in property <bool> running;
     in property <int> waiting-helpers;
     in property <string> waiting-label;
@@ -1047,6 +1049,18 @@ export component Phone inherits Window {
                     enabled: root.online && !root.wf-loading;
                     width: root.wf-loading ? 116px : 84px;
                     tapped => { root.wf-refresh(); }
+                }
+            }
+            if root.page == 3 && !root.draft-open && root.creator-label != "": Rectangle {
+                height: creator-text.preferred-height;
+                creator-text := Hint {
+                    x: 0px;
+                    width: parent.width;
+                    text: root.creator-label;
+                    font-size: 13px;
+                }
+                if root.creator-id != "": TouchArea {
+                    clicked => { root.open-chat(root.creator-id); }
                 }
             }
             if root.page == 3 && root.usage-line != "": Hint {

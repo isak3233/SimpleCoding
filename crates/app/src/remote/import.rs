@@ -43,6 +43,9 @@ fn create(store: &Store, target: Target, info: &SessionInfo) -> Result<()> {
     };
     let mut s = Session::new(&project, info.provider);
     s.id = info.session_id;
+    s.created_by = info.created_by;
+    s.effort.clone_from(&info.effort);
+    s.workflow.clone_from(&info.workflow);
     s.title.clone_from(&info.title);
     s.model.clone_from(&info.model);
     s.yolo = info.yolo;
@@ -554,6 +557,7 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let id = Uuid::new_v4();
         let info = SessionInfo {
+            created_by: None,
             needs_approval: false,
             session_id: id,
             workdir: "/repo".into(),
@@ -614,6 +618,7 @@ mod tests {
     fn daemon_archived_sets_local_archived_and_does_not_resurrect() {
         let store = Store::in_memory().unwrap();
         let make_info = |id: Uuid, archived: bool, archived_at: Option<u64>| SessionInfo {
+            created_by: None,
             needs_approval: false,
             session_id: id,
             workdir: "/repo".into(),
@@ -708,6 +713,7 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let id = Uuid::new_v4();
         let make_info = |archived: bool, archived_at: Option<u64>, last_seq: u64| SessionInfo {
+            created_by: None,
             needs_approval: false,
             session_id: id,
             workdir: "/repo".into(),

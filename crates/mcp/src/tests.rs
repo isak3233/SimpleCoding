@@ -142,6 +142,8 @@ fn lists_a_delegate_tool_per_provider_and_ignores_notifications() {
         assert!(names.contains(&format!("delegate_to_{}", p.id())));
     }
     assert!(names.contains(&"get_task_result".to_string()));
+    assert!(names.contains(&"list_projects".to_string()));
+    assert!(names.contains(&"create_chat".to_string()));
     assert!(names.contains(&"list_chats".to_string()));
     assert!(names.contains(&"send_to_chat".to_string()));
     assert!(names.contains(&"read_chat".to_string()));
@@ -603,6 +605,8 @@ fn helpers_cannot_use_chat_link_tools() {
     let target = Uuid::new_v4().to_string();
 
     for (tool, args) in [
+        ("list_projects", json!({})),
+        ("create_chat", json!({})),
         ("list_chats", json!({})),
         ("send_to_chat", json!({"chat_id": target, "message": "hi"})),
         ("read_chat", json!({"chat_id": target})),
@@ -1523,4 +1527,99 @@ fn tool_descriptions_explain_background_helpers() {
         );
         assert!(desc.contains("end your turn"), "{name}: {desc}");
     }
+    let create_desc = tools.iter().find(|t| t["name"] == "create_chat").unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(create_desc.contains("user"), "{create_desc}");
+    assert!(create_desc.contains("another project"), "{create_desc}");
+    assert!(create_desc.contains("delegate_to_*"), "{create_desc}");
+}
+
+#[test]
+fn create_chat_refuses_free_paths_unknown_fields_and_roundtrips_over_bridge() {
+    use sc_core::chat_link::{BridgeOp, BridgeRequest, BridgeResponse};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let (mut s, _) = hostless(&tmp("create-chat"), 0);
+    s.ctx.bridge_addr = Some("127.0.0.1:1".into());
+    s.ctx.bridge_token = Some("tok".into());
+
+    // Free path instead of project_id UUID is refused with a message mentioning list_projects.
+    let (text, is_error) = call(
+        &s,
+        "create_chat",
+        json!({"project_id": "/etc/passwd", "message": "hi"}),
+    );
+    assert!(is_error);
+    assert!(text.contains("list_projects"), "{text}");
+
+    // Free path as an extra field or mode/yolo override is refused.
+    let pid = Uuid::new_v4();
+    for bad in [
+        json!({"project_id": pid.to_string(), "message": "hi", "path": "/tmp"}),
+        json!({"project_id": pid.to_string(), "message": "hi", "mode": "auto"}),
+        json!({"project_id": pid.to_string(), "message": "hi", "yolo": true}),
+    ] {
+        let (_, is_error) = call(&s, "create_chat", bad);
+        assert!(is_error);
+    }
+
+    // Empty message is refused.
+    let (text, is_error) = call(
+        &s,
+        "create_chat",
+        json!({"project_id": pid.to_string(), "message": "   "}),
+    );
+    assert!(is_error);
+    assert!(text.contains("message"), "{text}");
+
+    // Roundtrip list_projects and create_chat over loopback bridge.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let req: BridgeRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(req.token, "tok");
+            let resp = match req.op {
+                BridgeOp::ListProjects => BridgeResponse {
+                    ok: true,
+                    text: format!(
+                        r#"[{{"project_id":"{pid}","name":"repo","path":"/repo","place":"local"}}]"#
+                    ),
+                },
+                BridgeOp::CreateChat(c) => {
+                    assert_eq!(c.project_id, pid);
+                    assert_eq!(c.message, "Start work");
+                    assert_eq!(c.title.as_deref(), Some("Work"));
+                    BridgeResponse {
+                        ok: true,
+                        text: "chat_id: 11111111-1111-1111-1111-111111111111\nstatus: running"
+                            .into(),
+                    }
+                }
+                other => panic!("unexpected op: {other:?}"),
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            stream.write_all(out.as_bytes()).unwrap();
+        }
+    });
+
+    s.ctx.bridge_addr = Some(addr);
+    let (text, is_error) = call(&s, "list_projects", json!({}));
+    assert!(!is_error, "{text}");
+    assert!(text.contains(&pid.to_string()), "{text}");
+
+    let (text, is_error) = call(
+        &s,
+        "create_chat",
+        json!({"project_id": pid.to_string(), "message": "Start work", "title": "Work"}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("chat_id:"), "{text}");
+    handle.join().unwrap();
 }

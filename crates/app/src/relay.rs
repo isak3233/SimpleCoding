@@ -1,6 +1,7 @@
 //! Desktop policy and wire conversion. A phone request never contains a RunSpec.
 use crate::chat::Transcript;
 use sc_adapters::process::RunOutput;
+use sc_core::chat_link::{check_effort, check_model, configure_session};
 use sc_core::{
     Project, Provider, Role, RunMode, RunStatus, Session, Target,
     protocol::{ChatSettings, ClientMsg, HistoryItem, RunSpec, ServerMsg, SessionInfo},
@@ -277,47 +278,25 @@ fn new_session(
         .iter()
         .find(|p| p.project_id == project.id && p.path == project.path)
         .ok_or("Project changed")?;
-    if !caps
-        .providers
-        .iter()
-        .any(|p| p.provider == chat.provider && p.installed)
-    {
-        return Err("Agent is not installed");
-    }
-    if chat.text.trim().is_empty() {
-        return Err("Empty message");
-    }
     if chat.yolo && !caps.allow_yolo {
         return Err(YOLO_OFF);
     }
-    if let Some(id) = &chat.workflow
-        && !caps
-            .workflows
-            .iter()
-            .chain(&advertised.workflows)
-            .any(|w| w.id == *id)
-    {
-        return Err("Unknown workflow");
-    }
-    if let Some(level) = &chat.effort {
-        check_effort(chat.provider, level)?;
-    }
-    let mut session = Session::new(project, chat.provider);
-    if let Some(raw) = &chat.model {
-        session.model = Some(check_model(raw)?.into());
-    }
-    if !chat.provider.modes().contains(&chat.mode) {
-        return Err("Invalid mode");
-    }
-    // Auto kör utan att fråga, så den kräver samma sak som *Always allow*.
     if chat.mode == RunMode::Auto && !caps.allow_approvals {
         return Err(APPROVALS_OFF);
     }
-    session.mode = chat.mode;
-    session.workflow = chat.workflow.clone();
-    session.effort = chat.effort.clone();
-    session.yolo = chat.yolo;
-    Ok(session)
+    configure_session(
+        project,
+        chat,
+        caps.providers
+            .iter()
+            .any(|p| p.provider == chat.provider && p.installed),
+        chat.workflow.as_ref().is_none_or(|id| {
+            caps.workflows
+                .iter()
+                .chain(&advertised.workflows)
+                .any(|w| w.id == *id)
+        }),
+    )
 }
 
 pub fn computer_name() -> String {
@@ -338,25 +317,6 @@ pub fn computer_name() -> String {
             .unwrap_or_else(|| "Computer".into())
     })
     .clone()
-}
-
-fn check_model(raw: &str) -> Result<&str, &'static str> {
-    let model = raw.trim();
-    if model.is_empty()
-        || model.chars().count() > 100
-        || raw.chars().any(char::is_control)
-        || model.starts_with('-')
-    {
-        return Err("Invalid model ID");
-    }
-    Ok(model)
-}
-
-fn check_effort(provider: Provider, level: &str) -> Result<(), &'static str> {
-    sc_adapters::efforts(provider)
-        .contains(&level)
-        .then_some(())
-        .ok_or("Invalid effort")
 }
 
 pub fn registration(
@@ -390,6 +350,7 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
         .filter(|s| local(s) && owned.contains(&s.id))
         .take(200)
         .map(|s| SessionInfo {
+            created_by: s.created_by,
             needs_approval: false,
             session_id: s.id,
             workdir: s.workdir.clone(),
