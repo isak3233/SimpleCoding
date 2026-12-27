@@ -9,6 +9,9 @@ use sc_store::{Store, TaskRequest};
 
 const POLL: std::time::Duration = std::time::Duration::from_millis(300);
 const WAKEUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Så länge får en fråga till användaren hålla kvar resultaten. Tjänsten ser inte om
+/// användaren avfärdat frågan i appen, så de får inte vänta för alltid.
+const QUESTION_HOLD_SECS: i64 = 30 * 60;
 pub(super) const AGENT_EXITED: &str = "Agent exited";
 pub(super) const RESTARTED_HELPER: &str =
     "The agent service was restarted while this helper was running.";
@@ -253,7 +256,11 @@ impl Daemon {
                             && log.queue(id).ok().is_some_and(|q| {
                                 q.0.iter().any(|m| !spec.yolo || !m.no_full_access)
                             });
-                        if pending_restart || auto_queue {
+                        // En automatisk tur skulle ta bort frågan som användaren svarar på.
+                        let asked = log
+                            .unanswered_since(id)
+                            .is_some_and(|at| now < at.saturating_add(QUESTION_HOLD_SECS));
+                        if pending_restart || auto_queue || asked {
                             wakeups::AutoTarget::Skip
                         } else {
                             wakeups::AutoTarget::Ready(spec)

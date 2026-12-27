@@ -686,7 +686,9 @@ impl Daemon {
             Kind::Done
         };
         // Ingen "klar"-notis för ledaren medan hjälpagenter fortfarande kör; rapportturen notisar sen.
+        // En fråga till användaren notisas ändå.
         if kind == Kind::Done
+            && self.log.lock().unwrap().unanswered_since(session).is_none()
             && self
                 .store()
                 .is_some_and(|s| s.waiting_helpers(session).unwrap_or(0) > 0)

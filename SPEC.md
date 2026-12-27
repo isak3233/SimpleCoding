@@ -249,7 +249,9 @@ och VM-paket (Linux x64/arm64) → GitHub Release. Ingen signering.
 - MCP-servern är appens egen binär.
 - Codex får `mcp_servers.simplecoding.default_tools_approval_mode="approve"`,
   eftersom `codex exec` annars avbryter MCP-anrop.
-- Hjälpagenter ligger i ledarens processgrupp så att stopp dödar dem.
+- Hjälpagenter körs av appen eller daemonen och fortsätter när ledarens tur är slut. Stopp i
+  ledarens chat stoppar dem. När alla är klara, eller så snart en misslyckas, startar en ny tur
+  i ledarens chat med resultaten. Tills dess visar chatten *Waiting for helpers*.
 - MCP-verktyg svarar inom 50 s (Codex tidsgräns är 60 s) och ger annars `task_id`.
 - Högst 3 samtidiga hjälpagenter, 2 timmars tidsgräns (`SIMPLECODING_TASK_TIMEOUT` i sekunder).
 - Sync: servern lagrar rader generiskt (tabell, id, updated_at, data, rev).

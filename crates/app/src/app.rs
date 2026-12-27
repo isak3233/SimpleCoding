@@ -1218,6 +1218,9 @@ impl App {
         if session.target == Target::Local && !helper && from_user {
             self.user_intervened_local(id);
             let _ = self.store.set_last_turn_from_phone(id, phone);
+        } else if session.target == Target::Local && !helper {
+            // En ny tur avslutar kvotstoppet, men väckningen är användarens att avboka.
+            let _ = self.store.clear_quota_state(id);
         }
         if !phone && let Err(e) = self.store.adopt_session(id) {
             self.status(e.to_string());

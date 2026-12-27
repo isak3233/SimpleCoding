@@ -508,20 +508,24 @@ fn report_turn_fires_when_all_done_or_on_first_error_waits_for_busy_and_quota_st
     );
     end_run(&mut app, id);
 
-    // 6. Väntande köat meddelande eller `restart` pausar rapportleveransen.
+    // 6. `restart` och en obesvarad fråga håller kvar rapporten, men inte en pausad kö.
     let q_wait = add_helper_task(&app.store, id, workdir, "after queue", now + 100);
     finish_helper_in_store(&app.store, q_wait, RunStatus::Done, "queued first");
-    app.queued
-        .entry(id)
-        .or_default()
-        .add("queued user".into(), Source::User);
-    app.poll_helper_reports_at(now + 110);
-    assert!(!app.has_run(id));
-    app.queued.remove(&id);
     app.restart.insert(id, Uuid::new_v4());
     app.poll_helper_reports_at(now + 110);
     assert!(!app.has_run(id));
     app.restart.remove(&id);
+    let asked = "```questions\n[{\"question\":\"A or B?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]\n```";
+    let flow = crate::questions::Flow::new(crate::questions::parse(asked)).unwrap();
+    app.flows.insert(id, flow);
+    app.poll_helper_reports_at(now + 110);
+    assert!(!app.has_run(id) && app.flows.contains_key(&id));
+    assert!(!app.has_deliverable_helper_reports(i64::MAX));
+    app.flows.remove(&id);
+    app.queued
+        .entry(id)
+        .or_default()
+        .add("queued user".into(), Source::User);
     app.poll_helper_reports_at(now + 110);
     assert!(app.has_run(id));
     app.stop_all();

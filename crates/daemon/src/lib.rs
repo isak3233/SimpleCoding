@@ -371,6 +371,34 @@ impl EventLog {
         );
     }
 
+    /// När chattens senaste svar ställde frågor som användaren inte har besvarat (Unix-sekunder).
+    fn unanswered_since(&self, session: Uuid) -> Option<i64> {
+        let last = self
+            .0
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=?1",
+                [session.to_string()],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()?;
+        self.after(session, last.saturating_sub(20).max(0) as u64)
+            .into_iter()
+            .rev()
+            .find_map(|msg| match msg {
+                ServerMsg::Event {
+                    at,
+                    event: AgentEvent::Text { text },
+                    ..
+                } => Some(text.contains("```questions").then_some(at)),
+                ServerMsg::Event {
+                    event: AgentEvent::User { .. },
+                    ..
+                } => Some(None),
+                _ => None,
+            })
+            .flatten()
+    }
+
     fn after(&self, session: Uuid, after: u64) -> Vec<ServerMsg> {
         let Ok(mut q) = self.0.prepare(
             "SELECT json, created_at FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq",

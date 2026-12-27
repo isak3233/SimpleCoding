@@ -88,24 +88,9 @@ impl App {
             || self.store.pending_quota_safety(id).ok().flatten().is_some()
     }
 
-    /// Väntar en omstart eller ett skickbart köat meddelande på att starta direkt?
-    fn has_pending_queued_start(&self, id: Uuid) -> bool {
-        if self.restart.contains_key(&id) {
-            return true;
-        }
-        let Some(q) = self.queued.get(&id).filter(|q| !q.is_empty()) else {
-            return false;
-        };
-        let Some(session) = self.session(id) else {
-            return false;
-        };
-        if session.status == RunStatus::Cancelled {
-            return false;
-        }
-        let target_full_access = session.yolo || self.runs_with_full_access(id);
-        let phone = self.config.allow_phone_yolo || !target_full_access;
-        q.0.iter()
-            .any(|m| (phone || !m.from_phone) && (!target_full_access || !m.no_full_access))
+    /// Väntar chatten på svar på en fråga eller en plan? En automatisk tur skulle ta bort den.
+    fn awaits_answer(&self, id: Uuid) -> bool {
+        self.flows.contains_key(&id) || self.plan_ready(id)
     }
 
     /// Finns det klara hjälparrapporter som kan levereras senast vid `until`?
@@ -132,6 +117,7 @@ impl App {
             session.parent.is_none()
                 && session.target == Target::Local
                 && !self.is_quota_stopped(id)
+                && !self.awaits_answer(id)
         })
     }
 
@@ -163,12 +149,13 @@ impl App {
             if session.target != Target::Local {
                 continue;
             }
-            // Vänta tills chatten är ledig utan väntande omstart eller köat meddelande.
-            if self.runs.contains_key(&id) || self.has_pending_queued_start(id) {
+            // Vänta tills chatten är ledig. En kö utan pågående tur är pausad och hindrar inget.
+            if self.runs.contains_key(&id) || self.restart.contains_key(&id) {
                 continue;
             }
-            // Kvotstoppade chattar behåller sina rapporter tills de kör igen.
-            if self.is_quota_stopped(id) {
+            // Kvotstoppade chattar, och de som ställt en fråga, behåller sina rapporter.
+            self.detect_questions(id);
+            if self.is_quota_stopped(id) || self.awaits_answer(id) {
                 continue;
             }
             self.start_helper_report_turn(&session, &tasks, now);

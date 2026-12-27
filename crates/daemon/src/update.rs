@@ -673,6 +673,34 @@ mod tests {
     }
 
     #[test]
+    fn a_question_is_unanswered_until_the_user_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = Daemon::new(temp.path(), None).unwrap();
+        let id = Uuid::new_v4();
+        let say = |event: sc_core::AgentEvent| {
+            d.emit(id, sc_core::Provider::Claude, |seq| ServerMsg::Event {
+                at: 100,
+                session_id: id,
+                seq,
+                event,
+            });
+        };
+        let since = || d.log.lock().unwrap().unanswered_since(id);
+        assert_eq!(since(), None);
+        say(sc_core::AgentEvent::Text {
+            text: "Which one?\n```questions\n[]\n```".into(),
+        });
+        assert_eq!(since(), Some(100));
+        say(sc_core::AgentEvent::User {
+            during_work: false,
+            text: "The first".into(),
+        });
+        assert_eq!(since(), None);
+        say(sc_core::AgentEvent::Text { text: "OK".into() });
+        assert_eq!(since(), None);
+    }
+
+    #[test]
     fn running_helpers_and_deliverable_reports_delay_update_but_quota_stop_does_not() {
         let temp = tempfile::tempdir().unwrap();
         let d = Daemon::new(temp.path(), None).unwrap();

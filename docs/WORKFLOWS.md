@@ -94,7 +94,9 @@ av jobbet. Så här går det till i dag:
    Ändrar den filer i ett git-repo får den ett eget worktree på grenen `simplecoding/<id>`,
    så att flera hjälpagenter inte krockar. Ledaren får sedan slå ihop ändringarna.
 5. **Svar eller task-id.** Verktyget väntar upp till 50 sekunder. Är hjälpagenten inte klar får
-   ledaren ett task-id och hämtar resultatet senare med `get_task_result`.
+   ledaren ett task-id och kan avsluta sin tur. Hjälpagenten fortsätter, chatten visar
+   *Waiting for helpers* och du kan skriva direkt. När alla är klara, eller så snart en
+   misslyckas, startar en ny tur med resultaten. `get_task_result` hämtar ett resultat tidigare.
 6. **Gränser:** högst 3 hjälpagenter samtidigt, 30 minuter per uppgift, hjälpagenter kan inte
    delegera vidare, och de får aldrig mer behörighet än chatten (YOLO ärvs, aldrig mer).
    Stopp dödar ledaren och alla hjälpagenter.
