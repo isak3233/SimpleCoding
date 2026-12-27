@@ -1866,16 +1866,7 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         spacing: Ui.xs;
                         horizontal-stretch: 1;
-                        HorizontalLayout {
-                            spacing: Ui.sm;
-                            alignment: start;
-                            Text { text: root.chat-title; overflow: elide; font-size: Type.section; font-weight: 600; min-width: 0px; }
-                            if !root.running && root.waiting-helpers > 0: Pill {
-                                y: (parent.height - self.height) / 2;
-                                status: "waiting";
-                                label: root.waiting-helpers == 1 ? "Waiting for 1 helper" : "Waiting for " + root.waiting-helpers + " helpers";
-                            }
-                        }
+                        Text { text: root.chat-title; overflow: elide; font-size: Type.section; font-weight: 600; }
                         HorizontalLayout {
                             alignment: start;
                             Text { text: root.target-label; overflow: elide; min-width: 0px; color: Ui.muted; font-size: Type.help; }

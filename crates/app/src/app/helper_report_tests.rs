@@ -30,9 +30,12 @@ fn make_fake_cli(dir: &std::path::Path) -> std::path::PathBuf {
     }
     #[cfg(windows)]
     {
-        let fake = dir.join("claude.cmd");
-        std::fs::write(&fake, "@echo off\r\nping -n 30 127.0.0.1 > nul\r\n").unwrap();
-        fake
+        // En `.cmd` kan inte ta emot argument med radbrytningar. Det räcker att något startar:
+        // turen lever kvar i `runs` tills testet avslutar den.
+        let _ = dir;
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("hostname.exe")
     }
 }
 
@@ -415,7 +418,7 @@ fn report_turn_fires_when_all_done_or_on_first_error_waits_for_busy_and_quota_st
         body.contains("all good") && !body.contains("boom"),
         "{body}"
     );
-    end_run(&mut app, id);
+    app.on_output(id, RunOutput::Exit(RunStatus::Done));
 
     // 4. Användaren kan skriva i vänteläget: startar normal tur direkt, stoppar inte
     //    hjälpagenten, och rapporten kommer efteråt.
