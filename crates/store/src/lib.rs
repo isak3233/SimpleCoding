@@ -104,6 +104,19 @@ CREATE TABLE IF NOT EXISTS wakeups (
     retry_after INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_reports (
+    task_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_after INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS task_reports_by_session ON task_reports(session_id);
+CREATE TRIGGER IF NOT EXISTS clear_task_report_on_task_delete
+AFTER DELETE ON tasks
+BEGIN
+    DELETE FROM task_reports WHERE task_id = OLD.id;
+END;
 ";
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
@@ -498,6 +511,10 @@ impl Store {
             [id.to_string()],
         )?;
         self.0.execute(
+            "DELETE FROM task_reports WHERE session_id IN (SELECT id FROM sessions WHERE project_id=?1)",
+            [id.to_string()],
+        )?;
+        self.0.execute(
             "UPDATE sessions SET deleted_at=?2, updated_at=?2, dirty=1 WHERE project_id=?1",
             params![id.to_string(), now],
         )?;
@@ -624,6 +641,10 @@ impl Store {
     pub fn delete_session(&self, id: Uuid) -> Result<()> {
         self.0.execute(
             "DELETE FROM wakeups WHERE session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent=?1)",
+            [id.to_string()],
+        )?;
+        self.0.execute(
+            "DELETE FROM task_reports WHERE session_id=?1 OR task_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent=?1)",
             [id.to_string()],
         )?;
         self.clear_quota_state(id)?;
@@ -831,18 +852,35 @@ impl Store {
     // MCP-servern lägger dem här, appen eller daemonen kör dem. Synkas aldrig.
 
     pub fn add_task_request(&self, r: &TaskRequest) -> Result<()> {
-        self.0.execute(
+        let tx = self.0.unchecked_transaction()?;
+        let task_id = r.task_id.to_string();
+        let session_id = r.spec.session_id.to_string();
+        tx.execute(
             "INSERT INTO task_requests (task_id, session_id, spec, trusted, timeout, state)
              VALUES (?1,?2,?3,?4,?5,'new')",
             params![
-                r.task_id.to_string(),
-                r.spec.session_id.to_string(),
+                task_id,
+                session_id,
                 serde_json::to_string(&r.spec).unwrap_or_default(),
                 r.trusted,
                 r.timeout.as_secs() as i64,
             ],
         )?;
-        Ok(())
+        tx.execute(
+            "INSERT OR REPLACE INTO task_reports (task_id, session_id, created_at, attempts, retry_after)
+             VALUES (?1,?2,?3,0,0)",
+            params![task_id, session_id, sc_core::now_millis()],
+        )?;
+        tx.commit()
+    }
+
+    /// Antal aktiva eller väntande hjälpagentbeställningar för en ledarchat.
+    pub fn active_task_requests(&self, session_id: Uuid) -> Result<usize> {
+        self.0.query_row(
+            "SELECT COUNT(*) FROM task_requests WHERE session_id=?1",
+            [session_id.to_string()],
+            |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+        )
     }
 
     /// Tar över alla nya beställningar. Varje beställning lämnas ut bara en gång.
@@ -893,10 +931,17 @@ impl Store {
 
     /// Drar tillbaka en beställning som ingen tagit. `false` om någon hann före.
     pub fn withdraw_task_request(&self, task_id: Uuid) -> Result<bool> {
-        Ok(self.0.execute(
+        let tx = self.0.unchecked_transaction()?;
+        let id = task_id.to_string();
+        let removed = tx.execute(
             "DELETE FROM task_requests WHERE task_id=?1 AND state='new'",
-            [task_id.to_string()],
-        )? == 1)
+            [&id],
+        )? == 1;
+        if removed {
+            tx.execute("DELETE FROM task_reports WHERE task_id=?1", [&id])?;
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Ber den som kör att stoppa.
@@ -937,6 +982,141 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE session_id=?1 AND status='running')",
             [session_id.to_string()],
             |r| r.get(0),
+        )
+    }
+
+    // ---- Rapporter från hjälpagenter ----
+    // En rad betyder att ledaren ännu inte har fått resultatet av uppgiften. Synkas aldrig.
+
+    /// Markerar att ledaren redan har fått resultatet av uppgiften.
+    pub fn mark_task_reported(&self, task_id: Uuid) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM task_reports WHERE task_id=?1",
+            [task_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Tar bort alla väntande hjälparrapporter för en ledarchat.
+    pub fn clear_task_reports(&self, session_id: Uuid) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM task_reports WHERE session_id=?1",
+            [session_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Returnerar avslutade hjälpagenter per ledarchat vars resultat ska levereras vid `now`.
+    /// En ledare är aktuell om inga av dess orapporterade uppgifter fortfarande kör,
+    /// eller om minst en av dem har status `Error`, förutsatt att ingen av de avslutade
+    /// väntar på omförsök (`retry_after > now`). Rader utan uppgift rensas.
+    pub fn due_task_reports(&self, now: i64) -> Result<Vec<(Uuid, Vec<Task>)>> {
+        self.0.execute(
+            "DELETE FROM task_reports
+             WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id = task_reports.task_id)
+                OR EXISTS (
+                    SELECT 1 FROM sessions
+                    WHERE sessions.id = task_reports.session_id AND sessions.deleted_at IS NOT NULL
+                )",
+            [],
+        )?;
+        let cols = TASK_COLS
+            .split(", ")
+            .map(|c| format!("t.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut q = self.0.prepare(&format!(
+            "SELECT {cols}, r.session_id, r.retry_after
+             FROM task_reports r
+             JOIN tasks t ON t.id = r.task_id
+             ORDER BY t.created_at ASC, t.id ASC"
+        ))?;
+        let rows: Vec<(Uuid, i64, Task)> = q
+            .query_map([], |r| Ok((uuid_col(r, 12)?, r.get(13)?, task_row(r)?)))?
+            .collect::<Result<_>>()?;
+
+        let mut order: Vec<Uuid> = Vec::new();
+        let mut by_leader: std::collections::HashMap<Uuid, Vec<(i64, Task)>> =
+            std::collections::HashMap::new();
+        for (leader, retry_after, task) in rows {
+            if !by_leader.contains_key(&leader) {
+                order.push(leader);
+            }
+            by_leader
+                .entry(leader)
+                .or_default()
+                .push((retry_after, task));
+        }
+
+        let mut due = Vec::new();
+        for leader in order {
+            let items = by_leader.remove(&leader).unwrap_or_default();
+            let any_running = items.iter().any(|(_, t)| t.status == RunStatus::Running);
+            let any_error = items.iter().any(|(_, t)| t.status == RunStatus::Error);
+            if any_running && !any_error {
+                continue;
+            }
+            let finished: Vec<(i64, Task)> = items
+                .into_iter()
+                .filter(|(_, t)| t.status != RunStatus::Running)
+                .collect();
+            if finished.is_empty() || finished.iter().any(|(retry_after, _)| *retry_after > now) {
+                continue;
+            }
+            due.push((leader, finished.into_iter().map(|(_, t)| t).collect()));
+        }
+        Ok(due)
+    }
+
+    /// Tar bort rapportraderna efter att ledarens nya tur har startat.
+    pub fn complete_task_reports(&self, task_ids: &[Uuid]) -> Result<()> {
+        if task_ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.0.unchecked_transaction()?;
+        let mut stmt = tx.prepare("DELETE FROM task_reports WHERE task_id=?1")?;
+        for id in task_ids {
+            stmt.execute([id.to_string()])?;
+        }
+        drop(stmt);
+        tx.commit()
+    }
+
+    /// Ökar antal försök och sätter `retry_after` efter ett misslyckat startförsök.
+    /// Returnerar det högsta nya antalet försök bland de uppdaterade raderna.
+    pub fn fail_task_reports(&self, task_ids: &[Uuid], retry_after: i64) -> Result<u32> {
+        if task_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.0.unchecked_transaction()?;
+        let mut stmt = tx.prepare(
+            "UPDATE task_reports SET attempts=attempts+1, retry_after=?2
+             WHERE task_id=?1 RETURNING attempts",
+        )?;
+        let mut max_attempts = 0u32;
+        for id in task_ids {
+            if let Some(attempts) = stmt
+                .query_row(params![id.to_string(), retry_after], |r| {
+                    Ok(r.get::<_, i64>(0)?.max(0) as u32)
+                })
+                .optional()?
+            {
+                max_attempts = max_attempts.max(attempts);
+            }
+        }
+        drop(stmt);
+        tx.commit()?;
+        Ok(max_attempts)
+    }
+
+    /// Antal orapporterade hjälpagenter för en ledarchat som fortfarande kör.
+    pub fn waiting_helpers(&self, session_id: Uuid) -> Result<usize> {
+        self.0.query_row(
+            "SELECT COUNT(*) FROM task_reports r
+             JOIN tasks t ON t.id = r.task_id
+             WHERE r.session_id=?1 AND t.status='running'",
+            [session_id.to_string()],
+            |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
         )
     }
 
@@ -2376,5 +2556,237 @@ pub(crate) mod tests {
         store.delete_session(id).unwrap();
         assert_eq!(store.last_turn_from_phone(id), None);
         assert_eq!(store.pending_quota_safety(id).unwrap(), None);
+    }
+
+    fn sample_task(session_id: Uuid, status: RunStatus, created_at: i64) -> Task {
+        Task {
+            id: Uuid::new_v4(),
+            session_id,
+            provider: Provider::Codex,
+            model: None,
+            prompt: "do work".into(),
+            workdir: "/tmp/repo".into(),
+            worktree: None,
+            status,
+            result: String::new(),
+            log: String::new(),
+            created_at,
+            updated_at: created_at,
+        }
+    }
+
+    fn sample_request(task: &Task) -> TaskRequest {
+        TaskRequest {
+            task_id: task.id,
+            spec: sc_core::protocol::RunSpec {
+                continue_on_reset: None,
+                session_id: task.session_id,
+                provider: task.provider,
+                model: task.model.clone(),
+                workdir: task.workdir.clone(),
+                prompt: task.prompt.clone(),
+                resume: None,
+                yolo: false,
+                delegation: false,
+                effort: None,
+                instructions: None,
+                edits_only: false,
+                hidden: true,
+                mode: RunMode::Manual,
+            },
+            trusted: false,
+            timeout: std::time::Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn task_reports_migrate_safely_never_sync_and_clean_up_on_deletes() {
+        let dir = std::env::temp_dir().join(format!("sc-report-mig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.db");
+        let (project_id, session_id) = {
+            // Skapa en befintlig version 3-databas utan `task_reports`.
+            let store = Store::open(&path).unwrap();
+            let (p, s) = sample(&store);
+            store
+                .0
+                .execute_batch(
+                    "DROP TRIGGER IF EXISTS clear_task_report_on_task_delete;
+                     DROP TABLE task_reports;",
+                )
+                .unwrap();
+            (p.id, s.id)
+        };
+        let store = Store::open(&path).unwrap();
+        assert!(store.session(session_id).unwrap().is_some());
+
+        // `add_task_request` skapar både beställningen och rapportraden.
+        let t1 = sample_task(session_id, RunStatus::Running, 10);
+        store.upsert_task(&t1).unwrap();
+        store.add_task_request(&sample_request(&t1)).unwrap();
+        assert_eq!(store.active_task_requests(session_id).unwrap(), 1);
+        assert_eq!(store.waiting_helpers(session_id).unwrap(), 1);
+
+        // Rapportrader synkas aldrig.
+        let pending = serde_json::to_string(&store.pending_changes().unwrap()).unwrap();
+        assert!(!pending.contains("task_reports"), "{pending}");
+        assert!(!pending.contains("retry_after"), "{pending}");
+
+        // Tillbakadragen obekräftad beställning tar bort rapportraden också.
+        assert!(store.withdraw_task_request(t1.id).unwrap());
+        assert_eq!(store.active_task_requests(session_id).unwrap(), 0);
+        assert_eq!(store.waiting_helpers(session_id).unwrap(), 0);
+
+        // `mark_task_reported` och `clear_task_reports`.
+        let t2 = sample_task(session_id, RunStatus::Running, 20);
+        let t3 = sample_task(session_id, RunStatus::Running, 30);
+        for t in [&t2, &t3] {
+            store.upsert_task(t).unwrap();
+            store.add_task_request(&sample_request(t)).unwrap();
+        }
+        assert_eq!(store.waiting_helpers(session_id).unwrap(), 2);
+        store.mark_task_reported(t2.id).unwrap();
+        assert_eq!(store.waiting_helpers(session_id).unwrap(), 1);
+        store.clear_task_reports(session_id).unwrap();
+        assert_eq!(store.waiting_helpers(session_id).unwrap(), 0);
+
+        // Radering direkt i `tasks` tar bort rapportraden via trigger.
+        let t4 = sample_task(session_id, RunStatus::Running, 40);
+        store.upsert_task(&t4).unwrap();
+        store.add_task_request(&sample_request(&t4)).unwrap();
+        assert_eq!(store.waiting_helpers(session_id).unwrap(), 1);
+        store
+            .0
+            .execute("DELETE FROM tasks WHERE id=?1", [t4.id.to_string()])
+            .unwrap();
+        let remaining: i64 = store
+            .0
+            .query_row(
+                "SELECT COUNT(*) FROM task_reports WHERE task_id=?1",
+                [t4.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        // Radering av sessionen städar bort rapportrader.
+        let t5 = sample_task(session_id, RunStatus::Done, 50);
+        store.upsert_task(&t5).unwrap();
+        store.add_task_request(&sample_request(&t5)).unwrap();
+        assert_eq!(store.due_task_reports(100).unwrap().len(), 1);
+        store.delete_session(session_id).unwrap();
+        assert!(store.due_task_reports(100).unwrap().is_empty());
+
+        // Radering av projektet städar bort rapportrader för projektets chattar.
+        let proj = store.project(project_id).unwrap().unwrap();
+        let s2 = Session::new(&proj, Provider::Claude);
+        store.upsert_session(&s2).unwrap();
+        let t6 = sample_task(s2.id, RunStatus::Done, 60);
+        store.upsert_task(&t6).unwrap();
+        store.add_task_request(&sample_request(&t6)).unwrap();
+        assert_eq!(store.due_task_reports(100).unwrap().len(), 1);
+        store.delete_project(project_id).unwrap();
+        let rows_left: i64 = store
+            .0
+            .query_row("SELECT COUNT(*) FROM task_reports", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows_left, 0);
+
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn due_task_reports_rules_ordering_retry_and_orphans() {
+        let store = Store::in_memory().unwrap();
+        let (project, leader_a) = sample(&store);
+        let leader_b = Session::new(&project, Provider::Codex);
+        store.upsert_session(&leader_b).unwrap();
+
+        // Ledare A: två körande uppgifter -> inte aktuell.
+        let mut a_late = sample_task(leader_a.id, RunStatus::Running, 200);
+        let mut a_early = sample_task(leader_a.id, RunStatus::Running, 100);
+        for t in [&a_late, &a_early] {
+            store.upsert_task(t).unwrap();
+            store.add_task_request(&sample_request(t)).unwrap();
+        }
+        assert_eq!(store.waiting_helpers(leader_a.id).unwrap(), 2);
+        assert!(store.due_task_reports(1000).unwrap().is_empty());
+
+        // En klar (Done), en fortfarande kör -> fortfarande inte aktuell.
+        a_late.status = RunStatus::Done;
+        a_late.result = "late done".into();
+        store.upsert_task(&a_late).unwrap();
+        assert_eq!(store.waiting_helpers(leader_a.id).unwrap(), 1);
+        assert!(store.due_task_reports(1000).unwrap().is_empty());
+
+        // Båda klara (Done + Cancelled) -> aktuell, sorterad på created_at.
+        a_early.status = RunStatus::Cancelled;
+        a_early.result = "stopped".into();
+        store.upsert_task(&a_early).unwrap();
+        assert_eq!(store.waiting_helpers(leader_a.id).unwrap(), 0);
+        let due = store.due_task_reports(1000).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, leader_a.id);
+        let ids: Vec<Uuid> = due[0].1.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [a_early.id, a_late.id]);
+
+        // Misslyckat startförsök sätter retry_after och ökar attempts.
+        assert_eq!(store.fail_task_reports(&ids, 1060).unwrap(), 1);
+        assert!(store.due_task_reports(1059).unwrap().is_empty());
+        assert_eq!(store.due_task_reports(1060).unwrap().len(), 1);
+        assert_eq!(store.fail_task_reports(&ids, 1180).unwrap(), 2);
+        assert!(store.due_task_reports(1179).unwrap().is_empty());
+        assert_eq!(store.due_task_reports(1180).unwrap().len(), 1);
+
+        // `complete_task_reports` tar bort raderna.
+        store.complete_task_reports(&ids).unwrap();
+        assert!(store.due_task_reports(2000).unwrap().is_empty());
+
+        // Ledare B: en Done, en Error och en Running -> Error gör ledaren aktuell direkt
+        // med alla avslutade uppgifter (inte den körande).
+        let mut b_done = sample_task(leader_b.id, RunStatus::Done, 10);
+        b_done.result = "ok".into();
+        let mut b_err = sample_task(leader_b.id, RunStatus::Error, 20);
+        b_err.result = "boom".into();
+        let mut b_run = sample_task(leader_b.id, RunStatus::Running, 30);
+        for t in [&b_done, &b_err, &b_run] {
+            store.upsert_task(t).unwrap();
+            store.add_task_request(&sample_request(t)).unwrap();
+        }
+        assert_eq!(store.waiting_helpers(leader_b.id).unwrap(), 1);
+        let due = store.due_task_reports(1000).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, leader_b.id);
+        let b_ids: Vec<Uuid> = due[0].1.iter().map(|t| t.id).collect();
+        assert_eq!(b_ids, [b_done.id, b_err.id]);
+
+        // När b_done och b_err slutförts väntar b_run vidare tills den blir klar.
+        store.complete_task_reports(&b_ids).unwrap();
+        assert_eq!(store.waiting_helpers(leader_b.id).unwrap(), 1);
+        assert!(store.due_task_reports(1000).unwrap().is_empty());
+        b_run.status = RunStatus::Done;
+        store.upsert_task(&b_run).unwrap();
+        let due = store.due_task_reports(1000).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(
+            due[0].1.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [b_run.id]
+        );
+        store.complete_task_reports(&[b_run.id]).unwrap();
+
+        // Föräldralös rapportrad utan motsvarande rad i `tasks` rensas av `due_task_reports`.
+        let ghost = sample_task(leader_a.id, RunStatus::Done, 50);
+        store.add_task_request(&sample_request(&ghost)).unwrap();
+        assert!(store.due_task_reports(1000).unwrap().is_empty());
+        let leftover: i64 = store
+            .0
+            .query_row(
+                "SELECT COUNT(*) FROM task_reports WHERE task_id=?1",
+                [ghost.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0);
     }
 }

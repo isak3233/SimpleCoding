@@ -518,20 +518,30 @@ fn an_order_nobody_takes_fails_the_task() {
 
 #[cfg(unix)]
 #[test]
-fn helpers_are_cancelled_when_the_leader_ends() {
+fn helpers_keep_running_when_the_mcp_server_exits() {
     let (s, session) = server(&tmp("w"), 0);
-    let (text, _) = call(
+    let db = s.ctx.db.clone();
+    let (text, is_error) = call(
         &s,
         "delegate_to_claude",
         json!({"task": "SOV", "readonly": true, "wait_seconds": 0}),
     );
+    assert!(!is_error, "{text}");
     assert!(text.contains("status: running"), "{text}");
-    s.shutdown();
-    let store = Store::open(&s.ctx.db).unwrap();
-    assert_eq!(
-        store.tasks(session).unwrap()[0].status,
-        RunStatus::Cancelled
-    );
+    // Stänger MCP-servern: hjälpagenten ska fortsätta köra och bli klar.
+    drop(s);
+    let store = Store::open(&db).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let task = &store.tasks(session).unwrap()[0];
+        if task.status != RunStatus::Running {
+            assert_eq!(task.status, RunStatus::Done, "{task:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "helper did not finish");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(store.due_task_reports(sc_core::now()).unwrap().len(), 1);
 }
 
 #[cfg(unix)]
@@ -1222,4 +1232,295 @@ fn resume_later_validates_arguments_replaces_and_cancels() {
     );
     assert!(is_error);
     assert!(text.contains("Helpers cannot"), "{text}");
+}
+
+/// Lätt värd i Rust (fungerar på både Windows och Unix) som tar emot beställningar
+/// utan att köra någon riktig CLI. Prompt med "FINISH" blir klar direkt.
+fn fake_claiming_host(db: PathBuf, stop: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        let store = Store::open(&db).unwrap();
+        while !stop.load(Ordering::Relaxed) {
+            for r in store.claim_task_requests().unwrap_or_default() {
+                if r.spec.prompt.contains("FINISH")
+                    && let Ok(Some(mut task)) = store.task(r.task_id)
+                {
+                    task.status = RunStatus::Done;
+                    task.result = "instant done".into();
+                    task.updated_at = sc_core::now_millis().max(task.updated_at + 1);
+                    let _ = store.upsert_task(&task);
+                    let _ = store.remove_task_request(r.task_id);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
+#[test]
+fn server_exit_leaves_tasks_and_unclaimed_requests_for_host() {
+    let work = tmp("stay");
+    let (s, session) = hostless(&work, 0);
+    let db = s.ctx.db.clone();
+    let store = Store::open(&db).unwrap();
+
+    // Lägg en obekräftad ('new') och en övertagen ('claimed') beställning.
+    let make = |prompt: &str| {
+        let task = Task {
+            id: Uuid::new_v4(),
+            session_id: session,
+            provider: Provider::Claude,
+            model: None,
+            prompt: prompt.into(),
+            workdir: work.display().to_string(),
+            worktree: None,
+            status: RunStatus::Running,
+            result: String::new(),
+            log: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_task(&task).unwrap();
+        store
+            .add_task_request(&TaskRequest {
+                task_id: task.id,
+                spec: RunSpec {
+                    continue_on_reset: None,
+                    session_id: session,
+                    provider: Provider::Claude,
+                    model: None,
+                    workdir: work.display().to_string(),
+                    prompt: prompt.into(),
+                    resume: None,
+                    yolo: false,
+                    delegation: false,
+                    effort: None,
+                    instructions: None,
+                    edits_only: false,
+                    hidden: true,
+                    mode: RunMode::Manual,
+                },
+                trusted: false,
+                timeout: Duration::from_secs(60),
+            })
+            .unwrap();
+        task.id
+    };
+    let claimed_id = make("claimed helper");
+    assert_eq!(store.claim_task_requests().unwrap().len(), 1);
+    let new_id = make("unclaimed helper");
+
+    // Släpp servern (motsvarar stängd stdin efter att turen slutat).
+    drop(s);
+
+    assert_eq!(
+        store.task_request_state(claimed_id).unwrap().as_deref(),
+        Some("claimed")
+    );
+    assert_eq!(
+        store.task_request_state(new_id).unwrap().as_deref(),
+        Some("new")
+    );
+    assert_eq!(
+        store.task(claimed_id).unwrap().unwrap().status,
+        RunStatus::Running
+    );
+    assert_eq!(
+        store.task(new_id).unwrap().unwrap().status,
+        RunStatus::Running
+    );
+    assert_eq!(store.waiting_helpers(session).unwrap(), 2);
+}
+
+#[test]
+fn concurrent_limit_holds_across_server_instances_and_parallel_calls() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let work = tmp("limit-turns");
+    let (s1, session) = hostless(&work, 0);
+    let ctx2 = s1.ctx.clone();
+    let db = s1.ctx.db.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    fake_claiming_host(db.clone(), stop.clone());
+
+    // Tur 1: startar två körande hjälpagenter och avslutas sedan.
+    for i in 0..2 {
+        let (text, is_error) = call(
+            &s1,
+            "delegate_to_claude",
+            json!({"task": format!("task {i}"), "readonly": true, "wait_seconds": 0}),
+        );
+        assert!(!is_error, "{text}");
+        assert!(text.contains("status: running"), "{text}");
+    }
+    drop(s1);
+
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.active_task_requests(session).unwrap(), 2);
+
+    // Tur 2: ny Server-instans för samma chat. Två parallella delegeringar får bara släppa
+    // igenom en (totalt 3 = MAX_CONCURRENT).
+    let s2 = Arc::new(Server::new(ctx2));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let s = s2.clone();
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                call(
+                    &s,
+                    "delegate_to_claude",
+                    json!({"task": format!("parallel {i}"), "readonly": true, "wait_seconds": 0}),
+                )
+            })
+        })
+        .collect();
+    let results: Vec<(String, bool)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = results.iter().filter(|(_, err)| !*err).count();
+    let err_texts: Vec<&str> = results
+        .iter()
+        .filter(|(_, err)| *err)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    assert_eq!(ok_count, 1, "{results:?}");
+    assert_eq!(err_texts.len(), 1, "{results:?}");
+    assert!(
+        err_texts[0].contains("Already running 3 helpers"),
+        "{err_texts:?}"
+    );
+    assert_eq!(store.active_task_requests(session).unwrap(), 3);
+
+    // När en beställning tas bort (hjälpagent klar) blir en plats ledig igen.
+    let one_id = store.tasks(session).unwrap()[0].id;
+    store.remove_task_request(one_id).unwrap();
+    let (text, is_error) = call(
+        &s2,
+        "delegate_to_claude",
+        json!({"task": "fourth", "readonly": true, "wait_seconds": 0}),
+    );
+    assert!(!is_error, "{text}");
+    assert_eq!(store.active_task_requests(session).unwrap(), 3);
+
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn wait_for_marks_reported_and_failed_orders_leave_no_report_row() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let work = tmp("reports");
+    let (s, session) = hostless(&work, 0);
+    let db = s.ctx.db.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    fake_claiming_host(db.clone(), stop.clone());
+    let store = Store::open(&db).unwrap();
+
+    // 1. `delegate_to_*` som hinner bli klar markerar uppgiften som rapporterad.
+    let (text, is_error) = call(
+        &s,
+        "delegate_to_claude",
+        json!({"task": "FINISH fast", "readonly": true, "wait_seconds": 5}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("status: done"), "{text}");
+    assert!(store.due_task_reports(sc_core::now()).unwrap().is_empty());
+
+    // 2. Körande uppgift behåller sin rapportrad och ger den korta anvisningen.
+    let (text, is_error) = call(
+        &s,
+        "delegate_to_claude",
+        json!({"task": "still working", "readonly": true, "wait_seconds": 0}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("status: running"), "{text}");
+    assert!(text.contains("keep running after your turn ends"), "{text}");
+    let running_id = Uuid::parse_str(
+        text.lines()
+            .next()
+            .unwrap()
+            .strip_prefix("task_id: ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.waiting_helpers(session).unwrap(), 1);
+
+    // `get_task_result` medan den fortfarande kör tar inte bort rapportraden.
+    let (text, is_error) = call(
+        &s,
+        "get_task_result",
+        json!({"task_id": running_id.to_string(), "wait_seconds": 0}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("status: running"), "{text}");
+    assert_eq!(store.waiting_helpers(session).unwrap(), 1);
+
+    // När uppgiften avslutas och hämtas med `get_task_result` tas rapportraden bort.
+    let mut t = store.task(running_id).unwrap().unwrap();
+    t.status = RunStatus::Done;
+    t.result = "all done".into();
+    store.upsert_task(&t).unwrap();
+    store.remove_task_request(running_id).unwrap();
+    assert_eq!(store.due_task_reports(sc_core::now()).unwrap().len(), 1);
+
+    let (text, is_error) = call(
+        &s,
+        "get_task_result",
+        json!({"task_id": running_id.to_string(), "wait_seconds": 0}),
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("status: done"), "{text}");
+    assert!(store.due_task_reports(sc_core::now()).unwrap().is_empty());
+
+    // 3. Misslyckad beställning (ogiltig workdir före add_task_request) lämnar ingen rad.
+    let (_, is_error) = call(
+        &s,
+        "delegate_to_claude",
+        json!({"task": "bad dir", "workdir": "does-not-exist", "readonly": true}),
+    );
+    assert!(is_error);
+    assert_eq!(store.waiting_helpers(session).unwrap(), 0);
+    assert!(store.due_task_reports(sc_core::now()).unwrap().is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+
+    // 4. Beställning som ingen värd tar emot (timeout + withdraw) lämnar ingen rapportrad.
+    let (mut lonely, lonely_session) = hostless(&tmp("lonely"), 0);
+    lonely.claim_timeout = Duration::from_millis(150);
+    let (text, is_error) = call(
+        &lonely,
+        "delegate_to_claude",
+        json!({"task": "nobody home", "readonly": true}),
+    );
+    assert!(is_error && text.contains("did not start"), "{text}");
+    let lonely_store = Store::open(&lonely.ctx.db).unwrap();
+    assert_eq!(lonely_store.waiting_helpers(lonely_session).unwrap(), 0);
+    assert!(
+        lonely_store
+            .due_task_reports(sc_core::now())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn tool_descriptions_explain_background_helpers() {
+    let (s, _) = hostless(&tmp("desc"), 0);
+    let reply = s.handle(&json!({"id": 1, "method": "tools/list"})).unwrap();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    for name in [
+        "delegate_to_claude",
+        "delegate_to_codex",
+        "delegate_to_antigravity",
+        "get_task_result",
+    ] {
+        let desc = tools.iter().find(|t| t["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            desc.contains("keep running after your turn ends"),
+            "{name}: {desc}"
+        );
+        assert!(desc.contains("end your turn"), "{name}: {desc}");
+    }
 }

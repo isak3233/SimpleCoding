@@ -696,7 +696,9 @@ mod tests {
 
     #[test]
     fn ensure_defaults_upgrades_all_unmodified_old_leaders_and_keeps_edited() {
-        assert!(OLD_LEADERS.len() >= 2);
+        assert!(OLD_LEADERS.len() >= 3);
+        assert!(LEADER.contains("keep running after your turn ends"));
+        assert!(!LEADER.contains("let running tasks finish, collect them"));
         let root = TempDir::new("leader-upgrade");
         let dir = root.path();
         for old in OLD_LEADERS {
@@ -707,7 +709,7 @@ mod tests {
                 LEADER
             );
         }
-        let edited = format!("{}\n- Custom note\n", OLD_LEADERS[1]);
+        let edited = format!("{}\n- Custom note\n", OLD_LEADERS[OLD_LEADERS.len() - 1]);
         std::fs::write(dir.join("leader.md"), &edited).unwrap();
         ensure_defaults(dir);
         assert_eq!(
