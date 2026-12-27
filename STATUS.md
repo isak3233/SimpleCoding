@@ -1,3 +1,18 @@
+# SimpleCoding v0.30.0: hjälpare som överlever ledarens tur och agenter som skapar chattar
+
+Senast uppdaterad 2026-12-27. Kod: Codex och Antigravity. Planering, granskning och sammanslagning: Opus.
+- **Hjälpare fortsätter när ledarens tur är slut.** Chatten visas som väntande (violett) och du kan skriva till ledaren
+  under tiden. Resultaten kommer i en ny automatisk tur när alla är klara, eller när en hjälpare misslyckas. Stop på en
+  väntande chatt stoppar hjälparna. Stängs appen avbryts lokala hjälpare, och ledaren får veta det efteråt.
+- **Agenter kan skapa chattar i andra projekt** (`list_projects`, `create_chat`), även på en ansluten VM. En skapad chatt
+  får aldrig Full access eller friare körläge än den som skapade den, högst tre per tur, och kan inte skapa fler.
+  Chatten visar *Created by ...* under titeln.
+- På en VM stoppas chattens hjälpare också när man avbryter enbart en väckning.
+Testat med låtsasagenter. Ej verifierat: riktiga agenter och en riktig VM. Ingen oberoende granskning av hela ändringen
+är gjord. På VM:en krävs daemon v0.30.0.
+
+---
+
 # SimpleCoding v0.29.0: skarpare text, egen fönsterram och hopfällbara projekt
 
 Senast uppdaterad 2026-12-27. Kod: Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
