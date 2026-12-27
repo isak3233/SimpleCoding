@@ -600,6 +600,22 @@ pub fn run(dir: &Path) -> Result<()> {
         ..done
     })?;
     app.poll_helpers();
+    // En chatt som en agent har skapat visar var den kommer ifrån.
+    let source = app.session(id).cloned().unwrap();
+    let mut created = source.clone();
+    created.id = uuid::Uuid::new_v4();
+    created.title = "Fix the login page".into();
+    created.created_by = Some(id);
+    let created_id = created.id;
+    app.insert_chat(created)?;
+    app.select_chat(created_id);
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        save(&format!("created-chat-{theme}.png"))?;
+    }
+    w.invoke_set_dark(false);
+    app.select_chat(id);
+    app.remove_chat(created_id);
     app.select_task(task);
     for theme in ["light", "dark"] {
         w.invoke_set_dark(theme == "dark");
