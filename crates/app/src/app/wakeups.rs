@@ -76,6 +76,105 @@ impl App {
         self.poll_wakeups_at(sc_core::now());
     }
 
+    /// Levererar klara hjälparrapporter till lokala huvudchattar som ägs av appen.
+    pub fn poll_helper_reports(&mut self) {
+        self.poll_helper_reports_at(sc_core::now());
+    }
+
+    /// Står chatten stoppad på kvotfel (väntar på kvotavläsning, återställning eller byte)?
+    pub(crate) fn is_quota_stopped(&self, id: Uuid) -> bool {
+        self.transcripts.get(&id).is_some_and(|t| t.quota_hit)
+            || self.store.quota_stop(id).ok().flatten().is_some()
+            || self.store.pending_quota_safety(id).ok().flatten().is_some()
+    }
+
+    /// Väntar en omstart eller ett skickbart köat meddelande på att starta direkt?
+    fn has_pending_queued_start(&self, id: Uuid) -> bool {
+        if self.restart.contains_key(&id) {
+            return true;
+        }
+        let Some(q) = self.queued.get(&id).filter(|q| !q.is_empty()) else {
+            return false;
+        };
+        let Some(session) = self.session(id) else {
+            return false;
+        };
+        if session.status == RunStatus::Cancelled {
+            return false;
+        }
+        let target_full_access = session.yolo || self.runs_with_full_access(id);
+        let phone = self.config.allow_phone_yolo || !target_full_access;
+        q.0.iter()
+            .any(|m| (phone || !m.from_phone) && (!target_full_access || !m.no_full_access))
+    }
+
+    /// Finns det klara hjälparrapporter som kan levereras senast vid `until`?
+    /// Kvotstoppade chattar räknas inte, så att en gömd app inte blir kvar i bakgrunden.
+    pub(crate) fn has_deliverable_helper_reports(&self, until: i64) -> bool {
+        match self.store.has_task_reports() {
+            Ok(false) => return false,
+            Err(_) => return true,
+            Ok(true) => {}
+        }
+        let Ok(due) = self.store.due_task_reports(until) else {
+            return true;
+        };
+        due.into_iter().any(|(id, _)| {
+            if self.store.session_deleted(id).unwrap_or(false) {
+                return false;
+            }
+            if self.parent_of(id).is_some() || self.store.task(id).ok().flatten().is_some() {
+                return false;
+            }
+            let Some(session) = self.session(id) else {
+                return false;
+            };
+            session.parent.is_none()
+                && session.target == Target::Local
+                && !self.is_quota_stopped(id)
+        })
+    }
+
+    pub(crate) fn poll_helper_reports_at(&mut self, now: i64) {
+        if !self.store.has_task_reports().unwrap_or(false) {
+            return;
+        }
+        let due = self.store.due_task_reports(now).unwrap_or_default();
+        for (id, tasks) in due {
+            if self.store.session_deleted(id).unwrap_or(false) {
+                let _ = self.store.clear_task_reports(id);
+                self.report_attempts.remove(&id);
+                continue;
+            }
+            if self.parent_of(id).is_some() || self.store.task(id).ok().flatten().is_some() {
+                let _ = self.store.clear_task_reports(id);
+                self.report_attempts.remove(&id);
+                continue;
+            }
+            let Some(session) = self.session(id).cloned() else {
+                continue;
+            };
+            if session.parent.is_some() {
+                let _ = self.store.clear_task_reports(id);
+                self.report_attempts.remove(&id);
+                continue;
+            }
+            // VM-chattar sköts av daemonen på VM:en, aldrig lokalt av appen.
+            if session.target != Target::Local {
+                continue;
+            }
+            // Vänta tills chatten är ledig utan väntande omstart eller köat meddelande.
+            if self.runs.contains_key(&id) || self.has_pending_queued_start(id) {
+                continue;
+            }
+            // Kvotstoppade chattar behåller sina rapporter tills de kör igen.
+            if self.is_quota_stopped(id) {
+                continue;
+            }
+            self.start_helper_report_turn(&session, &tasks, now);
+        }
+    }
+
     /// Finns det någon väntande väckning i databasen som den här appen kommer att köra?
     pub(crate) fn has_pending_local_wakeup(&self) -> bool {
         self.local_wakeup_by(i64::MAX)
@@ -161,9 +260,15 @@ impl App {
         }
     }
 
-    fn start_wakeup_turn(&mut self, session: &Session, wakeup: &Wakeup, now: i64) {
+    /// Gemensam start av en automatisk lokal tur (schemalagd väckning eller hjälparrapport).
+    /// Anroparen ansvarar för att slutföra väckningen/rapporten och eventuell kvotstatus.
+    fn start_auto_turn(
+        &mut self,
+        session: &Session,
+        shown: String,
+        auto_resume: bool,
+    ) -> Result<(), String> {
         let id = session.id;
-        let shown = resume_prompt(&wakeup.note);
         let prompt = if session.conversation_id.is_none() {
             chat::with_history(&self.transcript(id).items, &shown, 12_000)
         } else {
@@ -178,7 +283,7 @@ impl App {
             prompt,
             crate::workflow::instructions(workflow.as_ref()),
         );
-        // Okänd ursprungsflagga behandlas strikt så att en väckning aldrig får fler rättigheter.
+        // Okänd ursprungsflagga behandlas strikt så att en automatisk tur aldrig får fler rättigheter.
         let from_phone = self.store.last_turn_from_phone(id).unwrap_or(true);
         if from_phone && !self.config.allow_phone_yolo {
             spec.yolo = false;
@@ -193,49 +298,75 @@ impl App {
             fresh && spec.model.is_none(),
             fresh && spec.effort.is_none(),
         );
-        match self.start_local(spec, from_phone) {
-            Ok((ctl, bridge_lease)) => {
+        let (ctl, bridge_lease) = self.start_local(spec, from_phone)?;
+        // Kedjade automatiska turer behåller samma telefonbegränsning.
+        let _ = self.store.set_last_turn_from_phone(id, from_phone);
+        self.flows.remove(&id);
+        self.plan_done.remove(&id);
+        self.presence.remove(&id);
+        let clear = self.transcript(id).approvals.card().is_some();
+        let m = self.transcript(id).prompt(None, &shown);
+        if clear {
+            self.save_card(id);
+        }
+        self.persist(&[m]);
+        self.update_session(id, |s| {
+            s.status = RunStatus::Running;
+            s.archived = false;
+        });
+        crate::remote::publish(
+            self,
+            id,
+            &RunOutput::Event(AgentEvent::User {
+                during_work: false,
+                text: shown,
+            }),
+        );
+        self.runs.insert(
+            id,
+            Running {
+                ctl,
+                yolo,
+                mode,
+                learns,
+                auto_resume,
+                quota_gen: None,
+                _bridge_lease: bridge_lease,
+            },
+        );
+        self.hand_over(id);
+        Ok(())
+    }
+
+    /// Visar fel i chatten när en automatisk tur gett upp efter upprepade startförsök.
+    fn show_auto_start_error(&mut self, id: Uuid, message: String) {
+        let event = AgentEvent::Error {
+            quota: false,
+            message,
+        };
+        crate::remote::publish(self, id, &RunOutput::Event(event.clone()));
+        crate::remote::publish(self, id, &RunOutput::Exit(RunStatus::Error));
+        let msgs = self.transcript(id).apply(&event);
+        self.persist(&msgs);
+        self.update_session(id, |s| s.status = RunStatus::Error);
+        if self.current == Some(id) {
+            self.show_chat();
+        }
+        self.refresh_sidebar();
+    }
+
+    fn start_wakeup_turn(&mut self, session: &Session, wakeup: &Wakeup, now: i64) {
+        let id = session.id;
+        let shown = resume_prompt(&wakeup.note);
+        match self.start_auto_turn(session, shown, true) {
+            Ok(()) => {
                 let _ = self.store.complete_wakeup(id, HOST);
                 let _ = self.store.clear_quota_state(id);
-                // Kedjade automatiska återupptagningar behåller samma telefonbegränsning.
-                let _ = self.store.set_last_turn_from_phone(id, from_phone);
                 self.bump_wakeup_gen(id);
-                self.flows.remove(&id);
-                self.plan_done.remove(&id);
-                self.presence.remove(&id);
                 self.transcript(id).quota_hit = false;
-                let clear = self.transcript(id).approvals.card().is_some();
-                let m = self.transcript(id).prompt(None, &shown);
-                if clear {
-                    self.save_card(id);
+                if self.current == Some(id) {
+                    self.show_chat();
                 }
-                self.persist(&[m]);
-                self.update_session(id, |s| {
-                    s.status = RunStatus::Running;
-                    s.archived = false;
-                });
-                crate::remote::publish(
-                    self,
-                    id,
-                    &RunOutput::Event(AgentEvent::User {
-                        during_work: false,
-                        text: shown,
-                    }),
-                );
-                self.runs.insert(
-                    id,
-                    Running {
-                        ctl,
-                        yolo,
-                        mode,
-                        learns,
-                        auto_resume: true,
-                        quota_gen: None,
-                        _bridge_lease: bridge_lease,
-                    },
-                );
-                self.hand_over(id);
-                self.show_chat();
                 self.refresh_sidebar();
             }
             Err(e) => {
@@ -248,20 +379,51 @@ impl App {
                     .unwrap_or(MAX_START_ATTEMPTS);
                 if attempts >= MAX_START_ATTEMPTS {
                     let _ = self.store.cancel_wakeup(id);
-                    let event = AgentEvent::Error {
-                        quota: false,
-                        message: format!("Automatic resume failed after {attempts} attempts: {e}"),
-                    };
-                    crate::remote::publish(self, id, &RunOutput::Event(event.clone()));
-                    crate::remote::publish(self, id, &RunOutput::Exit(RunStatus::Error));
-                    let msgs = self.transcript(id).apply(&event);
-                    self.persist(&msgs);
-                    self.update_session(id, |s| s.status = RunStatus::Error);
-                    self.show_chat();
-                    self.refresh_sidebar();
+                    self.show_auto_start_error(
+                        id,
+                        format!("Automatic resume failed after {attempts} attempts: {e}"),
+                    );
                 } else {
                     self.status(format!(
                         "Automatic resume failed (attempt {attempts}), will retry: {e}"
+                    ));
+                }
+            }
+        }
+    }
+
+    fn start_helper_report_turn(&mut self, session: &Session, tasks: &[sc_core::Task], now: i64) {
+        let id = session.id;
+        let still_running = self.store.waiting_helpers(id).unwrap_or(0);
+        let shown = sc_core::helper_report::prompt(tasks, still_running);
+        let task_ids: Vec<Uuid> = tasks.iter().map(|t| t.id).collect();
+        match self.start_auto_turn(session, shown, false) {
+            Ok(()) => {
+                let _ = self.store.complete_task_reports(&task_ids);
+                self.report_attempts.remove(&id);
+                if self.current == Some(id) {
+                    self.show_chat();
+                }
+                self.refresh_sidebar();
+            }
+            Err(e) => {
+                let prior = self.report_attempts.get(&id).copied().unwrap_or(0);
+                let backoff = retry_backoff_secs(prior);
+                let attempts = self
+                    .store
+                    .fail_task_reports(&task_ids, now.saturating_add(backoff))
+                    .unwrap_or(MAX_START_ATTEMPTS);
+                if attempts >= MAX_START_ATTEMPTS {
+                    let _ = self.store.complete_task_reports(&task_ids);
+                    self.report_attempts.remove(&id);
+                    self.show_auto_start_error(
+                        id,
+                        format!("Could not deliver helper results after {attempts} attempts: {e}"),
+                    );
+                } else {
+                    self.report_attempts.insert(id, attempts);
+                    self.status(format!(
+                        "Could not deliver helper results (attempt {attempts}), will retry: {e}"
                     ));
                 }
             }

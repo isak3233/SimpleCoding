@@ -988,6 +988,14 @@ impl Store {
     // ---- Rapporter från hjälpagenter ----
     // En rad betyder att ledaren ännu inte har fått resultatet av uppgiften. Synkas aldrig.
 
+    /// Finns det några orapporterade hjälpagenter? Snabb kontroll innan `due_task_reports`.
+    pub fn has_task_reports(&self) -> Result<bool> {
+        self.0
+            .query_row("SELECT EXISTS(SELECT 1 FROM task_reports)", [], |r| {
+                r.get(0)
+            })
+    }
+
     /// Markerar att ledaren redan har fått resultatet av uppgiften.
     pub fn mark_task_reported(&self, task_id: Uuid) -> Result<()> {
         self.0.execute(

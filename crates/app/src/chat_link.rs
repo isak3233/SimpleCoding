@@ -722,7 +722,7 @@ pub(crate) fn start_local_send(
 
     if !app.is_chat_running(target_id) {
         let before_msg_count = app.transcript(target_id).items.len();
-        app.start_turn(target_id, &formatted, &formatted);
+        app.start_turn_from_chat(target_id, &formatted);
         if !app.is_chat_running(target_id) {
             let err = extract_reply_after(&app.transcript(target_id).items, before_msg_count, None);
             let text = if err.is_empty() {

@@ -50,6 +50,7 @@ impl App {
             || self.has_auto_local_queue()
             || self.quota_probes.load(Ordering::Acquire) > 0
             || self.has_pending_local_wakeup()
+            || self.has_deliverable_helper_reports(i64::MAX)
     }
 
     /// Lokala köade meddelanden som kommer att skickas automatiskt (inte pausade/fastnade köer).
@@ -93,6 +94,7 @@ impl App {
             && self.quota_probes.load(Ordering::Acquire) == 0
             && !self.store.has_task_requests().unwrap_or(true)
             && !self.local_wakeup_by(now + 300)
+            && !self.has_deliverable_helper_reports(now + 300)
     }
 
     /// Användaren klickade på fönstrets stängknapp.

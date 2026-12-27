@@ -319,7 +319,11 @@ impl App {
         };
         let w = &self.window;
         w.set_deleting_chat_title(title.into());
-        w.set_deleting_chat_running(self.has_run(id) || self.helper_run_owner(id).is_some());
+        w.set_deleting_chat_running(
+            self.has_run(id)
+                || self.helper_run_owner(id).is_some()
+                || self.is_waiting_for_helpers(id),
+        );
         w.set_deleting_chat(id.to_string().into());
     }
 

@@ -38,7 +38,7 @@ export struct ChatItem {
     expanded: bool,
 }
 
-// kind: section (rubrik Local eller VM-namn), project, chat, group eller task. status: idle, running, done, error, cancelled
+// kind: section (rubrik Local eller VM-namn), project, chat, group eller task. status: idle, running, waiting, done, error, cancelled
 export struct SideRow {
     kind: string,
     id: string,
@@ -115,6 +115,7 @@ global Ui {
     out property <color> danger: dark ? #f87171 : #b91c1c;
     out property <color> success: dark ? #4ade80 : #15803d;
     out property <color> warning: dark ? #fbbf24 : #b45309;
+    out property <color> waiting: dark ? #c084fc : #7e22ce;
     out property <color> alert: #b91c1c;
     out property <color> veil: #00000066;
 }
@@ -350,6 +351,7 @@ component StatusDot inherits Rectangle {
     height: 8px;
     border-radius: 4px;
     background: status == "running" ? Ui.info
+    : status == "waiting" ? Ui.waiting
     : status == "done" ? Ui.success
     : status == "error" ? Ui.danger
     : status == "cancelled" ? Ui.warning
@@ -361,7 +363,10 @@ component Pill inherits Rectangle {
     in property <string> label;
     in property <string> status;
     in property <float> zoom: 1;
-    property <color> ink: status == "done" ? Ui.success : status == "error" ? Ui.danger : Ui.info;
+    property <color> ink: status == "done" ? Ui.success
+        : status == "error" ? Ui.danger
+        : status == "waiting" ? Ui.waiting
+        : Ui.info;
     background: ink.with-alpha(0.12);
     border-radius: Ui.round;
     height: 22px * zoom;
@@ -369,7 +374,7 @@ component Pill inherits Rectangle {
         padding-left: Ui.sm;
         padding-right: Ui.sm;
         spacing: Ui.xs;
-        if root.status == "running": StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
+        if root.status == "running" || root.status == "waiting": StatusDot { status: root.status; y: (parent.height - self.height) / 2; }
         Text { text: root.label; font-size: Type.caption * root.zoom; color: root.ink; vertical-alignment: center; }
     }
 }
@@ -825,7 +830,7 @@ component SideItem inherits Rectangle {
                 } }
             }
         }
-        if entry.status == "running": StatusDot { status: entry.status; y: (parent.height - self.height) / 2; }
+        if entry.status == "running" || entry.status == "waiting": StatusDot { status: entry.status; y: (parent.height - self.height) / 2; }
         Text { text: entry.title; font-weight: 600; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
 
         if !entry.expanded && entry.chats > 0: Help { text: entry.chats; vertical-alignment: center; }
@@ -853,7 +858,7 @@ component SideItem inherits Rectangle {
             if entry.tasks > 0: Tooltip {
                 hint: "Helper agents";
                 clicked => { root.toggle-tasks(); }
-                Rectangle { Glyph { y: (parent.height - self.height) / 2; source: entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); colorize: entry.running-tasks > 0 ? Ui.info : Palette.foreground; } }
+                Rectangle { Glyph { y: (parent.height - self.height) / 2; source: entry.expanded ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg"); colorize: entry.status == "waiting" ? Ui.waiting : entry.running-tasks > 0 ? Ui.info : Palette.foreground; } }
             }
         }
         StatusDot { status: entry.status; y: (parent.height - self.height) / 2; }
@@ -863,7 +868,7 @@ component SideItem inherits Rectangle {
             opacity: entry.archived ? 0.6 : 1;
             Text { text: entry.title; overflow: elide; }
             Text {
-                text: switching ? entry.subtitle : entry.leader + " · " + entry.subtitle + (entry.running-tasks > 0 ? " · " + entry.running-tasks + " helper(s) working" : entry.tasks > 0 ? " · " + entry.tasks + " helper(s)" : "");
+                text: switching ? entry.subtitle : entry.leader + " · " + entry.subtitle + (entry.status == "waiting" ? "" : entry.running-tasks > 0 ? " · " + entry.running-tasks + " helper(s) working" : entry.tasks > 0 ? " · " + entry.tasks + " helper(s)" : "");
                 font-size: Type.caption;
                 overflow: elide;
                 color: Ui.muted;
@@ -1029,6 +1034,7 @@ export component MainWindow inherits Window {
         if root.last-target >= root.targets.length { root.last-target = 0; }
     }
     changed running => { Tip.message = ""; }
+    changed waiting-helpers => { Tip.message = ""; }
     changed switcher-open => { Tip.message = ""; }
     changed usage-open => { Tip.message = ""; }
     changed summary-open => { Tip.message = ""; }
@@ -1123,6 +1129,7 @@ export component MainWindow inherits Window {
     callback toggle-run(int);
     callback toggle-item(int);
     in property <bool> running;
+    in property <int> waiting-helpers;
     in property <string> status-text;
     callback send(string);
     callback stop();
@@ -1859,7 +1866,16 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         spacing: Ui.xs;
                         horizontal-stretch: 1;
-                        Text { text: root.chat-title; overflow: elide; font-size: Type.section; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: Ui.sm;
+                            alignment: start;
+                            Text { text: root.chat-title; overflow: elide; font-size: Type.section; font-weight: 600; min-width: 0px; }
+                            if !root.running && root.waiting-helpers > 0: Pill {
+                                y: (parent.height - self.height) / 2;
+                                status: "waiting";
+                                label: root.waiting-helpers == 1 ? "Waiting for 1 helper" : "Waiting for " + root.waiting-helpers + " helpers";
+                            }
+                        }
                         HorizontalLayout {
                             alignment: start;
                             Text { text: root.target-label; overflow: elide; min-width: 0px; color: Ui.muted; font-size: Type.help; }
@@ -1962,7 +1978,7 @@ export component MainWindow inherits Window {
                     if root.folder-trusted-settings: Button { text: "Stop trusting this folder"; clicked => { root.untrust-folder(); } }
                 }
 
-                if root.has-chat: Rectangle { height: 2px; background: root.running ? Ui.info : Ui.line; }
+                if root.has-chat: Rectangle { height: 2px; background: root.running ? Ui.info : root.waiting-helpers > 0 ? Ui.waiting : Ui.line; }
                 if root.has-chat: Rectangle {
                     height: Ui.control;
                     background: root.yolo ? Ui.alert : transparent;
@@ -2191,10 +2207,16 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.running || root.status-text != "": HorizontalLayout {
+                if root.running || root.waiting-helpers > 0 || root.status-text != "": HorizontalLayout {
                     height: 24px; spacing: Ui.sm;
                     if root.running: StatusDot { status: "running"; y: 8px; }
                     if root.running: Text { text: root.agent + " is working…"; color: Ui.info; vertical-alignment: center; }
+                    if !root.running && root.waiting-helpers > 0: StatusDot { status: "waiting"; y: 8px; }
+                    if !root.running && root.waiting-helpers > 0: Text {
+                        text: root.waiting-helpers == 1 ? "Waiting for 1 helper" : "Waiting for " + root.waiting-helpers + " helpers";
+                        color: Ui.waiting;
+                        vertical-alignment: center;
+                    }
                     if root.queued-count > 0: Pill { label: root.queued-count + " queued"; status: "running"; y: 1px; }
                     Tooltip { horizontal-stretch: 1; hint: status-line.preferred-width > self.width ? root.status-text : "";
                         status-line := Text { text: root.status-text; font-size: Type.help; color: Ui.muted; vertical-alignment: center; overflow: elide; }
@@ -2526,7 +2548,7 @@ export component MainWindow inherits Window {
                                 primary: true;
                                 clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
                             }
-                            if root.running: Button { width: 88px;
+                            if root.running || root.waiting-helpers > 0: Button { width: 88px;
                                 text: "Stop"; danger: true;
                                 icon: @image-url("icons/square.svg");
                                 ghost: true;

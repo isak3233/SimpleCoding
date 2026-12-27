@@ -17,6 +17,8 @@ mod background;
 #[cfg(all(test, unix))]
 mod background_tests;
 mod features;
+#[cfg(test)]
+mod helper_report_tests;
 pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
@@ -185,6 +187,8 @@ pub struct App {
     turn_models: HashMap<Uuid, String>,
     /// Ökas vid användaringripande/stopp så att en pågående kvotläsning inte skriver över det.
     wakeup_gen: HashMap<Uuid, u64>,
+    /// Antal misslyckade startförsök per ledare för väntande hjälparrapporter.
+    report_attempts: HashMap<Uuid, u32>,
     /// Antal pågående bakgrundstrådar som läser kvot för lokala chattars säkerhetsnät.
     pub(crate) quota_probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Tillstånd för gömt fönster medan lokala agenter arbetar.
@@ -291,6 +295,7 @@ impl App {
             turn_limits: HashMap::new(),
             turn_models: HashMap::new(),
             wakeup_gen: HashMap::new(),
+            report_attempts: HashMap::new(),
             quota_probes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             background: Default::default(),
             quitting: false,
@@ -419,6 +424,30 @@ impl App {
         self.task_counts.get(&id).copied().unwrap_or((0, 0))
     }
 
+    /// Antal körande hjälpagenter för en chat som inte själv kör (vänteläge).
+    pub(crate) fn waiting_helper_count(&self, id: Uuid) -> usize {
+        if self.runs.contains_key(&id)
+            || self
+                .session(id)
+                .is_none_or(|s| s.parent.is_some() || s.status == RunStatus::Running)
+        {
+            return 0;
+        }
+        self.task_counts_for(id).1
+    }
+
+    pub(crate) fn is_waiting_for_helpers(&self, id: Uuid) -> bool {
+        self.waiting_helper_count(id) > 0
+    }
+
+    /// Ska en "Done"-notis hållas tillbaka för att ledaren väntar på körande hjälpagenter?
+    pub(crate) fn suppresses_done_notice(&self, id: Uuid, local_leader: bool) -> bool {
+        !self.plan_ready(id)
+            && !self.flows.contains_key(&id)
+            && (self.is_waiting_for_helpers(id)
+                || (local_leader && self.store.active_task_requests(id).unwrap_or(0) > 0))
+    }
+
     /// Sparar en ändring av sessionen och flyttar den överst.
     fn update_session(&mut self, id: Uuid, change: impl FnOnce(&mut Session)) -> Option<Session> {
         match self.store.update_session(id, change) {
@@ -480,7 +509,12 @@ impl App {
                     .iter()
                     .find(|p| p.id == s.project_id)
                     .map(|p| p.name.as_str());
-                ui::chat_row(s, Some(s.id) == self.current, project)
+                ui::chat_row(
+                    s,
+                    Some(s.id) == self.current,
+                    project,
+                    self.task_counts_for(s.id).1,
+                )
             })
             .collect();
         self.window
@@ -639,6 +673,7 @@ impl App {
         self.side_notes.remove(&id);
         self.turn_limits.remove(&id);
         self.turn_models.remove(&id);
+        self.report_attempts.remove(&id);
         self.bump_wakeup_gen(id);
         if let Err(e) = crate::remote::outbox::clear(&self.store, id) {
             self.status(e.to_string());
@@ -822,6 +857,7 @@ impl App {
         let Some(id) = self.current else {
             self.window.set_has_chat(false);
             self.window.set_running(false);
+            self.window.set_waiting_helpers(0);
             self.window.set_chat_title("".into());
             self.chat_model.set_vec(Vec::new());
             self.chat_rows.clear();
@@ -837,6 +873,8 @@ impl App {
             .unwrap_or_default();
         self.window.set_has_chat(true);
         self.window.set_running(running);
+        self.window
+            .set_waiting_helpers(self.waiting_helper_count(id) as i32);
         self.window.set_chat_title(title.into());
         let approval = self
             .transcript(id)
@@ -1158,11 +1196,17 @@ impl App {
 
     /// Startar en tur. `shown` visas i chatten, `text` skickas (oftast samma).
     pub(crate) fn start_turn(&mut self, id: Uuid, text: &str, shown: &str) {
-        self.start_turn_from(id, text, shown, false);
+        self.start_turn_from(id, text, shown, false, true);
+    }
+
+    /// Startar en tur från en annan chat (`send_to_chat`), som inte avbokar väntande väckningar.
+    pub(crate) fn start_turn_from_chat(&mut self, id: Uuid, text: &str) {
+        self.start_turn_from(id, text, text, false, false);
     }
 
     /// `phone`: turen kommer från telefonen och får inte ärva *Always allow* utan lov.
-    fn start_turn_from(&mut self, id: Uuid, text: &str, shown: &str, phone: bool) {
+    /// `from_user`: bara användarens egna meddelanden (app eller telefon) avbokar väckningar.
+    fn start_turn_from(&mut self, id: Uuid, text: &str, shown: &str, phone: bool, from_user: bool) {
         let Some(session) = self.session(id).cloned() else {
             return;
         };
@@ -1171,7 +1215,7 @@ impl App {
             return;
         }
         let helper = session.parent.is_some();
-        if session.target == Target::Local && !helper {
+        if session.target == Target::Local && !helper && from_user {
             self.user_intervened_local(id);
             let _ = self.store.set_last_turn_from_phone(id, phone);
         }
@@ -1563,10 +1607,18 @@ impl App {
             RunOutput::Exit(status) => {
                 let msgs = self.transcript(id).finish_at(seq, status);
                 self.persist(&msgs);
-                self.end_helpers(id);
+                let local_leader = seq.is_none()
+                    && self
+                        .session(id)
+                        .is_some_and(|s| s.target == Target::Local && s.parent.is_none());
+                if local_leader && status == RunStatus::Cancelled && !self.restart.contains_key(&id)
+                {
+                    self.end_helpers(id);
+                }
                 self.sync_task_counts();
                 // Före `after_run`, där ett köat meddelande kan starta nästa tur.
                 let notify = self.may_notify(id);
+                let helper_parent = self.parent_of(id);
                 self.user_turns.remove(&id);
                 self.note_plan_done(id, status);
                 let removed = self.runs.remove(&id);
@@ -1577,11 +1629,7 @@ impl App {
                 self.unsend(id);
                 self.update_session(id, |s| s.status = status);
                 crate::chat_link::notify_turn_done(self, id, status);
-                if seq.is_none()
-                    && self
-                        .session(id)
-                        .is_some_and(|s| s.target == Target::Local && s.parent.is_none())
-                {
+                if local_leader {
                     if self.transcript(id).quota_hit && status != RunStatus::Cancelled {
                         let epoch = quota_gen.unwrap_or_else(|| self.wakeup_gen_of(id));
                         if self.wakeup_gen_of(id) == epoch {
@@ -1603,9 +1651,12 @@ impl App {
                 let vm_continues = seq.is_some()
                     && !self.transcript(id).quota_hit
                     && self.queued.get(&id).is_some_and(|q| !q.is_empty());
+                let waiting_helpers =
+                    status == RunStatus::Done && self.suppresses_done_notice(id, local_leader);
                 if notify
                     && !self.runs.contains_key(&id)
                     && !vm_continues
+                    && !waiting_helpers
                     && !self.remote.replayed(id, seq)
                 {
                     crate::desktop::notify_run(self, id, status);
@@ -1613,6 +1664,10 @@ impl App {
                 self.ask_chat_permissions(id);
                 if self.current == Some(id) {
                     self.refresh_permissions();
+                } else if let Some(parent) = helper_parent
+                    && self.current == Some(parent)
+                {
+                    self.show_chat();
                 }
                 crate::sync::start_with(self, true);
             }
@@ -1662,7 +1717,7 @@ impl App {
             .is_some_and(|r| matches!(&r.ctl, RunCtl::Local(h) if h.asks_plan(answer_id)))
     }
 
-    /// Stoppar körningen. Stoppas en ledare stoppas dess hjälpagenter när den avslutats.
+    /// Stoppar körningen, eller väntande hjälpagenter om ledaren är ledig.
     pub fn stop(&mut self) {
         if let Some(id) = self.current {
             self.stop_chat(id)
@@ -1670,11 +1725,38 @@ impl App {
     }
     pub(crate) fn stop_chat(&mut self, id: Uuid) {
         self.restart.remove(&id);
-        if self.vm_of(id).is_none() {
-            self.cancel_local_wakeup(id);
+        if let Some(vm) = self.vm_of(id) {
+            if let Some(run) = self.runs.get(&id) {
+                run.ctl.cancel();
+                self.status("Stopping...");
+            } else if self.is_waiting_for_helpers(id)
+                || self.store.has_running_tasks(id).unwrap_or(false)
+            {
+                crate::remote::queue_request(
+                    self,
+                    &vm,
+                    sc_core::protocol::ClientMsg::Cancel { session_id: id },
+                );
+                self.status("Stopping...");
+            }
+            return;
         }
+        self.cancel_local_wakeup(id);
+        let mut stopping = false;
         if let Some(run) = self.runs.get(&id) {
             run.ctl.cancel();
+            stopping = true;
+        }
+        if self.parent_of(id).is_none() && self.end_helpers(id) {
+            stopping = true;
+            self.sync_task_counts();
+            self.refresh_sidebar();
+            if self.current == Some(id) {
+                self.show_chat();
+            }
+            crate::remote::refresh_relay(self);
+        }
+        if stopping {
             self.status("Stopping...");
         }
     }
@@ -1804,10 +1886,11 @@ impl App {
         crate::sync::start(self);
     }
 
-    /// Polls helper counts, local wake-ups, the open agent view, and relayed computer tasks.
+    /// Polls helper counts, local wake-ups, helper reports, and relayed computer tasks.
     pub fn poll_tasks(&mut self) {
         self.poll_helpers();
         self.poll_wakeups();
+        self.poll_helper_reports();
         crate::remote::poll_helpers(self);
     }
 

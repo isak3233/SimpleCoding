@@ -533,15 +533,31 @@ fn leader_short(s: &Session) -> &'static str {
     s.leader.label()
 }
 
-pub fn chat_row(s: &Session, selected: bool, project_name: Option<&str>) -> SideRow {
-    let mut subtitle = if s.status == sc_core::RunStatus::Idle {
+/// Kort engelsk statusrad när chatten väntar på körande hjälpagenter.
+pub fn waiting_helpers_label(count: usize) -> String {
+    if count == 1 {
+        "Waiting for 1 helper".into()
+    } else {
+        format!("Waiting for {count} helpers")
+    }
+}
+
+pub fn chat_row(
+    s: &Session,
+    selected: bool,
+    project_name: Option<&str>,
+    running_helpers: usize,
+) -> SideRow {
+    let waiting = s.status != sc_core::RunStatus::Running && running_helpers > 0;
+    let mut subtitle = if let Some(p) = project_name {
+        p.to_string()
+    } else if waiting {
+        waiting_helpers_label(running_helpers)
+    } else if s.status == sc_core::RunStatus::Idle {
         "Idle".to_string()
     } else {
         s.status.label().to_string()
     };
-    if let Some(p) = project_name {
-        subtitle = p.to_string();
-    }
     if s.yolo {
         subtitle.push_str(" · Full access");
     }
@@ -552,12 +568,12 @@ pub fn chat_row(s: &Session, selected: bool, project_name: Option<&str>) -> Side
         subtitle: subtitle.into(),
         leader: leader_short(s).into(),
         target: s.target.label().into(),
-        status: s.status.id().into(),
+        status: if waiting { "waiting" } else { s.status.id() }.into(),
         selected,
         chats: 0,
         archived: s.archived,
         tasks: 0,
-        running_tasks: 0,
+        running_tasks: running_helpers as i32,
         expanded: false,
     }
 }
@@ -703,14 +719,18 @@ pub fn sidebar(
             project.expanded = !collapsed;
             if collapsed {
                 project.selected = chats.iter().any(|s| Some(s.id) == current);
-                if chats.iter().any(|s| {
-                    s.status == sc_core::RunStatus::Running
-                        || helpers
-                            .counts
-                            .get(&s.id)
-                            .is_some_and(|&(_, running)| running > 0)
-                }) {
+                if chats
+                    .iter()
+                    .any(|s| s.status == sc_core::RunStatus::Running)
+                {
                     project.status = "running".into();
+                } else if chats.iter().any(|s| {
+                    helpers
+                        .counts
+                        .get(&s.id)
+                        .is_some_and(|&(_, running)| running > 0)
+                }) {
+                    project.status = "waiting".into();
                 }
             }
             rows.push(project);
@@ -718,11 +738,14 @@ pub fn sidebar(
                 continue;
             }
             for s in chats {
-                let mut row =
-                    chat_row(s, Some(s.id) == current && helpers.selected.is_none(), None);
                 let (total, running) = helpers.counts.get(&s.id).copied().unwrap_or((0, 0));
+                let mut row = chat_row(
+                    s,
+                    Some(s.id) == current && helpers.selected.is_none(),
+                    None,
+                    running,
+                );
                 row.tasks = total as i32;
-                row.running_tasks = running as i32;
                 let tasks = helpers.expanded.get(&s.id);
                 row.expanded = tasks.is_some();
                 rows.push(row);
@@ -809,7 +832,7 @@ mod tests {
             (rows[1].chats, rows[1].expanded, rows[1].selected),
             (1, false, true)
         );
-        assert_eq!(rows[1].status, "running");
+        assert_eq!(rows[1].status, "waiting");
         let rows = sidebar(
             &projects,
             &sessions,
@@ -821,6 +844,8 @@ mod tests {
         );
         assert!(rows[1].expanded && !rows[1].selected);
         assert_eq!(rows.len(), 5);
+        assert_eq!(rows[2].status, "waiting");
+        assert_eq!(rows[2].subtitle, "Waiting for 1 helper");
         assert!(rows[2].expanded && rows[2].tasks == 1 && rows[2].running_tasks == 1);
         assert_eq!(rows[3].kind, "group");
         assert_eq!(rows[3].title, "In progress (1)");
@@ -831,6 +856,59 @@ mod tests {
         assert_eq!(rows[4].leader, "Codex");
         assert_eq!(rows[4].subtitle, "running · gpt-6.3-astra");
         assert!(rows[4].selected);
+    }
+
+    #[test]
+    fn collapsed_project_prefers_running_over_waiting_and_chat_row_formats_waiting() {
+        let p = Project::new("/a", Target::Local);
+        let mut waiting_chat = Session::new(&p, Provider::Claude);
+        waiting_chat.status = sc_core::RunStatus::Done;
+        let mut running_chat = Session::new(&p, Provider::Codex);
+        running_chat.status = sc_core::RunStatus::Running;
+        let counts = [(waiting_chat.id, (2, 2))].into_iter().collect();
+        let expanded = Default::default();
+        let groups = GroupOpenState::default();
+        let h = Helpers {
+            counts: &counts,
+            expanded: &expanded,
+            groups: &groups,
+            selected: None,
+        };
+        let folded = [p.id].into_iter().collect();
+
+        // Bara väntande chat i hopfällt projekt -> projektet får "waiting".
+        let rows = sidebar(
+            std::slice::from_ref(&p),
+            std::slice::from_ref(&waiting_chat),
+            None,
+            None,
+            false,
+            &folded,
+            &h,
+        );
+        assert_eq!(rows[1].kind, "project");
+        assert_eq!(rows[1].status, "waiting");
+
+        // Körande + väntande i samma hopfällda projekt -> "running" vinner.
+        let rows = sidebar(
+            std::slice::from_ref(&p),
+            &[waiting_chat.clone(), running_chat.clone()],
+            None,
+            None,
+            false,
+            &folded,
+            &h,
+        );
+        assert_eq!(rows[1].status, "running");
+
+        // En körande chat med körande hjälpagenter visar fortfarande "running", inte "waiting".
+        let running_row = chat_row(&running_chat, false, None, 2);
+        assert_eq!(running_row.status, "running");
+
+        // En ledig/klar chat med 2 körande hjälpagenter visar "waiting" och pluraltext.
+        let waiting_row = chat_row(&waiting_chat, false, None, 2);
+        assert_eq!(waiting_row.status, "waiting");
+        assert_eq!(waiting_row.subtitle, "Waiting for 2 helpers");
     }
 
     #[test]
