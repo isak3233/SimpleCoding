@@ -14,7 +14,7 @@ use sc_core::protocol::RunSpec;
 use sc_core::{McpServer, Provider, RunMode, RunStatus, Task};
 use sc_store::{Store, TaskRequest};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -204,8 +204,8 @@ pub fn server_for_with_bridge(
 /// servern lägger en beställning i databasen och väntar på uppgiftsraden.
 pub struct Server {
     ctx: Context,
-    /// Den här serverns hjälpagenter: id → beställningen är lagd.
-    mine: Mutex<HashMap<Uuid, bool>>,
+    /// Reservationer som ännu inte har blivit en rad i `task_requests`.
+    mine: Mutex<HashSet<Uuid>>,
     claim_timeout: Duration,
     /// Kvot- och inloggningsläsare (utbytbar i tester så att riktiga CLI:er aldrig körs).
     probe: AgentProbe,
@@ -227,7 +227,10 @@ fn tools() -> Value {
                 "name": format!("delegate_to_{}", p.id()),
                 "description": format!(
                     "Delegate a specific task to {}. Include all context in `task` because the agent cannot see this conversation. \
-                     Returns the result within `wait_seconds` (maximum 50) or a task_id for get_task_result. \
+                     Returns the result within `wait_seconds` (maximum 50) or a task_id if still running. \
+                     Helpers keep running after your turn ends; SimpleCoding starts a new turn in this chat with the results \
+                     when all have finished or as soon as one fails. When there is nothing else to do, end your turn instead of \
+                     polling get_task_result so the user can write to you meanwhile. \
                      Write tasks in Git repositories use a separate worktree and branch for you to review and merge.",
                     p.label()
                 ),
@@ -255,7 +258,10 @@ fn tools() -> Value {
     }));
     tools.push(json!({
         "name": "get_task_result",
-        "description": "Get the status and result of a delegated task. Wait up to wait_seconds (maximum 50) if still running.",
+        "description": "Get the status and full result of a delegated task, waiting up to wait_seconds (maximum 50) if still running. \
+            Helpers keep running after your turn ends; SimpleCoding starts a new turn in this chat with the results \
+            when all have finished or as soon as one fails. When there is nothing else to do, end your turn instead of \
+            polling get_task_result so the user can write to you meanwhile.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -488,7 +494,9 @@ fn describe(t: &Task) -> String {
     if !t.result.is_empty() {
         s.push_str(&format!("\n\nresult:\n{}", t.result));
     } else if t.status == RunStatus::Running {
-        s.push_str("\n\nStill running. Call get_task_result again later.");
+        s.push_str(
+            "\n\nStill running; helpers keep running after your turn ends and SimpleCoding starts a new turn with the results when all finish or one fails, so end your turn if there is nothing else to do.",
+        );
     }
     s
 }
@@ -900,15 +908,15 @@ impl Server {
         self.wait_for(task_id, clamp_wait(&args["wait_seconds"]))
     }
 
-    /// Räknar den nya hjälpagenten mot `MAX_CONCURRENT`, även när flera beställs samtidigt.
+    /// Räknar den nya hjälpagenten mot `MAX_CONCURRENT`, både över turer och parallella anrop.
     fn reserve(&self, task_id: Uuid) -> Result<()> {
         let store = self.store()?;
         let mut mine = self.mine.lock().unwrap();
-        mine.retain(|id, ordered| !*ordered || !matches!(store.task_request_state(*id), Ok(None)));
-        if mine.len() >= MAX_CONCURRENT {
+        let active = store.active_task_requests(self.ctx.session_id)?;
+        if active + mine.len() >= MAX_CONCURRENT {
             anyhow::bail!("Already running {MAX_CONCURRENT} helpers. Wait for one to finish.");
         }
-        mine.insert(task_id, false);
+        mine.insert(task_id);
         Ok(())
     }
 
@@ -991,13 +999,17 @@ impl Server {
             self.store()?.upsert_task(&task)?;
             anyhow::bail!(e);
         }
-        self.store()?.add_task_request(&TaskRequest {
-            task_id,
-            spec,
-            trusted: self.ctx.trusted,
-            timeout: self.ctx.timeout,
-        })?;
-        self.mine.lock().unwrap().insert(task_id, true);
+        {
+            let mut mine = self.mine.lock().unwrap();
+            let res = self.store()?.add_task_request(&TaskRequest {
+                task_id,
+                spec,
+                trusted: self.ctx.trusted,
+                timeout: self.ctx.timeout,
+            });
+            mine.remove(&task_id);
+            res?;
+        }
         Ok(())
     }
 
@@ -1127,37 +1139,13 @@ impl Server {
                 .task(id)?
                 .filter(|t| t.session_id == self.ctx.session_id)
                 .ok_or_else(|| anyhow::anyhow!("task {id} not found in this chat"))?;
-            if task.status != RunStatus::Running || Instant::now() >= deadline {
+            if task.status != RunStatus::Running {
+                store.mark_task_reported(id)?;
                 return Ok(describe(&task));
             }
-            std::thread::sleep(STEP);
-        }
-    }
-
-    /// Stoppar alla hjälpagenter som ledaren startat (när ledaren avslutas). Turer som
-    /// användaren själv startat i en hjälpagents chat har ingen beställning och får gå klart.
-    pub fn shutdown(&self) {
-        let Ok(store) = self.store() else { return };
-        let ordered: Vec<Uuid> = self.mine.lock().unwrap().keys().copied().collect();
-        for &id in &ordered {
-            if store.withdraw_task_request(id).unwrap_or(false) {
-                if let Ok(Some(mut task)) = store.task(id) {
-                    task.status = RunStatus::Cancelled;
-                    task.result = "Agent exited".into();
-                    task.updated_at = sc_core::now_millis().max(task.updated_at + 1);
-                    let _ = store.upsert_task(&task);
-                }
-            } else {
-                let _ = store.cancel_task_request(id);
+            if Instant::now() >= deadline {
+                return Ok(describe(&task));
             }
-        }
-        // Låt värden hinna stoppa dem.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline
-            && ordered
-                .iter()
-                .any(|&id| !matches!(store.task_request_state(id), Ok(None)))
-        {
             std::thread::sleep(STEP);
         }
     }
@@ -1253,7 +1241,6 @@ pub fn serve_stdio() -> Result<()> {
             write(&out, r);
         }
     }
-    server.shutdown();
     Ok(())
 }
 

@@ -8,6 +8,7 @@ pub use approval::{
     ApprovalAnswer, ApprovalEntry, ApprovalKind, ApprovalRequest, ApprovalText, Approvals,
 };
 pub mod event;
+pub mod helper_report;
 pub mod markdown;
 pub mod message_time;
 pub mod models;
