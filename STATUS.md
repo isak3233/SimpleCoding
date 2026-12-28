@@ -1,3 +1,12 @@
+# SimpleCoding v0.31.1: rättad kontextmätare för Antigravity
+
+Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
+- **Antigravity-kontext:** kontextmätaren läser nu det senaste enskilda `agent_response`-stegets `usage` i stället för den ackumulerade summan över hela turen i `result.usage` (som kunde visa t.ex. `23.1M` efter långa körningar).
+- **CI-test för Codex Plan mode:** uppdaterade daemon-testet `create_agent_chat_validates_inputs_and_announces_capability` för att acceptera `Codex` + `RunMode::Plan`.
+Testat med enhetstester. På VM:en krävs daemon v0.31.1 för kontextfixen i VM-chattar.
+
+---
+
 # SimpleCoding v0.31.0: pushnotiser från datorn, Antigravity-effort och Plan mode överallt
 
 Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
