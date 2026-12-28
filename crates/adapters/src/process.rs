@@ -683,6 +683,7 @@ mod tests {
             Box::new(ClaudeParser::default()),
             Permissions::default(),
             Some("first\nline"),
+            &[],
             None,
             move |out| {
                 if let RunOutput::Exit(status) = out {
@@ -723,6 +724,7 @@ mod tests {
             Box::new(ClaudeParser::default()),
             permissions,
             Some("go"),
+            &[],
             None,
             move |out| {
                 let _ = tx.send(out);
@@ -800,6 +802,7 @@ mod tests {
             Box::new(ClaudeParser::default()),
             permissions,
             Some("go"),
+            &[],
             None,
             move |out| {
                 let _ = tx.send(out);
@@ -862,6 +865,7 @@ echo '{{"type":"result","is_error":false,"usage":{{}}}}'"#,
                 ..Default::default()
             },
             Some("go"),
+            &[],
             Some(PlanRun {
                 full_access: true,
                 delegation: false,
