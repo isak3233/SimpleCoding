@@ -23,6 +23,8 @@ fn spec(provider: Provider, workdir: &Path) -> RunSpec {
         edits_only: false,
         hidden: false,
         mode: Default::default(),
+        images: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 

@@ -972,6 +972,7 @@ mod queues {
             text: text.into(),
             source: Source::User,
             id,
+            attachments: Vec::new(),
         })
         .unwrap();
     }
@@ -2221,6 +2222,7 @@ fn plan_mode_starts_is_changed_and_ends_when_the_plan_is_approved() {
         text: text.into(),
         source: sc_core::queue::Source::User,
         id: None,
+        attachments: Vec::new(),
     };
 
     // `StartPlan` is plan mode whatever the run says.
@@ -2286,6 +2288,7 @@ fn a_message_queued_for_plan_mode_does_not_enter_a_running_turn() {
             text: "EXITPLAN".into(),
             source: sc_core::queue::Source::User,
             id: None,
+            attachments: Vec::new(),
         },
     );
     let (events, _) = until_done(&mut ws);
@@ -2447,6 +2450,7 @@ mod helper_chats {
                 text: "FOLLOW".into(),
                 source: sc_core::queue::Source::User,
                 id: None,
+                attachments: Vec::new(),
             },
         );
         // Den falska agenten lyckas bara med `--resume=c1`.
@@ -2734,6 +2738,7 @@ mod helper_chats {
                 text: "next".into(),
                 source: sc_core::queue::Source::User,
                 id: None,
+                attachments: Vec::new(),
             })
             .unwrap();
         let key = s.daemon.log.lock().unwrap().queue(s.leader).unwrap().0[0].id;
@@ -3950,6 +3955,7 @@ mod wakeup_tests {
             text: "user follow-up".into(),
             source: sc_core::queue::Source::User,
             id: None,
+            attachments: Vec::new(),
         })
         .unwrap();
         assert!(store.wakeup(id).unwrap().is_none());
@@ -4163,6 +4169,7 @@ mod wakeup_tests {
             text: "queued follow-up".into(),
             source: sc_core::queue::Source::User,
             id: None,
+            attachments: Vec::new(),
         })
         .unwrap();
         let store = Store::open(&d.db_path).unwrap();
@@ -4677,6 +4684,7 @@ mod wakeup_tests {
             text: "check search".into(),
             source: sc_core::queue::Source::User,
             id: None,
+            attachments: Vec::new(),
         })
         .unwrap();
         assert_eq!(d.log.lock().unwrap().queue(id).unwrap().0.len(), 1);

@@ -320,6 +320,7 @@ fn a_queued_message_that_starts_at_once_holds_the_notification() {
             text: "after".into(),
             source: sc_core::queue::Source::User,
             id: None,
+            attachments: Vec::new(),
         })
         .unwrap();
     std::fs::write(dir.join("go"), "").unwrap();

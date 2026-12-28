@@ -117,6 +117,8 @@ echo '{"type":"result","is_error":false,"usage":{}}'
                     edits_only: false,
                     hidden: false,
                     mode: Default::default(),
+                    images: Vec::new(),
+                    attachments: Vec::new(),
                 },
             },
         );
@@ -422,6 +424,7 @@ fn computer_chat_roundtrip() {
             computer_id,
             session_id,
             text: "hello".into(),
+            attachments: Vec::new(),
         },
     );
     let mut reply = false;

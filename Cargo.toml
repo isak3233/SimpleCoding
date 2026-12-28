@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor/*"]
 
 [workspace.package]
-version = "0.32.0"
+version = "0.32.1"
 edition = "2024"
 publish = false
 
@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 toml = "1"
 tungstenite = "0.27"
 ureq = { version = "3", default-features = false, features = ["json"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 
 [profile.release]
 strip = true

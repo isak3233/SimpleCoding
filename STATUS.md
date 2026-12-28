@@ -1,3 +1,12 @@
+# SimpleCoding v0.32.1: Android-UUID-feature och Linux-testrättningar
+
+Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
+- **Android-bygge:** lade till feature `v5` för `uuid` i `Cargo.toml` så att `sc-core::standalone_project_id` (`Uuid::new_v5`) kompilerar på `aarch64-linux-android` utan hjälp av andra crates feature-unifiering.
+- **Linux/Unix-tester:** kompletterade `images`/`attachments` i `#[cfg(unix)]`-testliteraler i `sc-adapters`, `simplecoding-daemon` och `simplecoding`.
+Testat mot GitHub Actions `CI` och `Release` för alla plattformar inkl. Android APK.
+
+---
+
 # SimpleCoding v0.32.0: bilder, röstinmatning, fristående chattar och synkad Roadmap/Fixes
 
 Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
