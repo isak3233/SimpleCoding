@@ -6942,7 +6942,7 @@ mod chat_link_tests {
             "{text}"
         );
 
-        // 3. Invalid model ID, effort, and mode (Codex + Plan) rejected.
+        // 3. Invalid model ID and effort rejected; Codex + Plan is accepted.
         let mut bad_model = valid_chat.clone();
         bad_model.model = Some("--bad-flag".into());
         let (ok, text) = call_create(&mut ws, make(existing_dir.display().to_string(), bad_model));
@@ -6956,11 +6956,20 @@ mod chat_link_tests {
         );
         assert!(!ok, "{text}");
 
-        let mut bad_mode = valid_chat;
-        bad_mode.provider = Provider::Codex;
-        bad_mode.mode = RunMode::Plan;
-        let (ok, text) = call_create(&mut ws, make(existing_dir.display().to_string(), bad_mode));
-        assert!(!ok, "{text}");
+        let mut codex_plan = valid_chat;
+        codex_plan.provider = Provider::Codex;
+        codex_plan.mode = RunMode::Plan;
+        let (ok, text) = call_create(
+            &mut ws,
+            make(existing_dir.display().to_string(), codex_plan),
+        );
+        #[cfg(unix)]
+        assert!(ok, "{text}");
+        #[cfg(not(unix))]
+        {
+            let _ = ok;
+            assert!(!text.contains("Invalid mode"), "{text}");
+        }
 
         drop(daemon);
     }

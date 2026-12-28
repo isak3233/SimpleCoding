@@ -1060,6 +1060,10 @@ pub struct AgyParser {
     streaming_text: String,
     /// Om någon icke-tom text redan strömmats under turen.
     emitted_text: bool,
+    /// Senaste enskilda LLM-stegets kontextstorlek från `step_update.usage`.
+    context: u64,
+    /// Unika `step_index` för `agent_response`-steg i turen.
+    agent_steps: Vec<u64>,
     /// Valda av användaren, och därför exakta.
     picked_model: Option<String>,
     picked_effort: Option<String>,
@@ -1174,6 +1178,17 @@ impl EventParser for AgyParser {
                 }
                 match s["step_type"].as_str().unwrap_or_default() {
                     "agent_response" => {
+                        if !self.agent_steps.contains(&step) {
+                            self.agent_steps.push(step);
+                        }
+                        let u = &s["usage"];
+                        let used = u64_of(&u["input_tokens"])
+                            + u64_of(&u["cache_read_tokens"])
+                            + u64_of(&u["output_tokens"]);
+                        if used > 0 && used != self.context {
+                            self.context = used;
+                            out.push(AgentEvent::Context { used, window: 0 });
+                        }
                         let text = str_of(&s["text_delta"]);
                         if !text.is_empty() {
                             self.emitted_text = true;
@@ -1298,11 +1313,15 @@ impl EventParser for AgyParser {
                     output_tokens: u64_of(&u["output_tokens"]),
                     cost_usd: None,
                 });
-                let used = u64_of(&u["input_tokens"])
-                    + u64_of(&u["cache_read_tokens"])
-                    + u64_of(&u["output_tokens"]);
-                if used > 0 {
-                    out.push(AgentEvent::Context { used, window: 0 });
+                // `result.usage` är summan över alla LLM-steg i turen; använd den bara
+                // som reserv när inget steg rapporterat egen usage och turen har högst ett steg.
+                if self.context == 0 && self.agent_steps.len() <= 1 {
+                    let used = u64_of(&u["input_tokens"])
+                        + u64_of(&u["cache_read_tokens"])
+                        + u64_of(&u["output_tokens"]);
+                    if used > 0 {
+                        out.push(AgentEvent::Context { used, window: 0 });
+                    }
                 }
                 let ok = r["status"] == "SUCCESS";
                 if !ok {
@@ -1693,6 +1712,64 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["Checking...", "Step 1\nStep 2"]);
+    }
+
+    #[test]
+    fn agy_context_uses_last_step_usage_not_cumulative_result() {
+        let stream = r#"
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":3.4,"usage":{"input_tokens":13740,"output_tokens":106,"cache_read_tokens":0}}}
+{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","duration_seconds":9.6,"usage":{"input_tokens":2553,"output_tokens":113,"cache_read_tokens":11683}}}
+{"event":"result","result":{"status":"SUCCESS","response":"Done","usage":{"input_tokens":16293,"output_tokens":219,"cache_read_tokens":11683}}}
+"#;
+        let events = parse_all(&mut AgyParser::default(), stream);
+        let contexts: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Context { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            contexts,
+            vec![
+                AgentEvent::Context {
+                    used: 13846,
+                    window: 0
+                },
+                AgentEvent::Context {
+                    used: 14349,
+                    window: 0
+                },
+            ]
+        );
+        assert!(events.contains(&AgentEvent::Usage {
+            input_tokens: 27976,
+            output_tokens: 219,
+            cost_usd: None,
+        }));
+
+        // Multi-step stream without per-step usage must NOT emit cumulative result.usage as Context.
+        let no_step_usage_multi = r#"
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Step 1"}}
+{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Step 2"}}
+{"event":"result","result":{"status":"SUCCESS","response":"Done","usage":{"input_tokens":50000,"output_tokens":1000,"cache_read_tokens":100000}}}
+"#;
+        let events = parse_all(&mut AgyParser::default(), no_step_usage_multi);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Context { .. })),
+            "{events:?}"
+        );
+
+        // Single-step stream without per-step usage falls back to result.usage.
+        let no_step_usage_single = r#"
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Hi"}}
+{"event":"result","result":{"status":"SUCCESS","response":"Hi","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_tokens":2000}}}
+"#;
+        let events = parse_all(&mut AgyParser::default(), no_step_usage_single);
+        assert!(events.contains(&AgentEvent::Context {
+            used: 3050,
+            window: 0,
+        }));
     }
 
     const CODEX: &str = r#"
