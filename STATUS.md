@@ -1,3 +1,13 @@
+# SimpleCoding v0.31.2: Roadmap & Fixes-vy samt normaliserad Antigravity-effort
+
+Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
+- **Roadmap & Fixes i datorappen:** ny *Roadmap & Fixes*-knapp bredvid *Summarize* som visar projektets `ROADMAP.md` och `FIXES.md` i flikar (lokalt och över SSH på VM).
+- **Delad modell- och effort-väljare även mot äldre daemon/SQLite:** `Catalog::normalize_antigravity` och `split_agy_choice` delar upp råa `gemini-4-neon-high`-poster (även från äldre VM-daemon `<= v0.30.1` eller sparade i SQLite) i basmodell + separat effort, så `(High)`/`(Medium)` inte längre dyker upp dubbelt eller i modellnamnet.
+- **Polish och skydd:** Effort-väljaren på desktop inaktiveras när vald modell saknar effort-stöd, `apply_phone_settings` rensar inkompatibel effort, `dismiss_plan` rensar väntande datorpush och Antigravity får tydligare instruktioner om att skriva ett kort meddelande före första verktygsanropet och mellan större steg.
+Testat med enhetstester, `fmt` och `clippy`. På VM:en rekommenderas daemon v0.31.2.
+
+---
+
 # SimpleCoding v0.31.1: rättad kontextmätare för Antigravity
 
 Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
