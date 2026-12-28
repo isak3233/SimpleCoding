@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub type Models = Vec<(String, String)>;
+pub type ModelEfforts = std::collections::BTreeMap<String, Vec<String>>;
+
+const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const CLAUDE: &[(&str, &str)] = &[
     ("opus", "Opus (latest)"),
@@ -37,10 +40,41 @@ const CODEX: &[(&str, &str)] = &[
     ("gpt-5.6-luna", "GPT-5.6 Luna"),
 ];
 const ANTIGRAVITY: &[(&str, &str)] = &[
-    ("gemini-4-neon-high", "Gemini Neon (High)"),
-    ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
-    ("gemini-helium-high", "Gemini Helium (High)"),
+    ("gemini-4-neon", "Gemini Neon"),
+    ("gemini-4-carbon", "Gemini Carbon"),
+    ("gemini-helium", "Gemini Helium"),
+    ("gemini-4-hydrogen", "Gemini Hydrogen"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ("claude-opus-5-5", "Claude Opus 5.5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
 ];
+
+pub fn default_agy_efforts() -> ModelEfforts {
+    let levels = |xs: &[&str]| xs.iter().map(|&s| s.to_string()).collect();
+    ModelEfforts::from([
+        (
+            "gemini-4-neon".into(),
+            levels(&["low", "medium", "high", "xhigh"]),
+        ),
+        ("gemini-4-carbon".into(), levels(&["low", "medium", "high"])),
+        (
+            "gemini-helium".into(),
+            levels(&["low", "medium", "high", "xhigh"]),
+        ),
+        (
+            "gemini-4-hydrogen".into(),
+            levels(&["low", "medium", "high", "xhigh"]),
+        ),
+        ("gemini-pro-orchestrator-neon".into(), Vec::new()),
+        ("gemini-pro-orchestrator".into(), Vec::new()),
+        ("claude-opus-5-5".into(), levels(&["low", "medium", "high"])),
+        (
+            "claude-sonnet-5-5".into(),
+            levels(&["low", "medium", "high"]),
+        ),
+    ])
+}
 
 pub fn defaults(provider: Provider) -> Models {
     let list = match provider {
@@ -58,6 +92,8 @@ pub struct Catalog {
     pub claude: Models,
     pub codex: Models,
     pub antigravity: Models,
+    #[serde(default)]
+    pub antigravity_efforts: ModelEfforts,
 }
 
 impl Default for Catalog {
@@ -66,6 +102,7 @@ impl Default for Catalog {
             claude: defaults(Provider::Claude),
             codex: defaults(Provider::Codex),
             antigravity: defaults(Provider::Antigravity),
+            antigravity_efforts: default_agy_efforts(),
         }
     }
 }
@@ -78,6 +115,15 @@ impl Catalog {
             Provider::Antigravity => &self.antigravity,
         }
     }
+
+    pub fn efforts_for(&self, provider: Provider, model: Option<&str>) -> Vec<String> {
+        match provider {
+            Provider::Claude | Provider::Codex => {
+                efforts(provider).iter().map(|&e| e.to_string()).collect()
+            }
+            Provider::Antigravity => agy_model_efforts(&self.antigravity_efforts, model),
+        }
+    }
 }
 
 /// Resonemangsnivåer som respektive CLI tar emot (utan "Default").
@@ -85,16 +131,80 @@ pub fn efforts(provider: Provider) -> &'static [&'static str] {
     match provider {
         Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
         Provider::Codex => &["minimal", "low", "medium", "high", "xhigh"],
-        Provider::Antigravity => &["low", "medium", "high", "xhigh", "max"],
+        Provider::Antigravity => &["low", "medium", "high", "xhigh"],
     }
+}
+
+/// Splits an Antigravity model ID with an embedded effort suffix (e.g. `gemini-4-neon-high`).
+pub fn split_agy_model_id(id: &str) -> (&str, Option<&str>) {
+    for &level in EFFORT_ORDER {
+        if id.len() > level.len() + 1 {
+            let split = id.len() - level.len() - 1;
+            if id.is_char_boundary(split)
+                && id.as_bytes()[split] == b'-'
+                && id[split + 1..].eq_ignore_ascii_case(level)
+            {
+                let base = &id[..split];
+                if !base.is_empty() {
+                    return (base, Some(level));
+                }
+            }
+        }
+    }
+    (id, None)
+}
+
+/// Splits a display label like `Gemini Neon (High)` into `(base_label, Some("high"))`.
+pub fn split_agy_label(label: &str) -> (&str, Option<String>) {
+    if let Some((model, rest)) = label.rsplit_once(" (")
+        && let Some(effort) = rest.strip_suffix(')')
+    {
+        let effort = effort.to_ascii_lowercase();
+        if EFFORT_ORDER.contains(&effort.as_str()) {
+            return (model, Some(effort));
+        }
+    }
+    (label, None)
+}
+
+/// Supported reasoning efforts for an Antigravity model (empty if the model does not accept `--effort`).
+pub fn agy_model_efforts(efforts_map: &ModelEfforts, model: Option<&str>) -> Vec<String> {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return efforts(Provider::Antigravity)
+            .iter()
+            .map(|&e| e.to_string())
+            .collect();
+    };
+    let (base, _) = split_agy_model_id(model);
+    if let Some(list) = efforts_map.get(base) {
+        return list.clone();
+    }
+    if let Some(list) = default_agy_efforts().get(base) {
+        return list.clone();
+    }
+    if base.to_ascii_lowercase().contains("orchestrator") {
+        return Vec::new();
+    }
+    efforts(Provider::Antigravity)
+        .iter()
+        .map(|&e| e.to_string())
+        .collect()
 }
 
 /// Default is first and Custom is last, including for unknown saved IDs.
 pub fn index(list: &[(String, String)], id: &str) -> usize {
     if id.is_empty() {
         0
+    } else if let Some(pos) = list.iter().position(|(i, _)| i == id) {
+        1 + pos
     } else {
-        1 + list.iter().position(|(i, _)| i == id).unwrap_or(list.len())
+        let (base, suffix) = split_agy_model_id(id);
+        if suffix.is_some()
+            && let Some(pos) = list.iter().position(|(i, _)| i == base)
+        {
+            return 1 + pos;
+        }
+        1 + list.len()
     }
 }
 
@@ -103,6 +213,12 @@ pub fn display_name(list: &[(String, String)], id: &str) -> String {
     let find = |id: &str| list.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone());
     if let Some(name) = find(id) {
         return name;
+    }
+    let (agy_base, agy_effort) = split_agy_model_id(id);
+    if let Some(eff) = agy_effort
+        && let Some(name) = find(agy_base)
+    {
+        return format!("{name} ({})", capitalized(eff));
     }
     // `[1m]`: samma modell med en miljon tokens kontext.
     let (id, long) = match id.strip_suffix("[1m]") {
@@ -153,13 +269,51 @@ fn gpt_name(id: &str) -> Option<String> {
     Some(name)
 }
 
-/// Tab-separated output of `agy models`.
+/// Tab-separated output of `agy models`, split into deduplicated base models and their supported efforts.
+pub fn parse_agy_models(text: &str) -> (Models, ModelEfforts) {
+    let mut models: Models = Vec::new();
+    let mut efforts_map = ModelEfforts::new();
+    for line in text.lines() {
+        let Some((id, name)) = line.trim().split_once('\t') else {
+            continue;
+        };
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let (base_id, id_effort) = split_agy_model_id(id);
+        let (base_label, label_effort) = split_agy_label(name);
+        if let Some(eff) = id_effort {
+            let eff = label_effort.unwrap_or_else(|| eff.to_ascii_lowercase());
+            let entry = efforts_map.entry(base_id.to_string()).or_default();
+            if !entry.iter().any(|e| e == &eff) {
+                entry.push(eff);
+            }
+            if !models.iter().any(|(i, _)| i == base_id) {
+                let label = if base_label.is_empty() {
+                    base_id
+                } else {
+                    base_label
+                };
+                models.push((base_id.to_string(), label.to_string()));
+            }
+        } else {
+            efforts_map.entry(id.to_string()).or_default();
+            if !models.iter().any(|(i, _)| i == id) {
+                models.push((id.to_string(), name.to_string()));
+            }
+        }
+    }
+    let rank = |e: &str| EFFORT_ORDER.iter().position(|&x| x == e).unwrap_or(99);
+    for list in efforts_map.values_mut() {
+        list.sort_by_key(|e| rank(e));
+        list.dedup();
+    }
+    (models, efforts_map)
+}
+
+/// Tab-separated output of `agy models`, deduplicated to base models.
 pub fn parse_models(text: &str) -> Models {
-    text.lines()
-        .filter_map(|l| l.trim().split_once('\t'))
-        .filter(|(id, name)| !id.is_empty() && !name.is_empty())
-        .map(|(i, n)| (i.into(), n.into()))
-        .collect()
+    parse_agy_models(text).0
 }
 
 /// `$CODEX_HOME`, annars `~/.codex`.
@@ -250,11 +404,86 @@ mod tests {
         assert_eq!(index(list, "claude-haiku-4-5"), 18);
         assert_eq!(index(list, "legacy"), 19);
         assert_eq!(catalog.codex.len(), 9);
-        assert_eq!(catalog.antigravity.len(), 3);
+        assert_eq!(catalog.antigravity.len(), 8);
         assert_eq!(
             parse_models("Fetching...\nx\tFriendly\r\n"),
             vec![("x".into(), "Friendly".into())]
         );
+    }
+
+    #[test]
+    fn agy_models_split_base_and_efforts() {
+        let raw = "\
+Fetching available models...
+gemini-4-neon-high\tGemini Neon (High)
+gemini-4-neon-xhigh\tGemini Neon (XHigh)
+gemini-4-neon-low\tGemini Neon (Low)
+gemini-4-neon-medium\tGemini Neon (Medium)
+gemini-4-carbon-high\tGemini Carbon (High)
+gemini-4-carbon-low\tGemini Carbon (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
+";
+        let (models, efforts_map) = parse_agy_models(raw);
+        assert_eq!(
+            models,
+            vec![
+                ("gemini-4-neon".into(), "Gemini Neon".into()),
+                ("gemini-4-carbon".into(), "Gemini Carbon".into()),
+                (
+                    "gemini-pro-orchestrator-neon".into(),
+                    "Orchestrator (Neon)".into()
+                ),
+                ("claude-sonnet-5-5".into(), "Claude Sonnet 5.5".into()),
+            ]
+        );
+        assert_eq!(
+            agy_model_efforts(&efforts_map, Some("gemini-4-neon")),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            agy_model_efforts(&efforts_map, Some("gemini-4-neon-high")),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            agy_model_efforts(&efforts_map, Some("gemini-4-carbon")),
+            ["low", "high"]
+        );
+        assert!(agy_model_efforts(&efforts_map, Some("gemini-pro-orchestrator-neon")).is_empty());
+        assert!(agy_model_efforts(&efforts_map, Some("unknown-orchestrator")).is_empty());
+        assert_eq!(
+            agy_model_efforts(&efforts_map, None),
+            ["low", "medium", "high", "xhigh"]
+        );
+        // Legacy suffixed ID still finds the base model in index and keeps effort in display_name.
+        assert_eq!(index(&models, "gemini-4-neon-high"), 1);
+        assert_eq!(index(&models, "legacy"), 5);
+        assert_eq!(
+            display_name(&models, "gemini-4-neon-high"),
+            "Gemini Neon (High)"
+        );
+        assert_eq!(display_name(&models, "gemini-4-neon"), "Gemini Neon");
+        assert_eq!(
+            split_agy_model_id("gemini-4-neon-xhigh"),
+            ("gemini-4-neon", Some("xhigh"))
+        );
+        assert_eq!(
+            split_agy_model_id("gemini-pro-orchestrator-neon"),
+            ("gemini-pro-orchestrator-neon", None)
+        );
+        assert_eq!(
+            split_agy_label("Gemini Neon (High)"),
+            ("Gemini Neon", Some("high".into()))
+        );
+        assert_eq!(
+            split_agy_label("Orchestrator (Neon)"),
+            ("Orchestrator (Neon)", None)
+        );
+        // Older catalog JSON without antigravity_efforts still deserializes cleanly.
+        let old = r#"{"claude":[],"codex":[],"antigravity":[]}"#;
+        let parsed: Catalog = serde_json::from_str(old).unwrap();
+        assert!(parsed.antigravity_efforts.is_empty());
     }
 
     #[test]

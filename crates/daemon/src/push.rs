@@ -31,29 +31,13 @@ pub(super) const TABLE: &str = "CREATE TABLE IF NOT EXISTS push_devices(
     token TEXT PRIMARY KEY, approval INTEGER NOT NULL, plan INTEGER NOT NULL,
     run INTEGER NOT NULL, updated_at INTEGER NOT NULL)";
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Kind {
-    Approval,
-    Plan,
-    Done,
-    Failed,
-}
+pub(super) use sc_core::protocol::PushKind as Kind;
 
-impl Kind {
-    fn id(self) -> &'static str {
-        match self {
-            Kind::Approval => "approval",
-            Kind::Plan => "plan",
-            Kind::Done => "done",
-            Kind::Failed => "failed",
-        }
-    }
-    /// En fråga om lov är inte värd något efter en timme.
-    fn ttl(self) -> &'static str {
-        match self {
-            Kind::Approval => "3600s",
-            _ => "86400s",
-        }
+/// En fråga om lov är inte värd något efter en timme.
+fn kind_ttl(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Approval => "3600s",
+        _ => "86400s",
     }
 }
 
@@ -288,6 +272,8 @@ struct Job {
     at: Instant,
     /// Har hållits inne, så att chatten måste kontrolleras igen.
     held: bool,
+    /// `Some(id)` för en chat som körs på en ansluten dator.
+    computer_id: Option<Uuid>,
 }
 
 /// Notiser på väg till telefonen. Tiden ges utifrån, så att testerna slipper vänta.
@@ -544,7 +530,7 @@ impl Push {
         let body = json!({"message": {
             "token": device,
             "data": data,
-            "android": {"priority": "HIGH", "ttl": kind.ttl()},
+            "android": {"priority": "HIGH", "ttl": kind_ttl(kind)},
         }})
         .to_string();
         let url = format!(
@@ -572,14 +558,33 @@ impl Push {
     fn deliver(&self, daemon: &std::sync::Weak<Daemon>, mut job: Job) {
         if job.held {
             let Some(d) = daemon.upgrade() else { return };
-            // Kör chatten igen är den inte klar längre.
-            if job.request.is_none() && d.runs.lock().unwrap().contains_key(&job.session) {
-                return;
+            if let Some(computer_id) = job.computer_id {
+                match d
+                    .relay
+                    .lock()
+                    .unwrap()
+                    .computer_session(computer_id, job.session)
+                {
+                    Some((true, Some(session))) => {
+                        if job.request.is_none() && session.running {
+                            return;
+                        }
+                        if !session.title.trim().is_empty() {
+                            job.title = session.title;
+                        }
+                    }
+                    _ => return,
+                }
+            } else {
+                // Kör chatten igen är den inte klar längre.
+                if job.request.is_none() && d.runs.lock().unwrap().contains_key(&job.session) {
+                    return;
+                }
+                let Some(title) = d.log.lock().unwrap().title(job.session) else {
+                    return;
+                };
+                job.title = title;
             }
-            let Some(title) = d.log.lock().unwrap().title(job.session) else {
-                return;
-            };
-            job.title = title;
         }
         let Some(devices) = daemon
             .upgrade()
@@ -620,8 +625,14 @@ fn data(kind: Kind, session: Uuid, title: &str) -> Value {
 }
 
 impl Daemon {
-    /// Lägger en notis i kön. Väntar aldrig: en trasig push får inte fördröja en tur.
-    pub(super) fn notify(self: &Arc<Self>, session: Uuid, kind: Kind, request: Option<&str>) {
+    fn enqueue_push(
+        self: &Arc<Self>,
+        session: Uuid,
+        kind: Kind,
+        title: String,
+        request: Option<&str>,
+        computer_id: Option<Uuid>,
+    ) {
         if let Some(request) = request {
             let mut asked = self.push.asked.lock().unwrap();
             let key = (session, request.to_string());
@@ -633,9 +644,6 @@ impl Daemon {
                 asked.pop_front();
             }
         }
-        let Some(title) = self.log.lock().unwrap().title(session) else {
-            return;
-        };
         self.push.sender.get_or_init(|| {
             let push = self.push.clone();
             let daemon = Arc::downgrade(self);
@@ -654,9 +662,40 @@ impl Daemon {
             request: request.map(Into::into),
             at: now,
             held: false,
+            computer_id,
         };
         self.push.outbox.lock().unwrap().add(now, job);
         self.push.wake.notify_one();
+    }
+
+    /// Lägger en notis i kön. Väntar aldrig: en trasig push får inte fördröja en tur.
+    pub(super) fn notify(self: &Arc<Self>, session: Uuid, kind: Kind, request: Option<&str>) {
+        let Some(title) = self.log.lock().unwrap().title(session) else {
+            return;
+        };
+        self.enqueue_push(session, kind, title, request, None);
+    }
+
+    /// Push-notis från en chat som körs på en ansluten dator.
+    pub(super) fn notify_computer(
+        self: &Arc<Self>,
+        computer_id: Uuid,
+        session: Uuid,
+        kind: Kind,
+        title: String,
+        request: Option<&str>,
+    ) {
+        // Nil UUID is reserved for daemon test notifications.
+        if session.is_nil() {
+            return;
+        }
+        let title = title.trim();
+        let title = if title.is_empty() {
+            "New chat".to_string()
+        } else {
+            title.to_string()
+        };
+        self.enqueue_push(session, kind, title, request, Some(computer_id));
     }
 
     /// En tur är slut och ingen ny har börjat. En avbruten har användaren själv stoppat.
@@ -713,6 +752,7 @@ mod tests {
             request: request.map(Into::into),
             at,
             held: false,
+            computer_id: None,
         }
     }
 
@@ -816,5 +856,28 @@ mod tests {
             o.add(t, job(i, Kind::Done, None, t));
         }
         assert_eq!(o.held.len(), MAX_WAITING);
+    }
+
+    #[test]
+    fn computer_push_ignores_nil_session_and_deduplicates_requests() {
+        let dir = std::env::temp_dir().join(format!("sc-push-unit-{}", Uuid::new_v4()));
+        let daemon = Daemon::new(&dir, None).unwrap();
+        let pc_id = Uuid::new_v4();
+        let chat_id = Uuid::new_v4();
+        daemon.push.active(0);
+        daemon.notify_computer(pc_id, Uuid::nil(), Kind::Done, "spoof".into(), None);
+        assert!(daemon.push.outbox.lock().unwrap().held.is_empty());
+
+        daemon.notify_computer(pc_id, chat_id, Kind::Approval, "  ".into(), Some("r1"));
+        daemon.notify_computer(pc_id, chat_id, Kind::Approval, "dup".into(), Some("r1"));
+        {
+            let outbox = daemon.push.outbox.lock().unwrap();
+            assert_eq!(outbox.held.len(), 1);
+            assert_eq!(outbox.held[0].title, "New chat");
+            assert_eq!(outbox.held[0].computer_id, Some(pc_id));
+        }
+        daemon.push.resolved(chat_id, "r1");
+        assert!(daemon.push.outbox.lock().unwrap().held.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

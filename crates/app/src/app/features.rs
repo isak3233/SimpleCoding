@@ -540,11 +540,20 @@ impl App {
                 });
             }
             "/effort" => {
-                let levels = sc_adapters::efforts(session.leader);
+                let levels = self
+                    .catalog
+                    .efforts_for(session.leader, session.model.as_deref());
                 let effort = arg.to_lowercase();
                 if effort.is_empty() || effort == "default" {
                     self.set_effort(id, None);
-                } else if levels.contains(&effort.as_str()) {
+                } else if levels.is_empty() {
+                    let model_name = session
+                        .model
+                        .as_deref()
+                        .map(|m| sc_core::models::display_name(self.catalog.get(session.leader), m))
+                        .unwrap_or_else(|| session.leader.label().to_string());
+                    self.status(format!("{model_name} does not support reasoning effort."));
+                } else if levels.iter().any(|l| l == &effort) {
                     self.set_effort(id, Some(effort));
                 } else {
                     self.status(format!(
@@ -765,8 +774,16 @@ impl App {
 
     // ---- Effort och workflow ----
 
-    pub(crate) fn show_effort(&self, p: Provider, effort: Option<&str>) {
-        let levels = sc_adapters::efforts(p);
+    pub(crate) fn show_effort(&self, p: Provider, model: Option<&str>, effort: Option<&str>) {
+        let levels = self.catalog.efforts_for(p, model);
+        if levels.is_empty() {
+            let names = vec!["Effort: not supported".to_string()];
+            if super::view::differs(&self.window.get_effort_names(), &names) {
+                self.window.set_effort_names(crate::settings::model(names));
+            }
+            self.window.set_effort_index(0);
+            return;
+        }
         let default = match self.default_effort(p) {
             Some(level) => format!("Effort: {level} (default)"),
             None => "Effort: default".into(),
@@ -778,7 +795,7 @@ impl App {
             self.window.set_effort_names(crate::settings::model(names));
         }
         let index = effort
-            .and_then(|e| levels.iter().position(|l| *l == e))
+            .and_then(|e| levels.iter().position(|l| l == e))
             .map_or(0, |i| i + 1);
         self.window.set_effort_index(index as i32);
     }
@@ -795,10 +812,8 @@ impl App {
         let Some(s) = self.current_session().cloned() else {
             return;
         };
-        let effort = index
-            .checked_sub(1)
-            .and_then(|i| sc_adapters::efforts(s.leader).get(i))
-            .map(|e| e.to_string());
+        let levels = self.catalog.efforts_for(s.leader, s.model.as_deref());
+        let effort = index.checked_sub(1).and_then(|i| levels.get(i)).cloned();
         if effort != s.effort {
             self.set_effort(s.id, effort);
         }

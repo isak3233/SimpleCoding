@@ -79,12 +79,7 @@ impl Provider {
 impl Provider {
     /// Körlägen som leverantörens CLI klarar.
     pub fn modes(self) -> &'static [RunMode] {
-        match self {
-            Provider::Claude | Provider::Antigravity => {
-                &[RunMode::Manual, RunMode::Plan, RunMode::Auto]
-            }
-            Provider::Codex => &[RunMode::Manual, RunMode::Auto],
-        }
+        &[RunMode::Manual, RunMode::Plan, RunMode::Auto]
     }
 }
 
@@ -628,10 +623,11 @@ mod tests {
                 RunMode::Manual
             );
         }
-        assert!(!Provider::Codex.modes().contains(&RunMode::Plan));
-        assert!(Provider::Codex.modes().contains(&RunMode::Auto));
         assert_eq!(Provider::Claude.modes().len(), 3);
+        assert_eq!(Provider::Codex.modes().len(), 3);
         assert_eq!(Provider::Antigravity.modes().len(), 3);
+        assert!(Provider::Codex.modes().contains(&RunMode::Plan));
+        assert!(Provider::Codex.modes().contains(&RunMode::Auto));
     }
 
     #[test]

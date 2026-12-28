@@ -1733,6 +1733,7 @@ impl App {
                         self.settings_pending = None;
                         self.show_config(w);
                     }
+                    self.push_computer_sessions(w, computer_id);
                 }
                 Update::Data(
                     msg @ (ServerMsg::ComputerHistory { .. }
@@ -1832,10 +1833,11 @@ impl App {
                 Update::Data(ServerMsg::Error { message })
                     if message.contains("list_computers") || message.contains("model_catalog") =>
                 {
-                    if message.contains("list_computers")
-                        && let Some(r) = &mut self.refresh_state
-                    {
-                        r.got_computers = true;
+                    if message.contains("list_computers") {
+                        if let Some(r) = &mut self.refresh_state {
+                            r.got_computers = true;
+                        }
+                        self.push_computers(w, &[]);
                     }
                 }
                 Update::Data(ServerMsg::Error { message })

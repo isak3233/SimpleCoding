@@ -321,9 +321,10 @@ pub fn fetch_models() {
             a.catalog.codex = codex;
             refresh_toolbar(a, P::Codex);
         });
-        let agy = discover::agy_models(15);
+        let (agy, agy_efforts) = discover::agy_models_with_efforts(15);
         post(move |a| {
             a.catalog.antigravity = agy;
+            a.catalog.antigravity_efforts = agy_efforts;
             refresh_toolbar(a, P::Antigravity);
         });
     });
@@ -340,6 +341,7 @@ fn refresh_toolbar(a: &App, p: P) {
             a.window.set_custom_model(true);
             a.window.set_model_index(a.catalog.get(p).len() as i32 + 1);
         }
+        a.show_effort(p, session.model.as_deref(), session.effort.as_deref());
     }
 }
 

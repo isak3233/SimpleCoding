@@ -164,7 +164,7 @@ impl App {
     /// Efter ett modellbyte. Modellfältet lämnas i fred medan man skriver i det.
     pub(super) fn show_in_use(&self) {
         if let Some(s) = self.current_session() {
-            self.show_effort(s.leader, s.effort.as_deref());
+            self.show_effort(s.leader, s.model.as_deref(), s.effort.as_deref());
             self.window.set_model_label(self.model_in_use(s).into());
         }
     }
@@ -270,14 +270,14 @@ impl App {
         self.answer_approval(id, answer, "Desktop");
     }
 
-    /// Antigravity har inget godkännande av planer: en lyckad plan-tur är en färdig plan.
+    /// Antigravity och Codex har inget godkännande av planer: en lyckad plan-tur är en färdig plan.
     pub(super) fn note_plan_done(&mut self, id: Uuid, status: RunStatus) {
         let planned = self.runs.get(&id).is_some_and(|r| r.mode == RunMode::Plan);
         if planned
             && status == RunStatus::Done
             && self
                 .session(id)
-                .is_some_and(|s| s.leader == Provider::Antigravity)
+                .is_some_and(|s| s.leader != Provider::Claude)
         {
             self.plan_done.insert(id);
         }

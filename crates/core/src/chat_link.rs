@@ -1148,13 +1148,12 @@ mod tests {
         assert_eq!(c.workflow.as_deref(), Some("leader"));
         assert_eq!(c.mode, RunMode::Auto);
 
-        // Plan caller asking for Codex yields Plan, which configure_session rejects as Invalid mode.
+        // Plan caller asking for Codex yields Plan, which configure_session now accepts.
         let c = base(Some(Provider::Codex)).settings(&defaults, RunMode::Plan, false, true);
         assert_eq!(c.mode, RunMode::Plan);
-        assert_eq!(
-            configure_session(&project, &c, true, true),
-            Err("Invalid mode")
-        );
+        let session = configure_session(&project, &c, true, true).unwrap();
+        assert_eq!(session.leader, Provider::Codex);
+        assert_eq!(session.mode, RunMode::Plan);
     }
 
     #[test]

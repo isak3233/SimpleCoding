@@ -61,8 +61,13 @@ pub fn describe_tool_input(name: &str, input: &str) -> String {
     };
     let s = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default();
     let fenced = |lang: &str, body: &str| format!("```{lang}\n{}\n```", truncate(body, MAX_INPUT));
-    if !s("command").is_empty() {
-        return fenced("sh", s("command"));
+    let cmd = if !s("command").is_empty() {
+        s("command")
+    } else {
+        s("CommandLine")
+    };
+    if !cmd.is_empty() {
+        return fenced("sh", cmd);
     }
     let path = [s("file_path"), s("path"), s("Path"), s("notebook_path")]
         .into_iter()
@@ -623,6 +628,10 @@ mod tests {
         assert_eq!(
             describe_tool_input("Bash", r#"{"command":"ls"}"#),
             "```sh\nls\n```"
+        );
+        assert_eq!(
+            describe_tool_input("run_command", r#"{"CommandLine":"git status"}"#),
+            "```sh\ngit status\n```"
         );
         assert_eq!(describe_tool_input("Shell", "ls -la"), "ls -la");
     }

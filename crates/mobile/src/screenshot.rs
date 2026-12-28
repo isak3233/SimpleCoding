@@ -830,6 +830,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
                     model_names,
                     default_model: None,
                     default_effort: None,
+                    model_efforts: Default::default(),
                 }
             })
             .collect(),

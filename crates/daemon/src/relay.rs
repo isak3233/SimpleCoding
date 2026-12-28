@@ -164,6 +164,20 @@ impl Hub {
             .map(|c| c.info.computer_id)
     }
 
+    pub fn computer_session(
+        &self,
+        computer_id: Uuid,
+        session_id: Uuid,
+    ) -> Option<(bool, Option<SessionInfo>)> {
+        let c = self.computers.get(&computer_id)?;
+        let session = c
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned();
+        Some((c.info.online && c.owner.is_some(), session))
+    }
+
     fn unregister(&mut self, id: Uuid) {
         let offline_id = if let Some(c) = self.computers.values_mut().find(|c| c.owner == Some(id))
         {

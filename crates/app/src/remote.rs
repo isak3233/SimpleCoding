@@ -56,6 +56,8 @@ pub struct Connection {
     lacks_delete: bool,
     /// Rapporterna om hur länge datorn stått orörd.
     activity: activity::Reporter,
+    /// Daemonen känner inte till `computer_push`.
+    lacks_computer_push: bool,
     /// Öppnade hjälpagenter vars historik inte kommit än: har något kommit?
     helper_waiting: HashMap<Uuid, bool>,
     /// Att agenttjänsten är för gammal har sagts.
@@ -652,6 +654,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             delete_sent: Default::default(),
             lacks_delete: false,
             activity: Default::default(),
+            lacks_computer_push: false,
             helper_waiting: Default::default(),
             told_helpers: false,
             wf: Default::default(),
@@ -1568,6 +1571,15 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             }
             Ok(())
         }
+        ServerMsg::Error { ref message }
+            if message.contains("unknown variant `computer_push`")
+                || message.contains("unknown variant `computer_push_resolved`") =>
+        {
+            if let Some(c) = app.remote.connections.get_mut(name) {
+                c.lacks_computer_push = true;
+            }
+            Ok(())
+        }
         ServerMsg::Error { ref message } if workflow_sync::failed(app, name, message) => Ok(()),
         // Först: felet räknar upp alla meddelanden daemonen känner till.
         ServerMsg::Error { ref message } if message.contains("unknown variant `set_settings`") => {
@@ -2216,6 +2228,51 @@ pub fn publish(app: &mut App, id: Uuid, out: &RunOutput) {
     for c in app.remote.connections.values_mut() {
         if let Some(msg) = c.relay.output(id, out) {
             let _ = c.tx.send(msg);
+        }
+    }
+}
+
+/// Sends a push notification event for a local chat to all connected daemons with computer relay active.
+pub fn push_computer(
+    app: &App,
+    session_id: Uuid,
+    kind: sc_core::protocol::PushKind,
+    request_id: Option<String>,
+) {
+    if app.config.disable_computer_relay {
+        return;
+    }
+    let Some(session) = app
+        .session(session_id)
+        .filter(|s| s.target == sc_core::Target::Local && !s.archived)
+    else {
+        return;
+    };
+    let msg = ClientMsg::ComputerPush {
+        session_id,
+        kind,
+        title: session.title.clone(),
+        request_id,
+    };
+    for c in app.remote.connections.values() {
+        if !c.lacks_computer_push && c.relay.capabilities.is_some() {
+            let _ = c.tx.send(msg.clone());
+        }
+    }
+}
+
+/// Clears a held push notification for a local chat on all connected daemons.
+pub fn push_computer_resolved(app: &App, session_id: Uuid, request_id: Option<String>) {
+    if app.config.disable_computer_relay {
+        return;
+    }
+    let msg = ClientMsg::ComputerPushResolved {
+        session_id,
+        request_id,
+    };
+    for c in app.remote.connections.values() {
+        if !c.lacks_computer_push && c.relay.capabilities.is_some() {
+            let _ = c.tx.send(msg.clone());
         }
     }
 }

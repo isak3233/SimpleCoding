@@ -92,6 +92,10 @@ pub struct State {
     opened: Option<Uuid>,
     /// Chattlistan har kommit sedan anslutningen eller trycket.
     listed: bool,
+    /// Datorlistan har kommit sedan anslutningen eller trycket.
+    computers_listed: bool,
+    /// Anslutna datorer vars chattlista ännu inte kommit.
+    pending_computers: std::collections::HashSet<Uuid>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -104,6 +108,8 @@ impl Default for State {
             blocked: false,
             opened: None,
             listed: false,
+            computers_listed: false,
+            pending_computers: Default::default(),
         }
     }
 }
@@ -135,6 +141,8 @@ impl App {
         self.push.vm = Vm::Unknown;
         self.push.sent = None;
         self.push.listed = false;
+        self.push.computers_listed = false;
+        self.push.pending_computers.clear();
     }
 
     pub(super) fn push_online(&mut self, w: &Phone) {
@@ -292,8 +300,11 @@ impl App {
                     self.push.opened = Some(id);
                     // En färsk lista, ifall chatten är ny.
                     self.push.listed = false;
+                    self.push.computers_listed = false;
+                    self.push.pending_computers.clear();
                     if w.get_online() {
                         self.send(ClientMsg::Sessions);
+                        self.send(ClientMsg::ListComputers);
                     }
                 }
                 let blocked = self.settings.push.enabled && !self.push.platform.allowed();
@@ -318,23 +329,55 @@ impl App {
         self.push_open(w);
     }
 
+    pub(super) fn push_computers(&mut self, w: &Phone, hosts: &[sc_core::protocol::ComputerInfo]) {
+        self.push.computers_listed = true;
+        self.push.pending_computers = hosts
+            .iter()
+            .filter(|h| h.online)
+            .map(|h| h.computer_id)
+            .collect();
+        self.push_open(w);
+    }
+
+    pub(super) fn push_computer_sessions(&mut self, w: &Phone, computer_id: Uuid) {
+        self.push.pending_computers.remove(&computer_id);
+        self.push_open(w);
+    }
+
     pub(super) fn push_open(&mut self, w: &Phone) {
         if self.settings.pairing.is_none() {
             self.push.opened = None;
-        }
-        if !self.push.listed || !w.get_online() || w.get_starting() {
             return;
         }
-        let Some(id) = self.push.opened.take() else {
+        if !w.get_online() || w.get_starting() {
+            return;
+        }
+        let Some(id) = self.push.opened else {
             return;
         };
-        if !self.daemon.iter().any(|s| s.session_id == id) || self.is_hidden(id) {
+        if self.is_hidden(id) {
+            self.push.opened = None;
             return;
         }
-        self.push.platform.clear(id);
-        // Stänger det som är öppet, även en datorchatt.
-        self.list(w);
-        self.open_chat(w, id);
+        let live = self.daemon.iter().any(|s| s.session_id == id)
+            || self.computers.owner(id).is_some_and(|h| h.online);
+        if live {
+            self.push.opened = None;
+            self.push.platform.clear(id);
+            // Stänger det som är öppet, även en datorchatt.
+            self.list(w);
+            self.open_chat(w, id);
+            return;
+        }
+        if self.push.listed && self.push.computers_listed && self.push.pending_computers.is_empty()
+        {
+            self.push.opened = None;
+            if self.sessions.iter().any(|s| s.session_id == id) {
+                self.push.platform.clear(id);
+                self.list(w);
+                self.open_chat(w, id);
+            }
+        }
     }
 }
 
@@ -665,11 +708,40 @@ mod tests {
         a.push_listed(&w);
         assert_eq!(w.get_chat_id(), id.to_string().as_str());
         assert!(java.borrow().calls.contains(&format!("clear {id}")));
-        // En chat som inte finns glöms.
+        // En chat som inte finns glöms när alla listor har kommit.
         a.push.opened = Some(Uuid::new_v4());
+        a.push_computers(&w, &[]);
         a.push_listed(&w);
         assert!(a.push.opened.is_none());
         assert_eq!(w.get_chat_id(), id.to_string().as_str());
+
+        // Ett tryck på en datorchatt väntar på både VM- och datorlistorna.
+        let pc_id = Uuid::new_v4();
+        let pc_chat = crate::session("C:\\repo", 0, "", false);
+        let pc_chat_id = pc_chat.session_id;
+        let host = sc_core::protocol::ComputerInfo {
+            computer_id: pc_id,
+            name: "WorkPC".into(),
+            capabilities: Default::default(),
+            online: true,
+            last_seen: 0,
+        };
+        a.push.opened = Some(pc_chat_id);
+        a.push.listed = false;
+        a.push.computers_listed = false;
+        a.push.pending_computers.clear();
+        a.push_listed(&w);
+        assert_eq!(a.push.opened, Some(pc_chat_id));
+        a.computers.hosts = vec![host.clone()];
+        a.push_computers(&w, &[host]);
+        assert_eq!(a.push.opened, Some(pc_chat_id));
+        a.computers.sessions.insert(pc_id, vec![pc_chat]);
+        a.render(&w);
+        a.push_computer_sessions(&w, pc_id);
+        assert!(a.push.opened.is_none());
+        assert_eq!(w.get_chat_id(), pc_chat_id.to_string().as_str());
+        assert_eq!(a.computers.current, Some(pc_id));
+        assert!(java.borrow().calls.contains(&format!("clear {pc_chat_id}")));
         sent();
 
         a.push_toggle(&w, false).unwrap();

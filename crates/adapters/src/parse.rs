@@ -1050,6 +1050,16 @@ impl Drop for LogFile {
 pub struct AgyParser {
     /// Steg vars verktygsanrop redan skickats.
     announced: Vec<u64>,
+    /// Steg där `exit_plan_mode` redan skickats som chattext.
+    plan_steps: Vec<u64>,
+    /// Steg där `update_steps` redan hanterats.
+    step_updates: Vec<u64>,
+    /// Senaste `(title, status)`-ögonblicksbilden från `update_steps`.
+    last_step_statuses: Vec<(String, String)>,
+    /// Ackumulerade `text_delta` från pågående `agent_response`.
+    streaming_text: String,
+    /// Om någon icke-tom text redan strömmats under turen.
+    emitted_text: bool,
     /// Valda av användaren, och därför exakta.
     picked_model: Option<String>,
     picked_effort: Option<String>,
@@ -1119,6 +1129,15 @@ impl AgyParser {
             self.logged = agy_log_model(&String::from_utf8_lossy(&bytes));
         }
     }
+
+    fn flush_streaming(&mut self, out: &mut Vec<AgentEvent>) {
+        if !self.streaming_text.is_empty() {
+            let text = std::mem::take(&mut self.streaming_text);
+            if !text.trim().is_empty() {
+                out.push(AgentEvent::Text { text });
+            }
+        }
+    }
 }
 
 impl EventParser for AgyParser {
@@ -1132,6 +1151,16 @@ impl EventParser for AgyParser {
                 out.push(AgentEvent::Started {
                     conversation_id: str_of(&v["conversation_id"]),
                 });
+                if self.picked_model.is_none()
+                    && self.logged.is_none()
+                    && let Some(model) = v["init"]["model"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                {
+                    let (base, eff) = sc_core::models::split_agy_model_id(model);
+                    self.logged = Some((base.to_string(), eff.map(str::to_string)));
+                }
                 out.extend(self.model_event());
             }
             "step_update" => {
@@ -1147,25 +1176,102 @@ impl EventParser for AgyParser {
                     "agent_response" => {
                         let text = str_of(&s["text_delta"]);
                         if !text.is_empty() {
+                            self.emitted_text = true;
+                            self.streaming_text.push_str(&text);
                             out.push(AgentEvent::TextDelta { text });
                         }
                     }
                     "tool" => {
-                        let id = format!("step-{step}");
-                        if !self.announced.contains(&step) {
-                            self.announced.push(step);
-                            out.push(AgentEvent::ToolCall {
-                                id: id.clone(),
-                                name: str_of(&s["tool_name"]),
-                                input: s["tool_info"]["parameters"].to_string(),
-                            });
-                        }
-                        if state != "ACTIVE" {
-                            out.push(AgentEvent::ToolResult {
-                                id,
-                                output: content_text(&s["tool_info"]["output"]),
-                                is_error: state == "ERROR" || state == "FAILED",
-                            });
+                        let tool_name = str_of(&s["tool_name"]);
+                        if tool_name == "exit_plan_mode" || tool_name == EXIT_PLAN_MODE {
+                            if let Some(plan) = s["tool_info"]["parameters"]["plan"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                && !self.plan_steps.contains(&step)
+                            {
+                                self.plan_steps.push(step);
+                                self.flush_streaming(&mut out);
+                                self.emitted_text = true;
+                                out.push(AgentEvent::Text {
+                                    text: plan.to_string(),
+                                });
+                            }
+                        } else if tool_name == "update_steps" {
+                            if !self.step_updates.contains(&step) {
+                                self.step_updates.push(step);
+                                if let Some(steps) =
+                                    s["tool_info"]["parameters"]["steps"].as_array()
+                                {
+                                    let mut next_steps = Vec::with_capacity(steps.len());
+                                    let mut lines = Vec::new();
+                                    for entry in steps {
+                                        let title =
+                                            entry["title"].as_str().unwrap_or_default().trim();
+                                        if title.is_empty() {
+                                            continue;
+                                        }
+                                        let status = entry["status"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .trim()
+                                            .to_ascii_lowercase();
+                                        let prev = self
+                                            .last_step_statuses
+                                            .iter()
+                                            .find(|(t, _)| t == title)
+                                            .map(|(_, st)| st.as_str());
+                                        match status.as_str() {
+                                            "done" if prev != Some("done") => {
+                                                lines.push(format!("✓ {title}"));
+                                            }
+                                            "failed" if prev != Some("failed") => {
+                                                lines.push(format!("✗ {title}"));
+                                            }
+                                            "in_progress" if prev != Some("in_progress") => {
+                                                lines.push(format!("→ {title}"));
+                                            }
+                                            _ => {}
+                                        }
+                                        next_steps.push((title.to_string(), status));
+                                    }
+                                    self.last_step_statuses = next_steps;
+                                    if !lines.is_empty() {
+                                        self.flush_streaming(&mut out);
+                                        out.push(AgentEvent::Text {
+                                            text: lines.join("\n"),
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            let id = format!("step-{step}");
+                            if !self.announced.contains(&step) {
+                                self.announced.push(step);
+                                self.streaming_text.clear();
+                                out.push(AgentEvent::ToolCall {
+                                    id: id.clone(),
+                                    name: tool_name,
+                                    input: s["tool_info"]["parameters"].to_string(),
+                                });
+                            }
+                            if state != "ACTIVE" {
+                                let mut output = content_text(&s["tool_info"]["output"]);
+                                if output.trim().is_empty() {
+                                    let err = &s["tool_info"]["error"];
+                                    let msg = content_text(&err["message"]);
+                                    if !msg.trim().is_empty() {
+                                        output = msg;
+                                    } else if !err.is_null() {
+                                        output = content_text(err);
+                                    }
+                                }
+                                out.push(AgentEvent::ToolResult {
+                                    id,
+                                    output,
+                                    is_error: state == "ERROR" || state == "FAILED",
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -1175,6 +1281,17 @@ impl EventParser for AgyParser {
                 self.read_log();
                 out.extend(self.model_event());
                 let r = &v["result"];
+                if !self.emitted_text
+                    && let Some(resp) = r["response"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                {
+                    self.emitted_text = true;
+                    out.push(AgentEvent::Text {
+                        text: resp.to_string(),
+                    });
+                }
                 let u = &r["usage"];
                 out.push(AgentEvent::Usage {
                     input_tokens: u64_of(&u["input_tokens"]) + u64_of(&u["cache_read_tokens"]),
@@ -1450,6 +1567,132 @@ mod tests {
         );
         assert!(matches!(events[1], AgentEvent::Error { quota: true, .. }));
         assert_eq!(events[2], AgentEvent::Finished { ok: false });
+    }
+
+    #[test]
+    fn agy_exit_plan_mode_becomes_chat_text_not_a_tool_call() {
+        let stream = r#"
+{"event":"init","conversation_id":"c1","init":{"model":"gemini-pro-orchestrator-neon"}}
+{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"exit_plan_mode","tool_info":{"name":"exit_plan_mode","parameters":{"plan":"1. Check files\n2. Reply clearly"}}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"exit_plan_mode","tool_info":{"name":"exit_plan_mode","parameters":{"plan":"1. Check files\n2. Reply clearly"},"output":"Plan mode is off."}}}
+{"event":"result","result":{"status":"SUCCESS","response":"Fallback response","usage":{"input_tokens":10,"output_tokens":5}}}
+"#;
+        let events = parse_all(&mut AgyParser::default(), stream);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::Model { model, effort } if model == "gemini-pro-orchestrator-neon" && effort.is_none()))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. }
+                ))
+                .count(),
+            0,
+            "{events:?}"
+        );
+        let texts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["1. Check files\n2. Reply clearly"]);
+    }
+
+    #[test]
+    fn agy_tool_error_message_is_extracted_when_output_is_missing() {
+        let stream = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls"},"error":{"type":"TOOL_ERROR","message":"permission check failed"}}}}"#;
+        let events = parse_all(&mut AgyParser::default(), stream);
+        assert_eq!(
+            events[1],
+            AgentEvent::ToolResult {
+                id: "step-3".into(),
+                output: "permission check failed".into(),
+                is_error: true,
+            }
+        );
+    }
+
+    #[test]
+    fn agy_result_response_fallback_emits_text_when_no_deltas_streamed() {
+        let stream = r#"
+{"event":"init","conversation_id":"c2","init":{"model":"gemini-4-neon-low"}}
+{"event":"result","result":{"status":"SUCCESS","response":"Here is the answer.","usage":{"input_tokens":10,"output_tokens":5}}}
+"#;
+        let events = parse_all(&mut AgyParser::default(), stream);
+        assert!(events.contains(&AgentEvent::Model {
+            model: "gemini-4-neon".into(),
+            effort: Some("low".into()),
+        }));
+        assert!(events.contains(&AgentEvent::Text {
+            text: "Here is the answer.".into(),
+        }));
+    }
+
+    #[test]
+    fn agy_update_steps_emits_progress_text_and_not_tool_calls() {
+        let stream = r#"
+{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Read files","status":"in_progress"},{"title":"Edit parser","status":"pending"}]}}}}
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Read files","status":"in_progress"},{"title":"Edit parser","status":"pending"}]},"output":"ok"}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Read files","status":"done"},{"title":"Edit parser","status":"in_progress"}]}}}}
+{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Read files","status":"done"},{"title":"Edit parser","status":"in_progress"}]}}}}
+{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"update_steps","tool_info":{"parameters":{"steps":[{"title":"Read files","status":"done"},{"title":"Edit parser","status":"done"}]}}}}
+{"event":"result","result":{"status":"SUCCESS","response":"All done.","usage":{"input_tokens":10,"output_tokens":5}}}
+"#;
+        let events = parse_all(&mut AgyParser::default(), stream);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. }
+                ))
+                .count(),
+            0,
+            "{events:?}"
+        );
+        let texts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "→ Read files",
+                "✓ Read files\n→ Edit parser",
+                "✓ Edit parser",
+                "All done."
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_synthetic_text_flushes_open_streaming_deltas_without_overwriting() {
+        let stream = r#"
+{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Checking..."}}
+{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"exit_plan_mode","tool_info":{"parameters":{"plan":"Step 1\nStep 2"}}}}
+{"event":"result","result":{"status":"SUCCESS","response":"Fallback","usage":{}}}
+"#;
+        let events = parse_all(&mut AgyParser::default(), stream);
+        let texts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Checking...", "Step 1\nStep 2"]);
     }
 
     const CODEX: &str = r#"

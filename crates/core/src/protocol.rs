@@ -67,6 +67,9 @@ pub struct ComputerProvider {
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Supported reasoning efforts per model ID (Antigravity).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_efforts: crate::models::ModelEfforts,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewComputerChat {
@@ -548,6 +551,41 @@ pub enum ClientMsg {
     DesktopActivity {
         idle_secs: u64,
     },
+    /// Push notification event from a registered desktop computer's local chat.
+    ComputerPush {
+        session_id: Uuid,
+        kind: PushKind,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    /// Clears a held computer push notification (answered approval or finished run).
+    ComputerPushResolved {
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+}
+
+/// Kind of push notification sent to paired phones via Firebase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushKind {
+    Approval,
+    Plan,
+    Done,
+    Failed,
+}
+
+impl PushKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            PushKind::Approval => "approval",
+            PushKind::Plan => "plan",
+            PushKind::Done => "done",
+            PushKind::Failed => "failed",
+        }
+    }
 }
 
 /// Klientvärdena ur `google-services.json`. Inget av dem är hemligt.
@@ -1813,6 +1851,50 @@ mod tests {
             ..old_info
         };
         assert_eq!(new_info.active_helpers(), 2);
+    }
+
+    #[test]
+    fn computer_push_messages_round_trip() {
+        let id = Uuid::new_v4();
+        let push = ClientMsg::ComputerPush {
+            session_id: id,
+            kind: PushKind::Approval,
+            title: "My local chat".into(),
+            request_id: Some("req-1".into()),
+        };
+        let json = serde_json::to_value(&push).unwrap();
+        assert_eq!(json["type"], "computer_push");
+        assert_eq!(json["kind"], "approval");
+        assert_eq!(serde_json::from_value::<ClientMsg>(json).unwrap(), push);
+
+        let done = ClientMsg::ComputerPush {
+            session_id: id,
+            kind: PushKind::Done,
+            title: "Finished".into(),
+            request_id: None,
+        };
+        let done_json = serde_json::to_value(&done).unwrap();
+        assert!(done_json.get("request_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(done_json).unwrap(),
+            done
+        );
+
+        let resolved = ClientMsg::ComputerPushResolved {
+            session_id: id,
+            request_id: Some("req-1".into()),
+        };
+        let resolved_json = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(resolved_json["type"], "computer_push_resolved");
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(resolved_json).unwrap(),
+            resolved
+        );
+
+        // Old ComputerProvider JSON without model_efforts still deserializes cleanly.
+        let old_provider: ComputerProvider =
+            serde_json::from_value(serde_json::json!({"provider": "antigravity"})).unwrap();
+        assert!(old_provider.model_efforts.is_empty());
     }
 }
 

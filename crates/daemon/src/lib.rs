@@ -496,9 +496,11 @@ impl EventLog {
             return question_at;
         }
         if done_at.is_some()
-            && self.template(session).ok().flatten().is_some_and(|t| {
-                t.provider == sc_core::Provider::Antigravity && t.mode == RunMode::Plan
-            })
+            && self
+                .template(session)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.provider != sc_core::Provider::Claude && t.mode == RunMode::Plan)
         {
             return done_at;
         }
@@ -571,7 +573,13 @@ pub struct Daemon {
     updater: update::Updater,
     relay: Mutex<relay::Hub>,
     chat_link: chat_link::ChatLink,
-    agy_models: Mutex<Option<(std::time::Instant, sc_core::models::Models)>>,
+    agy_models: Mutex<
+        Option<(
+            std::time::Instant,
+            sc_core::models::Models,
+            sc_core::models::ModelEfforts,
+        )>,
+    >,
     log: Mutex<EventLog>,
     usage: usage::State,
     /// Appens databasformat, så att MCP-servern kan spara uppgifter här.
@@ -806,8 +814,8 @@ impl Daemon {
         let mut turn_limits: Vec<sc_core::LimitWindow> = Vec::new();
         // Modellen turen faktiskt körde på, för kvotfönstren per modell.
         let mut turn_model = run.model.clone();
-        // Antigravity frågar inte om planen: en klar tur i plan-läge är en färdig plan.
-        let planning = run.provider == sc_core::Provider::Antigravity && run.mode == RunMode::Plan;
+        // Antigravity och Codex frågar inte om planen: en klar tur i plan-läge är en färdig plan.
+        let planning = run.provider != sc_core::Provider::Claude && run.mode == RunMode::Plan;
         let me = self.clone();
         let exit_token = bridge_token.clone();
         // Processen kan svara direkt. Vänta på registrering och User före första utdata.
@@ -1619,6 +1627,40 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         }
                     }
                     ClientMsg::DesktopActivity { idle_secs } => daemon.push.active(idle_secs),
+                    ClientMsg::ComputerPush {
+                        session_id,
+                        kind,
+                        title,
+                        request_id,
+                    } => {
+                        let computer_id = daemon.relay.lock().unwrap().computer_id_for_owner(peer.id);
+                        if let Some(computer_id) = computer_id {
+                            daemon.notify_computer(
+                                computer_id,
+                                session_id,
+                                kind,
+                                title,
+                                request_id.as_deref(),
+                            );
+                        }
+                    }
+                    ClientMsg::ComputerPushResolved {
+                        session_id,
+                        request_id,
+                    } => {
+                        if daemon
+                            .relay
+                            .lock()
+                            .unwrap()
+                            .computer_id_for_owner(peer.id)
+                            .is_some()
+                        {
+                            match request_id {
+                                Some(request) => daemon.push.resolved(session_id, &request),
+                                None => daemon.push.run_ended(session_id),
+                            }
+                        }
+                    }
                     ClientMsg::PushUnregister { token } => {
                         let result = daemon.log.lock().unwrap().remove_device(&token);
                         if let Err(e) = result {

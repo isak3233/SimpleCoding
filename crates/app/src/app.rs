@@ -826,7 +826,7 @@ impl App {
             Some(s) => {
                 w.set_leader_index(s.leader.index() as i32);
                 crate::agents::toolbar(self, s.leader, s.model.as_deref().unwrap_or_default());
-                self.show_effort(s.leader, s.effort.as_deref());
+                self.show_effort(s.leader, s.model.as_deref(), s.effort.as_deref());
                 self.show_workflow(s.workflow.as_deref());
                 self.show_mode(s);
                 w.set_model_label(self.model_in_use(s).into());
@@ -852,7 +852,7 @@ impl App {
             None => {
                 w.set_leader_index(default_leader(&self.config).index() as i32);
                 crate::agents::toolbar(self, default_leader(&self.config), "");
-                self.show_effort(default_leader(&self.config), None);
+                self.show_effort(default_leader(&self.config), None, None);
                 w.set_model_label("".into());
                 w.set_yolo(false);
                 w.set_remote_control(false);
@@ -1128,15 +1128,32 @@ impl App {
     pub fn model_edited(&mut self, text: &str) {
         let Some(id) = self.current else { return };
         let model = Some(text.trim().to_string()).filter(|m| !m.is_empty());
-        if self.session(id).is_none_or(|s| s.model == model) {
+        let Some((leader, cur_model, cur_effort)) = self
+            .session(id)
+            .map(|s| (s.leader, s.model.clone(), s.effort.clone()))
+        else {
+            return;
+        };
+        if cur_model == model {
             return;
         }
-        if let Ok(s) = self.store.update_session(id, |s| s.model = model)
-            && let Some(x) = self
-                .sessions
-                .iter_mut()
-                .find(|x| x.id == id)
-                .or_else(|| self.helper_sessions.get_mut(&id))
+        let clear_effort = cur_effort.as_deref().is_some_and(|e| {
+            !self
+                .catalog
+                .efforts_for(leader, model.as_deref())
+                .iter()
+                .any(|l| l == e)
+        });
+        if let Ok(s) = self.store.update_session(id, |s| {
+            s.model = model;
+            if clear_effort {
+                s.effort = None;
+            }
+        }) && let Some(x) = self
+            .sessions
+            .iter_mut()
+            .find(|x| x.id == id)
+            .or_else(|| self.helper_sessions.get_mut(&id))
         {
             *x = s;
             self.show_in_use();
@@ -1599,7 +1616,22 @@ impl App {
                     && !self.remote.replayed(id, seq)
                     && self.may_notify(id)
                 {
+                    if seq.is_none() && self.session(id).is_some_and(|s| s.target == Target::Local)
+                    {
+                        let kind = if request.is_plan() {
+                            sc_core::protocol::PushKind::Plan
+                        } else {
+                            sc_core::protocol::PushKind::Approval
+                        };
+                        crate::remote::push_computer(self, id, kind, Some(request.id.clone()));
+                    }
                     crate::desktop::notify_approval(self, id, request);
+                }
+                if let AgentEvent::ApprovalResolved { request, .. } = &e
+                    && seq.is_none()
+                    && self.session(id).is_some_and(|s| s.target == Target::Local)
+                {
+                    crate::remote::push_computer_resolved(self, id, Some(request.id.clone()));
                 }
                 if let AgentEvent::ApprovalResolved {
                     answer, request, ..
@@ -1668,6 +1700,9 @@ impl App {
                     && self
                         .session(id)
                         .is_some_and(|s| s.target == Target::Local && s.parent.is_none());
+                if seq.is_none() && self.session(id).is_some_and(|s| s.target == Target::Local) {
+                    crate::remote::push_computer_resolved(self, id, None);
+                }
                 if local_leader && status == RunStatus::Cancelled && !self.restart.contains_key(&id)
                 {
                     self.end_helpers(id);
@@ -1716,6 +1751,21 @@ impl App {
                     && !waiting_helpers
                     && !self.remote.replayed(id, seq)
                 {
+                    if seq.is_none()
+                        && self.session(id).is_some_and(|s| s.target == Target::Local)
+                        && matches!(status, RunStatus::Done | RunStatus::Error)
+                    {
+                        let stuck = !self.transcript(id).quota_hit
+                            && self.queued.get(&id).is_some_and(|q| !q.is_empty());
+                        let kind = if stuck || status == RunStatus::Error {
+                            sc_core::protocol::PushKind::Failed
+                        } else if self.plan_ready(id) {
+                            sc_core::protocol::PushKind::Plan
+                        } else {
+                            sc_core::protocol::PushKind::Done
+                        };
+                        crate::remote::push_computer(self, id, kind, None);
+                    }
                     crate::desktop::notify_run(self, id, status);
                 }
                 self.ask_chat_permissions(id);

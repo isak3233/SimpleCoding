@@ -104,11 +104,24 @@ enum Target {
 struct Options {
     agents: Vec<Provider>,
     models: models::Models,
+    model_efforts: models::ModelEfforts,
     /// Vad "Default" betyder, om det är känt: (modell, nivå).
     default: (Option<String>, Option<String>),
     modes: Vec<RunMode>,
     workflows: Vec<(String, String)>,
     full: bool,
+}
+
+impl Options {
+    fn efforts_for(&self, provider: Provider, model: Option<&str>) -> Vec<String> {
+        match provider {
+            Provider::Claude | Provider::Codex => models::efforts(provider)
+                .iter()
+                .map(|&e| e.to_string())
+                .collect(),
+            Provider::Antigravity => models::agy_model_efforts(&self.model_efforts, model),
+        }
+    }
 }
 
 fn labels(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
@@ -152,6 +165,11 @@ impl App {
             return Options {
                 agents: Provider::ALL.to_vec(),
                 models: self.vm_models.get(provider).clone(),
+                model_efforts: if provider == Provider::Antigravity {
+                    self.vm_models.antigravity_efforts.clone()
+                } else {
+                    Default::default()
+                },
                 default: self
                     .settings
                     .vm_defaults
@@ -202,6 +220,7 @@ impl App {
                 .map(|p| p.provider)
                 .collect(),
             models,
+            model_efforts: agent.map(|p| p.model_efforts.clone()).unwrap_or_default(),
             default: agent.map_or((None, None), |p| {
                 (p.default_model.clone(), p.default_effort.clone())
             }),
@@ -333,16 +352,19 @@ impl App {
             w.set_cfg_custom(id.into());
         }
 
-        let levels = models::efforts(choice.provider);
-        let first =
-            default_effort.map_or_else(|| "Default".to_string(), |e| format!("{e} (default)"));
+        let levels = o.efforts_for(choice.provider, choice.model.as_deref());
+        let first = if levels.is_empty() {
+            "Not supported".to_string()
+        } else {
+            default_effort.map_or_else(|| "Default".to_string(), |e| format!("{e} (default)"))
+        };
         set_list(
             w.get_cfg_efforts(),
-            std::iter::once(first).chain(levels.iter().map(|e| e.to_string())),
+            std::iter::once(first).chain(levels.iter().cloned()),
             |m| w.set_cfg_efforts(m),
         );
         let effort = choice.effort.as_deref();
-        let index = effort.and_then(|e| levels.iter().position(|l| *l == e));
+        let index = effort.and_then(|e| levels.iter().position(|l| l == e));
         w.set_cfg_effort(index.map_or(0, |i| i as i32 + 1));
 
         set_list(
@@ -469,9 +491,9 @@ impl App {
                 )
             }
             "effort" => {
-                let levels = models::efforts(choice.provider);
+                let levels = o.efforts_for(choice.provider, choice.model.as_deref());
                 let level = i.checked_sub(1).and_then(|i| levels.get(i));
-                Change::Effort(level.map(|e| e.to_string()))
+                Change::Effort(level.cloned())
             }
             "mode" => Change::Mode(o.modes.get(i).copied().unwrap_or_default()),
             "workflow" => {
@@ -514,7 +536,17 @@ impl App {
                     self.custom_model = false;
                 }
             }
-            Change::Model(model) => choice.model.clone_from(model),
+            Change::Model(model) => {
+                choice.model.clone_from(model);
+                let levels = o.efforts_for(choice.provider, choice.model.as_deref());
+                if choice
+                    .effort
+                    .as_deref()
+                    .is_some_and(|e| !levels.iter().any(|l| l == e))
+                {
+                    choice.effort = None;
+                }
+            }
             Change::Effort(effort) => choice.effort.clone_from(effort),
             Change::Mode(mode) => choice.mode = *mode,
             Change::Workflow(id) => choice.workflow.clone_from(id),
@@ -585,7 +617,12 @@ impl App {
             Target::Computer(computer_id, id) => {
                 let mut new = ChatSettings::default();
                 match change {
-                    Change::Model(_) => new.model = Some(choice.model.clone().unwrap_or_default()),
+                    Change::Model(_) => {
+                        new.model = Some(choice.model.clone().unwrap_or_default());
+                        if choice.effort != before.effort {
+                            new.effort = Some(choice.effort.clone().unwrap_or_default());
+                        }
+                    }
                     Change::Effort(_) => {
                         new.effort = Some(choice.effort.clone().unwrap_or_default());
                     }
@@ -838,6 +875,13 @@ impl App {
         }
         if !o.modes.contains(&c.mode) {
             c.mode = RunMode::Manual;
+        }
+        let levels = o.efforts_for(c.provider, c.model.as_deref());
+        if c.effort
+            .as_deref()
+            .is_some_and(|e| !levels.iter().any(|l| l == e))
+        {
+            c.effort = None;
         }
         if c.workflow
             .as_ref()
@@ -1142,6 +1186,7 @@ mod tests {
                     model_names: vec!["Opus 5.6".into()],
                     default_model: Some("claude-opus-5-6".into()),
                     default_effort: Some("high".into()),
+                    model_efforts: Default::default(),
                 }],
                 can_configure,
                 ..Default::default()
@@ -1608,5 +1653,34 @@ mod tests {
         render();
         assert_eq!(w.get_cfg_model(), opus as i32 - 1);
         assert_eq!(w.get_cfg_effort(), 3);
+    }
+
+    #[test]
+    fn antigravity_model_selection_updates_and_clears_incompatible_effort() {
+        let (w, mut a, _rx, _dir) = setup();
+        a.place_chosen(&w, vm_place()).unwrap();
+        a.pick(&w, "agent", Provider::Antigravity.index() as i32)
+            .unwrap();
+        let neon = sc_core::models::index(&a.vm_models.antigravity, "gemini-4-neon");
+        a.pick(&w, "model", neon as i32).unwrap();
+        assert_eq!(w.get_cfg_efforts().row_count(), 5); // Default + low, medium, high, xhigh
+        a.pick(&w, "effort", 4).unwrap(); // xhigh
+        assert_eq!(
+            a.settings.draft.as_ref().unwrap().choice.effort.as_deref(),
+            Some("xhigh")
+        );
+
+        // Carbon only has low, medium, high -> xhigh is cleared.
+        let carbon = sc_core::models::index(&a.vm_models.antigravity, "gemini-4-carbon");
+        a.pick(&w, "model", carbon as i32).unwrap();
+        assert_eq!(w.get_cfg_efforts().row_count(), 4);
+        assert_eq!(a.settings.draft.as_ref().unwrap().choice.effort, None);
+
+        // Orchestrator has no efforts.
+        let orch = sc_core::models::index(&a.vm_models.antigravity, "gemini-pro-orchestrator-neon");
+        a.pick(&w, "model", orch as i32).unwrap();
+        assert_eq!(w.get_cfg_efforts().row_count(), 1);
+        assert_eq!(w.get_cfg_efforts().row_data(0).unwrap(), "Not supported");
+        assert_eq!(a.settings.draft.as_ref().unwrap().choice.effort, None);
     }
 }

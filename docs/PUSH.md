@@ -1,10 +1,14 @@
 # Push-notiser till telefonen
 
-Telefonen får en notis när en chat på VM:en ställer en fråga om lov, har en plan klar eller
-en tur blir klar eller misslyckas, även när appen inte körs. Notiserna går genom Firebase Cloud
-Messaging i ditt eget Firebase-projekt.
+Telefonen får en notis när en chat på VM:en eller på en ansluten dator ställer en fråga om lov,
+har en plan klar eller en tur blir klar eller misslyckas, även när appen inte körs. Notiserna går
+genom Firebase Cloud Messaging i ditt eget Firebase-projekt.
 
-Bara chattar som körs **på VM:en** ger push. Chattar på en ansluten dator gör det inte.
+För chattar på en dator meddelar skrivbordsappen daemonen på VM:en (med chattens titel och id),
+och daemonen skickar notisen via samma Firebase-inställning. Det kräver att datorn är på, ansluten
+till VM:en och har datorreläet aktiverat. Samma 5-minutersregel gäller, besvarade frågor och
+avslutade/omstartade turer notisas inte, och ett tryck på notisen öppnar datorns chatt i
+mobilappen.
 
 ## När du sitter vid datorn
 
@@ -60,6 +64,6 @@ Varje notis innehåller bara:
 - chattens titel (högst 100 tecken),
 - chattens id.
 
-Titeln på en chat på VM:en är början av chattens första meddelande, så de orden går genom Google.
-Prompter i övrigt, svar, kod och kommandon skickas aldrig. Nyckeln i `service-account.json` lämnar
-VM:en bara som signatur, till `oauth2.googleapis.com`.
+Titeln på en chat är början av chattens första meddelande (både på VM:en och på en ansluten
+dator), så de orden går genom Google. Prompter i övrigt, svar, kod och kommandon skickas aldrig.
+Nyckeln i `service-account.json` lämnar VM:en bara som signatur, till `oauth2.googleapis.com`.

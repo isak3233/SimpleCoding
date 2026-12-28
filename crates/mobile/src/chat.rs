@@ -54,9 +54,16 @@ fn summary(text: &str) -> String {
     let value = json
         .as_ref()
         .and_then(|v| {
-            ["command", "file_path", "path", "query"]
-                .iter()
-                .find_map(|k| v[*k].as_str())
+            [
+                "command",
+                "CommandLine",
+                "file_path",
+                "path",
+                "Path",
+                "query",
+            ]
+            .iter()
+            .find_map(|k| v[*k].as_str())
         })
         .unwrap_or(text);
     value
@@ -94,14 +101,14 @@ impl Chat {
         }
     }
 
-    /// Antigravity har inget godkännande av planer: en klar plan-tur är en färdig plan.
+    /// Antigravity och Codex har inget godkännande av planer: en klar plan-tur är en färdig plan.
     pub fn plan_ready(&self) -> bool {
         let last = self
             .items
             .iter()
             .rev()
             .find(|i| i.tool.is_none() && !(i.label == "Run" && i.text == "Completed"));
-        self.info.provider == sc_core::Provider::Antigravity
+        self.info.provider != sc_core::Provider::Claude
             && self.info.mode == RunMode::Plan
             && !self.plan_dismissed
             && last.is_some_and(|i| i.role == Role::Assistant)
@@ -496,10 +503,22 @@ mod tests {
             },
         });
         assert!(matches!(chat.start("go".into()), ClientMsg::Start { .. }));
-        // Codex has no plan mode, so it never gets the plan message.
+        // Codex also supports plan mode.
         chat.info.provider = sc_core::Provider::Codex;
         chat.info.mode = RunMode::Plan;
-        assert!(matches!(chat.start("go".into()), ClientMsg::Start { .. }));
+        let ClientMsg::StartPlan { run } = chat.start("plan with codex".into()) else {
+            panic!()
+        };
+        assert_eq!(run.mode, RunMode::Plan);
+        chat.apply(ServerMsg::Event {
+            at: 2,
+            session_id,
+            seq: 2,
+            event: E::Text {
+                text: "1. Do the thing".into(),
+            },
+        });
+        assert!(chat.plan_ready());
     }
 
     #[test]

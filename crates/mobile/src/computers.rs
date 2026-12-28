@@ -170,6 +170,8 @@ impl App {
         self.wf_sync_sources(w);
         self.render(w);
         self.show_config(w);
+        let hosts = self.computers.hosts.clone();
+        self.push_computers(w, &hosts);
     }
     pub(super) fn computer_message(&mut self, w: &Phone, msg: ServerMsg) {
         let Some(id) = self.computers.current else {
@@ -252,6 +254,7 @@ impl App {
         w.set_chat_archived(c.info.archived);
         w.set_chat_can_archive(host.online && c.helper.is_none());
         let session_id = c.info.session_id;
+        self.push.platform.clear(session_id);
         w.set_bubbles(ModelRc::new(VecModel::default()));
         show_queue(w, &c.queue);
         if host.online && w.get_online() {

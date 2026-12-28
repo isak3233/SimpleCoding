@@ -79,6 +79,36 @@ fn codex_effort(effort: &str) -> String {
     }
 }
 
+/// Codex plan-läge: läsbara instruktioner så att agenten bara planerar och inte försöker ändra filer.
+const CODEX_PLAN_INSTRUCTIONS: &str = "You are in Plan mode (read-only). Inspect the workspace and present a clear, concrete step-by-step plan. Do not edit files or run commands that modify state; wait for the user to approve the plan.";
+
+/// Antigravity tar inte `--effort` på orchestrator-modeller, och vissa modeller saknar `xhigh`/`max`.
+fn agy_effort(model: Option<&str>, effort: &str) -> Option<String> {
+    let base = model.map(|m| sc_core::models::split_agy_model_id(m).0);
+    if base.is_some_and(|m| m.to_ascii_lowercase().contains("orchestrator")) {
+        return None;
+    }
+    let three_level = base.is_some_and(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower.contains("carbon") || lower.starts_with("claude-")
+    });
+    let lower = effort.trim().to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "minimal" => "low",
+        "max" if three_level => "high",
+        "max" => "xhigh",
+        "xhigh" if three_level => "high",
+        "none" => "none",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        other if !other.is_empty() => other,
+        _ => return None,
+    };
+    Some(mapped.into())
+}
+
 pub use sc_core::models::efforts;
 
 /// Namnet på MCP-servern som ger ledaren delegeringsverktygen.
@@ -86,8 +116,6 @@ pub const MCP_NAME: &str = "simplecoding";
 
 /// Delegeringsverktygen som inte kan ändra något, och därför får köras i plan-läge.
 const PLAN_MCP_TOOLS: [&str; 2] = ["get_task_result", "list_agents"];
-
-pub const PLAN_UNSUPPORTED: &str = "Plan mode works with Claude and Antigravity.";
 
 impl Claude {
     fn command(r: &RunRequest, stream: bool) -> CommandSpec {
@@ -247,9 +275,16 @@ impl AgentAdapter for Codex {
                 toml_string(&codex_effort(effort))
             ));
         }
-        if let Some(text) = clean(&r.instructions) {
+        let plan = r.mode == RunMode::Plan;
+        let instructions = match (clean(&r.instructions), plan) {
+            (Some(text), true) => Some(format!("{text}\n\n{CODEX_PLAN_INSTRUCTIONS}")),
+            (None, true) => Some(CODEX_PLAN_INSTRUCTIONS.to_string()),
+            (Some(text), false) => Some(text.to_string()),
+            (None, false) => None,
+        };
+        if let Some(text) = instructions {
             a.push("-c".into());
-            a.push(format!("developer_instructions={}", toml_string(text)));
+            a.push(format!("developer_instructions={}", toml_string(&text)));
         }
         // `exec resume` tar inte --sandbox; där gäller config i stället.
         let sandbox = |a: &mut Vec<String>, mode: &str| match resume {
@@ -259,8 +294,7 @@ impl AgentAdapter for Codex {
                 &format!("sandbox_mode={}", toml_string(mode)),
             ])),
         };
-        if r.mode == RunMode::Plan {
-            // `prepare` vägrar; går någon förbi den får inget ändras.
+        if plan {
             sandbox(&mut a, "read-only");
         } else if r.yolo {
             a.push("--dangerously-bypass-approvals-and-sandbox".into());
@@ -274,8 +308,12 @@ impl AgentAdapter for Codex {
                 "-c",
                 "approval_policy=\"on-request\"",
             ]));
+        } else if resume.is_some() {
+            // So resuming a thread that ran in Auto mode does not stay on auto_review.
+            a.extend(args(&["-c", "approvals_reviewer=\"user\""]));
         }
-        if let Some(m) = &r.mcp {
+        // Ingen delegering i plan-läge: `codex_mcp_args` godkänner MCP-anrop automatiskt.
+        if let Some(m) = r.mcp.as_ref().filter(|_| !plan) {
             a.extend(codex_mcp_args(m));
         }
         a.push("--".into());
@@ -299,6 +337,8 @@ impl AgentAdapter for Codex {
     }
 }
 
+const AGY_PROGRESS_INSTRUCTIONS: &str = "During multi-step work, send a brief 1-2 sentence chat update before starting a new phase or after completing a major step instead of working silently until the end.";
+
 impl AgentAdapter for Antigravity {
     fn provider(&self) -> Provider {
         Provider::Antigravity
@@ -306,9 +346,23 @@ impl AgentAdapter for Antigravity {
 
     fn run_command(&self, r: &RunRequest) -> CommandSpec {
         let mut a = args(&["--output-format", "stream-json"]);
-        push_option(&mut a, "--model", &r.model);
+        let (base_model, embedded_effort) = match clean(&r.model) {
+            Some(m) => {
+                let (base, eff) = sc_core::models::split_agy_model_id(m);
+                (Some(base), eff)
+            }
+            None => (None, None),
+        };
+        if let Some(model) = base_model {
+            a.push(format!("--model={model}"));
+        }
         push_option(&mut a, "--conversation", &r.resume);
-        push_option(&mut a, "--effort", &r.effort);
+        if let Some(effort) = clean(&r.effort)
+            .or(embedded_effort)
+            .and_then(|e| agy_effort(base_model, e))
+        {
+            a.push(format!("--effort={effort}"));
+        }
         let plan = r.mode == RunMode::Plan;
         if plan {
             a.extend(args(&["--mode", "plan"]));
@@ -330,6 +384,12 @@ impl AgentAdapter for Antigravity {
         }
         // agy saknar flagga för systemprompt; instruktionerna går före prompten.
         let prompt = match clean(&r.instructions) {
+            Some(text) if !r.edits_only => {
+                format!(
+                    "<instructions>\n{text}\n\n{AGY_PROGRESS_INSTRUCTIONS}\n</instructions>\n\n{}",
+                    r.prompt
+                )
+            }
             Some(text) => format!("<instructions>\n{text}\n</instructions>\n\n{}", r.prompt),
             None => r.prompt.clone(),
         };
@@ -461,9 +521,6 @@ fn prepare_inner(
     trusted: bool,
 ) -> Result<Prepared, String> {
     check_values(run)?;
-    if run.mode == RunMode::Plan && !run.provider.modes().contains(&run.mode) {
-        return Err(PLAN_UNSUPPORTED.into());
-    }
     let adapter = adapter(run.provider);
     let name = run.provider.program();
     let program = discover::find(name).ok_or_else(|| {
@@ -499,12 +556,24 @@ fn prepare_inner(
     } else {
         adapter.run_command(&request)
     };
+    let agy_normalized = (run.provider == Provider::Antigravity).then(|| {
+        let (base_model, embedded_effort) = match clean(&run.model) {
+            Some(m) => {
+                let (base, eff) = sc_core::models::split_agy_model_id(m);
+                (Some(base.to_string()), eff)
+            }
+            None => (None, None),
+        };
+        let mapped_effort = clean(&run.effort)
+            .or(embedded_effort)
+            .and_then(|e| agy_effort(base_model.as_deref(), e));
+        (base_model, mapped_effort)
+    });
     // agy säger inte vilken modell den kör, bara i sin logg.
-    let agy_log = (run.provider == Provider::Antigravity
-        && own_group
-        && (clean(&run.model).is_none() || clean(&run.effort).is_none()))
-    .then(agy_log_file)
-    .flatten();
+    let agy_log = agy_normalized
+        .as_ref()
+        .filter(|(m, e)| own_group && (m.is_none() || e.is_none()))
+        .and_then(|_| agy_log_file());
     if let Some(path) = &agy_log {
         spec.args
             .insert(0, format!("--log-file={}", path.display()));
@@ -522,11 +591,10 @@ fn prepare_inner(
     let parser: Box<dyn EventParser> = match run.provider {
         Provider::Claude if stream => Box::new(parse::ClaudeParser::for_session(run.session_id)),
         Provider::Claude => Box::new(parse::ClaudeParser::with_effort(effort)),
-        Provider::Antigravity => Box::new(parse::AgyParser::new(
-            clean(&run.model).map(str::to_string),
-            effort,
-            agy_log,
-        )),
+        Provider::Antigravity => {
+            let (base_model, mapped_effort) = agy_normalized.unwrap_or((None, None));
+            Box::new(parse::AgyParser::new(base_model, mapped_effort, agy_log))
+        }
         Provider::Codex => adapter.parser(),
     };
     Ok(Prepared {
@@ -785,9 +853,87 @@ mod tests {
         assert!(codex.contains(&"model_reasoning_effort=\"xhigh\"".to_string()));
         assert!(codex.contains(&"developer_instructions=\"Use Codex for code.\"".to_string()));
         let agy = Antigravity.run_command(&r).args;
-        assert!(agy.contains(&"--effort=max".into()));
-        assert!(agy.last().unwrap().starts_with("<instructions>"));
-        assert!(agy.last().unwrap().ends_with("\n\nx"));
+        assert!(agy.contains(&"--effort=xhigh".into()));
+        let agy_prompt = agy.last().unwrap();
+        assert!(agy_prompt.starts_with("<instructions>"));
+        assert!(agy_prompt.contains(AGY_PROGRESS_INSTRUCTIONS));
+        assert!(agy_prompt.ends_with("\n\nx"));
+
+        let mut edits_only = r.clone();
+        edits_only.edits_only = true;
+        let edits_prompt = Antigravity.run_command(&edits_only).args;
+        assert!(
+            !edits_prompt
+                .last()
+                .unwrap()
+                .contains(AGY_PROGRESS_INSTRUCTIONS)
+        );
+    }
+
+    #[test]
+    fn agy_splits_embedded_effort_and_handles_model_limits() {
+        // Legacy suffixed model with explicit effort override -> base model + new effort.
+        let r = RunRequest {
+            prompt: "x".into(),
+            model: Some("gemini-4-neon-high".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        let args = Antigravity.run_command(&r).args;
+        assert!(args.contains(&"--model=gemini-4-neon".into()), "{args:?}");
+        assert!(args.contains(&"--effort=low".into()), "{args:?}");
+
+        // Legacy suffixed model with no explicit effort -> keeps embedded effort.
+        let r = RunRequest {
+            prompt: "x".into(),
+            model: Some("gemini-4-neon-high".into()),
+            ..Default::default()
+        };
+        let args = Antigravity.run_command(&r).args;
+        assert!(args.contains(&"--model=gemini-4-neon".into()), "{args:?}");
+        assert!(args.contains(&"--effort=high".into()), "{args:?}");
+
+        // Orchestrator models never receive --effort.
+        let r = RunRequest {
+            prompt: "x".into(),
+            model: Some("gemini-pro-orchestrator-neon".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        let args = Antigravity.run_command(&r).args;
+        assert!(
+            args.contains(&"--model=gemini-pro-orchestrator-neon".into()),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a.starts_with("--effort")), "{args:?}");
+
+        // Carbon and Claude models clamp xhigh/max to high.
+        for model in ["gemini-4-carbon", "claude-opus-5-5"] {
+            for eff in ["xhigh", "max"] {
+                let r = RunRequest {
+                    prompt: "x".into(),
+                    model: Some(model.into()),
+                    effort: Some(eff.into()),
+                    ..Default::default()
+                };
+                let args = Antigravity.run_command(&r).args;
+                assert!(args.contains(&format!("--model={model}")), "{args:?}");
+                assert!(
+                    args.contains(&"--effort=high".into()),
+                    "{model} {eff}: {args:?}"
+                );
+            }
+        }
+
+        // minimal maps to low.
+        let r = RunRequest {
+            prompt: "x".into(),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("minimal".into()),
+            ..Default::default()
+        };
+        let args = Antigravity.run_command(&r).args;
+        assert!(args.contains(&"--effort=low".into()), "{args:?}");
     }
 
     #[test]
@@ -948,15 +1094,61 @@ mod tests {
         );
         let agy = Antigravity.run_command(&r);
         assert!(!agy.args.contains(&"--no-server".to_string()) && agy.env.is_empty());
+        let codex = Codex.run_command(&r);
+        assert!(
+            !codex.args.iter().any(|a| a.contains("mcp_servers.")),
+            "{:?}",
+            codex.args
+        );
     }
 
     #[test]
-    fn codex_has_no_plan_mode() {
-        let mut run = spec(Provider::Codex);
-        run.mode = RunMode::Plan;
-        for result in [prepare(&run, None), prepare_helper(&run, true)] {
-            assert_eq!(result.err().unwrap(), PLAN_UNSUPPORTED);
-        }
+    fn codex_plan_mode_is_read_only_and_disables_mcp() {
+        let r = RunRequest {
+            prompt: "plan it".into(),
+            mode: RunMode::Plan,
+            instructions: Some("Follow repo style.".into()),
+            mcp: Some(McpServer {
+                command: "mcp".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spec = Codex.run_command(&r);
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w == ["--sandbox", "read-only"]),
+            "{:?}",
+            spec.args
+        );
+        let dev = spec
+            .args
+            .iter()
+            .find(|a| a.starts_with("developer_instructions="))
+            .unwrap();
+        assert!(dev.contains("Follow repo style."), "{dev}");
+        assert!(dev.contains("Plan mode (read-only)"), "{dev}");
+        assert!(
+            !spec.args.iter().any(|a| a.contains("mcp_servers.")),
+            "{:?}",
+            spec.args
+        );
+
+        // Resuming in Manual mode resets approvals_reviewer to "user".
+        let resume_manual = RunRequest {
+            prompt: "continue".into(),
+            resume: Some("thread-1".into()),
+            mode: RunMode::Manual,
+            ..Default::default()
+        };
+        let spec = Codex.run_command(&resume_manual);
+        assert!(
+            spec.args
+                .contains(&"approvals_reviewer=\"user\"".to_string()),
+            "{:?}",
+            spec.args
+        );
     }
 
     #[test]

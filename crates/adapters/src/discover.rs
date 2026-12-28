@@ -240,12 +240,24 @@ pub fn output(program: &Program, args: &[&str], timeout_secs: u64) -> Option<Str
 }
 
 /// Run off the UI or async thread. Keep the static list if the CLI is unavailable.
-pub fn agy_models(timeout_secs: u64) -> sc_core::models::Models {
+pub fn agy_models_with_efforts(
+    timeout_secs: u64,
+) -> (sc_core::models::Models, sc_core::models::ModelEfforts) {
     find("agy")
         .and_then(|p| output(&p, &["models"], timeout_secs))
-        .map(|out| sc_core::models::parse_models(&out))
-        .filter(|list| !list.is_empty())
-        .unwrap_or_else(|| sc_core::models::defaults(sc_core::Provider::Antigravity))
+        .map(|out| sc_core::models::parse_agy_models(&out))
+        .filter(|(list, _)| !list.is_empty())
+        .unwrap_or_else(|| {
+            (
+                sc_core::models::defaults(sc_core::Provider::Antigravity),
+                sc_core::models::default_agy_efforts(),
+            )
+        })
+}
+
+/// Run off the UI or async thread. Keep the static list if the CLI is unavailable.
+pub fn agy_models(timeout_secs: u64) -> sc_core::models::Models {
+    agy_models_with_efforts(timeout_secs).0
 }
 
 /// Kör `program args…` och returnerar om det lyckades (slutkod 0). `None` vid timeout.

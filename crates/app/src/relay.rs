@@ -75,6 +75,11 @@ pub fn capabilities(
                     model_names,
                     default_model: None,
                     default_effort: None,
+                    model_efforts: if provider == Provider::Antigravity {
+                        catalog.antigravity_efforts.clone()
+                    } else {
+                        Default::default()
+                    },
                 }
             })
             .collect(),
@@ -801,6 +806,7 @@ mod tests {
                 model_names: vec![],
                 default_model: None,
                 default_effort: None,
+                model_efforts: Default::default(),
             }],
             workflows: vec![ComputerWorkflow {
                 id: "leader".into(),
@@ -1199,13 +1205,16 @@ mod tests {
     #[test]
     fn a_turn_takes_the_chats_mode_if_the_agent_has_it() {
         let mut s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
-        s.mode = RunMode::Plan;
         let mode = |s: &Session| turn(s, "x".into(), String::new()).mode;
-        assert_eq!(mode(&s), RunMode::Plan);
+        for provider in Provider::ALL {
+            s.leader = provider;
+            for run_mode in [RunMode::Manual, RunMode::Plan, RunMode::Auto] {
+                s.mode = run_mode;
+                assert_eq!(mode(&s), run_mode, "{provider:?} {run_mode:?}");
+            }
+        }
         s.leader = Provider::Codex;
-        assert_eq!(mode(&s), RunMode::Manual);
         s.mode = RunMode::Auto;
-        assert_eq!(mode(&s), RunMode::Auto);
         let owned = HashSet::from([s.id]);
         assert_eq!(sessions(&[s], &owned)[0].mode, RunMode::Auto);
     }
