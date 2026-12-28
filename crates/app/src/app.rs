@@ -177,6 +177,8 @@ pub struct App {
     /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
     summaries: HashMap<Uuid, (String, String)>,
     summary_runs: HashMap<Uuid, SideRun>,
+    /// Visade projektanteckningar (ROADMAP.md / FIXES.md).
+    notes: helpers::ProjectNotes,
     /// Räknare för pågående förfrågningar i "Paired phones…".
     pub(crate) phones_gen: u64,
     /// Tillstånd för Workflows-dialogen och AI-skrivaren.
@@ -295,6 +297,7 @@ impl App {
             read_only_helpers: HashSet::new(),
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
+            notes: Default::default(),
             phones_gen: 0,
             wf: Default::default(),
             delete_guard: Default::default(),

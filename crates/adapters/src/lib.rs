@@ -337,7 +337,7 @@ impl AgentAdapter for Codex {
     }
 }
 
-const AGY_PROGRESS_INSTRUCTIONS: &str = "During multi-step work, send a brief 1-2 sentence chat update before starting a new phase or after completing a major step instead of working silently until the end.";
+const AGY_PROGRESS_INSTRUCTIONS: &str = "Always write a brief 1-sentence chat message before your first tool call saying what you are about to check or do, and send short 1-2 sentence chat updates between major steps instead of running tool calls silently until the end.";
 
 impl AgentAdapter for Antigravity {
     fn provider(&self) -> Provider {

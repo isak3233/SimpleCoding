@@ -124,6 +124,14 @@ impl Catalog {
             Provider::Antigravity => agy_model_efforts(&self.antigravity_efforts, model),
         }
     }
+
+    pub fn normalize_antigravity(&mut self) {
+        let models = std::mem::take(&mut self.antigravity);
+        let efforts = std::mem::take(&mut self.antigravity_efforts);
+        let (models, efforts) = normalize_agy_models(models, efforts);
+        self.antigravity = models;
+        self.antigravity_efforts = efforts;
+    }
 }
 
 /// Resonemangsnivåer som respektive CLI tar emot (utan "Default").
@@ -269,38 +277,69 @@ fn gpt_name(id: &str) -> Option<String> {
     Some(name)
 }
 
-/// Tab-separated output of `agy models`, split into deduplicated base models and their supported efforts.
-pub fn parse_agy_models(text: &str) -> (Models, ModelEfforts) {
+/// Splits an Antigravity `(model, effort)` choice so embedded effort suffixes never duplicate or conflict.
+pub fn split_agy_choice(
+    provider: Provider,
+    model: Option<String>,
+    effort: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if provider == Provider::Antigravity
+        && let Some(m) = model
+    {
+        let (base, embedded) = split_agy_model_id(&m);
+        if let Some(eff) = embedded {
+            return (Some(base.to_string()), effort.or_else(|| Some(eff.into())));
+        }
+        return (Some(m), effort);
+    }
+    (model, effort)
+}
+
+/// Normalizes an Antigravity model list and effort map into deduplicated base models and ordered efforts.
+pub fn normalize_agy_models(
+    raw_models: Models,
+    existing_efforts: ModelEfforts,
+) -> (Models, ModelEfforts) {
     let mut models: Models = Vec::new();
     let mut efforts_map = ModelEfforts::new();
-    for line in text.lines() {
-        let Some((id, name)) = line.trim().split_once('\t') else {
-            continue;
-        };
+    for (id, name) in raw_models {
         if id.is_empty() || name.is_empty() {
             continue;
         }
-        let (base_id, id_effort) = split_agy_model_id(id);
-        let (base_label, label_effort) = split_agy_label(name);
+        let (base_id, id_effort) = split_agy_model_id(&id);
+        let (base_label, label_effort) = split_agy_label(&name);
+        let entry = efforts_map.entry(base_id.to_string()).or_default();
         if let Some(eff) = id_effort {
             let eff = label_effort.unwrap_or_else(|| eff.to_ascii_lowercase());
-            let entry = efforts_map.entry(base_id.to_string()).or_default();
             if !entry.iter().any(|e| e == &eff) {
                 entry.push(eff);
             }
-            if !models.iter().any(|(i, _)| i == base_id) {
-                let label = if base_label.is_empty() {
-                    base_id
-                } else {
-                    base_label
-                };
-                models.push((base_id.to_string(), label.to_string()));
+        }
+        if let Some(extra) = existing_efforts.get(&id) {
+            for e in extra {
+                let lower = e.to_ascii_lowercase();
+                if !entry.iter().any(|x| x == &lower) {
+                    entry.push(lower);
+                }
             }
-        } else {
-            efforts_map.entry(id.to_string()).or_default();
-            if !models.iter().any(|(i, _)| i == id) {
-                models.push((id.to_string(), name.to_string()));
+        }
+        if id != base_id
+            && let Some(extra) = existing_efforts.get(base_id)
+        {
+            for e in extra {
+                let lower = e.to_ascii_lowercase();
+                if !entry.iter().any(|x| x == &lower) {
+                    entry.push(lower);
+                }
             }
+        }
+        if !models.iter().any(|(i, _)| i == base_id) {
+            let label = if id_effort.is_some() && !base_label.is_empty() {
+                base_label
+            } else {
+                name.as_str()
+            };
+            models.push((base_id.to_string(), label.to_string()));
         }
     }
     let rank = |e: &str| EFFORT_ORDER.iter().position(|&x| x == e).unwrap_or(99);
@@ -309,6 +348,18 @@ pub fn parse_agy_models(text: &str) -> (Models, ModelEfforts) {
         list.dedup();
     }
     (models, efforts_map)
+}
+
+/// Tab-separated output of `agy models`, split into deduplicated base models and their supported efforts.
+pub fn parse_agy_models(text: &str) -> (Models, ModelEfforts) {
+    let raw: Models = text
+        .lines()
+        .filter_map(|line| {
+            let (id, name) = line.trim().split_once('\t')?;
+            (!id.is_empty() && !name.is_empty()).then(|| (id.to_string(), name.to_string()))
+        })
+        .collect();
+    normalize_agy_models(raw, ModelEfforts::new())
 }
 
 /// Tab-separated output of `agy models`, deduplicated to base models.
@@ -484,6 +535,56 @@ claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
         let old = r#"{"claude":[],"codex":[],"antigravity":[]}"#;
         let parsed: Catalog = serde_json::from_str(old).unwrap();
         assert!(parsed.antigravity_efforts.is_empty());
+
+        // normalize_antigravity splits raw legacy daemon lists into base models + efforts.
+        let mut legacy = Catalog {
+            antigravity: vec![
+                ("gemini-4-neon-high".into(), "Gemini Neon (High)".into()),
+                ("gemini-4-neon-medium".into(), "Gemini Neon (Medium)".into()),
+                (
+                    "gemini-pro-orchestrator-neon".into(),
+                    "Orchestrator (Neon)".into(),
+                ),
+            ],
+            antigravity_efforts: ModelEfforts::new(),
+            ..Default::default()
+        };
+        legacy.normalize_antigravity();
+        assert_eq!(
+            legacy.antigravity,
+            [
+                ("gemini-4-neon".into(), "Gemini Neon".into()),
+                (
+                    "gemini-pro-orchestrator-neon".into(),
+                    "Orchestrator (Neon)".into(),
+                ),
+            ]
+        );
+        assert_eq!(
+            legacy.efforts_for(Provider::Antigravity, Some("gemini-4-neon")),
+            ["medium", "high"]
+        );
+        assert!(
+            legacy
+                .efforts_for(Provider::Antigravity, Some("gemini-pro-orchestrator-neon"))
+                .is_empty()
+        );
+        assert_eq!(
+            split_agy_choice(
+                Provider::Antigravity,
+                Some("gemini-4-neon-high".into()),
+                None
+            ),
+            (Some("gemini-4-neon".into()), Some("high".into()))
+        );
+        assert_eq!(
+            split_agy_choice(
+                Provider::Antigravity,
+                Some("gemini-4-neon-high".into()),
+                Some("low".into())
+            ),
+            (Some("gemini-4-neon".into()), Some("low".into()))
+        );
     }
 
     #[test]

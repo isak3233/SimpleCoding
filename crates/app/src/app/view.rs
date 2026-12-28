@@ -113,7 +113,8 @@ impl App {
             .current_session()
             .map(|s| s.target.clone())
             .unwrap_or_default();
-        self.store.default_model(&target, p)
+        let (model, effort) = self.store.default_model(&target, p);
+        sc_core::models::split_agy_choice(p, model, effort)
     }
 
     pub(crate) fn default_model_label(&self, p: Provider) -> String {
@@ -155,6 +156,7 @@ impl App {
             self.store.used_model(s.id),
             self.store.used_pick(s.id),
         );
+        let (model, effort) = sc_core::models::split_agy_choice(s.leader, model, effort);
         let model = model.map(|m| sc_core::models::display_name(self.catalog.get(s.leader), &m));
         let effort = effort.map(|e| format!("{e} effort"));
         let parts: Vec<String> = model.into_iter().chain(effort).collect();
@@ -195,6 +197,7 @@ impl App {
             return Err("Unknown workflow");
         }
         let pick = |v: String| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+        let catalog = self.catalog.clone();
         self.update_session(id, |s| {
             if let Some(model) = new.model {
                 s.model = pick(model);
@@ -204,6 +207,14 @@ impl App {
             }
             if let Some(workflow) = new.workflow {
                 s.workflow = pick(workflow);
+            }
+            if s.effort.as_deref().is_some_and(|e| {
+                !catalog
+                    .efforts_for(s.leader, s.model.as_deref())
+                    .iter()
+                    .any(|l| l == e)
+            }) {
+                s.effort = None;
             }
         });
         if let Some(on) = new.yolo.filter(|on| *on != s.yolo) {
@@ -300,6 +311,9 @@ impl App {
         if let Some(id) = self.current {
             self.plan_done.remove(&id);
             self.window.set_plan_strip(false);
+            if self.session(id).is_some_and(|s| s.target == Target::Local) {
+                crate::remote::push_computer_resolved(self, id, None);
+            }
         }
     }
 
@@ -407,5 +421,25 @@ mod tests {
             (s("claude-opus-5-6"), s("high"))
         );
         assert_eq!(in_use((s("haiku"), None), None, None), (None, None));
+    }
+
+    #[test]
+    fn legacy_agy_model_id_does_not_duplicate_effort() {
+        let s = |v: &str| Some(v.to_string());
+        let (model, effort) =
+            sc_core::models::split_agy_choice(Provider::Antigravity, s("gemini-4-neon-high"), None);
+        assert_eq!(
+            (model.as_deref(), effort.as_deref()),
+            (Some("gemini-4-neon"), Some("high"))
+        );
+        let (model, effort) = sc_core::models::split_agy_choice(
+            Provider::Antigravity,
+            s("gemini-4-neon-high"),
+            s("low"),
+        );
+        assert_eq!(
+            (model.as_deref(), effort.as_deref()),
+            (Some("gemini-4-neon"), Some("low"))
+        );
     }
 }

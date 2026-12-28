@@ -1782,7 +1782,8 @@ impl App {
                     w.set_vm_update_label(sc_core::protocol::OLD_VM_UPDATE.into());
                     w.set_vm_update_supported(false);
                 }
-                Update::Data(ServerMsg::ModelCatalog { catalog }) => {
+                Update::Data(ServerMsg::ModelCatalog { mut catalog }) => {
+                    catalog.normalize_antigravity();
                     self.vm_models = catalog;
                     self.show_config(w);
                 }

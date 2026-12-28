@@ -212,6 +212,15 @@ impl App {
         } else {
             vec![RunMode::Manual]
         };
+        let model_efforts = agent.map(|p| p.model_efforts.clone()).unwrap_or_default();
+        let (models, model_efforts) = if provider == Provider::Antigravity {
+            models::normalize_agy_models(models, model_efforts)
+        } else {
+            (models, model_efforts)
+        };
+        let default = agent.map_or((None, None), |p| {
+            models::split_agy_choice(provider, p.default_model.clone(), p.default_effort.clone())
+        });
         Options {
             agents: caps
                 .providers
@@ -220,10 +229,8 @@ impl App {
                 .map(|p| p.provider)
                 .collect(),
             models,
-            model_efforts: agent.map(|p| p.model_efforts.clone()).unwrap_or_default(),
-            default: agent.map_or((None, None), |p| {
-                (p.default_model.clone(), p.default_effort.clone())
-            }),
+            model_efforts,
+            default,
             modes,
             workflows: caps
                 .workflows
@@ -301,12 +308,18 @@ impl App {
         self.show_continue(w, target);
         let name = |id: &str| models::display_name(&o.models, id);
         let used = self.running_on(target);
-        let default_effort = o.default.1.clone().filter(|_| choice.model.is_none());
+        let (default_model, saved_default_effort) =
+            models::split_agy_choice(choice.provider, o.default.0.clone(), o.default.1.clone());
+        let (chosen_model, chosen_effort) =
+            models::split_agy_choice(choice.provider, choice.model.clone(), choice.effort.clone());
+        let default_effort = saved_default_effort
+            .clone()
+            .filter(|_| chosen_model.is_none());
         let (model, effort) = match used {
-            Some((model, effort)) => (Some(model), effort),
+            Some((model, effort)) => models::split_agy_choice(choice.provider, Some(model), effort),
             None => (
-                choice.model.clone().or_else(|| o.default.0.clone()),
-                choice.effort.clone().or_else(|| default_effort.clone()),
+                chosen_model.clone().or_else(|| default_model.clone()),
+                chosen_effort.clone().or_else(|| default_effort.clone()),
             ),
         };
         let mut line = vec![model.map_or_else(|| "Default".into(), |m| name(&m))];
@@ -329,7 +342,7 @@ impl App {
         let agent = o.agents.iter().position(|p| *p == choice.provider);
         w.set_cfg_agent(agent.unwrap_or(0) as i32);
 
-        let first = o.default.0.as_deref().map_or_else(
+        let first = default_model.as_deref().map_or_else(
             || "Default model".to_string(),
             |m| format!("{} (default)", name(m)),
         );
@@ -341,7 +354,7 @@ impl App {
                 .chain(["Custom model…".into()]),
             |m| w.set_cfg_models(m),
         );
-        let id = choice.model.as_deref().unwrap_or_default();
+        let id = chosen_model.as_deref().unwrap_or_default();
         let index = if self.custom_model {
             custom
         } else {
@@ -352,7 +365,7 @@ impl App {
             w.set_cfg_custom(id.into());
         }
 
-        let levels = o.efforts_for(choice.provider, choice.model.as_deref());
+        let levels = o.efforts_for(choice.provider, chosen_model.as_deref());
         let first = if levels.is_empty() {
             "Not supported".to_string()
         } else {
@@ -363,7 +376,7 @@ impl App {
             std::iter::once(first).chain(levels.iter().cloned()),
             |m| w.set_cfg_efforts(m),
         );
-        let effort = choice.effort.as_deref();
+        let effort = chosen_effort.as_deref();
         let index = effort.and_then(|e| levels.iter().position(|l| l == e));
         w.set_cfg_effort(index.map_or(0, |i| i as i32 + 1));
 
@@ -1682,5 +1695,35 @@ mod tests {
         assert_eq!(w.get_cfg_efforts().row_count(), 1);
         assert_eq!(w.get_cfg_efforts().row_data(0).unwrap(), "Not supported");
         assert_eq!(a.settings.draft.as_ref().unwrap().choice.effort, None);
+    }
+
+    #[test]
+    fn legacy_daemon_antigravity_catalog_is_normalized_into_base_and_efforts() {
+        let (w, mut a, _rx, _dir) = setup();
+        let mut catalog = sc_core::models::Catalog {
+            antigravity: vec![
+                ("gemini-4-neon-high".into(), "Gemini Neon (High)".into()),
+                ("gemini-4-neon-medium".into(), "Gemini Neon (Medium)".into()),
+                (
+                    "gemini-pro-orchestrator-neon".into(),
+                    "Orchestrator (Neon)".into(),
+                ),
+            ],
+            antigravity_efforts: Default::default(),
+            ..Default::default()
+        };
+        catalog.normalize_antigravity();
+        a.vm_models = catalog;
+        a.place_chosen(&w, vm_place()).unwrap();
+        a.pick(&w, "agent", Provider::Antigravity.index() as i32)
+            .unwrap();
+        // Default + Gemini Neon + Orchestrator (Neon) + Custom
+        assert_eq!(w.get_cfg_models().row_count(), 4);
+        assert_eq!(w.get_cfg_models().row_data(1).unwrap(), "Gemini Neon");
+        a.pick(&w, "model", 1).unwrap();
+        // Default + medium + high
+        assert_eq!(w.get_cfg_efforts().row_count(), 3);
+        assert_eq!(w.get_cfg_efforts().row_data(1).unwrap(), "medium");
+        assert_eq!(w.get_cfg_efforts().row_data(2).unwrap(), "high");
     }
 }

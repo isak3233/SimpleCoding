@@ -478,6 +478,15 @@ fn wire(w: &MainWindow) {
     w.on_summarize(|| {
         with_app(App::summarize);
     });
+    w.on_open_notes(|| {
+        with_app(App::open_notes);
+    });
+    w.on_select_notes_tab(|tab| {
+        with_app(|a| a.select_notes_tab(tab));
+    });
+    w.on_refresh_notes(|| {
+        with_app(App::refresh_notes);
+    });
     w.on_check_update(|| {
         with_app(|a| update::check(a, true));
     });

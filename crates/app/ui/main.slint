@@ -1038,6 +1038,7 @@ export component MainWindow inherits Window {
     changed switcher-open => { Tip.message = ""; }
     changed usage-open => { Tip.message = ""; }
     changed summary-open => { Tip.message = ""; }
+    changed notes-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
     changed deleting-chat => {
         Tip.message = "";
@@ -1091,6 +1092,15 @@ export component MainWindow inherits Window {
     in property <[MdBlock]> summary-blocks;
     in property <string> summary-time;
     callback summarize();
+    in-out property <bool> notes-open;
+    in-out property <int> notes-tab;
+    in property <bool> notes-busy;
+    in property <string> notes-project;
+    in property <string> notes-status;
+    in property <[MdBlock]> notes-blocks;
+    callback open-notes();
+    callback select-notes-tab(int);
+    callback refresh-notes();
     // Uppdatering: "", "available", "downloading", "ready"
     in property <string> update-state;
     in property <string> update-version;
@@ -1105,7 +1115,7 @@ export component MainWindow inherits Window {
     callback vm-install();
     callback vm-set-automatic(bool);
     in-out property <bool> update-automatically;
-    out property <bool> update-dialog: confirming || trusting-folder-id != "" || adding-project || settings-open || usage-open || deleting-project != "" || deleting-chat != "" || summary-open || wf-open || wf-new-open || phones-open || editing || picking || switcher-open || pair-code != "" || confirming-token;
+    out property <bool> update-dialog: confirming || trusting-folder-id != "" || adding-project || settings-open || usage-open || deleting-project != "" || deleting-chat != "" || summary-open || notes-open || wf-open || wf-new-open || phones-open || editing || picking || switcher-open || pair-code != "" || confirming-token;
     out property <bool> update-input: input.text != "" || input.preedit-text != "" || side-input.text != "" || side-input.preedit-text != "" || search-text != "" || question-answer != "";
     callback check-update();
     callback download-update();
@@ -1704,9 +1714,10 @@ export component MainWindow inherits Window {
                 }
                 return reject;
             }
-            if root.confirming || root.trusting-folder-id != "" || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.summary-open {
+            if root.confirming || root.trusting-folder-id != "" || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.summary-open || root.notes-open {
                 if event.text == Key.Escape {
                     root.summary-open = false;
+                    root.notes-open = false;
                     root.confirming = false;
                     root.trusting-folder-id = "";
                     root.trusting-folder-path = "";
@@ -1881,6 +1892,10 @@ export component MainWindow inherits Window {
                             if root.model-label != "": Text { text: " · " + root.model-label; color: Ui.muted; font-size: Type.help; }
                         }
                     }
+                    if root.helper-parent == "": Tooltip {
+                        hint: "View ROADMAP.md and FIXES.md";
+                        Button { text: "Roadmap & Fixes"; clicked => { root.open-notes(); } }
+                    }
                     if root.helper-parent == "": Button { text: "Summarize"; icon: @image-url("icons/message-circle.svg"); clicked => { root.summarize(); } }
                     Tooltip {
                         width: 192px;
@@ -1928,6 +1943,7 @@ export component MainWindow inherits Window {
                         if root.running: LockedChoice { value: root.effort-names[root.effort-index]; }
                         if !root.running: ComboBox {
                             min-width: 0px;
+                            enabled: root.effort-names.length > 1;
                             model: root.effort-names;
                             current-index <=> root.effort-index;
                             selected => { root.pick-effort(self.current-index); }
@@ -2838,6 +2854,45 @@ export component MainWindow inherits Window {
                         if root.summary-busy: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
                         Text { text: root.summary-busy ? "Summarizing with a fast model…" : root.summary-time; color: Ui.muted; vertical-alignment: center; horizontal-stretch: 1; }
                         Button { text: "Refresh"; primary: true; enabled: !root.summary-busy; clicked => { root.summarize(); } }
+                    }
+                }
+            }
+        }
+        if root.notes-open: Rectangle {
+            background: Ui.veil; TouchArea { clicked => { root.notes-open = false; } }
+            Panel {
+                width: 680px;
+                height: min(root.height - root.dialog-margin, notes-body.preferred-height + 180px);
+                VerticalLayout {
+                    padding: Ui.lg; spacing: Ui.sm;
+                    HorizontalLayout {
+                        spacing: Ui.sm;
+                        Text { text: "Project notes"; font-size: Type.title; font-weight: 600; vertical-alignment: center; }
+                        Text { text: root.notes-project; color: Ui.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                        Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.notes-open = false; } } }
+                    }
+                    HorizontalLayout {
+                        spacing: Ui.sm;
+                        alignment: start;
+                        Button { text: "ROADMAP.md"; primary: root.notes-tab == 0; clicked => { root.select-notes-tab(0); } }
+                        Button { text: "FIXES.md"; primary: root.notes-tab == 1; clicked => { root.select-notes-tab(1); } }
+                    }
+                    ScrollView {
+                        notes-body := VerticalLayout {
+                            padding-right: Ui.lg; spacing: Ui.xs; alignment: start;
+                            if root.notes-busy && root.notes-blocks.length == 0: Help { text: "Loading…"; }
+                            if !root.notes-busy && root.notes-blocks.length == 0: Help {
+                                text: root.notes-status != "" ? root.notes-status : (root.notes-tab == 0 ? "No ROADMAP.md in this project yet." : "No FIXES.md in this project yet.");
+                            }
+                            for b in root.notes-blocks: Block { block: b; }
+                        }
+                    }
+                    Rule {}
+                    HorizontalLayout {
+                        spacing: Ui.sm; height: Ui.control;
+                        if root.notes-busy: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
+                        Text { text: root.notes-busy ? "Loading from project…" : root.notes-status; color: Ui.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                        Button { text: "Refresh"; primary: true; enabled: !root.notes-busy; clicked => { root.refresh-notes(); } }
                     }
                 }
             }

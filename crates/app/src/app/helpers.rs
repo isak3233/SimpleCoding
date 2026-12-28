@@ -14,6 +14,46 @@ pub(crate) const APP_CLOSED_HELPER: &str = "SimpleCoding was closed while this h
 pub(crate) const OLD_AGENT_SERVICE: &str =
     "Update the agent service on the VM to write to this helper.";
 
+#[derive(Default)]
+pub(crate) struct ProjectNotes {
+    project: String,
+    tab: i32,
+    roadmap: Option<String>,
+    fixes: Option<String>,
+    status: String,
+    loading: bool,
+    request_id: u64,
+}
+
+fn read_local_notes(workdir: &std::path::Path) -> (Option<String>, Option<String>, String) {
+    let read_one = |name: &str| match std::fs::read_to_string(workdir.join(name)) {
+        Ok(text) => (Some(text), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(e) => (None, Some(format!("Could not read {name}: {e}"))),
+    };
+    let (roadmap, r_err) = read_one("ROADMAP.md");
+    let (fixes, f_err) = read_one("FIXES.md");
+    let status = [r_err, f_err]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (roadmap, fixes, status)
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+fn parse_remote_notes(out: &str, marker: &str) -> (Option<String>, Option<String>) {
+    let (roadmap_part, fixes_part) = out.split_once(marker).unwrap_or((out, ""));
+    let clean = |s: &str| {
+        let trimmed = s.trim_matches(['\r', '\n']);
+        (!trimmed.trim().is_empty()).then(|| trimmed.to_string())
+    };
+    (clean(roadmap_part), clean(fixes_part))
+}
+
 /// Markerar lokala hjälpagenter som körde när appen stängdes eller kraschade som avbrutna,
 /// och låter deras rapportrader ligga kvar så att ledaren får besked vid start.
 pub(crate) fn recover_startup(store: &Store) {
@@ -585,6 +625,102 @@ impl App {
         self.parent_of(id).is_none() || self.user_turns.contains(&id)
     }
 
+    // ---- Projektanteckningar (ROADMAP.md / FIXES.md) ----
+
+    pub fn open_notes(&mut self) {
+        self.window.set_notes_open(true);
+        self.refresh_notes();
+    }
+
+    pub fn select_notes_tab(&mut self, tab: i32) {
+        self.notes.tab = if tab == 1 { 1 } else { 0 };
+        self.show_notes();
+    }
+
+    pub fn refresh_notes(&mut self) {
+        let Some(session) = self.current_session().cloned() else {
+            self.window.set_notes_open(false);
+            return;
+        };
+        let workdir = session.workdir.clone();
+        self.notes.project = self
+            .projects
+            .iter()
+            .find(|p| p.id == session.project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| Project::new(&workdir, Target::Local).name);
+        self.notes.request_id = self.notes.request_id.wrapping_add(1);
+        let request_id = self.notes.request_id;
+
+        match session.target {
+            Target::Local => {
+                let (roadmap, fixes, status) = read_local_notes(std::path::Path::new(&workdir));
+                self.notes.roadmap = roadmap;
+                self.notes.fixes = fixes;
+                self.notes.status = status;
+                self.notes.loading = false;
+                self.show_notes();
+            }
+            Target::Remote { name } => {
+                let Some(target) = self.config.targets.iter().find(|t| t.name == name).cloned()
+                else {
+                    self.notes.roadmap = None;
+                    self.notes.fixes = None;
+                    self.notes.status = format!("VM target not found: {name}");
+                    self.notes.loading = false;
+                    self.show_notes();
+                    return;
+                };
+                self.notes.loading = true;
+                self.notes.status.clear();
+                self.show_notes();
+                let marker = format!("__SC_NOTES_{}__", Uuid::new_v4().simple());
+                let cmd = format!(
+                    "cd -- {} && {{ [ -f ROADMAP.md ] && cat ROADMAP.md; printf '\\n{marker}\\n'; [ -f FIXES.md ] && cat FIXES.md; }}",
+                    shell_quote(&workdir)
+                );
+                std::thread::spawn(move || {
+                    let result = crate::vm_setup::ssh(&target, &cmd)
+                        .map(|out| parse_remote_notes(&out, &marker));
+                    post(move |a| {
+                        if a.notes.request_id != request_id {
+                            return;
+                        }
+                        a.notes.loading = false;
+                        match result {
+                            Ok((roadmap, fixes)) => {
+                                a.notes.roadmap = roadmap;
+                                a.notes.fixes = fixes;
+                                a.notes.status.clear();
+                            }
+                            Err(e) => {
+                                a.notes.roadmap = None;
+                                a.notes.fixes = None;
+                                a.notes.status = format!("Could not read project notes: {e}");
+                            }
+                        }
+                        a.show_notes();
+                    });
+                });
+            }
+        }
+    }
+
+    pub(crate) fn show_notes(&self) {
+        let w = &self.window;
+        w.set_notes_tab(self.notes.tab);
+        w.set_notes_project(self.notes.project.as_str().into());
+        w.set_notes_busy(self.notes.loading);
+        w.set_notes_status(self.notes.status.as_str().into());
+        let text = if self.notes.tab == 0 {
+            self.notes.roadmap.as_deref()
+        } else {
+            self.notes.fixes.as_deref()
+        }
+        .unwrap_or_default();
+        w.set_notes_blocks(ui::blocks(text).as_slice().into());
+    }
+
     // ---- Sammanfattning ----
 
     pub fn summarize(&mut self) {
@@ -884,5 +1020,21 @@ mod tests {
         let c_finished = HashMap::from([(chat, (6, 0))]);
         exp.reconcile_counts(&c_new_run, &c_finished);
         assert!(exp.is_open(chat, 6, 0));
+    }
+
+    #[test]
+    fn reads_local_roadmap_and_fixes_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_local_notes(dir.path()), (None, None, String::new()));
+        std::fs::write(dir.path().join("ROADMAP.md"), "# Roadmap\n- [x] Done\n").unwrap();
+        std::fs::write(dir.path().join("FIXES.md"), "# Fixes\n- [ ] Bug\n").unwrap();
+        let (roadmap, fixes, err) = read_local_notes(dir.path());
+        assert_eq!(roadmap.as_deref(), Some("# Roadmap\n- [x] Done\n"));
+        assert_eq!(fixes.as_deref(), Some("# Fixes\n- [ ] Bug\n"));
+        assert!(err.is_empty());
+
+        let (r, f) = parse_remote_notes("# R\n__MARK__\n# F\n", "__MARK__");
+        assert_eq!(r.as_deref(), Some("# R"));
+        assert_eq!(f.as_deref(), Some("# F"));
     }
 }
