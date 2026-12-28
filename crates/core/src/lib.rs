@@ -1,6 +1,7 @@
 //! Delade typer för app, daemon, server och MCP.
 
 pub mod approval;
+pub mod attachments;
 pub mod chat_link;
 pub mod config;
 pub mod delete;
@@ -12,6 +13,7 @@ pub mod helper_report;
 pub mod markdown;
 pub mod message_time;
 pub mod models;
+pub mod notes;
 pub mod pairing;
 pub mod private;
 pub mod protocol;
@@ -243,6 +245,39 @@ pub struct Project {
     pub updated_at: i64,
 }
 
+const STANDALONE_NS: Uuid = Uuid::from_bytes([
+    0x7c, 0x3b, 0x18, 0x4e, 0x91, 0xa2, 0x4f, 0x60, 0xb5, 0x01, 0x2d, 0x8e, 0x44, 0xc7, 0x90, 0xaa,
+]);
+
+/// Deterministic project ID for standalone chats ("General") on a given target.
+pub fn standalone_project_id(target: &Target) -> Uuid {
+    Uuid::new_v5(&STANDALONE_NS, target.key().as_bytes())
+}
+
+pub fn is_standalone_project(id: Uuid, target: &Target) -> bool {
+    id == standalone_project_id(target)
+}
+
+pub fn standalone_dir() -> PathBuf {
+    data_dir().join("standalone")
+}
+
+pub fn ensure_standalone_dir() -> std::io::Result<PathBuf> {
+    let dir = standalone_dir();
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub fn standalone_project(target: Target, path: String) -> Project {
+    Project {
+        id: standalone_project_id(&target),
+        name: "General".into(),
+        path,
+        target,
+        updated_at: now_millis(),
+    }
+}
+
 impl Project {
     pub fn new(path: &str, target: Target) -> Project {
         let trimmed = path.trim().trim_end_matches(['/', '\\']);
@@ -432,6 +467,8 @@ pub struct RunRequest {
     pub ignore_project_settings: bool,
     /// Ignoreras av sidoagenten (`edits_only`), utom `Plan`.
     pub mode: RunMode,
+    /// Absolute local paths to attached images for this turn.
+    pub images: Vec<String>,
 }
 
 /// En stdio-MCP-server som ledaren ska starta.
@@ -595,6 +632,18 @@ mod tests {
     fn project_name_is_last_path_component() {
         assert_eq!(Project::new("/home/a/repo/", Target::Local).name, "repo");
         assert_eq!(Project::new(r"C:\kod\app", Target::Local).name, "app");
+    }
+
+    #[test]
+    fn standalone_project_ids_are_deterministic_per_target() {
+        let local = standalone_project_id(&Target::Local);
+        assert_eq!(local, standalone_project_id(&Target::Local));
+        assert!(is_standalone_project(local, &Target::Local));
+        let remote_t = Target::Remote { name: "vm1".into() };
+        let remote = standalone_project_id(&remote_t);
+        assert_ne!(local, remote);
+        assert!(is_standalone_project(remote, &remote_t));
+        assert!(!is_standalone_project(local, &remote_t));
     }
 
     #[test]

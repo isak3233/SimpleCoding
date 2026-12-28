@@ -416,6 +416,8 @@ pub fn ai_run(
         edits_only: false,
         hidden: true,
         mode: Default::default(),
+        images: Vec::new(),
+        attachments: Vec::new(),
     })
 }
 

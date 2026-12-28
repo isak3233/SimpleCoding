@@ -17,7 +17,9 @@ pub(crate) const OLD_AGENT_SERVICE: &str =
 #[derive(Default)]
 pub(crate) struct ProjectNotes {
     project: String,
+    workdir: String,
     tab: i32,
+    show_all: bool,
     roadmap: Option<String>,
     fixes: Option<String>,
     status: String,
@@ -632,9 +634,104 @@ impl App {
         self.refresh_notes();
     }
 
+    pub fn open_notes_tab(&mut self, tab: i32) {
+        self.notes.tab = if tab == 1 { 1 } else { 0 };
+        self.window.set_notes_open(true);
+        self.refresh_notes();
+    }
+
     pub fn select_notes_tab(&mut self, tab: i32) {
         self.notes.tab = if tab == 1 { 1 } else { 0 };
         self.show_notes();
+    }
+
+    pub fn set_notes_show_all(&mut self, all: bool) {
+        self.notes.show_all = all;
+        self.show_notes();
+    }
+
+    pub fn refresh_note_counts(&mut self) {
+        let Some(session) = self.current_session().cloned() else {
+            self.window.set_show_notes_buttons(false);
+            self.window.set_roadmap_open_count(0);
+            self.window.set_fixes_open_count(0);
+            return;
+        };
+        if session.parent.is_some()
+            || sc_core::is_standalone_project(session.project_id, &session.target)
+        {
+            self.window.set_show_notes_buttons(false);
+            self.window.set_roadmap_open_count(0);
+            self.window.set_fixes_open_count(0);
+            return;
+        }
+        self.window.set_show_notes_buttons(true);
+        let workdir = session.workdir.clone();
+        self.notes.workdir = workdir.clone();
+        match session.target {
+            Target::Local => {
+                sc_core::notes::ensure_project_files(std::path::Path::new(&workdir));
+                let (roadmap, fixes, status) = read_local_notes(std::path::Path::new(&workdir));
+                self.notes.roadmap = roadmap;
+                self.notes.fixes = fixes;
+                self.notes.status = status;
+                self.notes.loading = false;
+                self.update_note_counts();
+            }
+            Target::Remote { name } => {
+                let _ = crate::remote::read_vm_notes(self, &name, &workdir);
+            }
+        }
+    }
+
+    fn update_note_counts(&self) {
+        let r = self
+            .notes
+            .roadmap
+            .as_deref()
+            .map_or(0, sc_core::notes::open_count);
+        let f = self
+            .notes
+            .fixes
+            .as_deref()
+            .map_or(0, sc_core::notes::open_count);
+        self.window.set_roadmap_open_count(r as i32);
+        self.window.set_fixes_open_count(f as i32);
+    }
+
+    pub(crate) fn on_notes_synced(
+        &mut self,
+        remote_workdir: &str,
+        local_path: &str,
+        roadmap: String,
+        fixes: String,
+    ) {
+        let cur = self.current_session().map(|s| s.workdir.clone());
+        let matches = cur
+            .as_deref()
+            .is_some_and(|w| w == remote_workdir || (!local_path.is_empty() && w == local_path))
+            || self.notes.workdir == remote_workdir
+            || (!local_path.is_empty() && self.notes.workdir == local_path);
+        if matches {
+            self.notes.roadmap = Some(roadmap);
+            self.notes.fixes = Some(fixes);
+            self.notes.status.clear();
+            self.notes.loading = false;
+            self.update_note_counts();
+            if self.window.get_notes_open() {
+                self.show_notes();
+            }
+        }
+    }
+
+    pub(crate) fn on_notes_error(&mut self, workdir: &str, error: String) {
+        if self.notes.workdir == workdir {
+            self.notes.loading = false;
+            self.notes.status = error;
+            if self.window.get_notes_open() {
+                self.show_notes();
+            }
+        }
     }
 
     pub fn refresh_notes(&mut self) {
@@ -643,6 +740,7 @@ impl App {
             return;
         };
         let workdir = session.workdir.clone();
+        self.notes.workdir = workdir.clone();
         self.notes.project = self
             .projects
             .iter()
@@ -654,14 +752,24 @@ impl App {
 
         match session.target {
             Target::Local => {
+                sc_core::notes::ensure_project_files(std::path::Path::new(&workdir));
                 let (roadmap, fixes, status) = read_local_notes(std::path::Path::new(&workdir));
                 self.notes.roadmap = roadmap;
                 self.notes.fixes = fixes;
                 self.notes.status = status;
                 self.notes.loading = false;
+                self.update_note_counts();
                 self.show_notes();
+                crate::remote::sync_project_notes(self, None);
             }
             Target::Remote { name } => {
+                if crate::remote::read_vm_notes(self, &name, &workdir) {
+                    self.notes.loading = true;
+                    self.notes.status.clear();
+                    self.show_notes();
+                    crate::remote::sync_project_notes(self, Some(&name));
+                    return;
+                }
                 let Some(target) = self.config.targets.iter().find(|t| t.name == name).cloned()
                 else {
                     self.notes.roadmap = None;
@@ -699,6 +807,7 @@ impl App {
                                 a.notes.status = format!("Could not read project notes: {e}");
                             }
                         }
+                        a.update_note_counts();
                         a.show_notes();
                     });
                 });
@@ -709,16 +818,22 @@ impl App {
     pub(crate) fn show_notes(&self) {
         let w = &self.window;
         w.set_notes_tab(self.notes.tab);
+        w.set_notes_show_all(self.notes.show_all);
         w.set_notes_project(self.notes.project.as_str().into());
         w.set_notes_busy(self.notes.loading);
         w.set_notes_status(self.notes.status.as_str().into());
-        let text = if self.notes.tab == 0 {
+        let raw = if self.notes.tab == 0 {
             self.notes.roadmap.as_deref()
         } else {
             self.notes.fixes.as_deref()
         }
         .unwrap_or_default();
-        w.set_notes_blocks(ui::blocks(text).as_slice().into());
+        let shown = if self.notes.show_all {
+            raw.to_string()
+        } else {
+            sc_core::notes::open_markdown(raw)
+        };
+        w.set_notes_blocks(ui::blocks(&shown).as_slice().into());
     }
 
     // ---- Sammanfattning ----

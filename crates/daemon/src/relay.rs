@@ -303,12 +303,14 @@ impl Hub {
                         session_id,
                         text,
                         source,
+                        attachments,
                         ..
                     } => S::ComputerQueueAdd {
                         request_id,
                         session_id,
                         text,
                         source,
+                        attachments,
                     },
                     C::ComputerQueueRemove { session_id, id, .. } => S::ComputerQueueRemove {
                         request_id,
@@ -328,11 +330,19 @@ impl Hub {
                         answer,
                     },
                     C::ComputerSend {
-                        session_id, text, ..
+                        session_id,
+                        text,
+                        attachments,
+                        ..
                     } => S::ComputerSend {
                         request_id,
                         session_id,
                         text,
+                        attachments,
+                    },
+                    C::ComputerNotesRead { session_id, .. } => S::ComputerNotesRequest {
+                        request_id,
+                        session_id,
                     },
                     C::ComputerCancel { session_id, .. } => S::ComputerCancel {
                         request_id,
@@ -393,6 +403,24 @@ impl Hub {
                                 computer_id,
                                 request_id,
                                 session,
+                            },
+                        );
+                        return;
+                    }
+                    C::ComputerNotesReply {
+                        request_id,
+                        workdir,
+                        roadmap,
+                        fixes,
+                        error,
+                    } => {
+                        self.send(
+                            request_id,
+                            S::ProjectNotes {
+                                workdir,
+                                roadmap,
+                                fixes,
+                                error,
                             },
                         );
                         return;

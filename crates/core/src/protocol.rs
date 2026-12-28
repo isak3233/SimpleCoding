@@ -46,6 +46,8 @@ pub struct ComputerProject {
     // Project workflows override global entries with the same id.
     #[serde(default)]
     pub workflows: Vec<ComputerWorkflow>,
+    #[serde(default)]
+    pub standalone: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComputerWorkflow {
@@ -142,6 +144,13 @@ pub struct HistoryItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub name: String,
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSpec {
     pub session_id: Uuid,
     pub provider: Provider,
@@ -168,6 +177,12 @@ pub struct RunSpec {
     /// "Continue when usage resets" för chatten. `None` = behåll det daemonen har sparat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_on_reset: Option<bool>,
+    /// Local image file paths already stored on the host running the CLI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    /// Base64 image attachments transferred over WebSocket and saved on the target host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ImageAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +300,8 @@ pub enum ClientMsg {
         /// Klientens id. Samma id läggs bara till en gång, så att den kan skicka igen.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ImageAttachment>,
     },
     QueueRemove {
         session_id: Uuid,
@@ -300,6 +317,8 @@ pub enum ClientMsg {
         text: String,
         #[serde(default)]
         source: crate::queue::Source,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ImageAttachment>,
     },
     ComputerQueueRemove {
         computer_id: Uuid,
@@ -357,6 +376,8 @@ pub enum ClientMsg {
         computer_id: Uuid,
         session_id: Uuid,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ImageAttachment>,
     },
     ComputerCancel {
         computer_id: Uuid,
@@ -565,6 +586,32 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
+    /// Reads (and creates if missing) `ROADMAP.md` and `FIXES.md` in `workdir`.
+    ProjectNotesRead {
+        workdir: String,
+    },
+    /// Writes updated `ROADMAP.md` and/or `FIXES.md` into `workdir`.
+    ProjectNotesWrite {
+        workdir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roadmap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixes: Option<String>,
+    },
+    /// Requests `ROADMAP.md` and `FIXES.md` for a local chat on a connected computer.
+    ComputerNotesRead {
+        computer_id: Uuid,
+        session_id: Uuid,
+    },
+    /// Desktop reply to `ServerMsg::ComputerNotesRequest`.
+    ComputerNotesReply {
+        request_id: Uuid,
+        workdir: String,
+        roadmap: String,
+        fixes: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// Kind of push notification sent to paired phones via Firebase.
@@ -639,6 +686,8 @@ pub enum ServerMsg {
         text: String,
         #[serde(default)]
         source: crate::queue::Source,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ImageAttachment>,
     },
     ComputerQueueRemove {
         request_id: Uuid,
@@ -690,6 +739,8 @@ pub enum ServerMsg {
         request_id: Uuid,
         session_id: Uuid,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ImageAttachment>,
     },
     ComputerCancel {
         request_id: Uuid,
@@ -860,6 +911,22 @@ pub enum ServerMsg {
         limit: usize,
         #[serde(default)]
         wait_seconds: u64,
+    },
+    ProjectNotes {
+        workdir: String,
+        roadmap: String,
+        fixes: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    ProjectNotesSaved {
+        workdir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    ComputerNotesRequest {
+        request_id: Uuid,
+        session_id: Uuid,
     },
 }
 

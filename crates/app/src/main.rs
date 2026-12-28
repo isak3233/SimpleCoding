@@ -28,6 +28,7 @@ mod ui;
 mod update;
 mod usage;
 mod vm_setup;
+mod voice;
 mod workflow;
 
 use app::{App, with_app};
@@ -481,11 +482,32 @@ fn wire(w: &MainWindow) {
     w.on_open_notes(|| {
         with_app(App::open_notes);
     });
+    w.on_open_notes_tab(|tab| {
+        with_app(|a| a.open_notes_tab(tab));
+    });
     w.on_select_notes_tab(|tab| {
         with_app(|a| a.select_notes_tab(tab));
     });
+    w.on_toggle_notes_show_all(|all| {
+        with_app(|a| a.set_notes_show_all(all));
+    });
     w.on_refresh_notes(|| {
         with_app(App::refresh_notes);
+    });
+    w.on_new_standalone_chat(|| {
+        with_app(App::new_standalone_chat);
+    });
+    w.on_pick_image(|| {
+        with_app(App::pick_image);
+    });
+    w.on_paste_image(|| {
+        with_app(App::paste_image);
+    });
+    w.on_remove_image(|i| {
+        with_app(|a| a.remove_pending_image(i.max(0) as usize));
+    });
+    w.on_toggle_voice(|| {
+        with_app(App::toggle_voice);
     });
     w.on_check_update(|| {
         with_app(|a| update::check(a, true));

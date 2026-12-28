@@ -209,6 +209,10 @@ pub struct App {
     pub(crate) chat_bridge: Option<std::sync::Arc<crate::chat_link::ChatBridge>>,
     /// Bakgrundstrådar som väntar på att en lokal chattur ska bli klar.
     pub(crate) chat_waiters: HashMap<Uuid, Vec<crate::chat_link::ChatWaiter>>,
+    /// Pending image attachments for the next message in the active chat.
+    pending_images: Vec<sc_core::protocol::ImageAttachment>,
+    /// Active local microphone recording (when whisper/custom STT is running).
+    voice_rec: Option<crate::voice::Recording>,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -314,6 +318,8 @@ impl App {
             quota_probe: None,
             chat_bridge: crate::chat_link::ChatBridge::start().ok(),
             chat_waiters: HashMap::new(),
+            pending_images: Vec::new(),
+            voice_rec: None,
         };
         let _ = app.store.release_claimed_wakeups(wakeups::HOST);
         app.restore_zoom();
@@ -557,11 +563,12 @@ impl App {
                     .set_add_project_error(format!("Folder does not exist: {expanded}").into());
                 return;
             }
+            sc_core::notes::ensure_project_files(std::path::Path::new(&expanded));
             expanded
         } else {
             path.to_string()
         };
-        let project = Project::new(&path, target);
+        let project = Project::new(&path, target.clone());
         if let Err(e) = self.store.upsert_project(&project) {
             self.window
                 .set_add_project_error(format!("Could not save: {e}").into());
@@ -569,7 +576,32 @@ impl App {
         }
         self.window.set_add_project_error("".into());
         self.projects.push(project.clone());
+        if let Target::Remote { name } = target {
+            crate::remote::sync_project_notes(self, Some(&name));
+        } else {
+            crate::remote::sync_project_notes(self, None);
+        }
         self.new_chat(Some(project.id));
+    }
+
+    pub fn new_standalone_chat(&mut self) {
+        let dir = match sc_core::ensure_standalone_dir() {
+            Ok(d) => d.display().to_string(),
+            Err(e) => {
+                self.status(format!("Could not create standalone chat folder: {e}"));
+                return;
+            }
+        };
+        let standalone_id = sc_core::standalone_project_id(&Target::Local);
+        if !self.projects.iter().any(|p| p.id == standalone_id) {
+            let project = sc_core::standalone_project(Target::Local, dir);
+            if let Err(e) = self.store.upsert_project(&project) {
+                self.status(format!("Could not save: {e}"));
+                return;
+            }
+            self.projects.push(project);
+        }
+        self.new_chat(Some(standalone_id));
     }
 
     fn save_folded_projects(&self) {
@@ -813,6 +845,9 @@ impl App {
         self.refresh_workflows();
         self.detect_questions(id);
         self.show_summary();
+        self.pending_images.clear();
+        self.sync_pending_images();
+        self.refresh_note_counts();
         self.show_chat();
         self.window.invoke_scroll_to_bottom();
         self.refresh_sidebar();
@@ -1224,22 +1259,148 @@ impl App {
 
     // ---- Körning ----
 
-    pub fn send(&mut self, text: &str) {
-        let text = text.trim().to_string();
-        if text.is_empty() {
+    pub(crate) fn sync_pending_images(&self) {
+        let names: Vec<SharedString> = self
+            .pending_images
+            .iter()
+            .map(|a| SharedString::from(a.name.as_str()))
+            .collect();
+        self.window
+            .set_pending_images(ModelRc::new(VecModel::from(names)));
+    }
+
+    pub fn add_pending_image(&mut self, att: sc_core::protocol::ImageAttachment) {
+        if self.pending_images.len() >= sc_core::attachments::MAX_IMAGES_PER_MESSAGE {
+            self.status(format!(
+                "Max {} images per message.",
+                sc_core::attachments::MAX_IMAGES_PER_MESSAGE
+            ));
             return;
         }
-        if let Some(cmd) = crate::commands::parse(&text)
+        self.pending_images.push(att);
+        self.sync_pending_images();
+    }
+
+    pub fn remove_pending_image(&mut self, index: usize) {
+        if index < self.pending_images.len() {
+            self.pending_images.remove(index);
+            self.sync_pending_images();
+        }
+    }
+
+    pub fn pick_image(&mut self) {
+        std::thread::spawn(|| {
+            let Some(files) = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                .pick_files()
+            else {
+                return;
+            };
+            let loaded: Vec<Result<sc_core::protocol::ImageAttachment, String>> = files
+                .into_iter()
+                .take(sc_core::attachments::MAX_IMAGES_PER_MESSAGE)
+                .map(|p| sc_core::attachments::read_image_file(&p))
+                .collect();
+            post(move |a| {
+                for item in loaded {
+                    match item {
+                        Ok(att) => a.add_pending_image(att),
+                        Err(e) => a.status(e),
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn paste_image(&mut self) {
+        let result = arboard::Clipboard::new()
+            .map_err(|e| format!("Clipboard unavailable: {e}"))
+            .and_then(|mut cb| {
+                cb.get_image()
+                    .map_err(|_| "No image in clipboard.".to_string())
+            })
+            .and_then(|img| {
+                let mut png = Vec::new();
+                let encoder = image::codecs::png::PngEncoder::new(&mut png);
+                image::ImageEncoder::write_image(
+                    encoder,
+                    &img.bytes,
+                    img.width as u32,
+                    img.height as u32,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| format!("Could not encode clipboard image: {e}"))?;
+                sc_core::attachments::encode_png_attachment("clipboard.png", &png)
+            });
+        match result {
+            Ok(att) => {
+                self.add_pending_image(att);
+                self.status("Image attached from clipboard.");
+            }
+            Err(e) => self.status(e),
+        }
+    }
+
+    pub fn toggle_voice(&mut self) {
+        if let Some(rec) = self.voice_rec.take() {
+            self.window.set_voice_recording(false);
+            self.status("Transcribing speech…");
+            std::thread::spawn(move || {
+                let result = crate::voice::stop_and_transcribe(rec);
+                post(move |a| match result {
+                    Ok(transcript) => {
+                        let existing = a.window.invoke_input_text().to_string();
+                        let next = if existing.trim().is_empty() {
+                            transcript
+                        } else {
+                            format!("{} {transcript}", existing.trim_end())
+                        };
+                        a.window.invoke_set_input_text(next.into());
+                        a.status("Speech transcribed.");
+                    }
+                    Err(e) => a.status(e),
+                });
+            });
+            return;
+        }
+        match crate::voice::start() {
+            crate::voice::StartResult::Recording(rec) => {
+                self.voice_rec = Some(rec);
+                self.window.set_voice_recording(true);
+                self.status("Recording… click Stop when done.");
+            }
+            crate::voice::StartResult::NativeTriggered(msg) => {
+                self.status(msg);
+            }
+            crate::voice::StartResult::Unavailable(msg) => {
+                self.status(msg);
+            }
+        }
+    }
+
+    pub fn send(&mut self, text: &str) {
+        let text = text.trim().to_string();
+        if text.is_empty() && self.pending_images.is_empty() {
+            return;
+        }
+        if self.pending_images.is_empty()
+            && let Some(cmd) = crate::commands::parse(&text)
             && crate::commands::is_known(&cmd.name)
         {
             self.command(cmd);
             return;
         }
         if self.current.is_none() {
-            self.new_chat(None);
+            self.new_standalone_chat();
         }
         let Some(id) = self.current else { return };
-        self.send_text(id, text);
+        let attachments = std::mem::take(&mut self.pending_images);
+        self.sync_pending_images();
+        if attachments.is_empty() {
+            self.send_text(id, text);
+        } else {
+            self.send_text_with_attachments(id, text, attachments);
+        }
     }
     pub(crate) fn send_text(&mut self, id: Uuid, text: String) {
         if self.runs.contains_key(&id) {
@@ -1250,6 +1411,43 @@ impl App {
             return;
         }
         self.start_turn(id, &text, &text);
+    }
+
+    pub(crate) fn send_text_with_attachments(
+        &mut self,
+        id: Uuid,
+        text: String,
+        attachments: Vec<sc_core::protocol::ImageAttachment>,
+    ) {
+        let names = attachments
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let shown = if text.is_empty() {
+            format!("[Image: {names}]")
+        } else {
+            format!("[Image: {names}]\n\n{text}")
+        };
+        let prompt = if text.is_empty() {
+            "Please inspect the attached image(s).".to_string()
+        } else {
+            text
+        };
+        if self.runs.contains_key(&id) {
+            self.enqueue_from_with_attachments(
+                id,
+                prompt,
+                sc_core::queue::Source::User,
+                false,
+                attachments,
+            );
+            if self.current == Some(id) {
+                self.window.invoke_scroll_to_bottom();
+            }
+            return;
+        }
+        self.start_turn_from_with_attachments(id, &prompt, &shown, false, true, attachments);
     }
 
     /// Startar en tur. `shown` visas i chatten, `text` skickas (oftast samma).
@@ -1266,6 +1464,18 @@ impl App {
         shown: &str,
         phone: bool,
         from_user: bool,
+    ) {
+        self.start_turn_from_with_attachments(id, text, shown, phone, from_user, Vec::new());
+    }
+
+    pub(crate) fn start_turn_from_with_attachments(
+        &mut self,
+        id: Uuid,
+        text: &str,
+        shown: &str,
+        phone: bool,
+        from_user: bool,
+        attachments: Vec<sc_core::protocol::ImageAttachment>,
     ) {
         let Some(session) = self.session(id).cloned() else {
             return;
@@ -1332,6 +1542,21 @@ impl App {
         if helper {
             spec.delegation = false;
             spec.instructions = None;
+        }
+        if !attachments.is_empty() {
+            if session.target == Target::Local {
+                match sc_core::attachments::save_attachments(id, &attachments) {
+                    Ok(paths) => {
+                        spec.images = paths.into_iter().map(|p| p.display().to_string()).collect();
+                    }
+                    Err(e) => {
+                        self.status(e);
+                        return;
+                    }
+                }
+            } else {
+                spec.attachments = attachments;
+            }
         }
         // Auto kör verktyg utan att fråga, så den räknas som *Always allow*.
         if phone && !self.config.allow_phone_approvals && spec.mode == RunMode::Auto {
@@ -1741,6 +1966,12 @@ impl App {
                     }
                 }
                 self.refresh_sidebar();
+                if self.current == Some(id) {
+                    self.refresh_note_counts();
+                }
+                if !self.remote.replayed(id, seq) {
+                    crate::remote::sync_project_notes(self, None);
+                }
                 self.after_run(id, status);
                 // Tar kön vid, här eller på VM:en (`seq`), är arbetet inte klart än.
                 let vm_continues = seq.is_some()

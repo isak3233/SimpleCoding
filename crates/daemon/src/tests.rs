@@ -176,6 +176,8 @@ fn spec(prompt: &str) -> RunSpec {
         edits_only: false,
         hidden: false,
         mode: Default::default(),
+        images: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 
@@ -391,6 +393,46 @@ fn internal_runs_have_no_chat_or_user_event() {
             matches!(recv(&mut ws), ServerMsg::Sessions { sessions, .. } if sessions.is_empty())
         );
     }
+}
+
+#[test]
+fn project_notes_read_creates_and_write_updates() {
+    let dir = tmp("notes");
+    let mut ws = connect(&start_daemon(), "hemlig").unwrap();
+    send(
+        &mut ws,
+        &ClientMsg::ProjectNotesRead {
+            workdir: dir.display().to_string(),
+        },
+    );
+    let ServerMsg::ProjectNotes {
+        roadmap,
+        fixes,
+        error: None,
+        ..
+    } = recv(&mut ws)
+    else {
+        panic!("expected ProjectNotes")
+    };
+    assert_eq!(roadmap, sc_core::notes::DEFAULT_ROADMAP);
+    assert_eq!(fixes, sc_core::notes::DEFAULT_FIXES);
+
+    send(
+        &mut ws,
+        &ClientMsg::ProjectNotesWrite {
+            workdir: dir.display().to_string(),
+            roadmap: Some("# Roadmap\n- [ ] New\n".into()),
+            fixes: None,
+        },
+    );
+    assert!(matches!(
+        recv(&mut ws),
+        ServerMsg::ProjectNotesSaved { error: None, .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("ROADMAP.md")).unwrap(),
+        "# Roadmap\n- [ ] New\n"
+    );
 }
 
 #[test]
@@ -741,6 +783,7 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
             session_id,
             text: "next".into(),
             source: sc_core::queue::Source::User,
+            attachments: Vec::new(),
         },
     );
     assert!(
@@ -899,6 +942,7 @@ fn computer_routes_are_scoped_to_the_opening_phone() {
             computer_id,
             session_id,
             text: "no".into(),
+            attachments: Vec::new(),
         },
     );
     assert!(matches!(recv(&mut phone),ServerMsg::Error{message} if message=="Computer offline"));
@@ -6574,6 +6618,7 @@ mod chat_link_tests {
                 text: "mine".into(),
                 source: sc_core::queue::Source::User,
                 id: None,
+                attachments: Vec::new(),
             })
             .unwrap();
         let q = daemon.log.lock().unwrap().queue(target).unwrap();

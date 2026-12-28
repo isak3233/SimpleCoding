@@ -28,7 +28,18 @@ impl App {
         source: sc_core::queue::Source,
         phone: bool,
     ) {
-        if text.trim().is_empty() {
+        self.enqueue_from_with_attachments(id, text, source, phone, Vec::new());
+    }
+
+    pub(crate) fn enqueue_from_with_attachments(
+        &mut self,
+        id: Uuid,
+        text: String,
+        source: sc_core::queue::Source,
+        phone: bool,
+        attachments: Vec<sc_core::protocol::ImageAttachment>,
+    ) {
+        if text.trim().is_empty() && attachments.is_empty() {
             return;
         }
         if let Some(Target::Remote { name }) = self.session(id).map(|s| s.target.clone()) {
@@ -48,10 +59,32 @@ impl App {
                 // Ett tidigare byte kan ha skett utan anslutning.
                 self.send_mode(id);
             }
-            crate::remote::queue_add(self, &name, id, text, source);
+            crate::remote::queue_add_with_attachments(self, &name, id, text, source, attachments);
             self.show_extras();
             return;
         }
+        let text = if attachments.is_empty() {
+            text
+        } else {
+            match sc_core::attachments::save_attachments(id, &attachments) {
+                Ok(paths) => {
+                    let list = paths
+                        .iter()
+                        .map(|p| format!("- {}", p.display()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if text.trim().is_empty() {
+                        format!("[Attached image(s):\n{list}]")
+                    } else {
+                        format!("[Attached image(s):\n{list}]\n\n{text}")
+                    }
+                }
+                Err(e) => {
+                    self.status(e);
+                    return;
+                }
+            }
+        };
         if source == sc_core::queue::Source::User {
             self.paused_queues.remove(&id);
             if self.parent_of(id).is_none() {
@@ -203,11 +236,44 @@ impl App {
         }
     }
     /// Telefonen startar en tur, eller ställer texten i kön om agenten arbetar.
+    #[allow(dead_code)]
     pub(crate) fn send_from_phone(&mut self, id: Uuid, text: String) {
-        if self.runs.contains_key(&id) {
-            self.enqueue_from(id, text, sc_core::queue::Source::User, true);
+        self.send_from_phone_with_attachments(id, text, Vec::new());
+    }
+
+    pub(crate) fn send_from_phone_with_attachments(
+        &mut self,
+        id: Uuid,
+        text: String,
+        attachments: Vec<sc_core::protocol::ImageAttachment>,
+    ) {
+        let names = attachments
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let shown = if attachments.is_empty() {
+            text.clone()
+        } else if text.trim().is_empty() {
+            format!("[Image: {names}]")
         } else {
-            self.start_turn_from(id, &text, &text, true, true);
+            format!("[Image: {names}]\n\n{text}")
+        };
+        let prompt = if !attachments.is_empty() && text.trim().is_empty() {
+            "Please inspect the attached image(s).".to_string()
+        } else {
+            text
+        };
+        if self.runs.contains_key(&id) {
+            self.enqueue_from_with_attachments(
+                id,
+                prompt,
+                sc_core::queue::Source::User,
+                true,
+                attachments,
+            );
+        } else {
+            self.start_turn_from_with_attachments(id, &prompt, &shown, true, true, attachments);
         }
     }
     /// Turen räknas som telefonens, även om användaren skrev meddelandet.
@@ -1058,6 +1124,8 @@ impl App {
             edits_only: true,
             hidden: true,
             mode: RunMode::Manual,
+            images: Vec::new(),
+            attachments: Vec::new(),
         };
         match self.start_spec(&session.target, spec, false) {
             Ok(ctl) => {
@@ -1232,6 +1300,14 @@ impl App {
     }
 
     pub fn delete_project(&mut self, id: Uuid) {
+        if self
+            .projects
+            .iter()
+            .any(|p| p.id == id && sc_core::is_standalone_project(p.id, &p.target))
+        {
+            self.status("General chats cannot be removed as a project.");
+            return;
+        }
         let chats: Vec<Uuid> = self
             .sessions
             .iter()

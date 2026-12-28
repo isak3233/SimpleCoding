@@ -74,6 +74,8 @@ impl Side {
                 edits_only: true,
                 hidden: true,
                 mode: Default::default(),
+                images: Vec::new(),
+                attachments: Vec::new(),
             },
         }
     }

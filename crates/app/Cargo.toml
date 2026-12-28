@@ -14,7 +14,7 @@ ssh-key = { version = "0.7", features = ["ed25519"] }
 getrandom = "0.4"
 qrcode = { version = "0.14", default-features = false }
 time = "0.3"
-arboard = { version = "3.7", default-features = false }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 serde.workspace = true
 serde_json.workspace = true
 slint = { workspace = true, features = ["renderer-software", "unstable-winit-030", "unstable-fontique-012"] }

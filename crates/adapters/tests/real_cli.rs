@@ -30,6 +30,8 @@ fn run(
         edits_only,
         hidden: false,
         mode: RunMode::Manual,
+        images: Vec::new(),
+        attachments: Vec::new(),
     };
     let (cmd, parser) = sc_adapters::prepare(&spec, None).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -119,6 +121,8 @@ fn claude_plan_is_approved_and_carried_out() {
         edits_only: false,
         hidden: false,
         mode: RunMode::Plan,
+        images: Vec::new(),
+        attachments: Vec::new(),
     };
     let (tx, rx) = mpsc::channel();
     let handle = sc_adapters::spawn_turn(Default::default(), &spec, None, move |o| {
@@ -179,6 +183,8 @@ If I send more instructions meanwhile, follow them as well."
         edits_only: false,
         hidden: false,
         mode: RunMode::Manual,
+        images: Vec::new(),
+        attachments: Vec::new(),
     };
     let (tx, rx) = mpsc::channel();
     let handle = sc_adapters::spawn_turn(Default::default(), &spec, None, move |o| {

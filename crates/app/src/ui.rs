@@ -705,7 +705,9 @@ pub fn sidebar(
     let mut rows = Vec::new();
     for target in targets {
         let mut heading = false;
-        for p in projects.iter().filter(|p| &p.target == target) {
+        let mut ordered: Vec<&Project> = projects.iter().filter(|p| &p.target == target).collect();
+        ordered.sort_by_key(|p| !sc_core::is_standalone_project(p.id, &p.target));
+        for p in ordered {
             let chats: Vec<&Session> = sessions
                 .iter()
                 .filter(|s| s.project_id == p.id)

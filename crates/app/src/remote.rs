@@ -5,6 +5,7 @@
 //! `127.0.0.1:<daemonport>` (när daemonen kör på samma dator, t.ex. för test).
 
 mod import;
+pub(crate) mod notes_sync;
 pub(crate) mod outbox;
 pub(crate) mod workflow_sync;
 use crate::activity;
@@ -63,6 +64,7 @@ pub struct Connection {
     /// Att agenttjänsten är för gammal har sagts.
     told_helpers: bool,
     wf: workflow_sync::State,
+    notes: notes_sync::State,
     /// Senaste `ServerMsg::Sessions`-snapshot från denna VM (för bl.a. `list_chats`).
     can_create_chat: bool,
     remote_sessions: HashMap<Uuid, sc_core::protocol::SessionInfo>,
@@ -658,6 +660,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             helper_waiting: Default::default(),
             told_helpers: false,
             wf: Default::default(),
+            notes: Default::default(),
             can_create_chat: false,
             remote_sessions: Default::default(),
         },
@@ -675,6 +678,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
     prepare_resend(app, name);
     follow_current(app);
     workflow_sync::start(app, name);
+    notes_sync::sync_vm(app, name);
     if let Some(s) = app.current_session()
         && matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
     {
@@ -768,18 +772,45 @@ fn resend(app: &mut App, name: &str, session_id: Uuid, old_daemon: bool) {
                 text: m.text,
                 source: m.source,
                 id: Some(m.id),
+                attachments: Vec::new(),
             });
         }
     }
 }
 
+/// Triggers `ROADMAP.md` / `FIXES.md` synchronization on one or all connected VMs.
+pub fn sync_project_notes(app: &mut App, only_vm: Option<&str>) {
+    let names: Vec<String> = match only_vm {
+        Some(n) => vec![n.to_string()],
+        None => app.remote.connections.keys().cloned().collect(),
+    };
+    for name in names {
+        notes_sync::sync_vm(app, &name);
+    }
+}
+
+/// Sends a `ProjectNotesRead` request to a connected VM (returns `false` if unavailable/unsupported).
+pub fn read_vm_notes(app: &mut App, vm: &str, workdir: &str) -> bool {
+    let Some(c) = app.remote.connections.get(vm) else {
+        return false;
+    };
+    if c.notes.unsupported {
+        return false;
+    }
+    c.tx.send(ClientMsg::ProjectNotesRead {
+        workdir: workdir.to_string(),
+    })
+    .is_ok()
+}
+
 /// Lägger i kön på VM:en. Meddelandet ligger kvar i utkorgen tills daemonen har det.
-pub fn queue_add(
+pub fn queue_add_with_attachments(
     app: &mut App,
     name: &str,
     session_id: Uuid,
     text: String,
     source: sc_core::queue::Source,
+    attachments: Vec<sc_core::protocol::ImageAttachment>,
 ) {
     // Ansluter före utkorgen, så att en ny anslutning inte skickar meddelandet två gånger.
     let tx = connection(app, name);
@@ -833,6 +864,7 @@ pub fn queue_add(
             text,
             source,
             id: Some(id),
+            attachments,
         })
         .map_err(|_| "Daemon connection closed.".to_string())
     });
@@ -1557,6 +1589,53 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             workflow_sync::text(app, name, id, content);
             Ok(())
         }
+        ServerMsg::ProjectNotes {
+            workdir,
+            roadmap,
+            fixes,
+            error,
+        } => {
+            notes_sync::received(app, name, workdir, roadmap, fixes, error);
+            Ok(())
+        }
+        ServerMsg::ProjectNotesSaved { .. } => Ok(()),
+        ServerMsg::ComputerNotesRequest {
+            request_id,
+            session_id,
+        } => {
+            let reply = if let Some(s) = app
+                .session(session_id)
+                .filter(|s| s.target == sc_core::Target::Local && !s.archived)
+            {
+                let dir = std::path::Path::new(&s.workdir);
+                if !sc_core::is_standalone_project(s.project_id, &s.target) {
+                    sc_core::notes::ensure_project_files(dir);
+                }
+                let roadmap = std::fs::read_to_string(dir.join(sc_core::notes::ROADMAP_FILE))
+                    .unwrap_or_default();
+                let fixes = std::fs::read_to_string(dir.join(sc_core::notes::FIXES_FILE))
+                    .unwrap_or_default();
+                ClientMsg::ComputerNotesReply {
+                    request_id,
+                    workdir: s.workdir.clone(),
+                    roadmap,
+                    fixes,
+                    error: None,
+                }
+            } else {
+                ClientMsg::ComputerNotesReply {
+                    request_id,
+                    workdir: String::new(),
+                    roadmap: String::new(),
+                    fixes: String::new(),
+                    error: Some("Chat not found on this computer.".into()),
+                }
+            };
+            if let Some(c) = app.remote.connections.get(name) {
+                let _ = c.tx.send(reply);
+            }
+            Ok(())
+        }
         ServerMsg::Running { .. }
         | ServerMsg::Dir { .. }
         | ServerMsg::Usage { .. }
@@ -1581,6 +1660,7 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             Ok(())
         }
         ServerMsg::Error { ref message } if workflow_sync::failed(app, name, message) => Ok(()),
+        ServerMsg::Error { ref message } if notes_sync::failed(app, name, message) => Ok(()),
         // Först: felet räknar upp alla meddelanden daemonen känner till.
         ServerMsg::Error { ref message } if message.contains("unknown variant `set_settings`") => {
             if let Some(c) = app.remote.connections.get_mut(name) {
@@ -2199,8 +2279,12 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
             publish_queue(app, id);
         }
         Action::Answer(answer) => app.answer_approval(id, answer, "Phone"),
-        Action::Send(text) => app.send_from_phone(id, text),
-        Action::Enqueue(text, source) => app.enqueue_from(id, text, source, true),
+        Action::Send(text, attachments) => {
+            app.send_from_phone_with_attachments(id, text, attachments);
+        }
+        Action::Enqueue(text, source, attachments) => {
+            app.enqueue_from_with_attachments(id, text, source, true, attachments);
+        }
         Action::Remove(key) => app.queue_action(id, key, false),
         Action::SendNow(key) => app.send_now_from_phone(id, key),
         Action::Cancel => app.stop_chat(id),

@@ -1094,13 +1094,26 @@ export component MainWindow inherits Window {
     callback summarize();
     in-out property <bool> notes-open;
     in-out property <int> notes-tab;
+    in-out property <bool> notes-show-all;
+    in property <bool> show-notes-buttons;
+    in property <int> roadmap-open-count;
+    in property <int> fixes-open-count;
     in property <bool> notes-busy;
     in property <string> notes-project;
     in property <string> notes-status;
     in property <[MdBlock]> notes-blocks;
     callback open-notes();
+    callback open-notes-tab(int);
     callback select-notes-tab(int);
+    callback toggle-notes-show-all(bool);
     callback refresh-notes();
+    in property <[string]> pending-images;
+    in property <bool> voice-recording;
+    callback new-standalone-chat();
+    callback pick-image();
+    callback paste-image();
+    callback remove-image(int);
+    callback toggle-voice();
     // Uppdatering: "", "available", "downloading", "ready"
     in property <string> update-state;
     in property <string> update-version;
@@ -1854,11 +1867,22 @@ export component MainWindow inherits Window {
                         ghost: true;
                         clicked => { root.toggle-archived(); }
                     }
-                    Button {
-                        text: "Add project";
-                        icon: @image-url("icons/plus.svg");
-                        ghost: true;
-                        clicked => { root.folder-path = ""; root.adding-project = true; }
+                    HorizontalLayout {
+                        spacing: Ui.xs;
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "New chat";
+                            icon: @image-url("icons/message-circle.svg");
+                            ghost: true;
+                            clicked => { root.new-standalone-chat(); input.focus(); }
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "Add project";
+                            icon: @image-url("icons/plus.svg");
+                            ghost: true;
+                            clicked => { root.folder-path = ""; root.adding-project = true; }
+                        }
                     }
                 }
             }
@@ -1892,9 +1916,19 @@ export component MainWindow inherits Window {
                             if root.model-label != "": Text { text: " · " + root.model-label; color: Ui.muted; font-size: Type.help; }
                         }
                     }
-                    if root.helper-parent == "": Tooltip {
-                        hint: "View ROADMAP.md and FIXES.md";
-                        Button { text: "Roadmap & Fixes"; clicked => { root.open-notes(); } }
+                    if root.helper-parent == "" && root.show-notes-buttons: Tooltip {
+                        hint: "Open items in ROADMAP.md";
+                        Button {
+                            text: root.roadmap-open-count > 0 ? "Roadmap (" + root.roadmap-open-count + ")" : "Roadmap";
+                            clicked => { root.open-notes-tab(0); }
+                        }
+                    }
+                    if root.helper-parent == "" && root.show-notes-buttons: Tooltip {
+                        hint: "Open items in FIXES.md";
+                        Button {
+                            text: root.fixes-open-count > 0 ? "Fixes (" + root.fixes-open-count + ")" : "Fixes";
+                            clicked => { root.open-notes-tab(1); }
+                        }
                     }
                     if root.helper-parent == "": Button { text: "Summarize"; icon: @image-url("icons/message-circle.svg"); clicked => { root.summarize(); } }
                     Tooltip {
@@ -2428,6 +2462,40 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                if root.has-chat && (root.pending-images.length > 0): HorizontalLayout {
+                    spacing: Ui.xs;
+                    alignment: start;
+                    for img[i] in root.pending-images: Rectangle {
+                        height: 26px;
+                        border-radius: 13px;
+                        background: Ui.info.with-alpha(0.14);
+                        border-width: 1px;
+                        border-color: Ui.info.with-alpha(0.45);
+                        HorizontalLayout {
+                            padding-left: Ui.sm; padding-right: Ui.xs; spacing: Ui.xs;
+                            Text { text: img; font-size: Type.help; vertical-alignment: center; max-width: 160px; overflow: elide; }
+                            Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Remove image"; clicked => { root.remove-image(i); } }
+                        }
+                    }
+                }
+                if root.has-chat: HorizontalLayout {
+                    spacing: Ui.xs;
+                    alignment: start;
+                    Tooltip { hint: "Attach image file (png, jpg, webp, gif)";
+                        Button { text: "Image"; ghost: true; clicked => { root.pick-image(); } }
+                    }
+                    Tooltip { hint: "Paste image from clipboard";
+                        Button { text: "Paste"; ghost: true; clicked => { root.paste-image(); } }
+                    }
+                    Tooltip { hint: root.voice-recording ? "Stop recording and transcribe" : "Voice input";
+                        Button {
+                            text: root.voice-recording ? "Stop mic" : "Mic";
+                            danger: root.voice-recording;
+                            ghost: !root.voice-recording;
+                            clicked => { root.toggle-voice(); input.focus(); }
+                        }
+                    }
+                }
                 Rectangle {
                     visible: root.has-chat;
                     height: root.has-chat ? compose.preferred-height : 0px;
@@ -2482,7 +2550,7 @@ export component MainWindow inherits Window {
                                             }
                                             return accept;
                                         }
-                                        if input.text != "" && root.has-chat && !root.settings-open && !root.wf-open && !root.adding-project && !root.confirming && root.trusting-folder-id == "" {
+                                        if (input.text != "" || root.pending-images.length > 0) && root.has-chat && !root.settings-open && !root.wf-open && !root.adding-project && !root.confirming && root.trusting-folder-id == "" {
                                             root.send(input.text);
                                             input.text = "";
                                             root.input-edited("");
@@ -2554,10 +2622,10 @@ export component MainWindow inherits Window {
                             if !root.running: Button { width: 88px;
                                 text: "Send"; icon: @image-url("icons/up.svg");
                                 primary: true;
-                                enabled: input.text != "";
+                                enabled: input.text != "" || root.pending-images.length > 0;
                                 clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
                             }
-                            if root.running && input.text != "": Button { width: 88px;
+                            if root.running && (input.text != "" || root.pending-images.length > 0): Button { width: 88px;
                                 text: "Queue"; icon: @image-url("icons/plus.svg");
                                 primary: true;
                                 clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
@@ -2873,16 +2941,23 @@ export component MainWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: Ui.sm;
-                        alignment: start;
                         Button { text: "ROADMAP.md"; primary: root.notes-tab == 0; clicked => { root.select-notes-tab(0); } }
                         Button { text: "FIXES.md"; primary: root.notes-tab == 1; clicked => { root.select-notes-tab(1); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        CheckBox {
+                            text: "Show completed";
+                            checked <=> root.notes-show-all;
+                            toggled => { root.toggle-notes-show-all(self.checked); }
+                        }
                     }
                     ScrollView {
                         notes-body := VerticalLayout {
                             padding-right: Ui.lg; spacing: Ui.xs; alignment: start;
                             if root.notes-busy && root.notes-blocks.length == 0: Help { text: "Loading…"; }
                             if !root.notes-busy && root.notes-blocks.length == 0: Help {
-                                text: root.notes-status != "" ? root.notes-status : (root.notes-tab == 0 ? "No ROADMAP.md in this project yet." : "No FIXES.md in this project yet.");
+                                text: root.notes-status != "" ? root.notes-status : root.notes-show-all
+                                    ? (root.notes-tab == 0 ? "No ROADMAP.md in this project yet." : "No FIXES.md in this project yet.")
+                                    : (root.notes-tab == 0 ? "No open items in ROADMAP.md." : "No open items in FIXES.md.");
                             }
                             for b in root.notes-blocks: Block { block: b; }
                         }

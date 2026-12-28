@@ -117,6 +117,36 @@ pub const MCP_NAME: &str = "simplecoding";
 /// Delegeringsverktygen som inte kan ändra något, och därför får köras i plan-läge.
 const PLAN_MCP_TOOLS: [&str; 2] = ["get_task_result", "list_agents"];
 
+fn unique_parent_dirs(images: &[String]) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for img in images {
+        if let Some(parent) = Path::new(img).parent() {
+            let s = parent.display().to_string();
+            if !s.is_empty() && !dirs.iter().any(|d| d == &s) {
+                dirs.push(s);
+            }
+        }
+    }
+    dirs
+}
+
+fn image_prompt_prefix(tool_name: &str, images: &[String], prompt: &str) -> String {
+    if images.is_empty() {
+        return prompt.to_string();
+    }
+    let list = images
+        .iter()
+        .map(|p| format!("- {p}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let note = format!("[Attached image(s) — inspect with {tool_name}:\n{list}]");
+    if prompt.trim().is_empty() {
+        note
+    } else {
+        format!("{note}\n\n{prompt}")
+    }
+}
+
 impl Claude {
     fn command(r: &RunRequest, stream: bool) -> CommandSpec {
         let mut a = args(&[
@@ -129,6 +159,9 @@ impl Claude {
         push_option(&mut a, "--model", &r.model);
         push_option(&mut a, "--resume", &r.resume);
         push_option(&mut a, "--effort", &r.effort);
+        for dir in unique_parent_dirs(&r.images) {
+            a.push(format!("--add-dir={dir}"));
+        }
         let mut instructions = r.instructions.clone();
         if r.ignore_project_settings {
             a.push("--setting-sources=user".into());
@@ -175,7 +208,7 @@ impl Claude {
         } else {
             // A positional prompt may start with a dash.
             a.push("--".into());
-            a.push(r.prompt.clone());
+            a.push(image_prompt_prefix("Read", &r.images, &r.prompt));
         }
         CommandSpec::new("claude", a)
     }
@@ -316,11 +349,22 @@ impl AgentAdapter for Codex {
         if let Some(m) = r.mcp.as_ref().filter(|_| !plan) {
             a.extend(codex_mcp_args(m));
         }
+        for img in &r.images {
+            let trimmed = img.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('-') {
+                a.push(format!("--image={trimmed}"));
+            }
+        }
         a.push("--".into());
         if let Some(id) = resume {
             a.push(id.into());
         }
-        a.push(r.prompt.clone());
+        let prompt = if !r.images.is_empty() && r.prompt.trim().is_empty() {
+            "Please inspect the attached image(s).".to_string()
+        } else {
+            r.prompt.clone()
+        };
+        a.push(prompt);
         CommandSpec::new("codex", a)
     }
 
@@ -382,16 +426,19 @@ impl AgentAdapter for Antigravity {
             a.push("--no-server".into());
             spec_env.extend(m.env.iter().cloned());
         }
+        for dir in unique_parent_dirs(&r.images) {
+            a.push(format!("--add-dir={dir}"));
+        }
         // agy saknar flagga för systemprompt; instruktionerna går före prompten.
+        let body = image_prompt_prefix("read_file", &r.images, &r.prompt);
         let prompt = match clean(&r.instructions) {
             Some(text) if !r.edits_only => {
                 format!(
-                    "<instructions>\n{text}\n\n{AGY_PROGRESS_INSTRUCTIONS}\n</instructions>\n\n{}",
-                    r.prompt
+                    "<instructions>\n{text}\n\n{AGY_PROGRESS_INSTRUCTIONS}\n</instructions>\n\n{body}"
                 )
             }
-            Some(text) => format!("<instructions>\n{text}\n</instructions>\n\n{}", r.prompt),
-            None => r.prompt.clone(),
+            Some(text) => format!("<instructions>\n{text}\n</instructions>\n\n{body}"),
+            None => body,
         };
         // `-p` tar prompten som sitt värde, även om den börjar med '-'.
         a.push("-p".into());
@@ -465,6 +512,7 @@ pub fn spawn_turn(
         p.parser,
         permissions,
         stream.then_some(run.prompt.as_str()),
+        &run.images,
         plan,
         move |out| {
             if std::mem::take(&mut notice) {
@@ -550,6 +598,7 @@ fn prepare_inner(
         edits_only: run.edits_only,
         ignore_project_settings: ignored_settings,
         mode: run.mode,
+        images: run.images.clone(),
     };
     let mut spec = if stream {
         Claude::command(&request, true)
@@ -713,6 +762,8 @@ mod tests {
             edits_only: false,
             hidden: false,
             mode: RunMode::Manual,
+            images: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 
@@ -868,6 +919,43 @@ mod tests {
                 .unwrap()
                 .contains(AGY_PROGRESS_INSTRUCTIONS)
         );
+    }
+
+    #[test]
+    fn image_attachments_reach_every_cli() {
+        let img = if cfg!(windows) {
+            r"C:\tmp\shots\a.png"
+        } else {
+            "/tmp/shots/a.png"
+        };
+        let parent = if cfg!(windows) {
+            r"C:\tmp\shots"
+        } else {
+            "/tmp/shots"
+        };
+        let r = RunRequest {
+            prompt: "What is this?".into(),
+            images: vec![img.into()],
+            ..Default::default()
+        };
+        let codex = Codex.run_command(&r).args;
+        assert!(codex.contains(&format!("--image={img}")), "{codex:?}");
+
+        let mut codex_resume = r.clone();
+        codex_resume.resume = Some("thread-1".into());
+        let codex_r = Codex.run_command(&codex_resume).args;
+        assert!(codex_r.contains(&format!("--image={img}")), "{codex_r:?}");
+
+        let agy = Antigravity.run_command(&r).args;
+        assert!(agy.contains(&format!("--add-dir={parent}")), "{agy:?}");
+        assert!(agy.last().unwrap().contains(img), "{agy:?}");
+
+        let claude = Claude.run_command(&r).args;
+        assert!(
+            claude.contains(&format!("--add-dir={parent}")),
+            "{claude:?}"
+        );
+        assert!(claude.last().unwrap().contains(img), "{claude:?}");
     }
 
     #[test]

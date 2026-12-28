@@ -1,0 +1,199 @@
+//! Image attachment validation, encoding, and local storage helpers.
+
+use crate::protocol::ImageAttachment;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_IMAGES_PER_MESSAGE: usize = 4;
+
+pub fn mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+pub fn ext_for_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+fn clean_file_stem(name: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "image".into()
+    } else {
+        trimmed.into()
+    }
+}
+
+pub fn read_image_file(path: &Path) -> Result<ImageAttachment, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .ok_or_else(|| "Unsupported image format (no file extension)".to_string())?;
+    let mime = mime_for_ext(ext)
+        .ok_or_else(|| format!("Unsupported image format: .{ext} (use png, jpg, webp, or gif)"))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not read image: {e}"))?;
+    if meta.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "Image is too large ({} MB; max {} MB)",
+            meta.len() / (1024 * 1024),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not read image: {e}"))?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Image is too large (max {} MB)",
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_string();
+    Ok(ImageAttachment {
+        name,
+        mime: mime.to_string(),
+        data_base64: STANDARD.encode(&bytes),
+    })
+}
+
+pub fn encode_image_bytes(
+    name: String,
+    mime: String,
+    bytes: &[u8],
+) -> Result<ImageAttachment, String> {
+    if bytes.is_empty() {
+        return Err("Image data is empty".into());
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Image is too large (max {} MB)",
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    if ext_for_mime(&mime).is_none() {
+        return Err(format!("Unsupported image MIME type: {mime}"));
+    }
+    Ok(ImageAttachment {
+        name,
+        mime,
+        data_base64: STANDARD.encode(bytes),
+    })
+}
+
+pub fn encode_png_attachment(name: &str, png_bytes: &[u8]) -> Result<ImageAttachment, String> {
+    if png_bytes.is_empty() {
+        return Err("Image data is empty".into());
+    }
+    if png_bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Image is too large (max {} MB)",
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let name = if name.trim().is_empty() {
+        "clipboard.png".into()
+    } else {
+        name.to_string()
+    };
+    Ok(ImageAttachment {
+        name,
+        mime: "image/png".into(),
+        data_base64: STANDARD.encode(png_bytes),
+    })
+}
+
+/// Saves image attachments under `data_dir()/attachments/<session_id>/` and returns absolute paths.
+pub fn save_attachments(
+    session_id: Uuid,
+    attachments: &[ImageAttachment],
+) -> Result<Vec<PathBuf>, String> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    if attachments.len() > MAX_IMAGES_PER_MESSAGE {
+        return Err(format!(
+            "Too many images (max {MAX_IMAGES_PER_MESSAGE} per message)"
+        ));
+    }
+    let dir = crate::data_dir()
+        .join("attachments")
+        .join(session_id.to_string());
+    crate::private::own_dir(&dir).map_err(|e| format!("Could not create attachments dir: {e}"))?;
+    let mut paths = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let ext = ext_for_mime(&att.mime)
+            .ok_or_else(|| format!("Unsupported image MIME type: {}", att.mime))?;
+        let bytes = STANDARD
+            .decode(att.data_base64.trim())
+            .map_err(|e| format!("Invalid base64 image data: {e}"))?;
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "Image size out of range (max {} MB)",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+        let stem = clean_file_stem(&att.name);
+        let path = dir.join(format!("{}-{stem}.{ext}", Uuid::new_v4()));
+        crate::private::write(&path, &bytes).map_err(|e| format!("Could not save image: {e}"))?;
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_encodes_images() {
+        let dir = std::env::temp_dir().join(format!("sc-core-att-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\ntest").unwrap();
+        let att = read_image_file(&png).unwrap();
+        assert_eq!(att.name, "shot.png");
+        assert_eq!(att.mime, "image/png");
+        assert!(!att.data_base64.is_empty());
+
+        let bad_ext = dir.join("note.txt");
+        std::fs::write(&bad_ext, b"hi").unwrap();
+        assert!(read_image_file(&bad_ext).is_err());
+
+        assert!(encode_png_attachment("big.png", &vec![0u8; MAX_IMAGE_BYTES + 1]).is_err());
+        assert_eq!(ext_for_mime("image/jpeg"), Some("jpg"));
+        assert_eq!(mime_for_ext(".webp"), Some("image/webp"));
+        assert_eq!(clean_file_stem("../../weird file!.png"), "weird-file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

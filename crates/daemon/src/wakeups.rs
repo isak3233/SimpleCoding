@@ -13,7 +13,7 @@ pub(super) const HOST: &str = "daemon";
 /// Om en automatisk tur (schemalagd väckning eller hjälparrapport) får startas för chatten.
 pub(super) enum AutoTarget {
     /// Huvudchat på den här daemonen med sin aktuella sparade mall.
-    Ready(RunSpec),
+    Ready(Box<RunSpec>),
     /// Borttagen, hjälpagent, sido- eller dold chat: raden kan tas bort.
     Drop,
     /// Tillhör inte den här daemonen: lämna raden orörd.
@@ -230,7 +230,7 @@ impl Daemon {
         if spec.edits_only || spec.hidden {
             return AutoTarget::Drop;
         }
-        AutoTarget::Ready(spec)
+        AutoTarget::Ready(Box::new(spec))
     }
 
     /// Sant om chatten står stoppad på kvot, väntar på kvotsäkerhetsnätet eller nått taket.
@@ -303,7 +303,7 @@ impl Daemon {
                 self.auto_target(store, &log, id)
             };
             let spec = match target {
-                AutoTarget::Ready(spec) => spec,
+                AutoTarget::Ready(spec) => *spec,
                 AutoTarget::Drop => {
                     let _ = store.cancel_wakeup(id);
                     continue;

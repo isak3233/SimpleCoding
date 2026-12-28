@@ -270,7 +270,7 @@ impl Daemon {
                 }
             };
             let spec = match target {
-                wakeups::AutoTarget::Ready(spec) => spec,
+                wakeups::AutoTarget::Ready(spec) => *spec,
                 wakeups::AutoTarget::Drop => {
                     let _ = store.clear_task_reports(id);
                     continue;
@@ -385,6 +385,8 @@ impl Daemon {
             edits_only: false,
             hidden: false,
             mode: RunMode::Manual,
+            images: Vec::new(),
+            attachments: Vec::new(),
         };
         {
             let log = self.log.lock().unwrap();

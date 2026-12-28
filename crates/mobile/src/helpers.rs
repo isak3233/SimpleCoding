@@ -906,7 +906,8 @@ mod tests {
             [ClientMsg::ComputerSend {
                 computer_id,
                 session_id: id,
-                text: "go on".into()
+                text: "go on".into(),
+                attachments: Vec::new(),
             }]
         );
         t.sent();

@@ -984,9 +984,17 @@ impl App {
 
     pub(super) fn send_draft(&mut self, w: &Phone) -> Result<()> {
         let text = w.get_draft().trim().to_string();
-        if text.is_empty() || !w.get_online() || w.get_starting() {
+        let has_images = !self.pending_images.is_empty();
+        if (text.is_empty() && !has_images) || !w.get_online() || w.get_starting() {
             return Ok(());
         }
+        let attachments = std::mem::take(&mut self.pending_images);
+        self.sync_pending_images(w);
+        let text = if text.is_empty() && !attachments.is_empty() {
+            "Please inspect the attached image(s).".to_string()
+        } else {
+            text
+        };
         self.keep_draft(w);
         let Some(d) = self.settings.draft.clone() else {
             return Ok(());
@@ -1034,7 +1042,7 @@ impl App {
         self.draft_sent(w)?;
         let mut chat = Chat::new(s, c.workflow, wf_text);
         chat.info.running = true;
-        let msg = chat.start(text.clone());
+        let msg = chat.start_with_attachments(text.clone(), attachments);
         if matches!(msg, ClientMsg::StartPlan { .. }) {
             self.plan_sent = Some((id, text, Some(d)));
         }
@@ -1050,6 +1058,13 @@ impl App {
         if !w.get_online() || !w.get_readonly().is_empty() || self.sending_state.is_some() {
             return Ok(());
         }
+        let attachments = std::mem::take(&mut self.pending_images);
+        self.sync_pending_images(w);
+        let text = if text.trim().is_empty() && !attachments.is_empty() {
+            "Please inspect the attached image(s).".to_string()
+        } else {
+            text
+        };
         let Some(c) = &self.chat else {
             return Ok(());
         };
@@ -1062,7 +1077,7 @@ impl App {
             w.set_problem(NO_SETTINGS.into());
             return Ok(());
         }
-        let msg = c.submit(computer, busy, text.clone());
+        let msg = c.submit_with_attachments(computer, busy, text.clone(), attachments);
         let attach = c.attach();
         if matches!(msg, ClientMsg::StartPlan { .. }) {
             self.plan_sent = Some((id, text, None));
@@ -1191,6 +1206,7 @@ mod tests {
                     name: "Demo".into(),
                     path: "/demo".into(),
                     workflows: vec![],
+                    standalone: false,
                 }],
                 providers: vec![ComputerProvider {
                     provider: Provider::Claude,

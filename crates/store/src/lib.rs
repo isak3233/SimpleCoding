@@ -2722,6 +2722,8 @@ pub(crate) mod tests {
                 edits_only: false,
                 hidden: true,
                 mode: RunMode::Manual,
+                images: Vec::new(),
+                attachments: Vec::new(),
             },
             trusted: false,
             timeout: std::time::Duration::from_secs(60),

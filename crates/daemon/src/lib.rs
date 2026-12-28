@@ -752,6 +752,27 @@ impl Daemon {
         if opts.restrict_approvals && run.mode == RunMode::Auto {
             run.mode = RunMode::Manual;
         }
+        // Normalize standalone chats (outside any project) to a dedicated folder.
+        let is_standalone = run.workdir.trim().is_empty() || run.workdir.trim() == "standalone";
+        if is_standalone {
+            let dir = self
+                .db_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("standalone");
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("Could not create standalone dir: {e}"))?;
+            run.workdir = dir.display().to_string();
+        } else if !run.hidden && !run.edits_only {
+            sc_core::notes::ensure_project_files(Path::new(&run.workdir));
+        }
+        if !run.attachments.is_empty() {
+            let saved = sc_core::attachments::save_attachments(id, &run.attachments)?;
+            for path in saved {
+                run.images.push(path.display().to_string());
+            }
+            run.attachments.clear();
+        }
         let store = sc_store::Store::open(&self.db_path).map_err(|e| e.to_string())?;
         // Utan besked behålls chattens val. En ny chat får det senaste valet.
         if run.continue_on_reset.is_none() && !run.edits_only && !run.hidden {
@@ -1072,6 +1093,7 @@ impl Daemon {
                                 text: sc_core::side::to_main(&reply),
                                 source: sc_core::queue::Source::Side,
                                 id: None,
+                                attachments: Vec::new(),
                             })
                         {
                             eprintln!("Side queue: {e}");
@@ -1901,6 +1923,96 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                                 text,
                             });
                         });
+                    }
+                    ClientMsg::ProjectNotesRead { workdir } => {
+                        let dir = PathBuf::from(&workdir);
+                        let reply = if !dir.is_dir() {
+                            ServerMsg::ProjectNotes {
+                                workdir,
+                                roadmap: String::new(),
+                                fixes: String::new(),
+                                error: Some("Project folder does not exist.".into()),
+                            }
+                        } else {
+                            sc_core::notes::ensure_project_files(&dir);
+                            let read_capped = |name: &str| -> Result<String, String> {
+                                let p = dir.join(name);
+                                match std::fs::read_to_string(&p) {
+                                    Ok(mut text) => {
+                                        if text.len() > sc_core::notes::MAX_BYTES {
+                                            let mut end = sc_core::notes::MAX_BYTES;
+                                            while !text.is_char_boundary(end) {
+                                                end -= 1;
+                                            }
+                                            text.truncate(end);
+                                        }
+                                        Ok(text)
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                        Ok(String::new())
+                                    }
+                                    Err(e) => Err(format!("Could not read {name}: {e}")),
+                                }
+                            };
+                            match (
+                                read_capped(sc_core::notes::ROADMAP_FILE),
+                                read_capped(sc_core::notes::FIXES_FILE),
+                            ) {
+                                (Ok(roadmap), Ok(fixes)) => ServerMsg::ProjectNotes {
+                                    workdir,
+                                    roadmap,
+                                    fixes,
+                                    error: None,
+                                },
+                                (Err(e), _) | (_, Err(e)) => ServerMsg::ProjectNotes {
+                                    workdir,
+                                    roadmap: String::new(),
+                                    fixes: String::new(),
+                                    error: Some(e),
+                                },
+                            }
+                        };
+                        if !send(&mut socket, &reply).await {
+                            break;
+                        }
+                    }
+                    ClientMsg::ProjectNotesWrite {
+                        workdir,
+                        roadmap,
+                        fixes,
+                    } => {
+                        let dir = PathBuf::from(&workdir);
+                        let mut err: Option<String> = None;
+                        if !dir.is_dir() {
+                            err = Some("Project folder does not exist.".into());
+                        } else {
+                            for (name, content) in [
+                                (sc_core::notes::ROADMAP_FILE, roadmap),
+                                (sc_core::notes::FIXES_FILE, fixes),
+                            ] {
+                                if let Some(text) = content {
+                                    if text.len() > sc_core::notes::MAX_BYTES {
+                                        err = Some(format!("{name} exceeds size limit."));
+                                        break;
+                                    }
+                                    if let Err(e) = std::fs::write(dir.join(name), text) {
+                                        err = Some(format!("Could not write {name}: {e}"));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !send(
+                            &mut socket,
+                            &ServerMsg::ProjectNotesSaved {
+                                workdir,
+                                error: err,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                     other => daemon.relay.lock().unwrap().route(peer.id, other),
                 }

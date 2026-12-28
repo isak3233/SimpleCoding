@@ -275,6 +275,12 @@ impl App {
             show_chat(w, &mut c);
         }
         self.chat = Some(c);
+        self.pending_images.clear();
+        self.sync_pending_images(w);
+        self.notes_roadmap.clear();
+        self.notes_fixes.clear();
+        self.notes_status.clear();
+        self.refresh_notes(w);
         self.show_creator(w);
         self.show_delete_rights(w);
         self.show_config(w);

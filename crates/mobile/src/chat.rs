@@ -176,7 +176,17 @@ impl Chat {
             after_seq: self.seq,
         }
     }
+    #[cfg(test)]
     pub fn submit(&self, computer: Option<uuid::Uuid>, busy: bool, text: String) -> ClientMsg {
+        self.submit_with_attachments(computer, busy, text, Vec::new())
+    }
+    pub fn submit_with_attachments(
+        &self,
+        computer: Option<uuid::Uuid>,
+        busy: bool,
+        text: String,
+        attachments: Vec<sc_core::protocol::ImageAttachment>,
+    ) -> ClientMsg {
         let session_id = self.info.session_id;
         let source = sc_core::queue::Source::User;
         match (computer, busy) {
@@ -185,11 +195,13 @@ impl Chat {
                 session_id,
                 text,
                 source,
+                attachments,
             },
             (Some(computer_id), false) => ClientMsg::ComputerSend {
                 computer_id,
                 session_id,
                 text,
+                attachments,
             },
             // Id:t sätts när meddelandet läggs i utkorgen.
             (None, true) => ClientMsg::QueueAdd {
@@ -197,11 +209,19 @@ impl Chat {
                 text,
                 source,
                 id: None,
+                attachments,
             },
-            (None, false) => self.start(text),
+            (None, false) => self.start_with_attachments(text, attachments),
         }
     }
     pub fn start(&self, prompt: String) -> ClientMsg {
+        self.start_with_attachments(prompt, Vec::new())
+    }
+    pub fn start_with_attachments(
+        &self,
+        prompt: String,
+        attachments: Vec<sc_core::protocol::ImageAttachment>,
+    ) -> ClientMsg {
         let s = &self.info;
         let instructions = format_instructions(self.workflow_text.as_deref());
         ClientMsg::start(RunSpec {
@@ -224,6 +244,8 @@ impl Chat {
             },
             // Värden behåller chattens val.
             continue_on_reset: None,
+            images: Vec::new(),
+            attachments,
         })
     }
     fn push(&mut self, role: Role, label: &str, text: String, error: bool, at: i64) {

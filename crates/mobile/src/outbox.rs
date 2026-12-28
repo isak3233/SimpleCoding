@@ -52,6 +52,7 @@ impl App {
             text,
             source,
             id: Some(id),
+            attachments: Vec::new(),
         }))
     }
 
@@ -99,6 +100,7 @@ impl App {
                     text: m.text.clone(),
                     source: m.source,
                     id: Some(m.id),
+                    attachments: Vec::new(),
                 });
             }
         }

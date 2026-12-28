@@ -817,6 +817,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
                 name: p.name.to_string(),
                 path: p.path.to_string(),
                 workflows: vec![],
+                standalone: false,
             })
             .collect(),
         providers: vec![Provider::Claude, Provider::Codex]
@@ -1869,6 +1870,7 @@ fn computer_chats_are_grouped_by_project() -> Result<()> {
         name: name.into(),
         path: path.into(),
         workflows: vec![],
+        standalone: false,
     };
     let host = |id: u128, name: &str, projects| ComputerInfo {
         computer_id: Uuid::from_u128(id),

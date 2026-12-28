@@ -484,6 +484,8 @@ fn helpers_inherit_auto_but_never_plan() {
             edits_only: false,
             hidden: false,
             mode,
+            images: Vec::new(),
+            attachments: Vec::new(),
         };
         let server = server_for(&run, false, Path::new("mcp"), &[], &s.ctx.db).unwrap();
         let env: HashMap<_, _> = server.env.into_iter().collect();
@@ -676,6 +678,8 @@ fn server_for_with_bridge_sets_bridge_env_only_when_provided() {
         edits_only: false,
         hidden: false,
         mode: RunMode::Manual,
+        images: Vec::new(),
+        attachments: Vec::new(),
     };
     let exe = Path::new("simplecoding-mcp");
     setup();
@@ -723,6 +727,8 @@ fn server_for_with_bridge_writes_config_file_only_for_claude() {
             edits_only: false,
             hidden: false,
             mode: RunMode::Manual,
+            images: Vec::new(),
+            attachments: Vec::new(),
         };
         let server = server_for_with_bridge(
             &run,
@@ -939,6 +945,8 @@ fn real_leader_delegates_to_helper() {
         edits_only: false,
         hidden: false,
         mode: Default::default(),
+        images: Vec::new(),
+        attachments: Vec::new(),
     };
     host(db.clone());
     let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/simplecoding-mcp");
@@ -1303,6 +1311,8 @@ fn server_exit_leaves_tasks_and_unclaimed_requests_for_host() {
                     edits_only: false,
                     hidden: true,
                     mode: RunMode::Manual,
+                    images: Vec::new(),
+                    attachments: Vec::new(),
                 },
                 trusted: false,
                 timeout: Duration::from_secs(60),
@@ -1669,6 +1679,8 @@ fn get_task_result_returns_saved_snapshot_while_follow_up_is_running() {
                 edits_only: false,
                 hidden: true,
                 mode: RunMode::Manual,
+                images: Vec::new(),
+                attachments: Vec::new(),
             },
             trusted: false,
             timeout: Duration::from_secs(60),

@@ -9,6 +9,7 @@ mod folders;
 mod helpers;
 #[cfg(target_os = "android")]
 mod installer;
+mod media;
 mod network;
 mod new_chat;
 mod outbox;
@@ -181,12 +182,20 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
 }
 /// The last part of a path, from this computer or from a Windows one.
 fn basename(folder: &str) -> &str {
-    folder
-        .trim_end_matches(['/', '\\'])
+    let trimmed = folder.trim_end_matches(['/', '\\']);
+    if trimmed == "standalone" {
+        return "General";
+    }
+    let last = trimmed
         .rsplit(['/', '\\'])
         .next()
         .filter(|n| !n.is_empty())
-        .unwrap_or(folder)
+        .unwrap_or(folder);
+    if last == "standalone" {
+        "General"
+    } else {
+        last
+    }
 }
 fn can_archive(session_id: Uuid, daemon: &[SessionInfo], computers: &Computers) -> bool {
     daemon.iter().any(|d| d.session_id == session_id)
@@ -810,6 +819,13 @@ struct App {
     delete_asked: Option<Uuid>,
     draft_saved: std::time::Instant,
     push: push::State,
+    pending_images: Vec<sc_core::protocol::ImageAttachment>,
+    notes_roadmap: String,
+    notes_fixes: String,
+    notes_status: String,
+    notes_tab: i32,
+    notes_show_all: bool,
+    notes_busy: bool,
 }
 impl App {
     fn new(settings: Settings, path: PathBuf, runtime: tokio::runtime::Runtime) -> Self {
@@ -854,6 +870,13 @@ impl App {
             delete_asked: None,
             draft_saved: std::time::Instant::now(),
             push: Default::default(),
+            pending_images: Vec::new(),
+            notes_roadmap: String::new(),
+            notes_fixes: String::new(),
+            notes_status: String::new(),
+            notes_tab: 0,
+            notes_show_all: false,
+            notes_busy: false,
         }
     }
     fn cache_path(&self) -> PathBuf {
@@ -1266,6 +1289,10 @@ impl App {
         w.set_sending(false);
         self.sending_state = None;
         w.set_summary_open(false);
+        w.set_notes_open(false);
+        w.set_show_notes_buttons(false);
+        self.pending_images.clear();
+        self.sync_pending_images(w);
         w.set_note("".into());
         w.set_show_note(false);
         w.set_side_working(false);
@@ -1311,6 +1338,12 @@ impl App {
         show_rights(w, &self.computers);
         show_chat(w, &mut c);
         self.chat = Some(c);
+        self.pending_images.clear();
+        self.sync_pending_images(w);
+        self.notes_roadmap.clear();
+        self.notes_fixes.clear();
+        self.notes_status.clear();
+        self.refresh_notes(w);
         self.show_creator(w);
         self.show_delete_rights(w);
         self.show_config(w);
@@ -1463,7 +1496,103 @@ impl App {
         }
         self.presence(w, hosts);
     }
+    pub(crate) fn sync_pending_images(&self, w: &Phone) {
+        let names: Vec<SharedString> = self
+            .pending_images
+            .iter()
+            .map(|a| SharedString::from(a.name.as_str()))
+            .collect();
+        w.set_pending_images(ModelRc::from(names.as_slice()));
+    }
+
+    pub(crate) fn show_notes(&self, w: &Phone) {
+        let r = sc_core::notes::open_count(&self.notes_roadmap);
+        let f = sc_core::notes::open_count(&self.notes_fixes);
+        w.set_roadmap_open_count(r as i32);
+        w.set_fixes_open_count(f as i32);
+        w.set_notes_tab(self.notes_tab);
+        w.set_notes_show_all(self.notes_show_all);
+        w.set_notes_busy(self.notes_busy);
+        w.set_notes_status(self.notes_status.as_str().into());
+        let raw = if self.notes_tab == 0 {
+            self.notes_roadmap.as_str()
+        } else {
+            self.notes_fixes.as_str()
+        };
+        let text = if self.notes_show_all {
+            raw.to_string()
+        } else {
+            sc_core::notes::open_markdown(raw)
+        };
+        let blocks: Vec<MdBlock> = render::blocks(&text);
+        w.set_notes_blocks(ModelRc::from(blocks.as_slice()));
+    }
+
+    pub(crate) fn refresh_notes(&mut self, w: &Phone) {
+        let Some(c) = &self.chat else {
+            w.set_show_notes_buttons(false);
+            return;
+        };
+        if c.helper.is_some()
+            || c.info.workdir.trim().is_empty()
+            || basename(&c.info.workdir) == "General"
+        {
+            w.set_show_notes_buttons(false);
+            return;
+        }
+        w.set_show_notes_buttons(true);
+        if !w.get_online() {
+            return;
+        }
+        self.notes_busy = true;
+        self.notes_status.clear();
+        self.show_notes(w);
+        let msg = if let Some(computer_id) = self.computers.current {
+            ClientMsg::ComputerNotesRead {
+                computer_id,
+                session_id: c.info.session_id,
+            }
+        } else {
+            ClientMsg::ProjectNotesRead {
+                workdir: c.info.workdir.clone(),
+            }
+        };
+        self.send(msg);
+    }
+
     fn poll(&mut self, w: &Phone) {
+        if let Some(text) = media::take_voice() {
+            let cur = w.get_draft().to_string();
+            let next = if cur.trim().is_empty() {
+                text
+            } else {
+                format!("{} {text}", cur.trim_end())
+            };
+            w.set_draft(next.into());
+        }
+        if let Some((path, name, mime)) = media::take_image() {
+            let read = fs::read(&path);
+            let _ = fs::remove_file(&path);
+            match read {
+                Ok(bytes) => {
+                    if self.pending_images.len() < sc_core::attachments::MAX_IMAGES_PER_MESSAGE {
+                        match sc_core::attachments::encode_image_bytes(name, mime, &bytes) {
+                            Ok(att) => {
+                                self.pending_images.push(att);
+                                self.sync_pending_images(w);
+                            }
+                            Err(e) => w.set_problem(e.into()),
+                        }
+                    } else {
+                        w.set_problem("Max 4 images per message.".into());
+                    }
+                }
+                Err(e) => w.set_problem(format!("Could not read image: {e}").into()),
+            }
+        }
+        if let Some(err) = media::take_error() {
+            w.set_problem(err.into());
+        }
         if self
             .toast
             .as_ref()
@@ -1787,6 +1916,28 @@ impl App {
                     self.vm_models = catalog;
                     self.show_config(w);
                 }
+                Update::Data(ServerMsg::ProjectNotes {
+                    roadmap,
+                    fixes,
+                    error,
+                    ..
+                }) => {
+                    self.notes_busy = false;
+                    self.notes_roadmap = roadmap;
+                    self.notes_fixes = fixes;
+                    self.notes_status = error.unwrap_or_default();
+                    self.show_notes(w);
+                }
+                Update::Data(ServerMsg::ProjectNotesSaved { .. }) => {}
+                Update::Data(ServerMsg::Error { message })
+                    if message.contains("unknown variant `project_notes_read`")
+                        || message.contains("unknown variant `computer_notes_read`") =>
+                {
+                    self.notes_busy = false;
+                    self.notes_status =
+                        "Update the VM daemon to view ROADMAP.md and FIXES.md.".into();
+                    self.show_notes(w);
+                }
                 Update::Data(ServerMsg::SettingsSaved { session_id }) => {
                     if let Err(e) = self.settings_saved(session_id) {
                         w.set_problem(e.to_string().into());
@@ -2052,6 +2203,7 @@ fn android_main(app: slint::android::AndroidApp) {
         .expect("Private storage unavailable");
     camera::init(app.clone());
     push::init(app.clone());
+    media::init(app.clone());
     slint::android::init_with_event_listener(app, |event| {
         if matches!(event, PollEvent::Main(MainEvent::Resume { .. })) {
             RESUMED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2454,6 +2606,48 @@ pub fn run(dir: PathBuf) -> Result<()> {
             a.summarize(ui)?;
         }
     });
+    callback!(on_open_notes_tab, |a, ui, tab| {
+        a.notes_tab = if tab == 1 { 1 } else { 0 };
+        ui.set_notes_open(true);
+        a.refresh_notes(ui);
+    });
+    callback!(on_select_notes_tab, |a, ui, tab| {
+        a.notes_tab = if tab == 1 { 1 } else { 0 };
+        a.show_notes(ui);
+    });
+    callback!(on_toggle_notes_show_all, |a, ui, all| {
+        a.notes_show_all = all;
+        a.show_notes(ui);
+    });
+    callback!(on_refresh_notes, |a, ui| {
+        a.refresh_notes(ui);
+    });
+    callback!(on_pick_image, |_a, ui| {
+        if let Err(e) = media::start_image_pick() {
+            ui.set_problem(e.into());
+        }
+    });
+    callback!(on_remove_image, |a, ui, idx| {
+        let i = idx.max(0) as usize;
+        if i < a.pending_images.len() {
+            a.pending_images.remove(i);
+            a.sync_pending_images(ui);
+        }
+    });
+    callback!(on_start_voice, |_a, ui| {
+        if let Err(e) = media::start_voice() {
+            ui.set_problem(e.into());
+        }
+    });
+    callback!(on_new_standalone_vm_chat, |a, ui| {
+        let place = compose::Place {
+            computer: None,
+            project: None,
+            path: "standalone".into(),
+            name: "General".into(),
+        };
+        a.place_chosen(ui, place)?;
+    });
     callback!(on_side_note, |a, ui| {
         let note = ui.get_note();
         if a.computers.current.is_none()
@@ -2543,9 +2737,13 @@ pub fn run(dir: PathBuf) -> Result<()> {
     });
     callback!(on_send, |a, ui| {
         let prompt = ui.get_draft();
+        let has_images = !a.pending_images.is_empty();
         if a.drafting {
             a.send_draft(ui)?;
-        } else if !prompt.trim().is_empty() && ui.get_online() && a.sending_state.is_none() {
+        } else if (!prompt.trim().is_empty() || has_images)
+            && ui.get_online()
+            && a.sending_state.is_none()
+        {
             a.send_text(ui, prompt.to_string())?;
             if a.sending_state.is_some() {
                 ui.set_draft("".into());

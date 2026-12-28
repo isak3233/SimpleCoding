@@ -62,6 +62,7 @@ pub fn capabilities(
                 name: p.name.clone(),
                 path: p.path.clone(),
                 workflows: workflows(crate::workflow::list(None, Some(p.path.as_ref()))),
+                standalone: sc_core::is_standalone_project(p.id, &p.target),
             })
             .collect(),
         providers: Provider::ALL
@@ -385,12 +386,18 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
-    Open { helpers: bool },
-    Enqueue(String, sc_core::queue::Source),
+    Open {
+        helpers: bool,
+    },
+    Enqueue(
+        String,
+        sc_core::queue::Source,
+        Vec<sc_core::protocol::ImageAttachment>,
+    ),
     Remove(Uuid),
     SendNow(Uuid),
     Answer(sc_core::ApprovalAnswer),
-    Send(String),
+    Send(String, Vec<sc_core::protocol::ImageAttachment>),
     Cancel,
     Archive(bool),
     Delete,
@@ -408,7 +415,12 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             session_id,
             text,
             source,
-        } => (request_id, session_id, Action::Enqueue(text, source)),
+            attachments,
+        } => (
+            request_id,
+            session_id,
+            Action::Enqueue(text, source, attachments),
+        ),
         ServerMsg::ComputerQueueRemove {
             request_id,
             session_id,
@@ -437,7 +449,12 @@ pub fn request(msg: ServerMsg) -> Option<(Uuid, Uuid, Action)> {
             request_id,
             session_id,
             text,
-        } => (request_id, session_id, Action::Send(text.trim().to_owned())),
+            attachments,
+        } => (
+            request_id,
+            session_id,
+            Action::Send(text.trim().to_owned(), attachments),
+        ),
         ServerMsg::ComputerCancel {
             request_id,
             session_id,
@@ -493,8 +510,10 @@ pub fn validate(
         {
             Ok(())
         }
-        Action::Send(text) if text.trim().is_empty() => Err("Empty message"),
-        Action::Send(_) | Action::Enqueue(..) | Action::SendNow(_)
+        Action::Send(text, attachments) if text.trim().is_empty() && attachments.is_empty() => {
+            Err("Empty message")
+        }
+        Action::Send(..) | Action::Enqueue(..) | Action::SendNow(_)
             if (session.yolo || running_yolo) && !config.allow_phone_yolo =>
         {
             Err(YOLO_OFF)
@@ -711,6 +730,8 @@ pub fn turn(session: &Session, prompt: String, instructions: String) -> RunSpec 
             RunMode::Manual
         },
         continue_on_reset: Some(session.continue_on_reset),
+        images: Vec::new(),
+        attachments: Vec::new(),
     }
 }
 
@@ -798,6 +819,7 @@ mod tests {
                 path: p.path.clone(),
                 name: p.name.clone(),
                 workflows: vec![],
+                standalone: false,
             }],
             providers: vec![ComputerProvider {
                 provider: Provider::Claude,
@@ -911,10 +933,10 @@ mod tests {
         let config = Default::default();
         let validate =
             |s: Option<&Session>, action: &Action| validate(s, true, false, false, action, &config);
-        let send = Action::Send("hello".into());
+        let send = Action::Send("hello".into(), Vec::new());
         assert!(validate(None, &send).is_err());
         assert!(validate(Some(&s), &send).is_ok());
-        assert!(validate(Some(&s), &Action::Send(" ".into())).is_err());
+        assert!(validate(Some(&s), &Action::Send(" ".into(), Vec::new())).is_err());
         for action in [
             &send,
             &Action::Open { helpers: true },
@@ -984,9 +1006,9 @@ mod tests {
         let mut s = Session::new(&Project::new(".", Target::Local), Provider::Claude);
         let mut config = sc_core::config::Config::default();
         let sends = [
-            Action::Send("rm".into()),
-            Action::Enqueue("rm".into(), sc_core::queue::Source::User),
-            Action::Enqueue("rm".into(), sc_core::queue::Source::Side),
+            Action::Send("rm".into(), Vec::new()),
+            Action::Enqueue("rm".into(), sc_core::queue::Source::User, Vec::new()),
+            Action::Enqueue("rm".into(), sc_core::queue::Source::Side, Vec::new()),
             Action::SendNow(Uuid::nil()),
         ];
         for action in &sends {
@@ -1088,7 +1110,7 @@ mod tests {
                 config,
             )
         };
-        let send = Action::Send("hello".into());
+        let send = Action::Send("hello".into(), Vec::new());
         let open = Action::Open { helpers: false };
         let model = Action::Settings(ChatSettings {
             model: Some("gpt-5".into()),

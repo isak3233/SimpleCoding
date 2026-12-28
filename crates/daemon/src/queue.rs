@@ -121,6 +121,8 @@ impl EventLog {
                 hidden: false,
                 mode: RunMode::Manual,
                 continue_on_reset: None,
+                images: Vec::new(),
+                attachments: Vec::new(),
             }
         };
         spec.yolo |= yolo;
@@ -426,13 +428,30 @@ impl Daemon {
                 text,
                 source,
                 id: chosen,
+                attachments,
                 ..
-            } if !text.trim().is_empty() => {
+            } if !text.trim().is_empty() || !attachments.is_empty() => {
                 let key = chosen.unwrap_or_else(Uuid::new_v4);
                 if chosen.is_some() && self.log.lock().unwrap().was_received(key)? {
                     // Redan mottaget: svara med kön, så att klienten slutar skicka.
                     return self.save(id, q);
                 }
+                let text = if attachments.is_empty() {
+                    text
+                } else {
+                    let saved = sc_core::attachments::save_attachments(id, &attachments)
+                        .map_err(anyhow::Error::msg)?;
+                    let list = saved
+                        .iter()
+                        .map(|p| format!("- {}", p.display()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if text.trim().is_empty() {
+                        format!("[Attached image(s):\n{list}]")
+                    } else {
+                        format!("[Attached image(s):\n{list}]\n\n{text}")
+                    }
+                };
                 q.add_with_id(key, text, source);
                 if chosen.is_some() {
                     self.log.lock().unwrap().accept(id, key, &q)?;

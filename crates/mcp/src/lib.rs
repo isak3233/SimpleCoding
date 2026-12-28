@@ -1003,6 +1003,8 @@ impl Server {
             instructions: None,
             edits_only: false,
             hidden: true,
+            images: Vec::new(),
+            attachments: Vec::new(),
             mode: self.ctx.mode,
         };
         // Samma kontroller som körningen gör, så att ledaren får felet direkt.

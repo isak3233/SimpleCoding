@@ -73,6 +73,70 @@ impl RunHandle {
         self.write(serde_json::json!({"type":"user","message":{"role":"user","content":text}}))
     }
 
+    pub fn inject_with_images(&self, text: &str, images: &[String]) -> bool {
+        if images.is_empty() {
+            return self.inject(text);
+        }
+        let mut blocks = Vec::new();
+        let mut fallback_paths = Vec::new();
+        for path in images {
+            let p = Path::new(path);
+            match sc_core::attachments::read_image_file(p) {
+                Ok(att) => blocks.push(serde_json::json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": att.mime,
+                        "data": att.data_base64,
+                    }
+                })),
+                Err(_) => fallback_paths.push(path.as_str()),
+            }
+        }
+        if blocks.is_empty() {
+            let note = format!(
+                "[Attached image(s) — inspect with Read:\n{}]",
+                images
+                    .iter()
+                    .map(|p| format!("- {p}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let combined = if text.trim().is_empty() {
+                note
+            } else {
+                format!("{note}\n\n{text}")
+            };
+            return self.inject(&combined);
+        }
+        let mut prompt_text = text.to_string();
+        if !fallback_paths.is_empty() {
+            let note = format!(
+                "[Additional image(s) — inspect with Read:\n{}]",
+                fallback_paths
+                    .iter()
+                    .map(|p| format!("- {p}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            prompt_text = if prompt_text.trim().is_empty() {
+                note
+            } else {
+                format!("{note}\n\n{prompt_text}")
+            };
+        }
+        if !prompt_text.is_empty() {
+            blocks.push(serde_json::json!({
+                "type": "text",
+                "text": prompt_text,
+            }));
+        }
+        self.write(serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": blocks }
+        }))
+    }
+
     /// Lägger in ett köat meddelande i turen, som läser det mellan två steg.
     /// `RunOutput::Delivered(id)` kommer när det är läst. Kommer det inte före
     /// `RunOutput::Exit` har turen aldrig sett meddelandet.
@@ -277,13 +341,14 @@ pub fn spawn(
     parser: Box<dyn EventParser>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
-    spawn_input(cmd, parser, Permissions::default(), None, None, sink)
+    spawn_input(cmd, parser, Permissions::default(), None, &[], None, sink)
 }
 pub(crate) fn spawn_input(
     mut cmd: Command,
     mut parser: Box<dyn EventParser>,
     permissions: Permissions,
     prompt: Option<&str>,
+    images: &[String],
     plan: Option<PlanRun>,
     sink: impl FnMut(RunOutput) + Send + 'static,
 ) -> std::io::Result<RunHandle> {
@@ -315,7 +380,7 @@ pub(crate) fn spawn_input(
     };
 
     if let Some(text) = prompt
-        && !handle.inject(text)
+        && !handle.inject_with_images(text, images)
     {
         handle.cancel();
         let _ = child.lock().unwrap().take().unwrap().wait();

@@ -270,6 +270,7 @@ mod tests {
             text: "later".into(),
             source: Source::User,
             id: None,
+            attachments: Vec::new(),
         };
         let Some(ClientMsg::QueueAdd { id: Some(key), .. }) = a.keep_queued(&w, add).unwrap()
         else {
