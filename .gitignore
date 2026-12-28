@@ -9,3 +9,7 @@ config.toml
 /android/build/
 /android/app/build/
 /android/local.properties
+/ROADMAP.md
+/FIXES.md
+/docs/*-PLAN.md
+/docs/UX-REVIEW.md
