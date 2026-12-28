@@ -17,6 +17,7 @@ pub struct Recording {
 
 pub enum StartResult {
     Recording(Recording),
+    #[cfg_attr(not(windows), allow(dead_code))]
     NativeTriggered(&'static str),
     Unavailable(String),
 }

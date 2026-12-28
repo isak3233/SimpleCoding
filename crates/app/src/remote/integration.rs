@@ -284,7 +284,7 @@ fn computer_host() {
                     ),
                 },
             );
-            (request_id, s.id, Action::Send(chat.text))
+            (request_id, s.id, Action::Send(chat.text, Vec::new()))
         } else if let Some(req) = relay::request(msg) {
             req
         } else {
@@ -311,7 +311,7 @@ fn computer_host() {
         relay.watch(id);
         match action {
             Action::Open { .. } => send(&mut ws, relay::history(request_id, &s, &transcript)),
-            Action::Send(text) => {
+            Action::Send(text, _) => {
                 store.add_message(&transcript.prompt(None, &text)).unwrap();
                 send(
                     &mut ws,
