@@ -1,3 +1,14 @@
+# SimpleCoding v0.31.0: pushnotiser från datorn, Antigravity-effort och Plan mode överallt
+
+Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
+- **Pushnotiser för datorchattar:** datorappen meddelar daemonen när en lokal chatt ber om godkännande, har en plan klar, blir färdig eller misslyckas. Femminutersregeln gäller som för VM-chattar, besvarade frågor skickar ingen notis och ett tryck öppnar datorns chatt i telefonen.
+- **Antigravity modell och effort uppdelade:** `agy models` delas upp i basmodell och effort per modell (t.ex. inget `--effort` för Orchestrator-modeller och `xhigh`/`max` klampas per modell). Inkompatibel effort rensas automatiskt vid modellbyte på dator och mobil.
+- **Plan, Manual och Auto på alla agenter:** Codex stödjer nu också Plan mode (read-only sandbox utan MCP-delegering), precis som Claude och Antigravity.
+- **Antigravity Orchestrator i chatten:** `exit_plan_mode` visas som vanligt chattmeddelande i stället för ett verktygsblock, `update_steps` visas som korta steguppdateringar (`→`, `✓`, `✗`) och huvudchattar ber Antigravity om korta lägesuppdateringar under flerstegsarbete.
+Testat med enhetstester och låtsasagenter. Ej verifierat: riktig VM och riktig Firebase-leverans. På VM:en krävs daemon v0.31.0 för datorpush och den nya modellkatalogen.
+
+---
+
 # SimpleCoding v0.30.1: rättningar för hjälpare som överlever ledarens tur
 
 Senast uppdaterad 2026-12-27. Kod: Antigravity. Granskning: Codex, Antigravity och Opus.
