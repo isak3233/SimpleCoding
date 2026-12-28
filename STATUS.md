@@ -1,3 +1,15 @@
+# SimpleCoding v0.32.0: bilder, röstinmatning, fristående chattar och synkad Roadmap/Fixes
+
+Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
+- **Bilduppladdning (dator & mobil):** välj bilder (`Image`/`Img`) eller klistra in från urklipp (`Paste` på datorn) och skicka upp till 4 bilder per meddelande (även bild-only och i kö) till Claude, Codex (`--image=`) och Antigravity (`--add-dir=`).
+- **Röst-till-text:** `Mic`/`Stop mic`-knapp på datorn (lokal `whisper-cli`/`whisper` eller `SIMPLECODING_STT_CMD`, med Windows `Win+H`-fallback) och `Mic`-knapp i Android-appen via `MediaActivity.java` (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`).
+- **Fristående chattar utanför projekt:** *New chat* bredvid *Add project* på datorn och *General chat (no project)* i mobilen öppnar chattar under *General* (`standalone`) utan projektmapp.
+- **Auto-skapad & auto-synkad `ROADMAP.md`/`FIXES.md`:** skapas automatiskt i vanliga projekt (utan att skriva över befintliga filer) och trevägssynkas mellan dator och VM för matchande projektnamn utan GitHub.
+- **Direktknappar för öppna punkter (dator & mobil):** separata `Roadmap (N)`- och `Fixes (M)`-knappar som som standard visar endast oavslutade (`- [ ]`) punkter, med *Show completed*-växel och *Refresh*.
+Testat med enhetstester, `fmt` och `clippy` (508 tester passerade; 5 kända Windows-host-test). På VM:en rekommenderas daemon v0.32.0 för bildbilagor, `standalone`-mapp och notes-synk.
+
+---
+
 # SimpleCoding v0.31.2: Roadmap & Fixes-vy samt normaliserad Antigravity-effort
 
 Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
