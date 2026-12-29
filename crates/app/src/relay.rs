@@ -732,6 +732,7 @@ pub fn turn(session: &Session, prompt: String, instructions: String) -> RunSpec 
         continue_on_reset: Some(session.continue_on_reset),
         images: Vec::new(),
         attachments: Vec::new(),
+        account: session.account.clone(),
     }
 }
 

@@ -79,6 +79,7 @@ export component TableView inherits VerticalLayout {
     in property <bool> selectable: false;
     in property <bool> pan-enabled: false;
     in property <bool> interactive-scrollbar: false;
+    callback link-clicked(string);
 
     private property <int> cols: rows.length > 0 ? rows[0].cells.length : 0;
     private property <length> inner-width: max(0px, frame.width - 2px);
@@ -148,6 +149,7 @@ export component TableView inherits VerticalLayout {
                                         default-font-size: root.font-size;
                                         link-color: root.link;
                                         selectable: root.selectable;
+                                        link-clicked(url) => { root.link-clicked(url); }
                                         horizontal-alignment: cell.align == 1 ? TextHorizontalAlignment.center
                                             : cell.align == 2 ? TextHorizontalAlignment.right
                                             : TextHorizontalAlignment.left;

@@ -1,12 +1,74 @@
 use crate::{App, CliRow, app::post, vm_setup};
 use sc_adapters::{discover, process::clean_env};
-use sc_core::{Provider as P, config::RemoteTarget};
+use sc_core::{
+    Provider as P,
+    config::{AgentAccount, RemoteTarget},
+};
 use slint::{ModelRc, VecModel};
 use std::process::Command;
 
 const PATH: &str = r#"export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "#;
 const NODE: &str =
     "Node.js and npm are required. Install both from https://nodejs.org and restart SimpleCoding.";
+
+#[derive(Clone, Debug)]
+struct AccountSlot {
+    provider: P,
+    account_id: Option<String>,
+    label: String,
+    removable: bool,
+}
+
+fn slots_for_target(app: &App, t: Option<&RemoteTarget>) -> Vec<AccountSlot> {
+    let target_name = t.map(|t| t.name.as_str());
+    let mut out: Vec<AccountSlot> = P::ALL
+        .into_iter()
+        .map(|p| AccountSlot {
+            provider: p,
+            account_id: None,
+            label: p.label().into(),
+            removable: false,
+        })
+        .collect();
+    for acc in &app.config.accounts {
+        if acc.target.as_deref() == target_name {
+            out.push(AccountSlot {
+                provider: acc.provider,
+                account_id: Some(acc.id.clone()),
+                label: format!("{} · {}", acc.provider.label(), acc.label),
+                removable: true,
+            });
+        }
+    }
+    out
+}
+
+fn local_env(p: P, account_id: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    let Some(id) = account_id else {
+        return Ok(Vec::new());
+    };
+    let dir = sc_core::config::account_dir(&sc_core::data_dir(), p, id)
+        .ok_or_else(|| format!("Invalid account id: {id}"))?;
+    let _ = sc_core::private::create_dir(&dir);
+    Ok(sc_core::config::account_env(p, &dir))
+}
+
+fn remote_env_prefix(p: P, account_id: Option<&str>) -> Result<String, String> {
+    let Some(id) = account_id else {
+        return Ok(String::new());
+    };
+    if !sc_core::config::valid_account_slug(id) {
+        return Err(format!("Invalid account id: {id}"));
+    }
+    let dir = format!("$HOME/.local/share/simplecoding/accounts/{}/{id}", p.id());
+    Ok(match p {
+        P::Claude => format!("mkdir -p {dir}; CLAUDE_CONFIG_DIR={dir} "),
+        P::Codex => format!("mkdir -p {dir}; CODEX_HOME={dir} "),
+        P::Antigravity => format!(
+            "mkdir -p {dir}/.config {dir}/.local/share; HOME={dir} XDG_CONFIG_HOME={dir}/.config XDG_DATA_HOME={dir}/.local/share "
+        ),
+    })
+}
 
 fn installer(p: P, windows: bool) -> String {
     let base = match p {
@@ -80,8 +142,6 @@ fn install(p: P, t: Option<&RemoteTarget>) -> Result<String, String> {
 }
 
 /// Skalrad som skriver `authenticated` om CLI:t själv säger att man är inloggad.
-/// Filkontroller räcker inte: agy sparar token i nyckelringen på Windows/macOS, och en
-/// gammal credentials-fil kan finnas kvar efter utloggning.
 fn login_check(p: P) -> &'static str {
     match p {
         P::Claude => {
@@ -92,61 +152,136 @@ fn login_check(p: P) -> &'static str {
     }
 }
 
-fn logged_in_locally(p: P, program: &discover::Program) -> bool {
+fn logout_args(p: P) -> &'static [&'static str] {
     match p {
-        P::Claude => discover::output(program, &["auth", "status"], 15)
-            .is_some_and(|s| s.replace(' ', "").contains("\"loggedIn\":true")),
-        P::Codex => discover::succeeds(program, &["login", "status"], 15) == Some(true),
-        P::Antigravity => discover::succeeds(program, &["login", "--status"], 20) == Some(true),
+        P::Claude => &["auth", "logout"],
+        P::Codex => &["logout"],
+        P::Antigravity => &["logout"],
     }
 }
 
-fn probe(p: P, t: Option<&RemoteTarget>) -> Result<(Option<String>, bool), String> {
+fn logout_cmd(p: P) -> &'static str {
+    match p {
+        P::Claude => "claude auth logout",
+        P::Codex => "codex logout",
+        P::Antigravity => "agy logout",
+    }
+}
+
+fn parse_agy_email(text: &str) -> Option<String> {
+    let rest = text.split("Signed in as ").nth(1)?;
+    let email = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(['.', ',', ')']);
+    (!email.is_empty()).then(|| email.to_string())
+}
+
+fn logged_in_locally(
+    p: P,
+    program: &discover::Program,
+    env: &[(String, String)],
+) -> (bool, Option<String>) {
+    match p {
+        P::Claude => {
+            let ok = discover::output_with_env(program, &["auth", "status"], env, 15)
+                .is_some_and(|s| s.replace(' ', "").contains("\"loggedIn\":true"));
+            (ok, None)
+        }
+        P::Codex => (
+            discover::succeeds_with_env(program, &["login", "status"], env, 15) == Some(true),
+            None,
+        ),
+        P::Antigravity => {
+            if let Some(out) = discover::output_with_env(program, &["login", "--status"], env, 20) {
+                (true, parse_agy_email(&out))
+            } else {
+                (false, None)
+            }
+        }
+    }
+}
+
+type ProbeResult = Result<(Option<String>, bool, Option<String>), String>;
+
+fn probe(p: P, account_id: Option<&str>, t: Option<&RemoteTarget>) -> ProbeResult {
     if let Some(t) = t {
         let cli = p.program();
+        let env_prefix = remote_env_prefix(p, account_id)?;
         let out = vm_setup::ssh(
             t,
             &format!(
-                "{PATH}command -v {cli} >/dev/null || exit 0\n{cli} --version || exit 1\n{}",
+                "{PATH}command -v {cli} >/dev/null || exit 0\n{cli} --version || exit 1\n{env_prefix}{}",
                 login_check(p)
             ),
         )?;
+        let email = if p == P::Antigravity {
+            parse_agy_email(&out)
+        } else {
+            None
+        };
         return Ok((
             out.lines().next().map(str::to_owned),
             out.lines().last() == Some("authenticated"),
+            email,
         ));
     }
     let Some(program) = discover::find(p.program()) else {
-        return Ok((None, false));
+        return Ok((None, false, None));
     };
     let version = discover::version(&program).ok_or("Version check failed")?;
-    Ok((Some(version), logged_in_locally(p, &program)))
+    let env = local_env(p, account_id)?;
+    let (ok, email) = logged_in_locally(p, &program, &env);
+    Ok((Some(version), ok, email))
 }
 
-fn row(p: P, result: Result<(Option<String>, bool), String>) -> CliRow {
+fn row(
+    slot: &AccountSlot,
+    result: ProbeResult,
+    default_agy_email: Option<&str>,
+    local: bool,
+) -> CliRow {
     let mut r = CliRow {
-        name: p.label().into(),
+        name: slot.label.as_str().into(),
+        account_id: slot.account_id.clone().unwrap_or_default().into(),
+        provider_index: slot.provider.index() as i32,
+        removable: slot.removable,
         ..Default::default()
     };
     r.detail = match result {
         Err(e) => e,
-        Ok((None, _)) => {
+        Ok((None, _, _)) => {
             r.missing = true;
             "Not installed".into()
         }
-        Ok((Some(_), false)) => {
+        Ok((Some(_), false, _)) => {
             r.login = true;
             "Not logged in".into()
         }
-        Ok((Some(v), true)) => {
+        Ok((Some(v), true, email)) => {
             r.ok = true;
-            format!(
-                "Installed v{}",
-                v.trim_start_matches(|c: char| !c.is_ascii_digit())
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(&v)
-            )
+            r.logout = true;
+            let ver = v
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .split_whitespace()
+                .next()
+                .unwrap_or(&v);
+            if local
+                && slot.provider == P::Antigravity
+                && slot.account_id.is_some()
+                && cfg!(any(windows, target_os = "macos"))
+                && email.is_some()
+                && email.as_deref() == default_agy_email
+            {
+                format!(
+                    "Shared OS keyring ({}) — use a VM target or Log out to switch",
+                    email.as_deref().unwrap_or("")
+                )
+            } else if let Some(em) = email {
+                format!("Installed v{ver} · {em}")
+            } else {
+                format!("Installed v{ver}")
+            }
         }
     }
     .into();
@@ -160,12 +295,17 @@ fn target(app: &App) -> Option<RemoteTarget> {
         .cloned()
 }
 
-pub fn refresh(app: &App, installing: Option<P>) {
-    let w = &app.window;
-    if w.get_agent_busy() {
+pub fn refresh(app: &mut App, installing: Option<P>) {
+    if app.window.get_agent_busy() {
         return;
     }
     let t = target(app);
+    let slots = slots_for_target(app, t.as_ref());
+    app.cli_slots = slots
+        .iter()
+        .map(|s| (s.provider, s.account_id.clone()))
+        .collect();
+    let w = &app.window;
     w.set_agent_busy(true);
     w.set_needs_node(false);
     w.set_agent_message(installing.map_or_else(
@@ -186,7 +326,16 @@ pub fn refresh(app: &App, installing: Option<P>) {
                 ),
             })
             .unwrap_or_default();
-        let results = P::ALL.map(|p| probe(p, t.as_ref()));
+        let results: Vec<ProbeResult> = slots
+            .iter()
+            .map(|s| probe(s.provider, s.account_id.as_deref(), t.as_ref()))
+            .collect();
+        let default_agy_email = slots
+            .iter()
+            .zip(results.iter())
+            .find(|(s, _)| s.provider == P::Antigravity && s.account_id.is_none())
+            .and_then(|(_, r)| r.as_ref().ok().and_then(|(_, _, e)| e.clone()));
+        let is_local = t.is_none();
         post(move |a| {
             let w = &a.window;
             w.set_agent_busy(false);
@@ -201,10 +350,10 @@ pub fn refresh(app: &App, installing: Option<P>) {
             w.set_needs_node(message.contains("https://nodejs.org"));
             w.set_agent_message(message.into());
             w.set_cli_rows(ModelRc::new(VecModel::from(
-                P::ALL
-                    .into_iter()
+                slots
+                    .iter()
                     .zip(results)
-                    .map(|(p, r)| row(p, r))
+                    .map(|(s, r)| row(s, r, default_agy_email.as_deref(), is_local))
                     .collect::<Vec<_>>(),
             )));
         });
@@ -221,26 +370,54 @@ fn quote(s: &str) -> Result<String, String> {
         Ok(format!("'{}'", s.replace('\'', "'\"'\"'")))
     }
 }
-fn login(p: P, t: Option<&RemoteTarget>) -> Result<String, String> {
-    let cmd = match p {
+
+fn login_cmd_for(
+    p: P,
+    account_id: Option<&str>,
+    t: Option<&RemoteTarget>,
+) -> Result<String, String> {
+    let base_cmd = match p {
         P::Claude => "claude auth login",
         P::Codex => "codex login",
         P::Antigravity => "agy login",
     };
-    let Some(t) = t else { return Ok(cmd.into()) };
-    vm_setup::command(t)?;
-    let key = match &t.identity_file {
-        Some(k) => format!(" -i {}", quote(k)?),
-        None => String::new(),
+    if let Some(t) = t {
+        vm_setup::command(t)?;
+        let key = match &t.identity_file {
+            Some(k) => format!(" -i {}", quote(k)?),
+            None => String::new(),
+        };
+        let env_prefix = remote_env_prefix(p, account_id)?;
+        return Ok(format!(
+            "ssh -t{key} -- {} {}",
+            quote(&t.ssh_host)?,
+            quote(&format!(
+                "PATH=$HOME/.local/bin:$HOME/.npm-global/bin:$PATH {env_prefix}{base_cmd}"
+            ))?
+        ));
+    }
+    let Some(id) = account_id else {
+        return Ok(base_cmd.into());
     };
-    Ok(format!(
-        "ssh -t{key} -- {} {}",
-        quote(&t.ssh_host)?,
-        quote(&format!(
-            "PATH=$HOME/.local/bin:$HOME/.npm-global/bin:$PATH {cmd}"
-        ))?
-    ))
+    let dir = sc_core::config::account_dir(&sc_core::data_dir(), p, id)
+        .ok_or_else(|| format!("Invalid account id: {id}"))?;
+    let _ = sc_core::private::create_dir(&dir);
+    let env = sc_core::config::account_env(p, &dir);
+    if cfg!(windows) {
+        let sets: Vec<String> = env
+            .iter()
+            .map(|(k, v)| format!(r#"set "{k}={v}""#))
+            .collect();
+        Ok(format!("{} && {base_cmd}", sets.join(" && ")))
+    } else {
+        let sets: Vec<String> = env
+            .iter()
+            .map(|(k, v)| format!("{k}='{}'", v.replace('\'', "'\"'\"'")))
+            .collect();
+        Ok(format!("{} {base_cmd}", sets.join(" ")))
+    }
 }
+
 // Keep the Linux selection alive until another application pastes.
 thread_local! {
     static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> = const {std::cell::RefCell::new(None)};
@@ -298,8 +475,10 @@ pub fn copy_text(text: String) -> Result<(), String> {
 }
 
 pub fn action(a: &App, i: i32, copy: bool) {
-    let p = P::ALL[i as usize];
-    let result = login(p, target(a).as_ref()).and_then(|cmd| {
+    let Some((p, account_id)) = a.cli_slots.get(i.max(0) as usize).cloned() else {
+        return;
+    };
+    let result = login_cmd_for(p, account_id.as_deref(), target(a).as_ref()).and_then(|cmd| {
         if copy {
             copy_text(cmd)?;
             Ok(String::from("Command copied. Paste it in a terminal."))
@@ -312,9 +491,131 @@ pub fn action(a: &App, i: i32, copy: bool) {
         .set_agent_message(result.unwrap_or_else(|e| e).into());
 }
 
+pub fn install_row(a: &mut App, i: i32) {
+    if let Some((p, _)) = a.cli_slots.get(i.max(0) as usize).cloned() {
+        refresh(a, Some(p));
+    }
+}
+
+fn run_logout(p: P, account_id: Option<&str>, t: Option<&RemoteTarget>) -> Result<(), String> {
+    if let Some(t) = t {
+        let env_prefix = remote_env_prefix(p, account_id)?;
+        vm_setup::ssh(t, &format!("{PATH}{env_prefix}{}", logout_cmd(p)))?;
+        return Ok(());
+    }
+    let Some(program) = discover::find(p.program()) else {
+        return Ok(());
+    };
+    let env = local_env(p, account_id)?;
+    let _ = discover::output_with_env(&program, logout_args(p), &env, 20);
+    Ok(())
+}
+
+pub fn logout(a: &mut App, i: i32) {
+    let Some((p, account_id)) = a.cli_slots.get(i.max(0) as usize).cloned() else {
+        return;
+    };
+    let t = target(a);
+    a.window.set_agent_busy(true);
+    a.window.set_agent_message("Signing out…".into());
+    std::thread::spawn(move || {
+        let res = run_logout(p, account_id.as_deref(), t.as_ref());
+        post(move |app| {
+            app.window.set_agent_busy(false);
+            match res {
+                Ok(()) => app.window.set_agent_message("Signed out.".into()),
+                Err(e) => app
+                    .window
+                    .set_agent_message(format!("Could not sign out: {e}").into()),
+            }
+            refresh(app, None);
+        });
+    });
+}
+
+pub fn add_account(a: &mut App, provider_index: i32, label: &str) {
+    let p = P::ALL[(provider_index.clamp(0, 2)) as usize];
+    let label = label.trim();
+    if label.is_empty() {
+        a.window
+            .set_agent_message("Enter a name for the subscription (e.g. Work).".into());
+        return;
+    }
+    let target_name = target(a).map(|t| t.name);
+    let id = sc_core::config::make_account_id(p, label, &a.config.accounts);
+    if target_name.is_none()
+        && let Some(dir) = sc_core::config::account_dir(&sc_core::data_dir(), p, &id)
+    {
+        let _ = sc_core::private::create_dir(&dir);
+    }
+    a.config.accounts.push(AgentAccount {
+        id,
+        provider: p,
+        label: label.to_string(),
+        target: target_name,
+    });
+    if let Err(e) = sc_core::config::save(&a.config) {
+        a.window
+            .set_agent_message(format!("Could not save config: {e}").into());
+        return;
+    }
+    a.window.set_new_account_name("".into());
+    a.refresh_account_choices();
+    a.show_toolbar();
+    a.window
+        .set_agent_message("Subscription added. Click Log in next to it to sign in.".into());
+    refresh(a, None);
+}
+
+pub fn remove_account(a: &mut App, i: i32) {
+    let Some((p, Some(account_id))) = a.cli_slots.get(i.max(0) as usize).cloned() else {
+        return;
+    };
+    let t = target(a);
+    let target_name = t.as_ref().map(|t| t.name.as_str());
+    a.config.accounts.retain(|acc| {
+        !(acc.provider == p && acc.id == account_id && acc.target.as_deref() == target_name)
+    });
+    let _ = sc_core::config::save(&a.config);
+    // Reset any sessions pointing to this removed account back to default login.
+    let reset_ids: Vec<uuid::Uuid> = a
+        .sessions()
+        .iter()
+        .filter(|s| s.leader == p && s.account.as_deref() == Some(account_id.as_str()))
+        .map(|s| s.id)
+        .collect();
+    for sid in reset_ids {
+        a.update_session(sid, |s| s.account = None);
+    }
+    a.refresh_account_choices();
+    a.show_toolbar();
+    a.window.set_agent_busy(true);
+    a.window.set_agent_message("Removing subscription…".into());
+    std::thread::spawn(move || {
+        let _ = run_logout(p, Some(&account_id), t.as_ref());
+        if t.is_none()
+            && let Some(dir) = sc_core::config::account_dir(&sc_core::data_dir(), p, &account_id)
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        } else if let Some(t) = t.as_ref()
+            && sc_core::config::valid_account_slug(&account_id)
+        {
+            let dir = format!(
+                "$HOME/.local/share/simplecoding/accounts/{}/{account_id}",
+                p.id()
+            );
+            let _ = vm_setup::ssh(t, &format!(r#"rm -rf "{dir}""#));
+        }
+        post(move |app| {
+            app.window.set_agent_busy(false);
+            app.window.set_agent_message("Subscription removed.".into());
+            refresh(app, None);
+        });
+    });
+}
+
 pub fn fetch_models() {
     std::thread::spawn(|| {
-        // Warm the login shell PATH for is_installed, which never waits for it.
         discover::search_dirs();
         let codex = sc_core::models::codex_models();
         post(move |a| {
@@ -360,6 +661,7 @@ pub fn toolbar(a: &App, p: P, id: &str) {
     w.set_custom_model(i > list.len());
     w.set_model_text(id.into());
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,10 +669,17 @@ mod tests {
     fn commands() {
         assert_eq!(installer(P::Codex, false), "npm i -g @openai/codex");
         assert!(installer(P::Antigravity, true).ends_with("install.ps1 | iex"));
-        assert_eq!(login(P::Claude, None).unwrap(), "claude auth login");
+        assert_eq!(
+            login_cmd_for(P::Claude, None, None).unwrap(),
+            "claude auth login"
+        );
         for p in P::ALL {
             assert!(login_check(p).ends_with("echo authenticated"));
         }
+        assert_eq!(
+            parse_agy_email("Signed in as alice@example.com (Google OAuth)."),
+            Some("alice@example.com".into())
+        );
     }
     #[test]
     fn remote_login_preserves_identity() {
@@ -384,23 +693,43 @@ mod tests {
             local_port: 0,
             token: None,
         };
-        let cmd = login(P::Antigravity, Some(&t)).unwrap();
+        let cmd = login_cmd_for(P::Antigravity, None, Some(&t)).unwrap();
         assert!(
             cmd.starts_with("ssh -t -i ")
                 && cmd.contains("my key")
                 && cmd.contains("me@vm")
                 && cmd.contains("agy login")
         );
+        let extra = login_cmd_for(P::Claude, Some("work"), Some(&t)).unwrap();
+        assert!(extra.contains("CLAUDE_CONFIG_DIR="));
         t.ssh_host = "-V".into();
-        assert!(login(P::Codex, Some(&t)).is_err());
+        assert!(login_cmd_for(P::Codex, None, Some(&t)).is_err());
     }
     #[test]
     fn states() {
-        assert!(row(P::Codex, Ok((None, false))).missing);
-        assert!(row(P::Claude, Ok((Some("2".into()), false))).login);
-        assert_eq!(
-            row(P::Codex, Ok((Some("codex-cli 1.2".into()), true))).detail,
-            "Installed v1.2"
+        let slot = |p: P, id: Option<&str>| AccountSlot {
+            provider: p,
+            account_id: id.map(str::to_string),
+            label: p.label().into(),
+            removable: id.is_some(),
+        };
+        assert!(row(&slot(P::Codex, None), Ok((None, false, None)), None, true).missing);
+        assert!(
+            row(
+                &slot(P::Claude, None),
+                Ok((Some("2".into()), false, None)),
+                None,
+                true
+            )
+            .login
         );
+        let ok = row(
+            &slot(P::Codex, None),
+            Ok((Some("codex-cli 1.2".into()), true, None)),
+            None,
+            true,
+        );
+        assert_eq!(ok.detail, "Installed v1.2");
+        assert!(ok.logout);
     }
 }

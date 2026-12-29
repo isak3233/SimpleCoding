@@ -45,8 +45,13 @@ fn known(windows: Vec<LimitWindow>) -> Option<Vec<LimitWindow>> {
 }
 
 pub fn claude() -> Option<Vec<LimitWindow>> {
-    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(Into::into)
+    claude_in(None)
+}
+
+pub fn claude_in(config_dir: Option<&std::path::Path>) -> Option<Vec<LimitWindow>> {
+    let dir = config_dir
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(Into::into))
         .or_else(|| sc_core::config::home_dir().map(|h| h.join(".claude")))?;
     let login = json(&dir.join(".credentials.json"))?;
     let token = login["claudeAiOauth"]["accessToken"].as_str()?;
@@ -61,7 +66,14 @@ pub fn claude() -> Option<Vec<LimitWindow>> {
 }
 
 pub fn codex() -> Option<Vec<LimitWindow>> {
-    let login = json(&sc_core::models::codex_home()?.join("auth.json"))?;
+    codex_in(None)
+}
+
+pub fn codex_in(codex_home: Option<&std::path::Path>) -> Option<Vec<LimitWindow>> {
+    let home = codex_home
+        .map(std::path::PathBuf::from)
+        .or_else(sc_core::models::codex_home)?;
+    let login = json(&home.join("auth.json"))?;
     let token = login["tokens"]["access_token"].as_str()?;
     let account = login["tokens"]["account_id"].as_str()?;
     let body = text(

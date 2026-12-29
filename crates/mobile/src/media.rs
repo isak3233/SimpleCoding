@@ -1,4 +1,4 @@
-//! Android bridge for voice-to-text dictation and image picking (`MediaActivity.java`).
+//! Android bridge for live voice-to-text dictation, image picking, clipboard copy, and URL opening (`MediaActivity.java`).
 
 use std::path::PathBuf;
 
@@ -11,8 +11,21 @@ pub fn start_voice() -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "android"))]
+pub fn stop_voice() {}
+
+#[cfg(not(target_os = "android"))]
+pub fn is_voice_active() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn start_image_pick() -> Result<(), String> {
     Err("Image picking is available in the Android app.".into())
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn take_voice_partial() -> Option<String> {
+    None
 }
 
 #[cfg(not(target_os = "android"))]
@@ -28,6 +41,16 @@ pub fn take_image() -> Option<(PathBuf, String, String)> {
 #[cfg(not(target_os = "android"))]
 pub fn take_error() -> Option<String> {
     None
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn copy_text(_text: &str) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn open_url(_url: &str) -> bool {
+    false
 }
 
 #[cfg(target_os = "android")]
@@ -107,6 +130,22 @@ mod android {
         .ok_or_else(|| "Could not start voice dictation.".into())
     }
 
+    pub fn stop_voice() {
+        let _ = call(|env, class, _| {
+            env.call_static_method(class, "stopVoice", "()V", &[])?;
+            Ok(())
+        });
+    }
+
+    pub fn is_voice_active() -> bool {
+        call(|env, class, _| {
+            Ok(env
+                .call_static_method(class, "isVoiceActive", "()Z", &[])?
+                .z()?)
+        })
+        .unwrap_or(false)
+    }
+
     pub fn start_image_pick() -> Result<(), String> {
         call(|env, class, activity| {
             env.call_static_method(
@@ -118,6 +157,10 @@ mod android {
             Ok(())
         })
         .ok_or_else(|| "Could not open image picker.".into())
+    }
+
+    pub fn take_voice_partial() -> Option<String> {
+        take_string("takeVoicePartial")
     }
 
     pub fn take_voice() -> Option<String> {
@@ -139,7 +182,40 @@ mod android {
     pub fn take_error() -> Option<String> {
         take_string("takeError")
     }
+
+    pub fn copy_text(text: &str) -> bool {
+        call(|env, class, activity| {
+            let value = env.new_string(text)?;
+            Ok(env
+                .call_static_method(
+                    class,
+                    "copyText",
+                    format!("({CONTEXT}Ljava/lang/String;)Z"),
+                    &[activity.into(), (&value).into()],
+                )?
+                .z()?)
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn open_url(url: &str) -> bool {
+        call(|env, class, activity| {
+            let value = env.new_string(url)?;
+            Ok(env
+                .call_static_method(
+                    class,
+                    "openUrl",
+                    format!("({CONTEXT}Ljava/lang/String;)Z"),
+                    &[activity.into(), (&value).into()],
+                )?
+                .z()?)
+        })
+        .unwrap_or(false)
+    }
 }
 
 #[cfg(target_os = "android")]
-pub use android::{start_image_pick, start_voice, take_error, take_image, take_voice};
+pub use android::{
+    copy_text, is_voice_active, open_url, start_image_pick, start_voice, stop_voice, take_error,
+    take_image, take_voice, take_voice_partial,
+};

@@ -210,7 +210,7 @@ impl App {
             w.set_wf_selected_overrides(overrides_global);
             w.set_wf_selected_default(default_text.is_some());
             w.set_wf_selected_modified_default(modified_default);
-            w.set_wf_preview_blocks(ui::blocks(&self.wf.saved_text).as_slice().into());
+            w.set_wf_preview_blocks(ui::message_blocks(&self.wf.saved_text).as_slice().into());
         } else {
             w.set_wf_selected_id("".into());
             w.set_wf_selected_name("".into());

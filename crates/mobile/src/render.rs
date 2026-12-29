@@ -6,6 +6,18 @@ fn styled(text: &str) -> StyledText {
     StyledText::from_markdown(text).unwrap_or_else(|_| StyledText::from_plain_text(text))
 }
 
+/// Decodes an image byte slice into a small RGBA thumbnail suitable for Slint on Android and desktop.
+pub fn decode_thumbnail(bytes: &[u8], max_px: u32) -> Option<slint::Image> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(max_px, max_px).to_rgba8();
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        thumb.as_raw(),
+        thumb.width(),
+        thumb.height(),
+    );
+    Some(slint::Image::from_rgba8(buf))
+}
+
 fn header_styled(text: &str) -> StyledText {
     if text.trim().is_empty() {
         return StyledText::default();
@@ -52,7 +64,8 @@ fn table_rows(table: &markdown::Table) -> ModelRc<TableRow> {
 }
 
 pub fn blocks(body: &str) -> Vec<MdBlock> {
-    markdown::parse(body)
+    let prepared = markdown::prepare_links(body, None, false);
+    markdown::parse(&prepared)
         .into_iter()
         .map(|b| {
             let (marker, text) = match b.kind {
@@ -230,6 +243,7 @@ pub fn bubble(label: &str, body: &str, error: bool, tool: bool, at: i64) -> Bubb
         step_label: SharedString::new(),
         failed_label: SharedString::new(),
         steps: ModelRc::new(VecModel::from(Vec::<ToolStep>::new())),
+        images: ModelRc::default(),
         blocks: ModelRc::new(VecModel::from(blocks)),
     }
 }
@@ -281,6 +295,7 @@ pub fn tool_run(
         step_label: run.step_label.as_str().into(),
         failed_label: run.failed_label.as_str().into(),
         steps: ModelRc::new(VecModel::from(steps)),
+        images: ModelRc::default(),
         blocks: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
     }
 }

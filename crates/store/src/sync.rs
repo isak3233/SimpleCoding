@@ -79,6 +79,7 @@ const TABLES: [TableDef; 4] = [
             "workflow",
             "mode",
             "created_by",
+            "account",
         ],
         stamp: "updated_at",
         append_only: false,

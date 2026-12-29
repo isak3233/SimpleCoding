@@ -178,6 +178,7 @@ fn spec(prompt: &str) -> RunSpec {
         mode: Default::default(),
         images: Vec::new(),
         attachments: Vec::new(),
+        account: None,
     }
 }
 

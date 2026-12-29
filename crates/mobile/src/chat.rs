@@ -44,6 +44,7 @@ pub struct Chat {
     pub rows: Vec<sc_core::tools::Row>,
     pub window_start: Option<usize>,
     pub rendered_items: usize,
+    pub sent_thumbs: std::collections::HashMap<String, Vec<slint::Image>>,
     pub seq: u64,
     replies: usize,
     stream: Option<usize>,
@@ -94,6 +95,7 @@ impl Chat {
             rows: vec![],
             window_start: None,
             rendered_items: 0,
+            sent_thumbs: std::collections::HashMap::new(),
             seq: 0,
             replies: 0,
             stream: None,
@@ -246,6 +248,7 @@ impl Chat {
             continue_on_reset: None,
             images: Vec::new(),
             attachments,
+            account: None,
         })
     }
     fn push(&mut self, role: Role, label: &str, text: String, error: bool, at: i64) {

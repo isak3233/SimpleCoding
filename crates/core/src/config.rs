@@ -34,6 +34,114 @@ pub struct Config {
     /// VM:ar med `simplecoding-daemon`.
     #[serde(deserialize_with = "read_targets")]
     pub targets: Vec<RemoteTarget>,
+    /// Extra AI subscriptions/accounts configured by the user (e.g. two Claude/Codex/Antigravity logins).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AgentAccount>,
+}
+
+/// An additional subscription/login profile for a provider, stored in an isolated directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAccount {
+    /// Safe slug (`[a-z0-9_-]{1,32}`) identifying this account's isolated directory.
+    pub id: String,
+    pub provider: crate::Provider,
+    pub label: String,
+    /// `None` = Local computer, `Some(vm_name)` = configured VM target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Validates an account slug so it can safely be used as a single directory name.
+pub fn valid_account_slug(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && !id.starts_with(['.', '-'])
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Derives a unique safe slug for a new account label.
+pub fn make_account_id(
+    provider: crate::Provider,
+    label: &str,
+    existing: &[AgentAccount],
+) -> String {
+    let mut base: String = label
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while base.contains("--") {
+        base = base.replace("--", "-");
+    }
+    base = base.trim_matches(['-', '_']).to_string();
+    if base.is_empty() {
+        base = format!("{}-2", provider.id());
+    }
+    base.truncate(26);
+    base = base.trim_end_matches(['-', '_']).to_string();
+    if !existing
+        .iter()
+        .any(|a| a.provider == provider && a.id == base)
+        && valid_account_slug(&base)
+    {
+        return base;
+    }
+    for n in 2..1000 {
+        let candidate = format!("{base}-{n}");
+        if valid_account_slug(&candidate)
+            && !existing
+                .iter()
+                .any(|a| a.provider == provider && a.id == candidate)
+        {
+            return candidate;
+        }
+    }
+    format!(
+        "{}-{}",
+        provider.id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    )
+}
+
+/// Isolated config directory `<data_dir>/accounts/<provider>/<account_id>`.
+pub fn account_dir(
+    data_dir: &Path,
+    provider: crate::Provider,
+    account_id: &str,
+) -> Option<PathBuf> {
+    if !valid_account_slug(account_id) {
+        return None;
+    }
+    Some(
+        data_dir
+            .join("accounts")
+            .join(provider.id())
+            .join(account_id),
+    )
+}
+
+/// Environment variables that isolate a provider CLI to `dir`.
+pub fn account_env(provider: crate::Provider, dir: &Path) -> Vec<(String, String)> {
+    let d = dir.display().to_string();
+    match provider {
+        crate::Provider::Claude => vec![("CLAUDE_CONFIG_DIR".into(), d)],
+        crate::Provider::Codex => vec![("CODEX_HOME".into(), d)],
+        crate::Provider::Antigravity => vec![
+            ("HOME".into(), d.clone()),
+            ("USERPROFILE".into(), d.clone()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                dir.join(".config").display().to_string(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                dir.join(".local").join("share").display().to_string(),
+            ),
+        ],
+    }
 }
 
 /// En VM som nås med `ssh -L <local_port>:127.0.0.1:<daemon_port> <ssh_host>`.
@@ -180,6 +288,36 @@ ssh_host = "opc@vm"
         save_to(&c, &file).unwrap();
         assert_eq!(parse(&std::fs::read_to_string(&file).unwrap()).unwrap(), c);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn account_slug_dir_and_env() {
+        assert!(valid_account_slug("work-2"));
+        assert!(!valid_account_slug("../bad"));
+        assert!(!valid_account_slug(""));
+        let id = make_account_id(crate::Provider::Claude, "My Work!", &[]);
+        assert_eq!(id, "my-work");
+        let existing = vec![AgentAccount {
+            id: id.clone(),
+            provider: crate::Provider::Claude,
+            label: "My Work!".into(),
+            target: None,
+        }];
+        assert_eq!(
+            make_account_id(crate::Provider::Claude, "My Work!", &existing),
+            "my-work-2"
+        );
+        let base = Path::new("/tmp/sc-data");
+        assert!(account_dir(base, crate::Provider::Codex, "../x").is_none());
+        let dir = account_dir(base, crate::Provider::Codex, "work").unwrap();
+        assert_eq!(
+            account_env(crate::Provider::Codex, &dir),
+            vec![("CODEX_HOME".into(), dir.display().to_string())]
+        );
+        assert_eq!(
+            account_env(crate::Provider::Claude, &dir)[0].0,
+            "CLAUDE_CONFIG_DIR"
+        );
     }
 }
 

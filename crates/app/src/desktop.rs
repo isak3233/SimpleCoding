@@ -224,6 +224,34 @@ fn watch_input(app: &App) {
         ) {
             crate::activity::app_input();
         }
+        match event {
+            WindowEvent::HoveredFile(_) => {
+                if let Some(w) = weak.upgrade()
+                    && w.get_has_chat()
+                {
+                    w.set_drag_hover(true);
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_drag_hover(false);
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_drag_hover(false);
+                }
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let loaded = sc_core::attachments::read_image_file(&path);
+                    crate::app::post(move |a| match loaded {
+                        Ok(att) => a.add_pending_image(att),
+                        Err(e) => a.status(e),
+                    });
+                });
+            }
+            _ => {}
+        }
         if let Some(w) = weak.upgrade() {
             crate::frame::on_event(&w, event);
         }

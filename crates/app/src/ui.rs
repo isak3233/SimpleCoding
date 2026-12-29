@@ -26,6 +26,24 @@ pub fn set_mono_font(window: &MainWindow) {
     window.global::<Mono>().set_family(FAMILY.as_str().into());
 }
 
+/// Decodes an image byte slice into a small RGBA thumbnail suitable for Slint.
+pub fn decode_thumbnail(bytes: &[u8], max_px: u32) -> Option<slint::Image> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(max_px, max_px).to_rgba8();
+    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        thumb.as_raw(),
+        thumb.width(),
+        thumb.height(),
+    );
+    Some(slint::Image::from_rgba8(buf))
+}
+
+/// Loads a cached thumbnail from a local attachment file path.
+pub fn thumbnail_from_path(path: &std::path::Path, max_px: u32) -> Option<slint::Image> {
+    let bytes = std::fs::read(path).ok()?;
+    decode_thumbnail(&bytes, max_px)
+}
+
 fn styled(text: &str) -> StyledText {
     StyledText::from_markdown(text).unwrap_or_else(|_| StyledText::from_plain_text(text))
 }
@@ -108,7 +126,7 @@ pub fn blocks(text: &str) -> Vec<MdBlock> {
 /// The blocks of a chat message. A selection cannot leave a Slint element, so
 /// each run of text becomes one "text" block holding a single `StyledText`.
 /// Tables and box drawings stay as they are.
-fn message_blocks(text: &str) -> Vec<MdBlock> {
+pub(crate) fn message_blocks(text: &str) -> Vec<MdBlock> {
     let mut out = Vec::new();
     let mut run = Vec::new();
     for b in markdown::parse(text) {
@@ -227,21 +245,24 @@ fn segment(b: &markdown::Block) -> String {
 /// A run of text blocks as one selectable document. Its `text` is the markdown
 /// behind it, which is what `sync_blocks` compares.
 fn document(run: &[markdown::Block]) -> Option<MdBlock> {
-    let mut segments = Vec::new();
+    let mut markup = String::new();
     let mut previous = None;
     for b in run.iter().filter(|b| !b.text.is_empty()) {
-        // An empty line between blocks, but not inside a list or a quote.
+        // Single newline between consecutive bullets/quotes keeps them in one paragraph for selection.
         let joined = previous == Some(b.kind) && matches!(b.kind, Kind::Bullet | Kind::Quote);
-        if previous.is_some() && !joined {
-            segments.push("<u></u>".to_string());
+        if previous.is_some() {
+            if joined {
+                markup.push('\n');
+            } else {
+                markup.push_str("\n\n<u></u>\n\n");
+            }
         }
-        segments.push(segment(b));
+        markup.push_str(&segment(b));
         previous = Some(b.kind);
     }
-    if segments.is_empty() {
+    if markup.is_empty() {
         return None;
     }
-    let markup = segments.join("\n\n");
     let styled = styled(&markup);
     Some(text_block(&markup, styled))
 }
@@ -408,6 +429,14 @@ fn tool_output(output: &str) -> Vec<MdBlock> {
 }
 
 pub fn chat_item(item: &Item) -> ChatItem {
+    chat_item_for(item, None, false)
+}
+
+pub fn chat_item_for(
+    item: &Item,
+    workdir: Option<&std::path::Path>,
+    can_open_local: bool,
+) -> ChatItem {
     let m = &item.msg;
     let side = (m.role == Role::Info)
         .then(|| m.body.strip_prefix(crate::side::PREFIX))
@@ -422,8 +451,11 @@ pub fn chat_item(item: &Item) -> ChatItem {
         Role::Info if side.is_none() => {
             vec![text_block(&m.body, StyledText::from_plain_text(&m.body))]
         }
-        Role::Tool => blocks(&source),
-        _ => message_blocks(&source),
+        Role::Tool => message_blocks(&source),
+        _ => {
+            let linked = markdown::prepare_links(&source, workdir, can_open_local);
+            message_blocks(&linked)
+        }
     };
     let detail = if side.is_some() {
         Vec::new()
@@ -442,6 +474,7 @@ pub fn chat_item(item: &Item) -> ChatItem {
         source: source.into(),
         detail: ModelRc::new(VecModel::from(detail)),
         steps: ModelRc::new(VecModel::from(Vec::<ToolStep>::new())),
+        images: ModelRc::default(),
         open: side.is_none() && item.open,
         expanded: side.is_none() && item.expanded,
     }
@@ -491,7 +524,10 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
                         };
                         (body, detail)
                     } else {
-                        (blocks(&item.msg.body), tool_output(&item.msg.detail))
+                        (
+                            message_blocks(&item.msg.body),
+                            tool_output(&item.msg.detail),
+                        )
                     }
                 } else {
                     (Vec::new(), Vec::new())
@@ -524,6 +560,7 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
         snippets: ModelRc::default(),
         detail: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
         steps: ModelRc::new(VecModel::from(steps)),
+        images: ModelRc::default(),
         open: run.running,
         expanded,
     }

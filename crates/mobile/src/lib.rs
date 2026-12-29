@@ -58,6 +58,18 @@ fn mono_family() -> SharedString {
 fn set_mono_font(w: &Phone) {
     static FAMILY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| mono_family().into());
     w.global::<Mono>().set_family(FAMILY.as_str().into());
+    let weak_links = w.as_weak();
+    w.global::<MobileLinks>().on_open(move |url| {
+        let u = url.to_string();
+        if !media::open_url(&u) {
+            let _ = media::copy_text(&u);
+            if let Some(ui) = weak_links.upgrade() {
+                ui.set_toast_text("Copied link".into());
+                ui.set_toast_action("".into());
+                ui.set_toast_danger(false);
+            }
+        }
+    });
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -639,13 +651,20 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     let build_bubble = |row: &sc_core::tools::Row| match row {
         sc_core::tools::Row::Single(i) => {
             let item = &c.items[*i];
-            let b = render::bubble(
+            let mut b = render::bubble(
                 &item.label,
                 &item.text,
                 item.error,
                 item.tool.is_some(),
                 item.at,
             );
+            if item.tool.is_none()
+                && item.label.starts_with("You")
+                && let Some(imgs) = c.sent_thumbs.get(&item.text)
+                && !imgs.is_empty()
+            {
+                b.images = ModelRc::from(imgs.as_slice());
+            }
             #[cfg(debug_assertions)]
             if !b.tool && !b.sent.is_empty() {
                 println!("e2e: daemon bubble time {}", b.sent);
@@ -820,12 +839,16 @@ struct App {
     draft_saved: std::time::Instant,
     push: push::State,
     pending_images: Vec<sc_core::protocol::ImageAttachment>,
+    pending_thumbs: Vec<Option<slint::Image>>,
+    voice_prefix: Option<String>,
     notes_roadmap: String,
     notes_fixes: String,
     notes_status: String,
     notes_tab: i32,
     notes_show_all: bool,
     notes_busy: bool,
+    notes_pending: Option<std::time::Instant>,
+    git_switching: bool,
 }
 impl App {
     fn new(settings: Settings, path: PathBuf, runtime: tokio::runtime::Runtime) -> Self {
@@ -871,12 +894,16 @@ impl App {
             draft_saved: std::time::Instant::now(),
             push: Default::default(),
             pending_images: Vec::new(),
+            pending_thumbs: Vec::new(),
+            voice_prefix: None,
             notes_roadmap: String::new(),
             notes_fixes: String::new(),
             notes_status: String::new(),
             notes_tab: 0,
             notes_show_all: false,
             notes_busy: false,
+            notes_pending: None,
+            git_switching: false,
         }
     }
     fn cache_path(&self) -> PathBuf {
@@ -1291,7 +1318,13 @@ impl App {
         w.set_summary_open(false);
         w.set_notes_open(false);
         w.set_show_notes_buttons(false);
+        w.set_git_is_repo(false);
+        w.set_git_branch("".into());
+        w.set_git_branches(ModelRc::new(VecModel::default()));
+        w.set_branch_sheet_open(false);
+        self.git_switching = false;
         self.pending_images.clear();
+        self.pending_thumbs.clear();
         self.sync_pending_images(w);
         w.set_note("".into());
         w.set_show_note(false);
@@ -1339,11 +1372,13 @@ impl App {
         show_chat(w, &mut c);
         self.chat = Some(c);
         self.pending_images.clear();
+        self.pending_thumbs.clear();
         self.sync_pending_images(w);
         self.notes_roadmap.clear();
         self.notes_fixes.clear();
         self.notes_status.clear();
         self.refresh_notes(w);
+        self.refresh_git_branches(w);
         self.show_creator(w);
         self.show_delete_rights(w);
         self.show_config(w);
@@ -1497,12 +1532,20 @@ impl App {
         self.presence(w, hosts);
     }
     pub(crate) fn sync_pending_images(&self, w: &Phone) {
-        let names: Vec<SharedString> = self
+        let items: Vec<PendingImage> = self
             .pending_images
             .iter()
-            .map(|a| SharedString::from(a.name.as_str()))
+            .enumerate()
+            .map(|(i, a)| PendingImage {
+                name: SharedString::from(a.name.as_str()),
+                preview: self
+                    .pending_thumbs
+                    .get(i)
+                    .and_then(Clone::clone)
+                    .unwrap_or_default(),
+            })
             .collect();
-        w.set_pending_images(ModelRc::from(names.as_slice()));
+        w.set_pending_images(ModelRc::from(items.as_slice()));
     }
 
     pub(crate) fn show_notes(&self, w: &Phone) {
@@ -1524,8 +1567,100 @@ impl App {
         } else {
             sc_core::notes::open_markdown(raw)
         };
+        let entries: Vec<NoteItem> = sc_core::notes::entries(raw, self.notes_show_all)
+            .into_iter()
+            .map(|e| NoteItem {
+                line_index: e.line_index as i32,
+                checkable: e.checkable,
+                checked: e.checked,
+                text: e.text.into(),
+            })
+            .collect();
+        w.set_notes_items(ModelRc::from(entries.as_slice()));
+        w.set_notes_copy_text(text.as_str().into());
         let blocks: Vec<MdBlock> = render::blocks(&text);
         w.set_notes_blocks(ModelRc::from(blocks.as_slice()));
+    }
+
+    pub(crate) fn toggle_note_item(&mut self, w: &Phone, line_index: i32) {
+        if line_index < 0 {
+            return;
+        }
+        let Some(c) = &self.chat else { return };
+        let tab = self.notes_tab;
+        let current = if tab == 0 {
+            &self.notes_roadmap
+        } else {
+            &self.notes_fixes
+        };
+        let Some(updated) = sc_core::notes::toggle_line(current, line_index as usize) else {
+            return;
+        };
+        let (roadmap, fixes) = if tab == 0 {
+            self.notes_roadmap = updated.clone();
+            (Some(updated), None)
+        } else {
+            self.notes_fixes = updated.clone();
+            (None, Some(updated))
+        };
+        self.notes_status.clear();
+        self.show_notes(w);
+        if !w.get_online() {
+            self.notes_status = "Offline — could not save change.".into();
+            self.show_notes(w);
+            return;
+        }
+        let msg = if let Some(computer_id) = self.computers.current {
+            ClientMsg::ComputerNotesWrite {
+                computer_id,
+                session_id: c.info.session_id,
+                roadmap,
+                fixes,
+            }
+        } else {
+            ClientMsg::ProjectNotesWrite {
+                workdir: c.info.workdir.clone(),
+                roadmap,
+                fixes,
+            }
+        };
+        self.send(msg);
+    }
+
+    pub(crate) fn refresh_git_branches(&mut self, w: &Phone) {
+        let Some(c) = &self.chat else {
+            w.set_git_is_repo(false);
+            return;
+        };
+        if c.helper.is_some()
+            || c.info.workdir.trim().is_empty()
+            || basename(&c.info.workdir) == "General"
+        {
+            w.set_git_is_repo(false);
+            return;
+        }
+        if !w.get_online() {
+            return;
+        }
+        let msg = if let Some(computer_id) = self.computers.current {
+            if !self
+                .computers
+                .hosts
+                .iter()
+                .any(|h| h.computer_id == computer_id && h.online)
+            {
+                return;
+            }
+            ClientMsg::ComputerGitBranches {
+                computer_id,
+                session_id: c.info.session_id,
+            }
+        } else {
+            ClientMsg::GitBranches {
+                workdir: c.info.workdir.clone(),
+            }
+        };
+        self.send(msg);
     }
 
     pub(crate) fn refresh_notes(&mut self, w: &Phone) {
@@ -1542,9 +1677,27 @@ impl App {
         }
         w.set_show_notes_buttons(true);
         if !w.get_online() {
+            self.notes_busy = false;
+            self.notes_pending = None;
+            self.notes_status = "Offline — reconnect to load notes.".into();
+            self.show_notes(w);
+            return;
+        }
+        if let Some(computer_id) = self.computers.current
+            && !self
+                .computers
+                .hosts
+                .iter()
+                .any(|h| h.computer_id == computer_id && h.online)
+        {
+            self.notes_busy = false;
+            self.notes_pending = None;
+            self.notes_status = "Computer offline.".into();
+            self.show_notes(w);
             return;
         }
         self.notes_busy = true;
+        self.notes_pending = Some(std::time::Instant::now());
         self.notes_status.clear();
         self.show_notes(w);
         let msg = if let Some(computer_id) = self.computers.current {
@@ -1561,14 +1714,37 @@ impl App {
     }
 
     fn poll(&mut self, w: &Phone) {
-        if let Some(text) = media::take_voice() {
-            let cur = w.get_draft().to_string();
-            let next = if cur.trim().is_empty() {
-                text
+        let voice_active = media::is_voice_active();
+        if w.get_voice_recording() != voice_active {
+            w.set_voice_recording(voice_active);
+            if !voice_active {
+                self.voice_prefix = None;
+            }
+        }
+        if let Some(partial) = media::take_voice_partial() {
+            let prefix = self
+                .voice_prefix
+                .clone()
+                .unwrap_or_else(|| w.get_draft().to_string());
+            let next = if prefix.trim().is_empty() {
+                partial
             } else {
-                format!("{} {text}", cur.trim_end())
+                format!("{} {partial}", prefix.trim_end())
             };
             w.set_draft(next.into());
+        }
+        if let Some(text) = media::take_voice() {
+            let prefix = self
+                .voice_prefix
+                .take()
+                .unwrap_or_else(|| w.get_draft().to_string());
+            let next = if prefix.trim().is_empty() {
+                text
+            } else {
+                format!("{} {text}", prefix.trim_end())
+            };
+            w.set_draft(next.into());
+            w.set_voice_recording(false);
         }
         if let Some((path, name, mime)) = media::take_image() {
             let read = fs::read(&path);
@@ -1578,7 +1754,9 @@ impl App {
                     if self.pending_images.len() < sc_core::attachments::MAX_IMAGES_PER_MESSAGE {
                         match sc_core::attachments::encode_image_bytes(name, mime, &bytes) {
                             Ok(att) => {
+                                let thumb = render::decode_thumbnail(&bytes, 128);
                                 self.pending_images.push(att);
+                                self.pending_thumbs.push(thumb);
                                 self.sync_pending_images(w);
                             }
                             Err(e) => w.set_problem(e.into()),
@@ -1592,6 +1770,15 @@ impl App {
         }
         if let Some(err) = media::take_error() {
             w.set_problem(err.into());
+        }
+        if self
+            .notes_pending
+            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(10))
+        {
+            self.notes_pending = None;
+            self.notes_busy = false;
+            self.notes_status = "No reply — try Refresh.".into();
+            self.show_notes(w);
         }
         if self
             .toast
@@ -1738,10 +1925,16 @@ impl App {
                         self.send(c.attach());
                         self.daemon_task_subs.insert(c.info.session_id);
                     }
+                    if w.get_notes_open() {
+                        self.refresh_notes(w);
+                    }
                     self.subscribe_expanded_daemon(w);
                     self.push_online(w);
                 }
                 Update::Offline(reason) => {
+                    self.notes_busy = false;
+                    self.notes_pending = None;
+                    w.set_notes_busy(false);
                     self.daemon_task_subs.clear();
                     self.computer_task_subs.clear();
                     self.disconnect_computers(w);
@@ -1923,17 +2116,62 @@ impl App {
                     ..
                 }) => {
                     self.notes_busy = false;
+                    self.notes_pending = None;
                     self.notes_roadmap = roadmap;
                     self.notes_fixes = fixes;
                     self.notes_status = error.unwrap_or_default();
                     self.show_notes(w);
                 }
-                Update::Data(ServerMsg::ProjectNotesSaved { .. }) => {}
+                Update::Data(ServerMsg::ProjectNotesSaved { error, .. }) => {
+                    if let Some(err) = error {
+                        self.notes_status = err;
+                        self.show_notes(w);
+                    }
+                }
+                Update::Data(ServerMsg::GitBranches {
+                    is_repo,
+                    current,
+                    branches,
+                    error,
+                    ..
+                }) => {
+                    w.set_git_is_repo(is_repo);
+                    w.set_git_branch(current.as_str().into());
+                    let list: Vec<SharedString> =
+                        branches.into_iter().map(SharedString::from).collect();
+                    w.set_git_branches(ModelRc::new(VecModel::from(list)));
+                    let was_switching = self.git_switching;
+                    self.git_switching = false;
+                    if let Some(err) = error {
+                        self.show_toast(w, &err, "", true, Duration::from_secs(3), None);
+                    } else if was_switching && !current.is_empty() {
+                        self.show_toast(
+                            w,
+                            &format!("Switched to {current}"),
+                            "",
+                            false,
+                            Duration::from_secs(2),
+                            None,
+                        );
+                    }
+                }
+                Update::Data(ServerMsg::Error { message })
+                    if message.contains("unknown variant `git_branches`")
+                        || message.contains("unknown variant `git_switch_branch`")
+                        || message.contains("unknown variant `computer_git_branches`")
+                        || message.contains("unknown variant `computer_git_switch_branch`") =>
+                {
+                    self.git_switching = false;
+                    w.set_git_is_repo(false);
+                }
                 Update::Data(ServerMsg::Error { message })
                     if message.contains("unknown variant `project_notes_read`")
-                        || message.contains("unknown variant `computer_notes_read`") =>
+                        || message.contains("unknown variant `project_notes_write`")
+                        || message.contains("unknown variant `computer_notes_read`")
+                        || message.contains("unknown variant `computer_notes_write`") =>
                 {
                     self.notes_busy = false;
+                    self.notes_pending = None;
                     self.notes_status =
                         "Update the VM daemon to view ROADMAP.md and FIXES.md.".into();
                     self.show_notes(w);
@@ -2005,6 +2243,12 @@ impl App {
                 Update::Data(ServerMsg::Error { message })
                     if self.computers.current.is_some() && message == "Computer offline" =>
                 {
+                    if self.notes_busy {
+                        self.notes_busy = false;
+                        self.notes_pending = None;
+                        self.notes_status = "Computer offline.".into();
+                        self.show_notes(w);
+                    }
                     w.set_readonly("Computer offline – reconnects automatically".into());
                     w.set_running(false);
                     clear_waiting(w);
@@ -2161,6 +2405,12 @@ impl App {
                     // Datorn sa kanske nej till ett byte: hämta vad chatten har.
                     if let Some(computer_id) = self.settings_pending.take() {
                         self.send(ClientMsg::ComputerSessionsRequest { computer_id });
+                    }
+                    if self.notes_busy {
+                        self.notes_busy = false;
+                        self.notes_pending = None;
+                        self.notes_status = message.clone();
+                        self.show_notes(w);
                     }
                     w.set_problem(message.into());
                 }
@@ -2619,8 +2869,45 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.notes_show_all = all;
         a.show_notes(ui);
     });
+    callback!(on_toggle_note_item, |a, ui, line| {
+        a.toggle_note_item(ui, line);
+    });
     callback!(on_refresh_notes, |a, ui| {
         a.refresh_notes(ui);
+    });
+    callback!(on_open_branch_sheet, |a, ui| {
+        ui.set_branch_sheet_open(true);
+        a.refresh_git_branches(ui);
+    });
+    callback!(on_switch_git_branch, |a, ui, branch| {
+        let Some(c) = &a.chat else {
+            return Ok(());
+        };
+        let b = branch.trim().to_string();
+        if b.is_empty() || b == ui.get_git_branch().as_str() {
+            return Ok(());
+        }
+        a.git_switching = true;
+        let msg = if let Some(computer_id) = a.computers.current {
+            ClientMsg::ComputerGitSwitchBranch {
+                computer_id,
+                session_id: c.info.session_id,
+                branch: b,
+            }
+        } else {
+            ClientMsg::GitSwitchBranch {
+                workdir: c.info.workdir.clone(),
+                branch: b,
+            }
+        };
+        a.send(msg);
+    });
+    callback!(on_copy_text, |a, ui, text| {
+        if media::copy_text(&text) {
+            a.show_toast(ui, "Copied", "", false, Duration::from_secs(2), None);
+        } else {
+            a.show_toast(ui, "Could not copy", "", true, Duration::from_secs(2), None);
+        }
     });
     callback!(on_pick_image, |_a, ui| {
         if let Err(e) = media::start_image_pick() {
@@ -2631,12 +2918,24 @@ pub fn run(dir: PathBuf) -> Result<()> {
         let i = idx.max(0) as usize;
         if i < a.pending_images.len() {
             a.pending_images.remove(i);
+            if i < a.pending_thumbs.len() {
+                a.pending_thumbs.remove(i);
+            }
             a.sync_pending_images(ui);
         }
     });
-    callback!(on_start_voice, |_a, ui| {
+    callback!(on_start_voice, |a, ui| {
+        if media::is_voice_active() || ui.get_voice_recording() {
+            media::stop_voice();
+            ui.set_voice_recording(false);
+            return Ok(());
+        }
+        a.voice_prefix = Some(ui.get_draft().to_string());
         if let Err(e) = media::start_voice() {
+            a.voice_prefix = None;
             ui.set_problem(e.into());
+        } else {
+            ui.set_voice_recording(true);
         }
     });
     callback!(on_new_standalone_vm_chat, |a, ui| {

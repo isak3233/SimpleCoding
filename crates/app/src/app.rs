@@ -19,6 +19,7 @@ mod background_tests;
 #[cfg(test)]
 mod create_chat_tests;
 mod features;
+mod git;
 #[cfg(test)]
 mod helper_report_tests;
 pub(crate) mod helpers;
@@ -179,6 +180,12 @@ pub struct App {
     summary_runs: HashMap<Uuid, SideRun>,
     /// Visade projektanteckningar (ROADMAP.md / FIXES.md).
     notes: helpers::ProjectNotes,
+    /// Git branch and changed-files diff panel state.
+    pub(crate) git: git::GitUi,
+    /// Rows currently displayed in Settings → Agents.
+    pub(crate) cli_slots: Vec<(Provider, Option<String>)>,
+    /// Account choices currently displayed in the chat toolbar provider dropdown.
+    pub(crate) account_slots: Vec<(Provider, Option<String>)>,
     /// Räknare för pågående förfrågningar i "Paired phones…".
     pub(crate) phones_gen: u64,
     /// Tillstånd för Workflows-dialogen och AI-skrivaren.
@@ -211,8 +218,18 @@ pub struct App {
     pub(crate) chat_waiters: HashMap<Uuid, Vec<crate::chat_link::ChatWaiter>>,
     /// Pending image attachments for the next message in the active chat.
     pending_images: Vec<sc_core::protocol::ImageAttachment>,
+    /// Cached Slint thumbnails matching `pending_images`.
+    pending_thumbs: Vec<Option<slint::Image>>,
+    /// Cached thumbnails for sent attachment files on disk (path -> Slint Image).
+    thumb_cache: HashMap<std::path::PathBuf, slint::Image>,
     /// Active local microphone recording (when whisper/custom STT is running).
     voice_rec: Option<crate::voice::Recording>,
+    /// Input text captured when live voice recording started.
+    voice_prefix: String,
+    /// Generation counter to ignore stale partial transcription callbacks.
+    voice_gen: u64,
+    /// Keeps deferred Win+H timer alive until it fires.
+    voice_timer: Option<slint::Timer>,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -302,6 +319,9 @@ impl App {
             summaries: HashMap::new(),
             summary_runs: HashMap::new(),
             notes: Default::default(),
+            git: Default::default(),
+            cli_slots: Vec::new(),
+            account_slots: Provider::ALL.into_iter().map(|p| (p, None)).collect(),
             phones_gen: 0,
             wf: Default::default(),
             delete_guard: Default::default(),
@@ -319,7 +339,12 @@ impl App {
             chat_bridge: crate::chat_link::ChatBridge::start().ok(),
             chat_waiters: HashMap::new(),
             pending_images: Vec::new(),
+            pending_thumbs: Vec::new(),
+            thumb_cache: HashMap::new(),
             voice_rec: None,
+            voice_prefix: String::new(),
+            voice_gen: 0,
+            voice_timer: None,
         };
         let _ = app.store.release_claimed_wakeups(wakeups::HOST);
         app.restore_zoom();
@@ -472,7 +497,11 @@ impl App {
     }
 
     /// Sparar en ändring av sessionen och flyttar den överst.
-    fn update_session(&mut self, id: Uuid, change: impl FnOnce(&mut Session)) -> Option<Session> {
+    pub(crate) fn update_session(
+        &mut self,
+        id: Uuid,
+        change: impl FnOnce(&mut Session),
+    ) -> Option<Session> {
         match self.store.update_session(id, change) {
             Ok(s) if s.parent.is_some() => {
                 self.helper_sessions.insert(id, s.clone());
@@ -846,8 +875,11 @@ impl App {
         self.detect_questions(id);
         self.show_summary();
         self.pending_images.clear();
+        self.pending_thumbs.clear();
         self.sync_pending_images();
         self.refresh_note_counts();
+        self.refresh_git();
+        self.refresh_account_choices();
         self.show_chat();
         self.window.invoke_scroll_to_bottom();
         self.refresh_sidebar();
@@ -862,15 +894,35 @@ impl App {
         let w = &self.window;
         match self.current_session() {
             Some(s) => {
-                w.set_leader_index(s.leader.index() as i32);
-                crate::agents::toolbar(self, s.leader, s.model.as_deref().unwrap_or_default());
-                self.show_effort(s.leader, s.model.as_deref(), s.effort.as_deref());
-                self.show_workflow(s.workflow.as_deref());
-                self.show_mode(s);
-                w.set_model_label(self.model_in_use(s).into());
-                w.set_yolo(s.yolo);
-                w.set_remote_control(self.controls.active(s));
-                let parent = s.parent.and_then(|p| self.session(p));
+                let s_leader = s.leader;
+                let s_account = s.account.clone();
+                let s_model = s.model.clone();
+                let s_effort = s.effort.clone();
+                let s_wf = s.workflow.clone();
+                let s_yolo = s.yolo;
+                let s_target_label = s.target.label().to_string();
+                let s_model_label = self.model_in_use(s);
+                let s_rc = self.controls.active(s);
+                let s_parent = s.parent;
+                let s_project_id = s.project_id;
+                let s_mode_snap = s.clone();
+                let (names, slots) = self.account_choices_for(&s.target);
+                let slot_idx = slots
+                    .iter()
+                    .position(|(p, a)| *p == s_leader && *a == s_account)
+                    .unwrap_or(s_leader.index());
+                if view::differs(&w.get_providers(), &names) {
+                    w.set_providers(crate::settings::model(names));
+                }
+                w.set_leader_index(slot_idx as i32);
+                crate::agents::toolbar(self, s_leader, s_model.as_deref().unwrap_or_default());
+                self.show_effort(s_leader, s_model.as_deref(), s_effort.as_deref());
+                self.show_workflow(s_wf.as_deref());
+                self.show_mode(&s_mode_snap);
+                w.set_model_label(s_model_label.into());
+                w.set_yolo(s_yolo);
+                w.set_remote_control(s_rc);
+                let parent = s_parent.and_then(|p| self.session(p));
                 let title = parent.map(|p| {
                     let mut t: String = p.title.chars().take(24).collect();
                     if t.len() < p.title.len() {
@@ -882,10 +934,10 @@ impl App {
                 let project = self
                     .projects
                     .iter()
-                    .find(|p| p.id == s.project_id)
+                    .find(|p| p.id == s_project_id)
                     .map(|p| p.path.clone())
                     .unwrap_or_default();
-                w.set_target_label(format!("{} · {project}", s.target.label()).into());
+                w.set_target_label(format!("{s_target_label} · {project}").into());
             }
             None => {
                 w.set_leader_index(default_leader(&self.config).index() as i32);
@@ -979,7 +1031,12 @@ impl App {
         let prev_window_start = self.chat_window_start;
         let mut prev_rows = std::mem::take(&mut self.chat_rows);
         let following = self.window.get_chat_following();
-        let t = self.transcript(id);
+        let link_ctx = self
+            .session(id)
+            .map(|s| (s.workdir.clone(), s.target == Target::Local));
+        let _ = self.transcript(id);
+        let store = &self.store;
+        let t = self.transcripts.get_mut(&id).unwrap();
         let dirty_item = t.dirty_from;
         let user_sent = !reveal_earlier
             && t.items
@@ -997,7 +1054,31 @@ impl App {
         let visible = &grouped[window];
         let prev_start = prev_window_start.unwrap_or(new_start);
         let build_row = |row: &sc_core::tools::Row| match row {
-            sc_core::tools::Row::Single(i) => ui::chat_item(&t.items[*i]),
+            sc_core::tools::Row::Single(i) => {
+                let item = &t.items[*i];
+                let mut chat_row = match &link_ctx {
+                    Some((wd, can_open)) => {
+                        ui::chat_item_for(item, Some(std::path::Path::new(wd)), *can_open)
+                    }
+                    None => ui::chat_item(item),
+                };
+                if item.msg.role == Role::User
+                    && let Ok(Some(json)) = store.meta(&format!("msg_images:{}", item.msg.id))
+                    && let Ok(paths) = serde_json::from_str::<Vec<String>>(&json)
+                {
+                    let imgs: Vec<slint::Image> = paths
+                        .into_iter()
+                        .filter_map(|p| {
+                            let pb = std::path::PathBuf::from(p);
+                            ui::thumbnail_from_path(&pb, 192)
+                        })
+                        .collect();
+                    if !imgs.is_empty() {
+                        chat_row.images = ModelRc::new(VecModel::from(imgs));
+                    }
+                }
+                chat_row
+            }
             sc_core::tools::Row::ToolRun(run) => {
                 ui::tool_run_item(run, &t.items, t.expanded_runs.contains(&run.range.start))
             }
@@ -1110,10 +1191,60 @@ impl App {
 
     // ---- Toppfält ----
 
+    pub(crate) fn account_choices_for(
+        &self,
+        target: &Target,
+    ) -> (Vec<String>, Vec<(Provider, Option<String>)>) {
+        let target_name = match target {
+            Target::Local => None,
+            Target::Remote { name } => Some(name.as_str()),
+        };
+        let mut names = Vec::new();
+        let mut slots = Vec::new();
+        for p in Provider::ALL {
+            names.push(p.label().to_string());
+            slots.push((p, None));
+        }
+        for acc in &self.config.accounts {
+            if acc.target.as_deref() == target_name {
+                names.push(format!("{} · {}", acc.provider.label(), acc.label));
+                slots.push((acc.provider, Some(acc.id.clone())));
+            }
+        }
+        (names, slots)
+    }
+
+    pub(crate) fn refresh_account_choices(&mut self) {
+        let target = self
+            .current_session()
+            .map(|s| s.target.clone())
+            .unwrap_or(Target::Local);
+        let (names, slots) = self.account_choices_for(&target);
+        self.account_slots = slots;
+        if view::differs(&self.window.get_providers(), &names) {
+            self.window.set_providers(crate::settings::model(names));
+        }
+    }
+
+    pub(crate) fn provider_for_slot(&self, index: usize) -> Provider {
+        self.account_slots
+            .get(index)
+            .map(|(p, _)| *p)
+            .unwrap_or_else(|| Provider::ALL[index.min(2)])
+    }
+
     pub fn leader_changed(&mut self, index: usize) {
-        let leader = Provider::ALL[index.min(2)];
+        self.refresh_account_choices();
+        let (leader, account) = self
+            .account_slots
+            .get(index)
+            .cloned()
+            .unwrap_or((Provider::ALL[index.min(2)], None));
         let Some(id) = self.current else { return };
-        if self.session(id).is_some_and(|s| s.leader == leader) {
+        if self
+            .session(id)
+            .is_some_and(|s| s.leader == leader && s.account == account)
+        {
             return;
         }
         if self.parent_of(id).is_some() {
@@ -1137,6 +1268,7 @@ impl App {
             .is_some_and(|s| !leader.modes().contains(&s.mode));
         self.update_session(id, |s| {
             s.leader = leader;
+            s.account = account;
             s.conversation_id = None;
             s.model = None;
             s.effort = None;
@@ -1260,13 +1392,21 @@ impl App {
     // ---- Körning ----
 
     pub(crate) fn sync_pending_images(&self) {
-        let names: Vec<SharedString> = self
+        let items: Vec<crate::PendingImage> = self
             .pending_images
             .iter()
-            .map(|a| SharedString::from(a.name.as_str()))
+            .enumerate()
+            .map(|(i, a)| crate::PendingImage {
+                name: SharedString::from(a.name.as_str()),
+                preview: self
+                    .pending_thumbs
+                    .get(i)
+                    .and_then(Clone::clone)
+                    .unwrap_or_default(),
+            })
             .collect();
         self.window
-            .set_pending_images(ModelRc::new(VecModel::from(names)));
+            .set_pending_images(ModelRc::new(VecModel::from(items)));
     }
 
     pub fn add_pending_image(&mut self, att: sc_core::protocol::ImageAttachment) {
@@ -1277,13 +1417,20 @@ impl App {
             ));
             return;
         }
+        let thumb = sc_core::attachments::decode_base64(&att.data_base64)
+            .ok()
+            .and_then(|bytes| ui::decode_thumbnail(&bytes, 128));
         self.pending_images.push(att);
+        self.pending_thumbs.push(thumb);
         self.sync_pending_images();
     }
 
     pub fn remove_pending_image(&mut self, index: usize) {
         if index < self.pending_images.len() {
             self.pending_images.remove(index);
+            if index < self.pending_thumbs.len() {
+                self.pending_thumbs.remove(index);
+            }
             self.sync_pending_images();
         }
     }
@@ -1341,35 +1488,68 @@ impl App {
         }
     }
 
+    fn join_voice_text(prefix: &str, text: &str) -> String {
+        let t = text.trim();
+        if t.is_empty() {
+            prefix.to_string()
+        } else if prefix.trim().is_empty() {
+            t.to_string()
+        } else {
+            format!("{} {t}", prefix.trim_end())
+        }
+    }
+
+    pub fn apply_voice_partial(&mut self, voice_gen: u64, partial: String) {
+        if voice_gen != self.voice_gen || self.voice_rec.is_none() {
+            return;
+        }
+        let next = Self::join_voice_text(&self.voice_prefix, &partial);
+        self.window.invoke_set_input_text(next.into());
+    }
+
     pub fn toggle_voice(&mut self) {
         if let Some(rec) = self.voice_rec.take() {
+            let voice_gen = self.voice_gen;
+            let prefix = self.voice_prefix.clone();
+            self.voice_gen = self.voice_gen.wrapping_add(1);
             self.window.set_voice_recording(false);
             self.status("Transcribing speech…");
             std::thread::spawn(move || {
                 let result = crate::voice::stop_and_transcribe(rec);
                 post(move |a| match result {
                     Ok(transcript) => {
-                        let existing = a.window.invoke_input_text().to_string();
-                        let next = if existing.trim().is_empty() {
-                            transcript
-                        } else {
-                            format!("{} {transcript}", existing.trim_end())
-                        };
-                        a.window.invoke_set_input_text(next.into());
-                        a.status("Speech transcribed.");
+                        if a.voice_gen == voice_gen.wrapping_add(1) {
+                            let next = Self::join_voice_text(&prefix, &transcript);
+                            a.window.invoke_set_input_text(next.into());
+                            a.status("Speech transcribed.");
+                        }
                     }
                     Err(e) => a.status(e),
                 });
             });
             return;
         }
-        match crate::voice::start() {
+        self.voice_prefix = self.window.invoke_input_text().to_string();
+        self.voice_gen = self.voice_gen.wrapping_add(1);
+        let voice_gen = self.voice_gen;
+        match crate::voice::start(move |partial| {
+            post(move |a| a.apply_voice_partial(voice_gen, partial));
+        }) {
             crate::voice::StartResult::Recording(rec) => {
                 self.voice_rec = Some(rec);
                 self.window.set_voice_recording(true);
-                self.status("Recording… click Stop when done.");
+                self.status("Listening… words appear live. Click stop when done.");
             }
-            crate::voice::StartResult::NativeTriggered(msg) => {
+            crate::voice::StartResult::NativeDeferred(msg) => {
+                let timer = slint::Timer::default();
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(60),
+                    || {
+                        let _ = crate::voice::trigger_windows_voice_typing();
+                    },
+                );
+                self.voice_timer = Some(timer);
                 self.status(msg);
             }
             crate::voice::StartResult::Unavailable(msg) => {
@@ -1395,6 +1575,7 @@ impl App {
         }
         let Some(id) = self.current else { return };
         let attachments = std::mem::take(&mut self.pending_images);
+        self.pending_thumbs.clear();
         self.sync_pending_images();
         if attachments.is_empty() {
             self.send_text(id, text);
@@ -1514,6 +1695,7 @@ impl App {
         self.transcript(id).quota_hit = false;
         let clear = self.transcript(id).approvals.card().is_some();
         let m = self.transcript(id).prompt(seq, shown);
+        let msg_id = m.id;
         if clear {
             self.save_card(id);
         }
@@ -1544,18 +1726,32 @@ impl App {
             spec.instructions = None;
         }
         if !attachments.is_empty() {
-            if session.target == Target::Local {
-                match sc_core::attachments::save_attachments(id, &attachments) {
-                    Ok(paths) => {
-                        spec.images = paths.into_iter().map(|p| p.display().to_string()).collect();
+            let saved_paths = sc_core::attachments::save_attachments(id, &attachments);
+            match saved_paths {
+                Ok(paths) => {
+                    let path_strings: Vec<String> =
+                        paths.iter().map(|p| p.display().to_string()).collect();
+                    if let Ok(json) = serde_json::to_string(&path_strings) {
+                        let _ = self.store.set_meta(&format!("msg_images:{msg_id}"), &json);
                     }
-                    Err(e) => {
+                    for p in &paths {
+                        if let Some(img) = ui::thumbnail_from_path(p, 192) {
+                            self.thumb_cache.insert(p.clone(), img);
+                        }
+                    }
+                    if session.target == Target::Local {
+                        spec.images = path_strings;
+                    } else {
+                        spec.attachments = attachments;
+                    }
+                }
+                Err(e) => {
+                    if session.target == Target::Local {
                         self.status(e);
                         return;
                     }
+                    spec.attachments = attachments;
                 }
-            } else {
-                spec.attachments = attachments;
             }
         }
         // Auto kör verktyg utan att fråga, så den räknas som *Always allow*.
@@ -2005,6 +2201,7 @@ impl App {
                 self.ask_chat_permissions(id);
                 if self.current == Some(id) {
                     self.refresh_permissions();
+                    self.refresh_git();
                 } else if let Some(parent) = helper_parent
                     && self.current == Some(parent)
                 {
@@ -2221,7 +2418,7 @@ impl App {
         }
     }
 
-    pub fn refresh_cli(&self) {
+    pub fn refresh_cli(&mut self) {
         crate::agents::refresh(self, None)
     }
     pub fn sync_now(&mut self) {

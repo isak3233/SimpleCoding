@@ -281,6 +281,7 @@ impl App {
         self.notes_fixes.clear();
         self.notes_status.clear();
         self.refresh_notes(w);
+        self.refresh_git_branches(w);
         self.show_creator(w);
         self.show_delete_rights(w);
         self.show_config(w);

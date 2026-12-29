@@ -102,6 +102,7 @@ fn attach_bridge_turn(
         continue_on_reset: None,
         images: Vec::new(),
         attachments: Vec::new(),
+        account: None,
     };
     let handle = sc_adapters::spawn_turn(Default::default(), &spec, None, |_| {}).unwrap();
     app.runs.insert(

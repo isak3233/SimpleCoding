@@ -116,6 +116,7 @@ fn add_helper_task(
                 mode: RunMode::Manual,
                 images: Vec::new(),
                 attachments: Vec::new(),
+                account: None,
             },
             trusted: false,
             timeout: Duration::from_secs(60),

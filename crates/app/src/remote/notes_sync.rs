@@ -151,9 +151,17 @@ pub fn failed(app: &mut App, vm: &str, message: &str) -> bool {
     if message.contains("unknown variant `project_notes_read`")
         || message.contains("unknown variant `project_notes_write`")
     {
-        if let Some(c) = app.remote.connections.get_mut(vm) {
+        let pending_workdirs: Vec<String> = if let Some(c) = app.remote.connections.get_mut(vm) {
             c.notes.unsupported = true;
-            c.notes.pending.clear();
+            c.notes.pending.drain().map(|(k, _)| k).collect()
+        } else {
+            Vec::new()
+        };
+        for wd in pending_workdirs {
+            app.on_notes_error(
+                &wd,
+                "Update the VM daemon to sync ROADMAP.md and FIXES.md.".into(),
+            );
         }
         return true;
     }

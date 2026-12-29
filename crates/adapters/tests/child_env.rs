@@ -25,6 +25,7 @@ fn spec(provider: Provider, workdir: &Path) -> RunSpec {
         mode: Default::default(),
         images: Vec::new(),
         attachments: Vec::new(),
+        account: None,
     }
 }
 

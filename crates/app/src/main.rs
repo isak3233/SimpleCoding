@@ -196,6 +196,9 @@ fn wire(w: &MainWindow) {
             with_app(|a| a.status(format!("Could not copy: {error}")));
         }
     });
+    w.global::<ChatLinks>().on_open(|url| {
+        with_app(|a| a.open_link(&url));
+    });
     w.window().on_close_requested(|| {
         // Är appen upptagen just nu ligger fönstret kvar, annars kunde den bli osynlig men igång.
         with_app(App::on_close_requested).unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
@@ -288,14 +291,23 @@ fn wire(w: &MainWindow) {
         with_app(|a| a.leader_changed(i.max(0) as usize));
     });
     w.on_install_agent(|i| {
-        with_app(|a| agents::refresh(a, Some(sc_core::Provider::ALL[i as usize])));
+        with_app(|a| agents::install_row(a, i));
     });
     w.on_agent_login(|i, copy| {
         with_app(|a| agents::action(a, i, copy));
     });
+    w.on_logout_agent(|i| {
+        with_app(|a| agents::logout(a, i));
+    });
+    w.on_add_agent_account(|p, label| {
+        with_app(|a| agents::add_account(a, p, &label));
+    });
+    w.on_remove_agent_account(|i| {
+        with_app(|a| agents::remove_account(a, i));
+    });
     w.on_pick_model(|i| {
         with_app(|a| {
-            let provider = sc_core::Provider::ALL[a.window.get_leader_index() as usize];
+            let provider = a.provider_for_slot(a.window.get_leader_index().max(0) as usize);
             let list = a.catalog.get(provider);
             let id = list
                 .get((i - 1) as usize)
@@ -491,8 +503,23 @@ fn wire(w: &MainWindow) {
     w.on_toggle_notes_show_all(|all| {
         with_app(|a| a.set_notes_show_all(all));
     });
+    w.on_toggle_note_item(|line| {
+        with_app(|a| a.toggle_note_item(line));
+    });
     w.on_refresh_notes(|| {
         with_app(App::refresh_notes);
+    });
+    w.on_toggle_diff_panel(|| {
+        with_app(App::toggle_diff_panel);
+    });
+    w.on_refresh_git(|| {
+        with_app(App::refresh_git);
+    });
+    w.on_switch_git_branch(|branch| {
+        with_app(|a| a.switch_git_branch(&branch));
+    });
+    w.on_select_diff_file(|path| {
+        with_app(|a| a.select_diff_file(&path));
     });
     w.on_new_standalone_chat(|| {
         with_app(App::new_standalone_chat);

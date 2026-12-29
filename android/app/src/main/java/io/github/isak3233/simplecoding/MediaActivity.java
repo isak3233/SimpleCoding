@@ -1,13 +1,21 @@
 package io.github.isak3233.simplecoding;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -15,26 +23,140 @@ import java.io.InputStream;
 import java.util.ArrayList;
 
 /**
- * Transparent helper activity for Android speech recognition and image picking.
- * Results are stored in static slots and polled from Rust over JNI, matching Push.java.
+ * Helper activity and static JNI bridge for Android live speech recognition,
+ * image picking, clipboard copy, and external URL opening.
  */
 public final class MediaActivity extends Activity {
     private static final String EXTRA_ACTION = "sc_media_action";
-    private static final String ACTION_VOICE = "voice";
+    private static final String ACTION_AUDIO_PERM = "audio_perm";
     private static final String ACTION_IMAGE = "image";
-    private static final int REQ_VOICE = 1001;
+    private static final int REQ_AUDIO_PERM = 1001;
     private static final int REQ_IMAGE = 1002;
     private static final int MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
-    private static String pendingVoice = "";
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static SpeechRecognizer recognizer;
+    private static Context appContext;
+    private static boolean voiceActive = false;
+
+    private static String pendingVoicePartial = "";
+    private static String pendingVoiceFinal = "";
     private static String pendingImage = "";
     private static String pendingError = "";
 
     public static void startVoice(Context context) {
-        Intent intent = new Intent(context, MediaActivity.class);
-        intent.putExtra(EXTRA_ACTION, ACTION_VOICE);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        context.startActivity(intent);
+        final Context ctx = context.getApplicationContext();
+        appContext = ctx;
+        if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            Intent intent = new Intent(context, MediaActivity.class);
+            intent.putExtra(EXTRA_ACTION, ACTION_AUDIO_PERM);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+            return;
+        }
+        startRecognizerOnMain(ctx);
+    }
+
+    public static void stopVoice() {
+        MAIN.post(() -> {
+            if (recognizer != null) {
+                try {
+                    recognizer.stopListening();
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    public static synchronized boolean isVoiceActive() {
+        return voiceActive;
+    }
+
+    private static synchronized void setVoiceActive(boolean active) {
+        voiceActive = active;
+    }
+
+    private static void destroyRecognizer() {
+        if (recognizer != null) {
+            try {
+                recognizer.destroy();
+            } catch (Exception ignored) {}
+            recognizer = null;
+        }
+        setVoiceActive(false);
+    }
+
+    private static void startRecognizerOnMain(Context ctx) {
+        MAIN.post(() -> {
+            try {
+                destroyRecognizer();
+                if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
+                    setError("Speech recognition is not available on this device.");
+                    return;
+                }
+                recognizer = SpeechRecognizer.createSpeechRecognizer(ctx);
+                recognizer.setRecognitionListener(new RecognitionListener() {
+                    @Override public void onReadyForSpeech(Bundle params) { setVoiceActive(true); }
+                    @Override public void onBeginningOfSpeech() { setVoiceActive(true); }
+                    @Override public void onRmsChanged(float rmsdB) {}
+                    @Override public void onBufferReceived(byte[] buffer) {}
+                    @Override public void onEndOfSpeech() {}
+                    @Override public void onEvent(int eventType, Bundle params) {}
+
+                    @Override
+                    public void onError(int error) {
+                        if (error == SpeechRecognizer.ERROR_NO_MATCH
+                                || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                            // Silence or no match: finish quietly.
+                        } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                            setError("Microphone permission denied.");
+                        } else if (error == SpeechRecognizer.ERROR_NETWORK
+                                || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) {
+                            setError("Network error during speech recognition.");
+                        } else if (error != SpeechRecognizer.ERROR_CLIENT) {
+                            setError("Speech recognition error (" + error + ").");
+                        }
+                        destroyRecognizer();
+                    }
+
+                    @Override
+                    public void onResults(Bundle results) {
+                        ArrayList<String> list =
+                                results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (list != null && !list.isEmpty()) {
+                            String text = list.get(0);
+                            if (text != null && !text.trim().isEmpty()) {
+                                setVoiceFinal(text.trim());
+                            }
+                        }
+                        destroyRecognizer();
+                    }
+
+                    @Override
+                    public void onPartialResults(Bundle partialResults) {
+                        ArrayList<String> list =
+                                partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (list != null && !list.isEmpty()) {
+                            String text = list.get(0);
+                            if (text != null && !text.trim().isEmpty()) {
+                                setVoicePartial(text.trim());
+                            }
+                        }
+                    }
+                });
+                Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                intent.putExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.getPackageName());
+                setVoiceActive(true);
+                recognizer.startListening(intent);
+            } catch (Exception e) {
+                setError(e.getMessage() != null ? e.getMessage() : "Could not start speech recognition");
+                destroyRecognizer();
+            }
+        });
     }
 
     public static void startImagePick(Context context) {
@@ -44,9 +166,49 @@ public final class MediaActivity extends Activity {
         context.startActivity(intent);
     }
 
+    public static boolean copyText(Context context, String text) {
+        try {
+            ClipboardManager cm =
+                    (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) {
+                return false;
+            }
+            cm.setPrimaryClip(ClipData.newPlainText("SimpleCoding", text == null ? "" : text));
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static boolean openUrl(Context context, String url) {
+        if (url == null) {
+            return false;
+        }
+        String lower = url.toLowerCase();
+        if (!lower.startsWith("http://")
+                && !lower.startsWith("https://")
+                && !lower.startsWith("mailto:")) {
+            return false;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static synchronized String takeVoicePartial() {
+        String v = pendingVoicePartial;
+        pendingVoicePartial = "";
+        return v == null ? "" : v;
+    }
+
     public static synchronized String takeVoice() {
-        String v = pendingVoice;
-        pendingVoice = "";
+        String v = pendingVoiceFinal;
+        pendingVoiceFinal = "";
         return v == null ? "" : v;
     }
 
@@ -62,8 +224,12 @@ public final class MediaActivity extends Activity {
         return v == null ? "" : v;
     }
 
-    private static synchronized void setVoice(String text) {
-        pendingVoice = text == null ? "" : text;
+    private static synchronized void setVoicePartial(String text) {
+        pendingVoicePartial = text == null ? "" : text;
+    }
+
+    private static synchronized void setVoiceFinal(String text) {
+        pendingVoiceFinal = text == null ? "" : text;
     }
 
     private static synchronized void setImage(String value) {
@@ -82,13 +248,8 @@ public final class MediaActivity extends Activity {
         }
         String action = getIntent().getStringExtra(EXTRA_ACTION);
         try {
-            if (ACTION_VOICE.equals(action)) {
-                Intent speech = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                speech.putExtra(
-                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                speech.putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak…");
-                startActivityForResult(speech, REQ_VOICE);
+            if (ACTION_AUDIO_PERM.equals(action)) {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO_PERM);
             } else if (ACTION_IMAGE.equals(action)) {
                 Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
                 pick.setType("image/*");
@@ -104,20 +265,26 @@ public final class MediaActivity extends Activity {
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_AUDIO_PERM) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                Context ctx = appContext != null ? appContext : getApplicationContext();
+                startRecognizerOnMain(ctx);
+            } else {
+                setError("Microphone permission is required for voice dictation.");
+            }
+        }
+        returnToMain();
+        finish();
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         try {
             if (resultCode == RESULT_OK && data != null) {
-                if (requestCode == REQ_VOICE) {
-                    ArrayList<String> results =
-                            data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-                    if (results != null && !results.isEmpty()) {
-                        String text = results.get(0);
-                        if (text != null && !text.trim().isEmpty()) {
-                            setVoice(text.trim());
-                        }
-                    }
-                } else if (requestCode == REQ_IMAGE && data.getData() != null) {
+                if (requestCode == REQ_IMAGE && data.getData() != null) {
                     handleImage(data.getData());
                 }
             }

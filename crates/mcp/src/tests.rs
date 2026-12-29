@@ -486,6 +486,7 @@ fn helpers_inherit_auto_but_never_plan() {
             mode,
             images: Vec::new(),
             attachments: Vec::new(),
+            account: None,
         };
         let server = server_for(&run, false, Path::new("mcp"), &[], &s.ctx.db).unwrap();
         let env: HashMap<_, _> = server.env.into_iter().collect();
@@ -680,6 +681,7 @@ fn server_for_with_bridge_sets_bridge_env_only_when_provided() {
         mode: RunMode::Manual,
         images: Vec::new(),
         attachments: Vec::new(),
+        account: None,
     };
     let exe = Path::new("simplecoding-mcp");
     setup();
@@ -729,6 +731,7 @@ fn server_for_with_bridge_writes_config_file_only_for_claude() {
             mode: RunMode::Manual,
             images: Vec::new(),
             attachments: Vec::new(),
+            account: None,
         };
         let server = server_for_with_bridge(
             &run,
@@ -947,6 +950,7 @@ fn real_leader_delegates_to_helper() {
         mode: Default::default(),
         images: Vec::new(),
         attachments: Vec::new(),
+        account: None,
     };
     host(db.clone());
     let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/simplecoding-mcp");
@@ -1313,6 +1317,7 @@ fn server_exit_leaves_tasks_and_unclaimed_requests_for_host() {
                     mode: RunMode::Manual,
                     images: Vec::new(),
                     attachments: Vec::new(),
+                    account: None,
                 },
                 trusted: false,
                 timeout: Duration::from_secs(60),
@@ -1681,6 +1686,7 @@ fn get_task_result_returns_saved_snapshot_while_follow_up_is_running() {
                 mode: RunMode::Manual,
                 images: Vec::new(),
                 attachments: Vec::new(),
+                account: None,
             },
             trusted: false,
             timeout: Duration::from_secs(60),

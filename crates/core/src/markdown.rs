@@ -1053,6 +1053,224 @@ pub fn diff_line(line: &str) -> Block {
     block(kind, line)
 }
 
+/// Strips trailing `#L12`, `#L12-L20`, `:12`, or `:12:3` line references from a file link.
+fn strip_line_suffix(s: &str) -> &str {
+    let s = s.split('#').next().unwrap_or(s);
+    let mut parts = s.rsplitn(3, ':');
+    let last = parts.next().unwrap_or("");
+    if !last.is_empty()
+        && last.chars().all(|c| c.is_ascii_digit())
+        && let Some(prev) = parts.next()
+    {
+        if !prev.is_empty() && prev.chars().all(|c| c.is_ascii_digit()) {
+            if let Some(head) = parts.next()
+                && !head.is_empty()
+            {
+                return head;
+            }
+        } else if !prev.is_empty()
+            && !(prev.len() == 1 && prev.chars().all(|c| c.is_ascii_alphabetic()))
+        {
+            // Keep Windows drive letters like `C:`.
+            return &s[..s.len() - last.len() - 1];
+        }
+    }
+    s
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+/// Resolves a `file://` URL or relative/absolute file path against `workdir`.
+pub fn parse_file_target(
+    url: &str,
+    workdir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || is_web_url(trimmed) {
+        return None;
+    }
+    let raw = if let Some(rest) = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("FILE://"))
+    {
+        let stripped = strip_line_suffix(rest);
+        let decoded = percent_decode(stripped);
+        // On Windows, `file:///C:/path` has a leading slash before the drive letter.
+        let win_candidate = decoded.strip_prefix('/').unwrap_or(&decoded);
+        let bytes = win_candidate.as_bytes();
+        let path_str = if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            win_candidate
+        } else {
+            decoded.as_str()
+        };
+        return Some(std::path::PathBuf::from(path_str));
+    } else {
+        strip_line_suffix(trimmed)
+    };
+    let decoded = percent_decode(raw);
+    let p = std::path::Path::new(&decoded);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        workdir.map(|wd| wd.join(p))
+    }
+}
+
+/// Classifies markdown links and auto-links bare `http://`/`https://` URLs:
+/// - Web URLs (`http://`, `https://`, `mailto:`) stay clickable.
+/// - File links stay clickable ONLY when `can_open_local` is true and the file exists on disk.
+/// - Non-openable file links are turned into bold inline code badges (`` **`label`** ``)
+///   so they do not look like dead blue links.
+/// - Fenced code blocks and inline backtick spans are left untouched.
+pub fn prepare_links(
+    text: &str,
+    workdir: Option<&std::path::Path>,
+    can_open_local: bool,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push_str(line);
+            continue;
+        }
+        if in_fence {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&prepare_links_line(line, workdir, can_open_local));
+    }
+    out
+}
+
+fn prepare_links_line(
+    line: &str,
+    workdir: Option<&std::path::Path>,
+    can_open_local: bool,
+) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip inline code spans untouched.
+        if bytes[i] == b'`' {
+            let start = i;
+            let mut ticks = 0;
+            while i < bytes.len() && bytes[i] == b'`' {
+                ticks += 1;
+                i += 1;
+            }
+            let close = "`".repeat(ticks);
+            if let Some(pos) = line[i..].find(&close) {
+                let end = i + pos + ticks;
+                out.push_str(&line[start..end]);
+                i = end;
+            } else {
+                out.push_str(&line[start..i]);
+            }
+            continue;
+        }
+        // Explicit markdown link `[label](target)`.
+        if bytes[i] == b'['
+            && !(i > 0 && bytes[i - 1] == b'!')
+            && let Some(label_end_rel) = line[i + 1..].find("](")
+        {
+            let label_start = i + 1;
+            let label_end = label_start + label_end_rel;
+            let target_start = label_end + 2;
+            if let Some(target_end_rel) = line[target_start..].find(')') {
+                let label = &line[label_start..label_end];
+                let target = line[target_start..target_start + target_end_rel].trim();
+                let next_i = target_start + target_end_rel + 1;
+                if is_web_url(target)
+                    || (can_open_local
+                        && parse_file_target(target, workdir).is_some_and(|p| p.exists()))
+                {
+                    out.push_str(&line[i..next_i]);
+                } else {
+                    let clean_label = label.trim().trim_matches('`');
+                    out.push_str("**`");
+                    out.push_str(clean_label);
+                    out.push_str("`**");
+                }
+                i = next_i;
+                continue;
+            }
+        }
+        // Auto-link bare http:// or https:// URLs.
+        if (line[i..].starts_with("https://") || line[i..].starts_with("http://"))
+            && !(i > 0 && (bytes[i - 1] == b'(' || bytes[i - 1] == b'<'))
+        {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len() {
+                let c = line[end..].chars().next().unwrap();
+                if c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'') {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            let mut url = &line[start..end];
+            while let Some(last) = url.chars().last() {
+                if matches!(last, '.' | ',' | ';' | ')' | ']') {
+                    url = &url[..url.len() - last.len_utf8()];
+                } else {
+                    break;
+                }
+            }
+            if url.len() > 8 {
+                out.push('[');
+                out.push_str(url);
+                out.push_str("](");
+                out.push_str(url);
+                out.push(')');
+                i = start + url.len();
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Diff som block, för verktyg som ändrar filer (`old` → `new`).
 pub fn diff(old: &str, new: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
@@ -1634,5 +1852,39 @@ projekt/
             }
             let _ = parse(sample);
         }
+    }
+
+    #[test]
+    fn prepare_links_handles_web_files_and_code() {
+        let dir = std::env::temp_dir().join(format!("sc-links-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        std::fs::write(&file, "hi").unwrap();
+        let file_url = format!("file:///{}", file.display().to_string().replace('\\', "/"));
+
+        // Web links and bare URLs remain clickable.
+        assert_eq!(
+            prepare_links("See https://example.com/a.", None, false),
+            "See [https://example.com/a](https://example.com/a)."
+        );
+        assert_eq!(
+            prepare_links("[docs](https://example.com)", None, false),
+            "[docs](https://example.com)"
+        );
+
+        // File link stays clickable ONLY when can_open_local && exists.
+        let md = format!("Open [note.md]({file_url})");
+        assert_eq!(prepare_links(&md, Some(&dir), true), md);
+        assert_eq!(prepare_links(&md, Some(&dir), false), "Open **`note.md`**");
+        assert_eq!(
+            prepare_links("[gone.rs](src/gone.rs)", Some(&dir), true),
+            "**`gone.rs`**"
+        );
+
+        // Code spans and fences stay untouched.
+        let code = "Use `https://example.com` and\n```\n[a](b.rs)\n```";
+        assert_eq!(prepare_links(code, Some(&dir), false), code);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

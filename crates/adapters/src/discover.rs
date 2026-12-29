@@ -260,13 +260,61 @@ pub fn agy_models(timeout_secs: u64) -> sc_core::models::Models {
     agy_models_with_efforts(timeout_secs).0
 }
 
-/// Kör `program args…` och returnerar om det lyckades (slutkod 0). `None` vid timeout.
-pub fn succeeds(program: &Program, args: &[&str], timeout_secs: u64) -> Option<bool> {
+/// Kör `program args…` med extra miljövariabler och returnerar stdout (slutkod 0). `None` vid timeout/fel.
+pub fn output_with_env(
+    program: &Program,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout_secs: u64,
+) -> Option<String> {
+    use std::io::Read;
     use std::process::Stdio;
     let mut cmd = std::process::Command::new(&program.path);
     crate::process::clean_env(&mut cmd)
         .args(&program.prefix_args)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::process::hide_console(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                child.stdout.take()?.read_to_string(&mut buf).ok()?;
+                return Some(buf);
+            }
+            Ok(None) if start.elapsed() < std::time::Duration::from_secs(timeout_secs) => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Kör `program args…` med extra miljövariabler och returnerar om det lyckades (slutkod 0). `None` vid timeout.
+pub fn succeeds_with_env(
+    program: &Program,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout_secs: u64,
+) -> Option<bool> {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(&program.path);
+    crate::process::clean_env(&mut cmd)
+        .args(&program.prefix_args)
+        .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -286,6 +334,11 @@ pub fn succeeds(program: &Program, args: &[&str], timeout_secs: u64) -> Option<b
             }
         }
     }
+}
+
+/// Kör `program args…` och returnerar om det lyckades (slutkod 0). `None` vid timeout.
+pub fn succeeds(program: &Program, args: &[&str], timeout_secs: u64) -> Option<bool> {
+    succeeds_with_env(program, args, &[], timeout_secs)
 }
 
 /// Status för en leverantörs CLI på den här datorn: (fungerar, beskrivning).

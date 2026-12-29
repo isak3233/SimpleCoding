@@ -2014,6 +2014,96 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             break;
                         }
                     }
+                    ClientMsg::GitBranches { workdir } => {
+                        let wd = workdir.clone();
+                        let info = tokio::task::spawn_blocking(move || {
+                            sc_adapters::git::branch_info(Path::new(&wd))
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !send(
+                            &mut socket,
+                            &ServerMsg::GitBranches {
+                                workdir,
+                                is_repo: info.is_repo,
+                                current: info.current,
+                                branches: info.branches,
+                                error: info.error,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    ClientMsg::GitSwitchBranch { workdir, branch } => {
+                        let wd = workdir.clone();
+                        let info = tokio::task::spawn_blocking(move || {
+                            sc_adapters::git::switch_branch(Path::new(&wd), &branch)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !send(
+                            &mut socket,
+                            &ServerMsg::GitBranches {
+                                workdir,
+                                is_repo: info.is_repo,
+                                current: info.current,
+                                branches: info.branches,
+                                error: info.error,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    ClientMsg::GitChanges { workdir } => {
+                        let wd = workdir.clone();
+                        let info = tokio::task::spawn_blocking(move || {
+                            sc_adapters::git::changed_files(Path::new(&wd))
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !send(
+                            &mut socket,
+                            &ServerMsg::GitChanges {
+                                workdir,
+                                is_repo: info.is_repo,
+                                branch: info.branch,
+                                base_ref: info.base_ref,
+                                files: info.files,
+                                error: info.error,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    ClientMsg::GitFileDiff { workdir, path } => {
+                        let wd = workdir.clone();
+                        let p = path.clone();
+                        let info = tokio::task::spawn_blocking(move || {
+                            sc_adapters::git::file_diff(Path::new(&wd), &p)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !send(
+                            &mut socket,
+                            &ServerMsg::GitFileDiff {
+                                workdir,
+                                path,
+                                diff: info.diff,
+                                truncated: info.truncated,
+                                error: info.error,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
                     other => daemon.relay.lock().unwrap().route(peer.id, other),
                 }
             }

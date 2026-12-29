@@ -1005,6 +1005,7 @@ impl Server {
             hidden: true,
             images: Vec::new(),
             attachments: Vec::new(),
+            account: None,
             mode: self.ctx.mode,
         };
         // Samma kontroller som körningen gör, så att ledaren får felet direkt.

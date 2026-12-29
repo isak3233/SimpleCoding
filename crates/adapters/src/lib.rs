@@ -2,6 +2,7 @@
 //! och kör processerna. Prompten skickas via stdin eller eget argument, aldrig via ett skal.
 
 pub mod discover;
+pub mod git;
 pub mod parse;
 pub mod process;
 mod project;
@@ -627,6 +628,16 @@ fn prepare_inner(
         spec.args
             .insert(0, format!("--log-file={}", path.display()));
     }
+    if let Some(account) = clean(&run.account) {
+        let dir = sc_core::config::account_dir(&sc_core::data_dir(), run.provider, account)
+            .ok_or_else(|| format!("Invalid account id: {account}"))?;
+        let _ = sc_core::private::create_dir(&dir);
+        if run.provider == Provider::Antigravity && !spec.args.iter().any(|a| a == "--no-server") {
+            spec.args.insert(0, "--no-server".into());
+        }
+        spec.env
+            .extend(sc_core::config::account_env(run.provider, &dir));
+    }
     let piped = !stream && prompt_from_stdin(run.provider, &mut spec, &run.prompt);
     let mut cmd = if own_group {
         process::command(&program, &spec, workdir)
@@ -764,6 +775,7 @@ mod tests {
             mode: RunMode::Manual,
             images: Vec::new(),
             attachments: Vec::new(),
+            account: None,
         }
     }
 

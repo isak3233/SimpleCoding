@@ -83,6 +83,106 @@ pub fn open_count(markdown: &str) -> usize {
     open_items(markdown).len()
 }
 
+/// A parsed line or checklist entry from `ROADMAP.md` / `FIXES.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteEntry {
+    /// Zero-based line index inside the original markdown text.
+    pub line_index: usize,
+    pub checkable: bool,
+    pub checked: bool,
+    pub text: String,
+}
+
+/// Parses `markdown` into entries with exact 0-based `line_index` values for interactive toggling.
+///
+/// When `include_completed` is `false`, returns only unchecked checklist items (`- [ ]` / `* [ ]`)
+/// with indented continuation lines folded into `text`.
+/// When `include_completed` is `true`, returns all checklist items (checked and unchecked) plus
+/// non-empty headings and context lines as non-checkable entries.
+pub fn entries(markdown: &str, include_completed: bool) -> Vec<NoteEntry> {
+    let mut out = Vec::new();
+    let mut current: Option<NoteEntry> = None;
+    for (idx, line) in markdown.lines().enumerate() {
+        if let Some((checked, text)) = parse_checklist_line(line) {
+            if let Some(prev) = current.take() {
+                out.push(prev);
+            }
+            if include_completed || !checked {
+                current = Some(NoteEntry {
+                    line_index: idx,
+                    checkable: true,
+                    checked,
+                    text: text.to_string(),
+                });
+            }
+        } else if let Some(ref mut prev) = current {
+            let is_indented = line.starts_with("  ") || line.starts_with('\t');
+            let trimmed = line.trim();
+            if is_indented && !trimmed.is_empty() {
+                prev.text.push(' ');
+                prev.text.push_str(trimmed);
+            } else {
+                out.push(current.take().unwrap());
+                if include_completed && !trimmed.is_empty() {
+                    out.push(NoteEntry {
+                        line_index: idx,
+                        checkable: false,
+                        checked: false,
+                        text: trimmed.to_string(),
+                    });
+                }
+            }
+        } else if include_completed {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                out.push(NoteEntry {
+                    line_index: idx,
+                    checkable: false,
+                    checked: false,
+                    text: trimmed.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(last) = current {
+        out.push(last);
+    }
+    out
+}
+
+/// Toggles the markdown checkbox at 0-based `line_index` (`- [ ]` <-> `- [x]`, `* [ ]` <-> `* [x]`).
+/// Preserves indentation, bullet character, CRLF/LF line endings, and trailing newline.
+pub fn toggle_line(markdown: &str, line_index: usize) -> Option<String> {
+    let trailing_newline = markdown.ends_with('\n');
+    let line_ending = if markdown.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = markdown.lines().map(str::to_string).collect();
+    let line = lines.get_mut(line_index)?;
+    let trimmed_len = line.len() - line.trim_start().len();
+    let indent = &line[..trimmed_len];
+    let rest = &line[trimmed_len..];
+    let (bullet, after_bullet) = if let Some(r) = rest.strip_prefix("- [") {
+        ("- [", r)
+    } else {
+        ("* [", rest.strip_prefix("* [")?)
+    };
+    let (mark, tail) = after_bullet.split_once(']')?;
+    let next_mark = match mark.trim() {
+        "" => "x",
+        "x" | "X" => " ",
+        _ => return None,
+    };
+    *line = format!("{indent}{bullet}{next_mark}]{tail}");
+    let mut out = lines.join(line_ending);
+    if trailing_newline {
+        out.push_str(line_ending);
+    }
+    Some(out)
+}
+
 /// Renders only the open checklist items as markdown (`- [ ] ...`), or empty string if none.
 pub fn open_markdown(markdown: &str) -> String {
     let items = open_items(markdown);
@@ -232,5 +332,32 @@ mod tests {
         assert_eq!(merge_notes(base, base, remote), remote);
         assert_eq!(merge_notes(base, local, base), local);
         assert_eq!(merge_notes(base, remote, remote), remote);
+    }
+
+    #[test]
+    fn entries_and_toggle_line_round_trip() {
+        let md =
+            "# Roadmap\r\n- [ ] Open one\r\n  continued\r\n* [X] Done two\r\n  - [ ] Nested\r\n";
+        let open = entries(md, false);
+        assert_eq!(open.len(), 2);
+        assert_eq!(open[0].line_index, 1);
+        assert!(!open[0].checked);
+        assert_eq!(open[0].text, "Open one continued");
+        assert_eq!(open[1].line_index, 4);
+
+        let all = entries(md, true);
+        assert_eq!(all.len(), 4);
+        assert!(!all[0].checkable);
+        assert_eq!(all[0].text, "# Roadmap");
+        assert!(all[2].checkable && all[2].checked);
+
+        let toggled = toggle_line(md, 1).unwrap();
+        assert!(toggled.contains("- [x] Open one\r\n"));
+        assert_eq!(toggle_line(&toggled, 1).unwrap(), md);
+
+        let unticked = toggle_line(md, 3).unwrap();
+        assert!(unticked.contains("* [ ] Done two\r\n"));
+        assert!(toggle_line(md, 0).is_none());
+        assert!(toggle_line(md, 99).is_none());
     }
 }

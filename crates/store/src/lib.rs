@@ -123,7 +123,7 @@ END;
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
 /// `owned` synkas aldrig: raden skapades eller togs över på den här datorn, se `sync`.
-const ADDED_COLUMNS: [(&str, &str, &str); 11] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 12] = [
     ("projects", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -137,6 +137,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 11] = [
         "continue_on_reset",
         "INTEGER NOT NULL DEFAULT 0",
     ),
+    ("sessions", "account", "TEXT"),
     ("task_reports", "status", "TEXT"),
     ("task_reports", "result", "TEXT"),
 ];
@@ -265,7 +266,7 @@ fn provider_col(row: &Row, i: usize) -> Result<Provider> {
 
 const SESSION_COLS: &str = "id, project_id, title, leader, model, workdir, target, yolo, \
      remote_control, conversation_id, status, updated_at, archived, effort, workflow, mode, parent, \
-     continue_on_reset, created_by";
+     continue_on_reset, created_by, account";
 
 fn session_row(row: &Row) -> Result<Session> {
     Ok(Session {
@@ -296,6 +297,7 @@ fn session_row(row: &Row) -> Result<Session> {
             .get::<_, Option<String>>(18)?
             .map(|_| uuid_col(row, 18))
             .transpose()?,
+        account: row.get(19)?,
     })
 }
 
@@ -545,13 +547,13 @@ impl Store {
         self.0.execute(
             "INSERT INTO sessions (id, project_id, title, leader, model, workdir, target, yolo,
                  remote_control, conversation_id, status, updated_at, archived, effort, workflow,
-                 mode, dirty, owned, parent, continue_on_reset, created_by)
+                 mode, dirty, owned, parent, continue_on_reset, created_by, account)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?17,1,
-                 substr(?7,1,7) <> 'remote:', ?18, ?19, ?20)
+                 substr(?7,1,7) <> 'remote:', ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET project_id=?2, title=?3, leader=?4, model=?5,
                  workdir=?6, target=?7, yolo=?8, remote_control=?9, conversation_id=?10,
                  status=?11, updated_at=?12, archived=?13, effort=?14, workflow=?15, mode=?17,
-                 created_by=COALESCE(sessions.created_by, ?20), continue_on_reset=?19, deleted_at=NULL, dirty=1 WHERE ?16",
+                 created_by=COALESCE(sessions.created_by, ?20), continue_on_reset=?19, account=?21, deleted_at=NULL, dirty=1 WHERE ?16",
             params![
                 s.id.to_string(),
                 s.project_id.to_string(),
@@ -573,6 +575,7 @@ impl Store {
                 s.parent.map(|p| p.to_string()),
                 s.continue_on_reset,
                 s.created_by.map(|id| id.to_string()),
+                s.account,
             ],
         )?;
         Ok(())
@@ -2724,6 +2727,7 @@ pub(crate) mod tests {
                 mode: RunMode::Manual,
                 images: Vec::new(),
                 attachments: Vec::new(),
+                account: None,
             },
             trusted: false,
             timeout: std::time::Duration::from_secs(60),

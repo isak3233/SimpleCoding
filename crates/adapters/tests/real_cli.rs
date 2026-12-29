@@ -32,6 +32,7 @@ fn run(
         mode: RunMode::Manual,
         images: Vec::new(),
         attachments: Vec::new(),
+        account: None,
     };
     let (cmd, parser) = sc_adapters::prepare(&spec, None).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -123,6 +124,7 @@ fn claude_plan_is_approved_and_carried_out() {
         mode: RunMode::Plan,
         images: Vec::new(),
         attachments: Vec::new(),
+        account: None,
     };
     let (tx, rx) = mpsc::channel();
     let handle = sc_adapters::spawn_turn(Default::default(), &spec, None, move |o| {
@@ -185,6 +187,7 @@ If I send more instructions meanwhile, follow them as well."
         mode: RunMode::Manual,
         images: Vec::new(),
         attachments: Vec::new(),
+        account: None,
     };
     let (tx, rx) = mpsc::channel();
     let handle = sc_adapters::spawn_turn(Default::default(), &spec, None, move |o| {

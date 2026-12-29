@@ -651,6 +651,257 @@ mod env_tests {
     }
 }
 
+/// A helper agent (`claude`, `codex`, or `agy`) discovered running under a leader process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedHelper {
+    pub pid: u32,
+    pub provider: sc_core::Provider,
+    pub goal: String,
+}
+
+/// Parses a process command line into a detected helper `(provider, goal)`.
+/// Ignores `simplecoding` binaries and MCP/utility subcommands.
+pub fn parse_helper_cmdline(args: &[String]) -> Option<(sc_core::Provider, String)> {
+    let first = args.first()?;
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let stem = bin.strip_suffix(".exe").unwrap_or(&bin);
+    let provider = match stem {
+        "claude" => sc_core::Provider::Claude,
+        "codex" => sc_core::Provider::Codex,
+        "agy" | "antigravity" => sc_core::Provider::Antigravity,
+        _ => return None,
+    };
+    let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    if rest
+        .iter()
+        .any(|a| matches!(*a, "mcp" | "--version" | "-v" | "--help" | "-h" | "usage"))
+    {
+        return None;
+    }
+    let goal = rest
+        .iter()
+        .rev()
+        .find(|a| !a.starts_with('-') && !a.trim().is_empty())
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > 80 {
+                format!("{}…", trimmed.chars().take(79).collect::<String>())
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .unwrap_or_else(|| format!("Terminal {}", provider.label()));
+    Some((provider, goal))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn descendants(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root_pid];
+    let mut out = Vec::new();
+    while let Some(parent) = stack.pop() {
+        for &(pid, ppid) in edges {
+            if ppid == parent && pid != root_pid && seen.insert(pid) {
+                out.push(pid);
+                stack.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// Lists any `claude`, `codex`, or `agy` processes running as descendants of `root_pid`.
+pub fn child_helpers(root_pid: u32) -> Vec<DetectedHelper> {
+    if root_pid == 0 {
+        return Vec::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(rd) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut edges = Vec::new();
+        for entry in rd.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            if let Some((_, after)) = stat.rsplit_once(')') {
+                let mut parts = after.split_whitespace();
+                let _state = parts.next();
+                if let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                    edges.push((pid, ppid));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for pid in descendants(root_pid, &edges) {
+            let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = bytes
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            if let Some((provider, goal)) = parse_helper_cmdline(&args) {
+                out.push(DetectedHelper {
+                    pid,
+                    provider,
+                    goal,
+                });
+            }
+        }
+        return out;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = Command::new("ps")
+            .args(["-eo", "pid=,ppid=,args="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut edges = Vec::new();
+        let mut cmdlines = std::collections::HashMap::new();
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(pid), Some(ppid)) = (
+                it.next().and_then(|s| s.parse::<u32>().ok()),
+                it.next().and_then(|s| s.parse::<u32>().ok()),
+            ) else {
+                continue;
+            };
+            let args: Vec<String> = it.map(str::to_owned).collect();
+            edges.push((pid, ppid));
+            cmdlines.insert(pid, args);
+        }
+        return descendants(root_pid, &edges)
+            .into_iter()
+            .filter_map(|pid| {
+                let args = cmdlines.get(&pid)?;
+                let (provider, goal) = parse_helper_cmdline(args)?;
+                Some(DetectedHelper {
+                    pid,
+                    provider,
+                    goal,
+                })
+            })
+            .collect();
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+            fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: isize = -1;
+        let mut edges = Vec::new();
+        let mut names = std::collections::HashMap::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap == 0 {
+                return Vec::new();
+            }
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.sz_exe_file.len());
+                    let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                    edges.push((entry.th32_process_id, entry.th32_parent_process_id));
+                    names.insert(entry.th32_process_id, name);
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        descendants(root_pid, &edges)
+            .into_iter()
+            .filter_map(|pid| {
+                let exe = names.get(&pid)?;
+                let (provider, goal) = parse_helper_cmdline(std::slice::from_ref(exe))?;
+                Some(DetectedHelper {
+                    pid,
+                    provider,
+                    goal,
+                })
+            })
+            .collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod helper_detect_tests {
+    use super::*;
+
+    #[test]
+    fn parses_helper_cmdlines_and_ignores_mcp() {
+        let args = vec![
+            "/usr/local/bin/codex".into(),
+            "exec".into(),
+            "--full-auto".into(),
+            "/tmp/sc5/A.md".into(),
+        ];
+        assert_eq!(
+            parse_helper_cmdline(&args),
+            Some((sc_core::Provider::Codex, "/tmp/sc5/A.md".into()))
+        );
+        let agy = vec!["agy.exe".into(), "-p".into(), "review".into()];
+        assert_eq!(
+            parse_helper_cmdline(&agy),
+            Some((sc_core::Provider::Antigravity, "review".into()))
+        );
+        let mcp = vec!["claude".into(), "mcp".into(), "list".into()];
+        assert_eq!(parse_helper_cmdline(&mcp), None);
+        let edges = vec![(10, 1), (20, 10), (30, 20), (40, 2)];
+        let mut d = descendants(10, &edges);
+        d.sort_unstable();
+        assert_eq!(d, vec![20, 30]);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

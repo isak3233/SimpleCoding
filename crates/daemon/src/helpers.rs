@@ -42,6 +42,8 @@ pub(super) fn serve(daemon: std::sync::Weak<Daemon>, delegates: bool) {
         let mut last_wakeup = std::time::Instant::now()
             .checked_sub(WAKEUP_POLL)
             .unwrap_or_else(std::time::Instant::now);
+        let mut last_scan = std::time::Instant::now();
+        let mut term_helpers: HashMap<Uuid, Task> = HashMap::new();
         while let Some(d) = daemon.upgrade() {
             // Beställningar, avbrott och tidsgränser när ledare eller hjälpagenter kör.
             if delegates && !d.runs.lock().unwrap().is_empty() {
@@ -49,6 +51,15 @@ pub(super) fn serve(daemon: std::sync::Weak<Daemon>, delegates: bool) {
                 if let Some(store) = &store {
                     d.host_helpers(store);
                 }
+            }
+            if last_scan.elapsed() >= std::time::Duration::from_secs(3) {
+                if !d.runs.lock().unwrap().is_empty() || !term_helpers.is_empty() {
+                    store = store.or_else(|| d.store());
+                    if let Some(store) = &store {
+                        d.scan_terminal_helpers(store, &mut term_helpers);
+                    }
+                }
+                last_scan = std::time::Instant::now();
             }
             if last_wakeup.elapsed() >= WAKEUP_POLL {
                 if d.db_path.exists() {
@@ -87,6 +98,69 @@ impl Daemon {
             .exists()
             .then(|| Store::open(&self.db_path).ok())
             .flatten()
+    }
+
+    pub(super) fn scan_terminal_helpers(&self, store: &Store, active: &mut HashMap<Uuid, Task>) {
+        let leaders: Vec<(Uuid, u32)> = {
+            let runs = self.runs.lock().unwrap();
+            runs.iter()
+                .map(|(&id, run)| (id, run.handle.pid()))
+                .collect()
+        };
+        let mut seen = std::collections::HashSet::new();
+        let now = sc_core::now();
+        for (session_id, pid) in leaders {
+            let workdir: String = self
+                .log
+                .lock()
+                .unwrap()
+                .0
+                .query_row(
+                    "SELECT workdir FROM sessions WHERE session_id = ?1",
+                    [session_id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            for h in sc_adapters::process::child_helpers(pid) {
+                let id = Uuid::new_v5(
+                    &Uuid::NAMESPACE_OID,
+                    format!("term-helper:{session_id}:{}", h.pid).as_bytes(),
+                );
+                seen.insert(id);
+                if active.contains_key(&id) {
+                    continue;
+                }
+                let task = Task {
+                    id,
+                    session_id,
+                    provider: h.provider,
+                    model: None,
+                    prompt: h.goal,
+                    workdir: workdir.clone(),
+                    worktree: None,
+                    status: RunStatus::Running,
+                    result: String::new(),
+                    log: "Started in terminal (live logs require delegate_to_*).".into(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                if store.upsert_task(&task).is_ok() {
+                    active.insert(id, task);
+                }
+            }
+        }
+        let finished: Vec<Uuid> = active
+            .keys()
+            .copied()
+            .filter(|id| !seen.contains(id))
+            .collect();
+        for id in finished {
+            if let Some(mut task) = active.remove(&id) {
+                task.status = RunStatus::Done;
+                task.updated_at = now;
+                let _ = store.upsert_task(&task);
+            }
+        }
     }
 
     pub(super) fn host_helpers(self: &Arc<Self>, store: &Store) {
@@ -387,6 +461,7 @@ impl Daemon {
             mode: RunMode::Manual,
             images: Vec::new(),
             attachments: Vec::new(),
+            account: None,
         };
         {
             let log = self.log.lock().unwrap();

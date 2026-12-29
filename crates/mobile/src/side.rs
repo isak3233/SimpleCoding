@@ -76,6 +76,7 @@ impl Side {
                 mode: Default::default(),
                 images: Vec::new(),
                 attachments: Vec::new(),
+                account: None,
             },
         }
     }

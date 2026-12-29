@@ -133,6 +133,13 @@ pub fn encode_png_attachment(name: &str, png_bytes: &[u8]) -> Result<ImageAttach
     })
 }
 
+/// Decodes standard base64 image payload bytes.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    STANDARD
+        .decode(input.trim())
+        .map_err(|e| format!("Invalid base64 image data: {e}"))
+}
+
 /// Saves image attachments under `data_dir()/attachments/<session_id>/` and returns absolute paths.
 pub fn save_attachments(
     session_id: Uuid,

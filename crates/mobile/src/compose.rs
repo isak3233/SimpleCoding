@@ -989,12 +989,17 @@ impl App {
             return Ok(());
         }
         let attachments = std::mem::take(&mut self.pending_images);
+        let thumbs: Vec<slint::Image> = std::mem::take(&mut self.pending_thumbs)
+            .into_iter()
+            .flatten()
+            .collect();
         self.sync_pending_images(w);
         let text = if text.is_empty() && !attachments.is_empty() {
             "Please inspect the attached image(s).".to_string()
         } else {
             text
         };
+        let _ = thumbs;
         self.keep_draft(w);
         let Some(d) = self.settings.draft.clone() else {
             return Ok(());
@@ -1059,16 +1064,19 @@ impl App {
             return Ok(());
         }
         let attachments = std::mem::take(&mut self.pending_images);
+        let thumbs: Vec<slint::Image> = std::mem::take(&mut self.pending_thumbs)
+            .into_iter()
+            .flatten()
+            .collect();
         self.sync_pending_images(w);
         let text = if text.trim().is_empty() && !attachments.is_empty() {
             "Please inspect the attached image(s).".to_string()
         } else {
             text
         };
-        let Some(c) = &self.chat else {
+        let Some(id) = self.chat.as_ref().map(|c| c.info.session_id) else {
             return Ok(());
         };
-        let id = c.info.session_id;
         let busy = w.get_running();
         let computer = self.computers.current;
         // Ett köat meddelande får inte köras med de gamla inställningarna.
@@ -1076,6 +1084,12 @@ impl App {
         if unsaved && self.lacks_settings {
             w.set_problem(NO_SETTINGS.into());
             return Ok(());
+        }
+        let Some(c) = &mut self.chat else {
+            return Ok(());
+        };
+        if !thumbs.is_empty() {
+            c.sent_thumbs.insert(text.clone(), thumbs);
         }
         let msg = c.submit_with_attachments(computer, busy, text.clone(), attachments);
         let attach = c.attach();

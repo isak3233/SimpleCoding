@@ -1,3 +1,17 @@
+# SimpleCoding v0.33.0: fixes, checkboxar, miniatyrer, live-röst, git-vy, länkar och flera AI-konton
+
+Senast uppdaterad 2026-12-29.
+- **Roadmap & Fixes (desktop & mobil):** rättade `ComputerNotesRead`/`ComputerNotesWrite` i daemonens relay så att datorchattar inte längre fastnar på *Loading…*, lade till offline-/timeout-hantering (10 s) och återanslutning på mobil, samt interaktiva checkboxar (`- [ ]` / `- [x]`) som sparar och synkar direkt.
+- **Kopiering & hjälpagenter:** slog ihop löpande punktlistor med enkel radbrytning i desktop-chatten (`document()`), lade till *Copy list*-knapp i Roadmap/Fixes och kopieringsknapp på mobilbubblor; lade till upptäckt av terminalstartade `claude`/`codex`/`agy`-processer under ledaren (lokalt och i daemonen) samt tydligare `LEADER`-workflow.
+- **Ikoner, drag-and-drop & miniatyrbilder:** flyttade mikrofonknappen in i textfältet med mikrofonikon och bytte bildknappen till ikon (desktop & mobil), lade till drag-and-drop av bildfiler (desktop) samt miniatyrbilder i både inmatningen och skickade meddelanden (desktop & Android).
+- **Live-röstinmatning:** inbyggd `SpeechRecognizer` med `EXTRA_PARTIAL_RESULTS` på Android (`RECORD_AUDIO` + `<queries>`), realtids-PCM-inspelning (`waveIn*`/pipe) med löpande deltranskribering för lokal Whisper/STT på desktop och fördröjd `Win+H`-fokusfix på Windows.
+- **Git-branch & diff-panel:** delad `sc_adapters::git`-modul, branch-väljare i chatten (desktop & mobil) med stöd för lokala, VM- och datorreläade chattar samt hopfällbar högerpanel för ändrade filer och diff mot `main`/`master`/`HEAD` på desktop.
+- **Klickbara länkar & filbadges:** automatisk länkning av webbadresser och klickbara `http`/`https`/`mailto`- och lokala `file://`-länkar på alla `StyledText`-ytor (desktop & mobil); icke-öppningsbara filreferenser visas som fetstilad monospace-badge i stället för döda blå länkar.
+- **Flera AI-prenumerationer & utloggning:** stöd för extra konton per leverantör och target i `Settings → Agents` (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolerad `HOME`/XDG för `agy` med varning för delad OS-nyckelring), *Log out* (`claude auth logout`/`codex logout`/`agy logout`), *Remove* samt dynamisk kontoväljare i chattens verktygsrad.
+Testat med `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` och workspace-tester (samma 5 kända Windows-host-test som i tidigare versioner). Ej verifierat på fysisk Android-telefon, riktig VM eller delad Windows-nyckelring med två Google-konton. På VM:en rekommenderas daemon v0.33.0 för notes-skrivning, git-branch/diff och kontoväxling.
+
+---
+
 # SimpleCoding v0.32.1: Android-UUID-feature och Linux-testrättningar
 
 Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).

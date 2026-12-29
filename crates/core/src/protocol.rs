@@ -183,6 +183,9 @@ pub struct RunSpec {
     /// Base64 image attachments transferred over WebSocket and saved on the target host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<ImageAttachment>,
+    /// Optional isolated account slug (`sc_core::config::account_dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,6 +606,15 @@ pub enum ClientMsg {
         computer_id: Uuid,
         session_id: Uuid,
     },
+    /// Writes updated `ROADMAP.md` and/or `FIXES.md` for a local chat on a connected computer.
+    ComputerNotesWrite {
+        computer_id: Uuid,
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roadmap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixes: Option<String>,
+    },
     /// Desktop reply to `ServerMsg::ComputerNotesRequest`.
     ComputerNotesReply {
         request_id: Uuid,
@@ -612,6 +624,63 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Desktop reply to `ServerMsg::ComputerNotesWrite`.
+    ComputerNotesSaved {
+        request_id: Uuid,
+        workdir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Lists current git branch and local branches for `workdir`.
+    GitBranches {
+        workdir: String,
+    },
+    /// Switches `workdir` to local git branch `branch`.
+    GitSwitchBranch {
+        workdir: String,
+        branch: String,
+    },
+    /// Lists changed files vs base ref (`main`/`master`/`HEAD`) plus untracked files.
+    GitChanges {
+        workdir: String,
+    },
+    /// Reads unified diff for one relative path in `workdir`.
+    GitFileDiff {
+        workdir: String,
+        path: String,
+    },
+    /// Phone requests git branch info for a local chat on a connected computer.
+    ComputerGitBranches {
+        computer_id: Uuid,
+        session_id: Uuid,
+    },
+    /// Phone switches git branch for a local chat on a connected computer.
+    ComputerGitSwitchBranch {
+        computer_id: Uuid,
+        session_id: Uuid,
+        branch: String,
+    },
+    /// Desktop reply to `ServerMsg::ComputerGitBranches` / `ComputerGitSwitchBranch`.
+    ComputerGitBranchesReply {
+        request_id: Uuid,
+        workdir: String,
+        is_repo: bool,
+        current: String,
+        branches: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// A single changed file reported by git status / diff against base ref.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitChangedFile {
+    pub path: String,
+    pub status: String,
+    #[serde(default)]
+    pub additions: u32,
+    #[serde(default)]
+    pub deletions: u32,
 }
 
 /// Kind of push notification sent to paired phones via Firebase.
@@ -927,6 +996,57 @@ pub enum ServerMsg {
     ComputerNotesRequest {
         request_id: Uuid,
         session_id: Uuid,
+    },
+    ComputerNotesWrite {
+        request_id: Uuid,
+        session_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roadmap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixes: Option<String>,
+    },
+    GitBranches {
+        workdir: String,
+        #[serde(default)]
+        is_repo: bool,
+        #[serde(default)]
+        current: String,
+        #[serde(default)]
+        branches: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    GitChanges {
+        workdir: String,
+        #[serde(default)]
+        is_repo: bool,
+        #[serde(default)]
+        branch: String,
+        #[serde(default)]
+        base_ref: String,
+        #[serde(default)]
+        files: Vec<GitChangedFile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    GitFileDiff {
+        workdir: String,
+        path: String,
+        #[serde(default)]
+        diff: String,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    ComputerGitBranches {
+        request_id: Uuid,
+        session_id: Uuid,
+    },
+    ComputerGitSwitchBranch {
+        request_id: Uuid,
+        session_id: Uuid,
+        branch: String,
     },
 }
 

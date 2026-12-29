@@ -123,6 +123,7 @@ impl EventLog {
                 continue_on_reset: None,
                 images: Vec::new(),
                 attachments: Vec::new(),
+                account: None,
             }
         };
         spec.yolo |= yolo;

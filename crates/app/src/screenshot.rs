@@ -670,6 +670,7 @@ pub fn run(dir: &Path) -> Result<()> {
                 ok: p == Provider::Claude,
                 login: p == Provider::Codex,
                 missing: p == Provider::Antigravity,
+                ..Default::default()
             })
             .as_slice()
             .into(),

@@ -119,6 +119,7 @@ echo '{"type":"result","is_error":false,"usage":{}}'
                     mode: Default::default(),
                     images: Vec::new(),
                     attachments: Vec::new(),
+                    account: None,
                 },
             },
         );

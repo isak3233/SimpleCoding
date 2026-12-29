@@ -206,6 +206,9 @@ pub struct Session {
     /// "Continue when usage resets": fortsätt själv när kvoten återställts. Av som standard.
     #[serde(default)]
     pub continue_on_reset: bool,
+    /// Optional extra subscription/account slug (`Config::accounts`). `None` = default login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Session {
@@ -230,6 +233,7 @@ impl Session {
             parent: None,
             created_by: None,
             continue_on_reset: false,
+            account: None,
         }
     }
 }

@@ -803,6 +803,36 @@ pub fn read_vm_notes(app: &mut App, vm: &str, workdir: &str) -> bool {
     .is_ok()
 }
 
+/// Sends a `ProjectNotesWrite` request to a connected VM (returns `false` if unavailable/unsupported).
+pub fn write_vm_notes(
+    app: &mut App,
+    vm: &str,
+    workdir: &str,
+    roadmap: Option<String>,
+    fixes: Option<String>,
+) -> bool {
+    let Some(c) = app.remote.connections.get(vm) else {
+        return false;
+    };
+    if c.notes.unsupported {
+        return false;
+    }
+    c.tx.send(ClientMsg::ProjectNotesWrite {
+        workdir: workdir.to_string(),
+        roadmap,
+        fixes,
+    })
+    .is_ok()
+}
+
+/// Sends a git request to a connected VM (returns `false` if offline).
+pub fn send_git_request(app: &mut App, vm: &str, msg: ClientMsg) -> bool {
+    let Some(c) = app.remote.connections.get(vm) else {
+        return false;
+    };
+    c.tx.send(msg).is_ok()
+}
+
 /// Lägger i kön på VM:en. Meddelandet ligger kvar i utkorgen tills daemonen har det.
 pub fn queue_add_with_attachments(
     app: &mut App,
@@ -1599,13 +1629,134 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             Ok(())
         }
         ServerMsg::ProjectNotesSaved { .. } => Ok(()),
+        ServerMsg::GitBranches {
+            workdir,
+            is_repo,
+            current,
+            branches,
+            error,
+        } => {
+            app.apply_git_branches(&workdir, is_repo, current, branches, error);
+            Ok(())
+        }
+        ServerMsg::GitChanges {
+            workdir,
+            is_repo,
+            branch,
+            base_ref,
+            files,
+            error,
+        } => {
+            app.apply_git_changes(&workdir, is_repo, branch, base_ref, files, error);
+            Ok(())
+        }
+        ServerMsg::GitFileDiff {
+            workdir,
+            path,
+            diff,
+            truncated,
+            error,
+        } => {
+            app.apply_git_file_diff(&workdir, &path, diff, truncated, error);
+            Ok(())
+        }
+        ServerMsg::ComputerGitBranches {
+            request_id,
+            session_id,
+        } => {
+            let owned = app
+                .store
+                .owned_sessions()
+                .is_ok_and(|o| o.contains(&session_id));
+            let reply = if let Some(s) = app
+                .session(session_id)
+                .filter(|s| s.target == sc_core::Target::Local && owned)
+            {
+                let info = sc_adapters::git::branch_info(std::path::Path::new(&s.workdir));
+                ClientMsg::ComputerGitBranchesReply {
+                    request_id,
+                    workdir: s.workdir.clone(),
+                    is_repo: info.is_repo,
+                    current: info.current,
+                    branches: info.branches,
+                    error: info.error,
+                }
+            } else {
+                ClientMsg::ComputerGitBranchesReply {
+                    request_id,
+                    workdir: String::new(),
+                    is_repo: false,
+                    current: String::new(),
+                    branches: Vec::new(),
+                    error: Some("Chat not found on this computer.".into()),
+                }
+            };
+            if let Some(c) = app.remote.connections.get(name) {
+                let _ = c.tx.send(reply);
+            }
+            Ok(())
+        }
+        ServerMsg::ComputerGitSwitchBranch {
+            request_id,
+            session_id,
+            branch,
+        } => {
+            let owned = app
+                .store
+                .owned_sessions()
+                .is_ok_and(|o| o.contains(&session_id));
+            let reply = if let Some(workdir) = app
+                .session(session_id)
+                .filter(|s| s.target == sc_core::Target::Local && owned)
+                .map(|s| s.workdir.clone())
+            {
+                let info = sc_adapters::git::switch_branch(std::path::Path::new(&workdir), &branch);
+                if app
+                    .current_session()
+                    .is_some_and(|cur| cur.id == session_id)
+                {
+                    app.apply_git_branches(
+                        &workdir,
+                        info.is_repo,
+                        info.current.clone(),
+                        info.branches.clone(),
+                        info.error.clone(),
+                    );
+                }
+                ClientMsg::ComputerGitBranchesReply {
+                    request_id,
+                    workdir,
+                    is_repo: info.is_repo,
+                    current: info.current,
+                    branches: info.branches,
+                    error: info.error,
+                }
+            } else {
+                ClientMsg::ComputerGitBranchesReply {
+                    request_id,
+                    workdir: String::new(),
+                    is_repo: false,
+                    current: String::new(),
+                    branches: Vec::new(),
+                    error: Some("Chat not found on this computer.".into()),
+                }
+            };
+            if let Some(c) = app.remote.connections.get(name) {
+                let _ = c.tx.send(reply);
+            }
+            Ok(())
+        }
         ServerMsg::ComputerNotesRequest {
             request_id,
             session_id,
         } => {
+            let owned = app
+                .store
+                .owned_sessions()
+                .is_ok_and(|o| o.contains(&session_id));
             let reply = if let Some(s) = app
                 .session(session_id)
-                .filter(|s| s.target == sc_core::Target::Local && !s.archived)
+                .filter(|s| s.target == sc_core::Target::Local && owned)
             {
                 let dir = std::path::Path::new(&s.workdir);
                 if !sc_core::is_standalone_project(s.project_id, &s.target) {
@@ -1628,6 +1779,63 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
                     workdir: String::new(),
                     roadmap: String::new(),
                     fixes: String::new(),
+                    error: Some("Chat not found on this computer.".into()),
+                }
+            };
+            if let Some(c) = app.remote.connections.get(name) {
+                let _ = c.tx.send(reply);
+            }
+            Ok(())
+        }
+        ServerMsg::ComputerNotesWrite {
+            request_id,
+            session_id,
+            roadmap,
+            fixes,
+        } => {
+            let owned = app
+                .store
+                .owned_sessions()
+                .is_ok_and(|o| o.contains(&session_id));
+            let reply = if let Some(s) = app
+                .session(session_id)
+                .filter(|s| s.target == sc_core::Target::Local && owned)
+            {
+                let workdir = s.workdir.clone();
+                let dir = std::path::Path::new(&workdir);
+                let mut err: Option<String> = None;
+                for (fname, content) in [
+                    (sc_core::notes::ROADMAP_FILE, roadmap),
+                    (sc_core::notes::FIXES_FILE, fixes),
+                ] {
+                    if let Some(text) = content {
+                        if text.len() > sc_core::notes::MAX_BYTES {
+                            err = Some(format!("{fname} is too large."));
+                            break;
+                        }
+                        if let Err(e) = std::fs::write(dir.join(fname), text) {
+                            err = Some(format!("Could not write {fname}: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if err.is_none() {
+                    let cur_r = std::fs::read_to_string(dir.join(sc_core::notes::ROADMAP_FILE))
+                        .unwrap_or_default();
+                    let cur_f = std::fs::read_to_string(dir.join(sc_core::notes::FIXES_FILE))
+                        .unwrap_or_default();
+                    app.on_notes_synced(&workdir, &workdir, cur_r, cur_f);
+                    sync_project_notes(app, None);
+                }
+                ClientMsg::ComputerNotesSaved {
+                    request_id,
+                    workdir,
+                    error: err,
+                }
+            } else {
+                ClientMsg::ComputerNotesSaved {
+                    request_id,
+                    workdir: String::new(),
                     error: Some("Chat not found on this computer.".into()),
                 }
             };

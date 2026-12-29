@@ -23,6 +23,7 @@ tokio = { workspace = true, features = ["sync", "time"] }
 tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", features = ["sink"] }
 russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-gcm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
@@ -34,7 +35,6 @@ slint = { version = "1.19", default-features = false, features = ["std", "compat
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 slint = { workspace = true, features = ["renderer-software", "unstable-fontique-012"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
 slint-build.workspace = true

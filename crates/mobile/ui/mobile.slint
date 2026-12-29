@@ -33,6 +33,7 @@ export struct Row {
 }
 export struct MdBlock { kind: string, marker: string, text: string, styled: styled-text, nowrap: bool, table-rows: [TableRow] }
 export struct ToolStep { name: string, summary: string, detail: string, running: bool, failed: bool, denied: bool }
+export struct PendingImage { name: string, preview: image }
 export struct Bubble {
     sent: string,
     label: string,
@@ -45,6 +46,7 @@ export struct Bubble {
     step-label: string,
     failed-label: string,
     steps: [ToolStep],
+    images: [image],
     blocks: [MdBlock],
 }
 export struct Destination { id:string, title:string, online:bool }
@@ -52,6 +54,7 @@ export struct LocalProject { id:string, name:string, path:string }
 export struct Folder { name: string, path: string, hidden: bool, git: bool }
 export struct WorkflowSource { id: string, label: string }
 export struct WorkflowRow { id: string, name: string, builtin: bool }
+export struct NoteItem { line-index: int, checkable: bool, checked: bool, text: string }
 
 global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark
@@ -147,6 +150,8 @@ component IconButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> active;
+    in property <bool> danger: false;
+    in property <length> icon-size: 22px;
     in property <bool> enabled: true;
     in property <bool> busy: false;
     property <bool> interactive: enabled && !busy;
@@ -157,10 +162,10 @@ component IconButton inherits Rectangle {
     height: 50px;
     width: 50px;
     border-radius: 15px;
-    background: touch.pressed && interactive ? (active ? Theme.accent.with-alpha(0.28) : Theme.accent-soft)
-        : active ? Theme.accent-soft : Theme.card;
-    border-width: active || (touch.pressed && interactive) ? 1.5px : 1px;
-    border-color: active || (touch.pressed && interactive) ? Theme.accent : Theme.border;
+    background: touch.pressed && interactive ? (danger ? Theme.danger-soft : active ? Theme.accent.with-alpha(0.28) : Theme.accent-soft)
+        : danger ? Theme.danger-soft : active ? Theme.accent-soft : Theme.card;
+    border-width: danger || active || (touch.pressed && interactive) ? 1.5px : 1px;
+    border-color: danger ? Theme.danger : (active || (touch.pressed && interactive) ? Theme.accent : Theme.border);
     animate background, border-color { duration: 100ms; }
     opacity: !enabled && !busy ? 0.5 : 1;
     if root.busy: Spinner {
@@ -170,12 +175,12 @@ component IconButton inherits Rectangle {
         tint: Theme.accent;
     }
     if !root.busy: Image {
-        width: 22px;
-        height: 22px;
+        width: root.icon-size;
+        height: root.icon-size;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         source: root.icon;
-        colorize: root.active ? Theme.accent : Theme.ink;
+        colorize: root.danger ? Theme.danger : root.active ? Theme.accent : Theme.ink;
     }
     touch := TouchArea { enabled: root.interactive; clicked => { root.tapped(); } }
 }
@@ -487,6 +492,10 @@ component ToastBar inherits Rectangle {
     }
 }
 
+export global MobileLinks {
+    callback open(string);
+}
+
 component MdBlockView inherits VerticalLayout {
     in property <MdBlock> block;
     property <bool> is-diff: block.kind == "add" || block.kind == "del" || block.kind == "ctx";
@@ -502,6 +511,7 @@ component MdBlockView inherits VerticalLayout {
         text: block.styled;
         default-color: Theme.ink;
         link-color: Theme.accent;
+        link-clicked(url) => { MobileLinks.open(url); }
     }
     if block.kind == "li": HorizontalLayout {
         spacing: 8px;
@@ -520,6 +530,7 @@ component MdBlockView inherits VerticalLayout {
             text: block.styled;
             default-color: Theme.ink;
             link-color: Theme.accent;
+            link-clicked(url) => { MobileLinks.open(url); }
         }
     }
     if block.kind == "quote": HorizontalLayout {
@@ -537,6 +548,7 @@ component MdBlockView inherits VerticalLayout {
             text: block.styled;
             default-color: Theme.muted;
             link-color: Theme.accent;
+            link-clicked(url) => { MobileLinks.open(url); }
         }
     }
     if block.kind == "table": TableView {
@@ -552,6 +564,7 @@ component MdBlockView inherits VerticalLayout {
         selectable: false;
         pan-enabled: true;
         interactive-scrollbar: false;
+        link-clicked(url) => { MobileLinks.open(url); }
     }
     if block.kind == "code" && !block.nowrap: Rectangle {
         background: Theme.surface;
@@ -782,12 +795,23 @@ export component Phone inherits Window {
     in property <bool> notes-busy;
     in property <string> notes-status;
     in property <[MdBlock]> notes-blocks;
+    in property <[NoteItem]> notes-items;
+    in property <string> notes-copy-text;
     callback open-notes-tab(int);
     callback select-notes-tab(int);
     callback toggle-notes-show-all(bool);
+    callback toggle-note-item(int);
     callback refresh-notes();
+    callback copy-text(string);
+    in property <bool> git-is-repo;
+    in property <string> git-branch;
+    in property <[string]> git-branches;
+    in-out property <bool> branch-sheet-open;
+    callback open-branch-sheet();
+    callback switch-git-branch(string);
 
-    in property <[string]> pending-images;
+    in property <[PendingImage]> pending-images;
+    in property <bool> voice-recording;
     callback pick-image();
     callback remove-image(int);
     callback start-voice();
@@ -998,7 +1022,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.confirm-delete { root.delete-cancelled(); } else if root.notes-open { root.notes-open = false; } else if root.summary-open { root.summary-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.confirm-delete { root.delete-cancelled(); } else if root.branch-sheet-open { root.branch-sheet-open = false; } else if root.notes-open { root.notes-open = false; } else if root.summary-open { root.summary-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -1081,6 +1105,46 @@ export component Phone inherits Window {
                 }
                 if root.creator-id != "": TouchArea {
                     clicked => { root.open-chat(root.creator-id); }
+                }
+            }
+            if root.page == 3 && !root.draft-open && root.helper-title == "" && root.git-is-repo: HorizontalLayout {
+                alignment: start;
+                height: 28px;
+                Rectangle {
+                    height: 28px;
+                    border-radius: 14px;
+                    background: br-touch.pressed ? Theme.accent-soft : Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/git-branch.svg");
+                            colorize: Theme.accent;
+                        }
+                        Label {
+                            text: root.git-branch != "" ? root.git-branch : "branch";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.ink;
+                        }
+                        Image {
+                            width: 12px;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/chevron-down.svg");
+                            colorize: Theme.muted;
+                        }
+                    }
+                    br-touch := TouchArea {
+                        enabled: root.online;
+                        clicked => { root.open-branch-sheet(); }
+                    }
                 }
             }
             if root.page == 3 && root.usage-line != "": Hint {
@@ -1835,6 +1899,24 @@ export component Phone inherits Window {
                                         if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
+                                    if msg.images.length > 0: HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for thumb in msg.images: Rectangle {
+                                            width: 96px;
+                                            height: 96px;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            clip: true;
+                                            Image {
+                                                source: thumb;
+                                                width: 100%;
+                                                height: 100%;
+                                                image-fit: cover;
+                                            }
+                                        }
+                                    }
                                     for b in msg.blocks: MdBlockView { block: b; }
                                 }
                             }
@@ -1852,6 +1934,41 @@ export component Phone inherits Window {
                                         Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
                                         if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
                                         Rectangle { horizontal-stretch: 1; }
+                                        if msg.body != "": Rectangle {
+                                            width: 28px;
+                                            height: 24px;
+                                            border-radius: 6px;
+                                            background: copy-b.pressed ? Theme.accent-soft : transparent;
+                                            Image {
+                                                width: 15px;
+                                                height: 15px;
+                                                x: 6px;
+                                                y: 4px;
+                                                source: @image-url("icons/copy.svg");
+                                                colorize: Theme.muted;
+                                            }
+                                            copy-b := TouchArea {
+                                                clicked => { root.copy-text(msg.body); }
+                                            }
+                                        }
+                                    }
+                                    if msg.images.length > 0: HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for thumb in msg.images: Rectangle {
+                                            width: 96px;
+                                            height: 96px;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            clip: true;
+                                            Image {
+                                                source: thumb;
+                                                width: 100%;
+                                                height: 100%;
+                                                image-fit: cover;
+                                            }
+                                        }
                                     }
                                     for b in msg.blocks: MdBlockView { block: b; }
                                 }
@@ -2035,18 +2152,40 @@ export component Phone inherits Window {
                 cfg-touch := TouchArea { enabled: !root.starting; clicked => { root.open-config(); } }
             }
             if root.page == 3 && root.readonly == "" && root.pending-images.length > 0: HorizontalLayout {
-                spacing: 6px;
+                spacing: 8px;
                 alignment: start;
                 for img[i] in root.pending-images: Rectangle {
-                    height: 30px;
-                    border-radius: 15px;
+                    width: 56px;
+                    height: 56px;
+                    border-radius: 10px;
                     background: Theme.accent-soft;
                     border-width: 1px;
                     border-color: Theme.accent.with-alpha(0.4);
-                    HorizontalLayout {
-                        padding-left: 10px; padding-right: 4px; spacing: 4px;
-                        Label { text: img; font-size: 12px; max-width: 140px; overflow: elide; }
-                        IconButton { width: 24px; height: 24px; icon: @image-url("icons/x.svg"); label: "Remove"; tapped => { root.remove-image(i); } }
+                    clip: true;
+                    Image {
+                        source: img.preview;
+                        width: 100%;
+                        height: 100%;
+                        image-fit: cover;
+                    }
+                    Rectangle {
+                        x: parent.width - 20px;
+                        y: 2px;
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 9px;
+                        background: #00000099;
+                        Image {
+                            x: 3px;
+                            y: 3px;
+                            width: 12px;
+                            height: 12px;
+                            source: @image-url("icons/x.svg");
+                            colorize: white;
+                        }
+                        TouchArea {
+                            clicked => { root.remove-image(i); }
+                        }
                     }
                 }
             }
@@ -2054,17 +2193,15 @@ export component Phone inherits Window {
                 spacing: 6px;
                 height: 34px;
                 alignment: start;
-                Action {
-                    width: 64px; height: 34px;
-                    caption: "Img";
+                IconButton {
+                    width: 38px;
+                    height: 34px;
+                    border-radius: 10px;
+                    icon-size: 18px;
+                    icon: @image-url("icons/image.svg");
+                    label: "Attach image";
                     enabled: root.online;
                     tapped => { root.pick-image(); }
-                }
-                Action {
-                    width: 64px; height: 34px;
-                    caption: "Mic";
-                    enabled: root.online;
-                    tapped => { root.start-voice(); }
                 }
                 if root.show-notes-buttons: Action {
                     width: 112px; height: 34px;
@@ -2101,6 +2238,19 @@ export component Phone inherits Window {
                         wrap: word-wrap;
                         // En ny chat öppnas med tangentbordet framme.
                         init => { if root.draft-open { self.focus(); } }
+                    }
+                    IconButton {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 10px;
+                        icon-size: 16px;
+                        x: parent.width - self.width - 6px;
+                        y: parent.height - self.height - 6px;
+                        icon: root.voice-recording ? @image-url("icons/square.svg") : @image-url("icons/mic.svg");
+                        danger: root.voice-recording;
+                        label: root.voice-recording ? "Stop voice input" : "Voice input";
+                        enabled: root.online;
+                        tapped => { root.start-voice(); }
                     }
                 }
                 Action {
@@ -2828,6 +2978,54 @@ export component Phone inherits Window {
                 }
             }
         }
+        if root.branch-sheet-open && root.page == 3: Rectangle {
+            background: #0008;
+            TouchArea { clicked => { root.branch-sheet-open = false; } }
+            Rectangle {
+                x: 12px + root.safe-area-insets.left;
+                width: parent.width - self.x - 12px - root.safe-area-insets.right;
+                height: min(branch-list.preferred-height + 100px, parent.height - 80px - root.safe-area-insets.top - root.safe-area-insets.bottom);
+                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
+                background: Theme.card;
+                border-radius: 22px;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 18px; spacing: 10px;
+                    HorizontalLayout {
+                        height: 40px;
+                        Label { text: "Switch git branch"; font-size: 18px; font-weight: 700; horizontal-stretch: 1; }
+                        IconButton { width: 40px; height: 40px; icon-size: 18px; icon: @image-url("icons/x.svg"); label: "Close"; tapped => { root.branch-sheet-open = false; } }
+                    }
+                    Flickable {
+                        content-width: self.width;
+                        content-height: branch-list.height;
+                        branch-list := VerticalLayout {
+                            width: parent.width;
+                            height: self.preferred-height;
+                            spacing: 6px;
+                            for b in root.git-branches: Rectangle {
+                                height: 44px;
+                                border-radius: 12px;
+                                background: b == root.git-branch ? Theme.accent-soft : (bt.pressed ? Theme.surface : transparent);
+                                border-width: 1px;
+                                border-color: b == root.git-branch ? Theme.accent : Theme.border;
+                                HorizontalLayout {
+                                    padding-left: 14px; padding-right: 14px; spacing: 8px;
+                                    Label { text: b; font-size: 15px; font-weight: b == root.git-branch ? 700 : 400; horizontal-stretch: 1; }
+                                    if b == root.git-branch: Image { width: 16px; height: 16px; y: (parent.height - self.height) / 2; source: @image-url("icons/check.svg"); colorize: Theme.accent; }
+                                }
+                                bt := TouchArea {
+                                    clicked => {
+                                        root.branch-sheet-open = false;
+                                        root.switch-git-branch(b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if root.notes-open && root.page == 3: Rectangle {
             background: #0008;
             TouchArea { clicked => { root.notes-open = false; } }
@@ -2874,11 +3072,43 @@ export component Phone inherits Window {
                             width: parent.width;
                             height: self.preferred-height;
                             spacing: 8px;
-                            if root.notes-blocks.length == 0: Hint {
+                            if root.notes-items.length == 0: Hint {
                                 text: root.notes-busy ? "Loading…" : root.notes-status != "" ? root.notes-status : root.notes-show-all ? (root.notes-tab == 0 ? "No ROADMAP.md yet." : "No FIXES.md yet.") : (root.notes-tab == 0 ? "No open items in ROADMAP.md." : "No open items in FIXES.md.");
                                 wrap: word-wrap;
                             }
-                            for b in root.notes-blocks: MdBlockView { block: b; }
+                            for item in root.notes-items: HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                if item.checkable: Rectangle {
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: 6px;
+                                    border-width: 1.5px;
+                                    border-color: item.checked ? Theme.accent : Theme.border;
+                                    background: item.checked ? Theme.accent : transparent;
+                                    if item.checked: Image {
+                                        source: @image-url("icons/check.svg");
+                                        colorize: white;
+                                        width: 15px;
+                                        height: 15px;
+                                        x: 4.5px;
+                                        y: 4.5px;
+                                    }
+                                    TouchArea {
+                                        clicked => { root.toggle-note-item(item.line-index); }
+                                    }
+                                }
+                                Label {
+                                    horizontal-stretch: 1;
+                                    text: item.text;
+                                    wrap: word-wrap;
+                                    color: item.checkable
+                                        ? (item.checked ? Theme.muted : Theme.ink)
+                                        : Theme.accent;
+                                    font-weight: item.checkable ? 400 : 700;
+                                    font-size: item.checkable ? 14px : 15px;
+                                }
+                            }
                         }
                     }
                     HorizontalLayout {
@@ -2887,6 +3117,13 @@ export component Phone inherits Window {
                             horizontal-stretch: 1;
                             text: root.notes-busy ? "Loading…" : root.notes-status;
                             color: root.notes-busy ? Theme.accent : Theme.muted;
+                        }
+                        if root.notes-copy-text != "": IconButton {
+                            width: 46px;
+                            height: 46px;
+                            icon: @image-url("icons/copy.svg");
+                            label: "Copy list";
+                            tapped => { root.copy-text(root.notes-copy-text); }
                         }
                         Action {
                             width: 102px;

@@ -262,7 +262,9 @@ impl App {
         // Samma plan lämnas orörd, så att den inte rullar tillbaka till början.
         if key != self.shown_plan {
             self.window
-                .set_plan_blocks(ModelRc::new(VecModel::from(crate::ui::blocks(&text))));
+                .set_plan_blocks(ModelRc::new(VecModel::from(crate::ui::message_blocks(
+                    &text,
+                ))));
             self.shown_plan = key;
         }
     }

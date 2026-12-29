@@ -273,6 +273,10 @@ impl Hub {
             | C::ComputerQueueSendNow { computer_id, .. }
             | C::ComputerApprovalAnswer { computer_id, .. }
             | C::ComputerSend { computer_id, .. }
+            | C::ComputerNotesRead { computer_id, .. }
+            | C::ComputerNotesWrite { computer_id, .. }
+            | C::ComputerGitBranches { computer_id, .. }
+            | C::ComputerGitSwitchBranch { computer_id, .. }
             | C::ComputerCancel { computer_id, .. }
             | C::ComputerArchive { computer_id, .. }
             | C::ComputerDelete { computer_id, .. }
@@ -343,6 +347,28 @@ impl Hub {
                     C::ComputerNotesRead { session_id, .. } => S::ComputerNotesRequest {
                         request_id,
                         session_id,
+                    },
+                    C::ComputerNotesWrite {
+                        session_id,
+                        roadmap,
+                        fixes,
+                        ..
+                    } => S::ComputerNotesWrite {
+                        request_id,
+                        session_id,
+                        roadmap,
+                        fixes,
+                    },
+                    C::ComputerGitBranches { session_id, .. } => S::ComputerGitBranches {
+                        request_id,
+                        session_id,
+                    },
+                    C::ComputerGitSwitchBranch {
+                        session_id, branch, ..
+                    } => S::ComputerGitSwitchBranch {
+                        request_id,
+                        session_id,
+                        branch,
                     },
                     C::ComputerCancel { session_id, .. } => S::ComputerCancel {
                         request_id,
@@ -420,6 +446,34 @@ impl Hub {
                                 workdir,
                                 roadmap,
                                 fixes,
+                                error,
+                            },
+                        );
+                        return;
+                    }
+                    C::ComputerNotesSaved {
+                        request_id,
+                        workdir,
+                        error,
+                    } => {
+                        self.send(request_id, S::ProjectNotesSaved { workdir, error });
+                        return;
+                    }
+                    C::ComputerGitBranchesReply {
+                        request_id,
+                        workdir,
+                        is_repo,
+                        current,
+                        branches,
+                        error,
+                    } => {
+                        self.send(
+                            request_id,
+                            S::GitBranches {
+                                workdir,
+                                is_repo,
+                                current,
+                                branches,
                                 error,
                             },
                         );
@@ -548,5 +602,113 @@ impl Hub {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computer_notes_read_and_write_route_round_trip() {
+        let mut hub = Hub::default();
+        let (desktop_tx, mut desktop_rx) = mpsc::channel(16);
+        let (phone_tx, mut phone_rx) = mpsc::channel(16);
+        let desktop_id = Uuid::new_v4();
+        let phone_id = Uuid::new_v4();
+        hub.peers.insert(
+            desktop_id,
+            Peer {
+                tx: desktop_tx,
+                watching: false,
+                opened: Default::default(),
+            },
+        );
+        hub.peers.insert(
+            phone_id,
+            Peer {
+                tx: phone_tx,
+                watching: false,
+                opened: Default::default(),
+            },
+        );
+        let computer_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+
+        hub.route(
+            desktop_id,
+            C::RegisterComputer {
+                computer_id,
+                name: "PC".into(),
+                capabilities: Default::default(),
+            },
+        );
+        hub.route(
+            phone_id,
+            C::ComputerNotesRead {
+                computer_id,
+                session_id,
+            },
+        );
+        match desktop_rx.try_recv().unwrap() {
+            S::ComputerNotesRequest {
+                request_id,
+                session_id: sid,
+            } => {
+                assert_eq!(request_id, phone_id);
+                assert_eq!(sid, session_id);
+            }
+            other => panic!("unexpected desktop message: {other:?}"),
+        }
+        hub.route(
+            desktop_id,
+            C::ComputerNotesReply {
+                request_id: phone_id,
+                workdir: "/proj".into(),
+                roadmap: "- [ ] A".into(),
+                fixes: String::new(),
+                error: None,
+            },
+        );
+        assert!(matches!(
+            phone_rx.try_recv().unwrap(),
+            S::ProjectNotes { roadmap, .. } if roadmap == "- [ ] A"
+        ));
+
+        hub.route(
+            phone_id,
+            C::ComputerNotesWrite {
+                computer_id,
+                session_id,
+                roadmap: Some("- [x] A".into()),
+                fixes: None,
+            },
+        );
+        match desktop_rx.try_recv().unwrap() {
+            S::ComputerNotesWrite {
+                request_id,
+                session_id: sid,
+                roadmap,
+                fixes,
+            } => {
+                assert_eq!(request_id, phone_id);
+                assert_eq!(sid, session_id);
+                assert_eq!(roadmap.as_deref(), Some("- [x] A"));
+                assert!(fixes.is_none());
+            }
+            other => panic!("unexpected desktop write message: {other:?}"),
+        }
+        hub.route(
+            desktop_id,
+            C::ComputerNotesSaved {
+                request_id: phone_id,
+                workdir: "/proj".into(),
+                error: None,
+            },
+        );
+        assert!(matches!(
+            phone_rx.try_recv().unwrap(),
+            S::ProjectNotesSaved { error: None, .. }
+        ));
     }
 }

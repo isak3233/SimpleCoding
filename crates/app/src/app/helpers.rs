@@ -287,12 +287,85 @@ impl App {
 
     /// Läser om antalet uppgifter och uppdaterar sidopanelen om något ändrats.
     pub(crate) fn poll_helpers(&mut self) {
+        self.scan_terminal_helpers();
         if self.sync_task_counts() {
             self.refresh_sidebar();
             if self.current.is_some() {
                 self.show_chat();
             }
         }
+    }
+
+    fn scan_terminal_helpers(&mut self) {
+        use std::cell::RefCell;
+        use std::time::{Duration, Instant};
+        thread_local! {
+            static STATE: RefCell<(Instant, HashMap<Uuid, Task>)> =
+                RefCell::new((Instant::now() - Duration::from_secs(10), HashMap::new()));
+        }
+        let leaders: Vec<(Uuid, u32, String)> = self
+            .runs
+            .iter()
+            .filter_map(|(&id, run)| {
+                let RunCtl::Local(h) = &run.ctl else {
+                    return None;
+                };
+                let workdir = self.session(id)?.workdir.clone();
+                Some((id, h.pid(), workdir))
+            })
+            .collect();
+        STATE.with_borrow_mut(|(last, active)| {
+            if leaders.is_empty() && active.is_empty() {
+                return;
+            }
+            if last.elapsed() < Duration::from_secs(3) {
+                return;
+            }
+            *last = Instant::now();
+            let now = sc_core::now();
+            let mut seen = HashSet::new();
+            for (session_id, pid, workdir) in leaders {
+                for h in sc_adapters::process::child_helpers(pid) {
+                    let id = Uuid::new_v5(
+                        &Uuid::NAMESPACE_OID,
+                        format!("term-helper:{session_id}:{}", h.pid).as_bytes(),
+                    );
+                    seen.insert(id);
+                    if active.contains_key(&id) {
+                        continue;
+                    }
+                    let task = Task {
+                        id,
+                        session_id,
+                        provider: h.provider,
+                        model: None,
+                        prompt: h.goal,
+                        workdir: workdir.clone(),
+                        worktree: None,
+                        status: RunStatus::Running,
+                        result: String::new(),
+                        log: "Started in terminal (live logs require delegate_to_*).".into(),
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    if self.store.upsert_task(&task).is_ok() {
+                        active.insert(id, task);
+                    }
+                }
+            }
+            let finished: Vec<Uuid> = active
+                .keys()
+                .copied()
+                .filter(|id| !seen.contains(id))
+                .collect();
+            for id in finished {
+                if let Some(mut task) = active.remove(&id) {
+                    task.status = RunStatus::Done;
+                    task.updated_at = now;
+                    let _ = self.store.upsert_task(&task);
+                }
+            }
+        });
     }
 
     // ---- Hjälpagenternas chattar ----
@@ -389,6 +462,7 @@ impl App {
             parent: Some(parent.id),
             created_by: None,
             continue_on_reset: false,
+            account: None,
         }
     }
 
@@ -815,6 +889,59 @@ impl App {
         }
     }
 
+    pub fn toggle_note_item(&mut self, line_index: i32) {
+        if line_index < 0 {
+            return;
+        }
+        let Some(session) = self.current_session().cloned() else {
+            return;
+        };
+        let tab = self.notes.tab;
+        let current = if tab == 0 {
+            self.notes.roadmap.as_deref()
+        } else {
+            self.notes.fixes.as_deref()
+        }
+        .unwrap_or_default();
+        let Some(updated) = sc_core::notes::toggle_line(current, line_index as usize) else {
+            return;
+        };
+        let (roadmap_opt, fixes_opt) = if tab == 0 {
+            self.notes.roadmap = Some(updated.clone());
+            (Some(updated.clone()), None)
+        } else {
+            self.notes.fixes = Some(updated.clone());
+            (None, Some(updated.clone()))
+        };
+        self.update_note_counts();
+        self.show_notes();
+
+        let workdir = session.workdir.clone();
+        match session.target {
+            Target::Local => {
+                let file_name = if tab == 0 {
+                    sc_core::notes::ROADMAP_FILE
+                } else {
+                    sc_core::notes::FIXES_FILE
+                };
+                if let Err(e) =
+                    std::fs::write(std::path::Path::new(&workdir).join(file_name), &updated)
+                {
+                    self.notes.status = format!("Could not save {file_name}: {e}");
+                    self.show_notes();
+                } else {
+                    crate::remote::sync_project_notes(self, None);
+                }
+            }
+            Target::Remote { name } => {
+                if !crate::remote::write_vm_notes(self, &name, &workdir, roadmap_opt, fixes_opt) {
+                    self.notes.status = "Could not save to VM (reconnect or update daemon).".into();
+                    self.show_notes();
+                }
+            }
+        }
+    }
+
     pub(crate) fn show_notes(&self) {
         let w = &self.window;
         w.set_notes_tab(self.notes.tab);
@@ -833,7 +960,18 @@ impl App {
         } else {
             sc_core::notes::open_markdown(raw)
         };
-        w.set_notes_blocks(ui::blocks(&shown).as_slice().into());
+        let entries: Vec<crate::NoteItem> = sc_core::notes::entries(raw, self.notes.show_all)
+            .into_iter()
+            .map(|e| crate::NoteItem {
+                line_index: e.line_index as i32,
+                checkable: e.checkable,
+                checked: e.checked,
+                text: e.text.into(),
+            })
+            .collect();
+        w.set_notes_items(entries.as_slice().into());
+        w.set_notes_copy_text(shown.as_str().into());
+        w.set_notes_blocks(ui::message_blocks(&shown).as_slice().into());
     }
 
     // ---- Sammanfattning ----
@@ -895,7 +1033,7 @@ impl App {
         };
         w.set_summary_busy(self.summary_runs.contains_key(&id));
         let (text, at) = self.summaries.get(&id).cloned().unwrap_or_default();
-        w.set_summary_blocks(ui::blocks(&text).as_slice().into());
+        w.set_summary_blocks(ui::message_blocks(&text).as_slice().into());
         w.set_summary_time(age(&at).into());
     }
 

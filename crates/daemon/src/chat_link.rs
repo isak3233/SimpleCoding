@@ -607,6 +607,7 @@ impl Daemon {
             continue_on_reset: None,
             images: Vec::new(),
             attachments: Vec::new(),
+            account: None,
         };
         let wait = creation.wait_seconds.min(MAX_WAIT_SECS);
         let (_guard, waiter_rx) = self.chat_link.register_waiter(new_id);

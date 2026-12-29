@@ -20,6 +20,8 @@ export struct ToolStep {
     detail: [MdBlock],
 }
 
+export struct PendingImage { name: string, preview: image }
+
 // role: user, assistant, tool, error, info
 export struct ChatItem {
     sent: string,
@@ -34,6 +36,7 @@ export struct ChatItem {
     snippets: [string],
     detail: [MdBlock],
     steps: [ToolStep],
+    images: [image],
     open: bool,
     expanded: bool,
 }
@@ -73,7 +76,20 @@ export struct LimitBar { name: string, percent: float, label: string, reset: str
 export struct UsageRow { provider: string, source: string, bars: [LimitBar] }
 export struct TokenRow { label: string, value: string }
 
-export struct CliRow { name: string, detail: string, ok: bool, missing: bool, login: bool }
+export struct CliRow {
+    name: string,
+    detail: string,
+    ok: bool,
+    missing: bool,
+    login: bool,
+    account-id: string,
+    provider-index: int,
+    removable: bool,
+    logout: bool,
+}
+export struct NoteItem { line-index: int, checkable: bool, checked: bool, text: string }
+export struct GitFileRow { path: string, name: string, status: string, additions: int, deletions: int, selected: bool }
+export struct DiffLine { kind: string, text: string }
 export struct PhoneRow { created: string, short: string, fingerprint: string, comment: string }
 export struct WorkflowRow {
     id: string,
@@ -438,6 +454,7 @@ component Block inherits Rectangle {
             default-font-size: Type.body * root.zoom;
             selectable: true;
             link-color: Ui.info;
+            link-clicked(url) => { ChatLinks.open(url); }
         }
         if !mono && block.kind == "h": Text {
             text: block.text;
@@ -458,6 +475,7 @@ component Block inherits Rectangle {
             selectable: true;
             pan-enabled: false;
             interactive-scrollbar: true;
+            link-clicked(url) => { ChatLinks.open(url); }
         }
         if is-nowrap-code: VerticalLayout {
             spacing: 2px;
@@ -501,6 +519,10 @@ component Block inherits Rectangle {
 
 export global ChatClipboard {
     callback copy(string);
+}
+
+export global ChatLinks {
+    callback open(string);
 }
 
 // A quiet copy control: an icon, with a label where there can be several.
@@ -684,6 +706,24 @@ component Bubble inherits Rectangle {
         }
         if item.role != "info" && !is-tool: VerticalLayout {
             spacing: Ui.xs;
+            if item.images.length > 0: HorizontalLayout {
+                spacing: Ui.xs;
+                alignment: start;
+                for thumb in item.images: Rectangle {
+                    width: 96px;
+                    height: 96px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Ui.line;
+                    clip: true;
+                    Image {
+                        source: thumb;
+                        width: 100%;
+                        height: 100%;
+                        image-fit: cover;
+                    }
+                }
+            }
             for b in item.blocks: Block { block: b; zoom: Zoom.factor; }
             if item.snippets.length > 0: CodeCopies { snippets: item.snippets; }
         }
@@ -692,7 +732,9 @@ component Bubble inherits Rectangle {
                 text: b.styled;
                 default-font-size: Type.help * Zoom.factor;
                 default-color: Ui.muted;
+                link-color: Ui.info;
                 selectable: true;
+                link-clicked(url) => { ChatLinks.open(url); }
             }
         }
         if item.role == "info" && item.title == "side": Rectangle {
@@ -1102,12 +1144,34 @@ export component MainWindow inherits Window {
     in property <string> notes-project;
     in property <string> notes-status;
     in property <[MdBlock]> notes-blocks;
+    in property <[NoteItem]> notes-items;
+    in property <string> notes-copy-text;
     callback open-notes();
     callback open-notes-tab(int);
     callback select-notes-tab(int);
     callback toggle-notes-show-all(bool);
+    callback toggle-note-item(int);
     callback refresh-notes();
-    in property <[string]> pending-images;
+    in-out property <bool> diff-panel-open;
+    in property <bool> git-is-repo;
+    in property <string> git-branch;
+    in property <[string]> git-branches;
+    in-out property <int> git-branch-index;
+    in property <string> git-base-ref;
+    in property <bool> git-loading;
+    in property <string> git-error;
+    in property <int> git-changed-count;
+    in property <[GitFileRow]> git-files;
+    in property <string> git-selected-file;
+    in property <[DiffLine]> git-diff-lines;
+    in property <string> git-diff-raw;
+    in property <bool> git-diff-truncated;
+    callback toggle-diff-panel();
+    callback refresh-git();
+    callback switch-git-branch(string);
+    callback select-diff-file(string);
+    in property <[PendingImage]> pending-images;
+    in property <bool> drag-hover;
     in property <bool> voice-recording;
     callback new-standalone-chat();
     callback pick-image();
@@ -1371,6 +1435,11 @@ export component MainWindow inherits Window {
     in property <string> agent-message;
     callback install-agent(int);
     callback agent-login(int,bool);
+    callback logout-agent(int);
+    callback add-agent-account(int, string);
+    callback remove-agent-account(int);
+    in-out property <int> new-account-provider;
+    in-out property <string> new-account-name;
     in property <[string]> model-names;
     in-out property <int> model-index;
     in property <bool> custom-model;
@@ -1930,6 +1999,15 @@ export component MainWindow inherits Window {
                             clicked => { root.open-notes-tab(1); }
                         }
                     }
+                    if root.helper-parent == "" && root.git-is-repo: Tooltip {
+                        hint: "Show changed files and diff against " + (root.git-base-ref != "" ? root.git-base-ref : "main");
+                        Button {
+                            icon: @image-url("icons/file-diff.svg");
+                            text: root.git-changed-count > 0 ? "Changes (" + root.git-changed-count + ")" : "Changes";
+                            primary: root.diff-panel-open;
+                            clicked => { root.toggle-diff-panel(); }
+                        }
+                    }
                     if root.helper-parent == "": Button { text: "Summarize"; icon: @image-url("icons/message-circle.svg"); clicked => { root.summarize(); } }
                     Tooltip {
                         width: 192px;
@@ -1999,6 +2077,25 @@ export component MainWindow inherits Window {
                             model: root.workflow-names;
                             current-index <=> root.workflow-index;
                             selected => { root.pick-workflow(self.current-index); }
+                        }
+                    }
+                    if root.helper-parent == "" && root.git-is-repo: HorizontalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 0;
+                        Glyph {
+                            source: @image-url("icons/git-branch.svg");
+                            colorize: Ui.muted;
+                            width: 14px;
+                            height: 14px;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        ComboBox {
+                            min-width: 110px;
+                            preferred-width: 160px;
+                            enabled: !root.git-loading && !root.running;
+                            model: root.git-branches;
+                            current-index <=> root.git-branch-index;
+                            selected(val) => { root.switch-git-branch(val); }
                         }
                     }
                     Rectangle { horizontal-stretch: 1; }
@@ -2463,18 +2560,41 @@ export component MainWindow inherits Window {
                     }
                 }
                 if root.has-chat && (root.pending-images.length > 0): HorizontalLayout {
-                    spacing: Ui.xs;
+                    spacing: Ui.sm;
                     alignment: start;
                     for img[i] in root.pending-images: Rectangle {
-                        height: 26px;
-                        border-radius: 13px;
+                        width: 60px;
+                        height: 60px;
+                        border-radius: 8px;
                         background: Ui.info.with-alpha(0.14);
                         border-width: 1px;
                         border-color: Ui.info.with-alpha(0.45);
-                        HorizontalLayout {
-                            padding-left: Ui.sm; padding-right: Ui.xs; spacing: Ui.xs;
-                            Text { text: img; font-size: Type.help; vertical-alignment: center; max-width: 160px; overflow: elide; }
-                            Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Remove image"; clicked => { root.remove-image(i); } }
+                        clip: true;
+                        Image {
+                            source: img.preview;
+                            width: 100%;
+                            height: 100%;
+                            image-fit: cover;
+                        }
+                        Rectangle {
+                            x: parent.width - 20px;
+                            y: 2px;
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 9px;
+                            background: #00000099;
+                            Image {
+                                x: 3px;
+                                y: 3px;
+                                width: 12px;
+                                height: 12px;
+                                source: @image-url("icons/x.svg");
+                                colorize: white;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.remove-image(i); }
+                            }
                         }
                     }
                 }
@@ -2482,26 +2602,25 @@ export component MainWindow inherits Window {
                     spacing: Ui.xs;
                     alignment: start;
                     Tooltip { hint: "Attach image file (png, jpg, webp, gif)";
-                        Button { text: "Image"; ghost: true; clicked => { root.pick-image(); } }
+                        Button { ghost: true; icon: @image-url("icons/image.svg"); accessible-label: "Attach image"; clicked => { root.pick-image(); } }
                     }
                     Tooltip { hint: "Paste image from clipboard";
                         Button { text: "Paste"; ghost: true; clicked => { root.paste-image(); } }
                     }
-                    Tooltip { hint: root.voice-recording ? "Stop recording and transcribe" : "Voice input";
-                        Button {
-                            text: root.voice-recording ? "Stop mic" : "Mic";
-                            danger: root.voice-recording;
-                            ghost: !root.voice-recording;
-                            clicked => { root.toggle-voice(); input.focus(); }
-                        }
+                    if root.drag-hover: Text {
+                        text: "Drop image to attach";
+                        color: Ui.info;
+                        font-size: Type.help;
+                        vertical-alignment: center;
                     }
                 }
                 Rectangle {
                     visible: root.has-chat;
                     height: root.has-chat ? compose.preferred-height : 0px;
-                    background: Ui.field; border-radius: Ui.dialog;
-                    border-color: input.has-focus ? Ui.info : Ui.edge;
-                    border-width: input.has-focus ? 2px : 1px;
+                    background: root.drag-hover ? Ui.info.with-alpha(0.08) : Ui.field;
+                    border-radius: Ui.dialog;
+                    border-color: root.drag-hover ? Ui.info : (input.has-focus ? Ui.info : Ui.edge);
+                    border-width: (root.drag-hover || input.has-focus) ? 2px : 1px;
                     // Klick i marginalen runt texten fokuserar fältet.
                     TouchArea {
                         enabled: root.has-chat;
@@ -2614,6 +2733,18 @@ export component MainWindow inherits Window {
                                 }
                                 if input.text == "": Text { font-size: Type.body * Zoom.factor; overflow: elide; text: root.running ? "Message " + root.agent + "…" : "Describe a task for " + root.agent + "… (/ for commands)"; horizontal-alignment: left; width: parent.width; color: Ui.muted; vertical-alignment: center; }
 
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            Tooltip { hint: root.voice-recording ? "Stop recording and transcribe" : "Voice input";
+                                Button {
+                                    icon: root.voice-recording ? @image-url("icons/square.svg") : @image-url("icons/mic.svg");
+                                    accessible-label: root.voice-recording ? "Stop voice input" : "Voice input";
+                                    danger: root.voice-recording;
+                                    ghost: !root.voice-recording;
+                                    clicked => { input.focus(); root.toggle-voice(); }
+                                }
                             }
                         }
                         VerticalLayout {
@@ -2815,6 +2946,142 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+            // ---- Git diff right panel (desktop only) ----
+            if root.has-chat && root.diff-panel-open: Rectangle {
+                width: 380px;
+                background: Ui.side;
+                Rectangle { x: 0px; width: 1px; height: parent.height; background: Ui.line; }
+                VerticalLayout {
+                    padding: Ui.md;
+                    padding-top: root.custom-frame ? 36px : Ui.md;
+                    spacing: Ui.sm;
+                    HorizontalLayout {
+                        spacing: Ui.xs;
+                        height: Ui.control;
+                        Glyph {
+                            source: @image-url("icons/git-branch.svg");
+                            colorize: Ui.info;
+                            width: 15px;
+                            height: 15px;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: "Changes vs " + (root.git-base-ref != "" ? root.git-base-ref : "main");
+                            font-size: Type.body;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Button { text: "Refresh"; ghost: true; enabled: !root.git-loading; clicked => { root.refresh-git(); } }
+                        Tooltip { hint: "Close panel"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.diff-panel-open = false; } } }
+                    }
+                    if root.git-error != "": Text {
+                        text: root.git-error;
+                        color: Ui.danger;
+                        font-size: Type.help;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.git-files.length == 0
+                            ? "Working tree matches " + (root.git-base-ref != "" ? root.git-base-ref : "main") + "."
+                            : root.git-files.length + " changed file(s)";
+                        color: Ui.muted;
+                        font-size: Type.help;
+                    }
+                    if root.git-files.length > 0: ListView {
+                        height: min(200px, max(44px, root.git-files.length * 30px));
+                        for f in root.git-files: Rectangle {
+                            height: 28px;
+                            border-radius: Ui.radius;
+                            background: f.selected ? Ui.info.with-alpha(0.16) : (ft.has-hover ? Ui.hover : transparent);
+                            HorizontalLayout {
+                                padding-left: Ui.xs;
+                                padding-right: Ui.xs;
+                                spacing: 6px;
+                                Text {
+                                    width: 16px;
+                                    text: f.status;
+                                    font-family: Mono.family;
+                                    font-size: Type.caption;
+                                    font-weight: 700;
+                                    color: f.status == "D" ? Ui.danger : (f.status == "A" || f.status == "?") ? Ui.success : Ui.info;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: f.path;
+                                    font-size: Type.help;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if f.additions > 0: Text {
+                                    text: "+" + f.additions;
+                                    font-family: Mono.family;
+                                    font-size: Type.caption;
+                                    color: Ui.success;
+                                    vertical-alignment: center;
+                                }
+                                if f.deletions > 0: Text {
+                                    text: "-" + f.deletions;
+                                    font-family: Mono.family;
+                                    font-size: Type.caption;
+                                    color: Ui.danger;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            ft := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-diff-file(f.path); }
+                            }
+                        }
+                    }
+                    Rule {}
+                    if root.git-selected-file != "": HorizontalLayout {
+                        spacing: Ui.xs;
+                        Text {
+                            text: root.git-selected-file;
+                            font-family: Mono.family;
+                            font-size: Type.caption;
+                            color: Ui.muted;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        if root.git-diff-raw != "": CopyButton {
+                            content: root.git-diff-raw;
+                            hint: "Copy diff";
+                        }
+                    }
+                    if root.git-diff-truncated: Text {
+                        text: "Diff truncated for display.";
+                        font-size: Type.caption;
+                        color: Ui.warning;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for dl in root.git-diff-lines: Rectangle {
+                            background: dl.kind == "add" ? Ui.success.with-alpha(0.14)
+                                : dl.kind == "del" ? Ui.danger.with-alpha(0.14)
+                                : dl.kind == "hunk" ? Ui.info.with-alpha(0.12)
+                                : transparent;
+                            TextInput {
+                                width: parent.width;
+                                text: dl.text;
+                                read-only: true;
+                                single-line: true;
+                                font-family: Mono.family;
+                                font-size: Type.caption;
+                                color: dl.kind == "add" ? Ui.success
+                                    : dl.kind == "del" ? Ui.danger
+                                    : dl.kind == "hunk" ? Ui.info
+                                    : dl.kind == "meta" ? Ui.muted
+                                    : Palette.foreground;
+                            }
+                        }
+                    }
+                }
+            }
         }
         Rectangle {
             visible: root.switcher-open;
@@ -2953,13 +3220,49 @@ export component MainWindow inherits Window {
                     ScrollView {
                         notes-body := VerticalLayout {
                             padding-right: Ui.lg; spacing: Ui.xs; alignment: start;
-                            if root.notes-busy && root.notes-blocks.length == 0: Help { text: "Loading…"; }
-                            if !root.notes-busy && root.notes-blocks.length == 0: Help {
+                            if root.notes-busy && root.notes-items.length == 0: Help { text: "Loading…"; }
+                            if !root.notes-busy && root.notes-items.length == 0: Help {
                                 text: root.notes-status != "" ? root.notes-status : root.notes-show-all
                                     ? (root.notes-tab == 0 ? "No ROADMAP.md in this project yet." : "No FIXES.md in this project yet.")
                                     : (root.notes-tab == 0 ? "No open items in ROADMAP.md." : "No open items in FIXES.md.");
                             }
-                            for b in root.notes-blocks: Block { block: b; }
+                            for item in root.notes-items: HorizontalLayout {
+                                spacing: Ui.sm;
+                                alignment: start;
+                                if item.checkable: Rectangle {
+                                    width: 18px;
+                                    height: 18px;
+                                    y: 2px;
+                                    border-radius: 4px;
+                                    border-width: 1.5px;
+                                    border-color: item.checked ? Ui.info : Ui.edge;
+                                    background: item.checked ? Ui.info : transparent;
+                                    if item.checked: Image {
+                                        source: @image-url("icons/check.svg");
+                                        colorize: white;
+                                        width: 12px;
+                                        height: 12px;
+                                        x: 3px;
+                                        y: 3px;
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-note-item(item.line-index); }
+                                    }
+                                }
+                                TextInput {
+                                    horizontal-stretch: 1;
+                                    text: item.text;
+                                    read-only: true;
+                                    single-line: false;
+                                    wrap: word-wrap;
+                                    color: item.checkable
+                                        ? (item.checked ? Ui.muted : Palette.foreground)
+                                        : Ui.info;
+                                    font-weight: item.checkable ? 400 : 600;
+                                    font-size: item.checkable ? Type.body : Type.section;
+                                }
+                            }
                         }
                     }
                     Rule {}
@@ -2967,6 +3270,7 @@ export component MainWindow inherits Window {
                         spacing: Ui.sm; height: Ui.control;
                         if root.notes-busy: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
                         Text { text: root.notes-busy ? "Loading from project…" : root.notes-status; color: Ui.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                        if root.notes-copy-text != "": CopyButton { content: root.notes-copy-text; label: "Copy list"; hint: "Copy list"; }
                         Button { text: "Refresh"; primary: true; enabled: !root.notes-busy; clicked => { root.refresh-notes(); } }
                     }
                 }
@@ -3140,12 +3444,34 @@ export component MainWindow inherits Window {
                                 spacing: Ui.sm;
                                 min-height: 32px;
                                 Rectangle { width: 16px; Glyph { y: (parent.height - self.height) / 2; source: cli.ok ? @image-url("icons/check.svg") : @image-url("icons/triangle-alert.svg"); colorize: cli.ok ? Ui.success : Ui.warning; } }
-                                Text { text: cli.name; font-weight: 600; width: 110px; vertical-alignment: center; }
+                                Text { text: cli.name; font-weight: 600; width: 150px; overflow: elide; vertical-alignment: center; }
                                 Text { text: cli.detail; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                                if cli.missing: Button { width: 128px; text: "Install"; clicked => { root.install-agent(i); } }
-                                if cli.ok: Button { width: 128px; text: "Update"; enabled: !root.agent-busy; clicked => { root.install-agent(i); } }
-                                if cli.login: Button { width: 96px; text: "Log in"; clicked => { root.agent-login(i,false); } }
-                                if cli.login: Button { width: 128px; text: "Copy command"; clicked => { root.agent-login(i,true); } }
+                                if cli.missing: Button { width: 100px; text: "Install"; clicked => { root.install-agent(i); } }
+                                if cli.ok && !cli.removable: Button { width: 84px; text: "Update"; enabled: !root.agent-busy; clicked => { root.install-agent(i); } }
+                                if cli.logout: Button { width: 84px; text: "Log out"; enabled: !root.agent-busy; clicked => { root.logout-agent(i); } }
+                                if cli.login: Button { width: 84px; text: "Log in"; clicked => { root.agent-login(i,false); } }
+                                if cli.login: Button { width: 120px; text: "Copy command"; clicked => { root.agent-login(i,true); } }
+                                if cli.removable: Button { width: 84px; danger: true; text: "Remove"; enabled: !root.agent-busy; clicked => { root.remove-agent-account(i); } }
+                            }
+                            HorizontalLayout {
+                                spacing: Ui.sm;
+                                height: Ui.control;
+                                ComboBox {
+                                    width: 140px;
+                                    model: ["Claude Code", "Codex", "Antigravity"];
+                                    current-index <=> root.new-account-provider;
+                                }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "Add subscription name (e.g. Work)";
+                                    text <=> root.new-account-name;
+                                    accepted => { root.add-agent-account(root.new-account-provider, root.new-account-name); }
+                                }
+                                Button {
+                                    text: "+ Add";
+                                    enabled: !root.agent-busy && root.new-account-name != "";
+                                    clicked => { root.add-agent-account(root.new-account-provider, root.new-account-name); }
+                                }
                             }
                             if root.agent-message != "": Help { text: root.agent-message; }
                             if root.needs-node: Button { text: "Get Node.js and npm"; clicked => { Platform.open-url("https://nodejs.org"); } }

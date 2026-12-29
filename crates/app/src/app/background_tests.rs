@@ -209,6 +209,7 @@ fn detects_local_runs_helpers_wakeups_and_ignores_vm_and_paused_queues() {
                 mode: RunMode::Manual,
                 images: Vec::new(),
                 attachments: Vec::new(),
+                account: None,
             },
             trusted: false,
             timeout: Duration::from_secs(60),
