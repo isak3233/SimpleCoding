@@ -762,7 +762,7 @@ pub fn child_helpers(root_pid: u32) -> Vec<DetectedHelper> {
                 });
             }
         }
-        return out;
+        out
     }
     #[cfg(target_os = "macos")]
     {
@@ -790,7 +790,7 @@ pub fn child_helpers(root_pid: u32) -> Vec<DetectedHelper> {
             edges.push((pid, ppid));
             cmdlines.insert(pid, args);
         }
-        return descendants(root_pid, &edges)
+        descendants(root_pid, &edges)
             .into_iter()
             .filter_map(|pid| {
                 let args = cmdlines.get(&pid)?;
