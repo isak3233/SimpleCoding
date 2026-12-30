@@ -19,6 +19,9 @@ serde.workspace = true
 serde_json.workspace = true
 slint = { workspace = true, features = ["renderer-software", "unstable-winit-030", "unstable-fontique-012"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+sherpa-onnx = "2.0.4"
+tar = "0.4"
+bzip2-rs = "0.1"
 tempfile = "3"
 fontdb = "0.24"
 tungstenite.workspace = true

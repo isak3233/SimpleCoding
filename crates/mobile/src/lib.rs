@@ -658,7 +658,9 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
                 item.tool.is_some(),
                 item.at,
             );
-            if item.tool.is_none()
+            if !item.images.is_empty() {
+                b.images = ModelRc::from(item.images.as_slice());
+            } else if item.tool.is_none()
                 && item.label.starts_with("You")
                 && let Some(imgs) = c.sent_thumbs.get(&item.text)
                 && !imgs.is_empty()
@@ -788,6 +790,20 @@ struct PendingArchive {
     previous: bool,
 }
 
+fn join_voice(prefix: &str, text: &str) -> String {
+    let t = text.trim();
+    if t.is_empty() {
+        return prefix.to_string();
+    }
+    if prefix.trim().is_empty() {
+        t.to_string()
+    } else if prefix.ends_with(char::is_whitespace) {
+        format!("{prefix}{t}")
+    } else {
+        format!("{prefix} {t}")
+    }
+}
+
 struct App {
     settings: Settings,
     path: PathBuf,
@@ -841,6 +857,7 @@ struct App {
     pending_images: Vec<sc_core::protocol::ImageAttachment>,
     pending_thumbs: Vec<Option<slint::Image>>,
     voice_prefix: Option<String>,
+    voice_committed: String,
     notes_roadmap: String,
     notes_fixes: String,
     notes_status: String,
@@ -896,6 +913,7 @@ impl App {
             pending_images: Vec::new(),
             pending_thumbs: Vec::new(),
             voice_prefix: None,
+            voice_committed: String::new(),
             notes_roadmap: String::new(),
             notes_fixes: String::new(),
             notes_status: String::new(),
@@ -1715,22 +1733,24 @@ impl App {
 
     fn poll(&mut self, w: &Phone) {
         let voice_active = media::is_voice_active();
-        if w.get_voice_recording() != voice_active {
-            w.set_voice_recording(voice_active);
-            if !voice_active {
-                self.voice_prefix = None;
+        if let Some(chunk) = media::take_voice_committed() {
+            if self.voice_committed.is_empty() {
+                self.voice_committed = chunk;
+            } else {
+                self.voice_committed.push(' ');
+                self.voice_committed.push_str(&chunk);
             }
+            let prefix = self.voice_prefix.as_deref().unwrap_or_default();
+            let next = join_voice(prefix, &self.voice_committed);
+            w.set_draft(next.into());
         }
         if let Some(partial) = media::take_voice_partial() {
             let prefix = self
                 .voice_prefix
                 .clone()
                 .unwrap_or_else(|| w.get_draft().to_string());
-            let next = if prefix.trim().is_empty() {
-                partial
-            } else {
-                format!("{} {partial}", prefix.trim_end())
-            };
+            let live = join_voice(&self.voice_committed, &partial);
+            let next = join_voice(&prefix, &live);
             w.set_draft(next.into());
         }
         if let Some(text) = media::take_voice() {
@@ -1738,13 +1758,16 @@ impl App {
                 .voice_prefix
                 .take()
                 .unwrap_or_else(|| w.get_draft().to_string());
-            let next = if prefix.trim().is_empty() {
-                text
-            } else {
-                format!("{} {text}", prefix.trim_end())
-            };
+            self.voice_committed.clear();
+            let next = join_voice(&prefix, &text);
             w.set_draft(next.into());
             w.set_voice_recording(false);
+        } else if w.get_voice_recording() != voice_active {
+            w.set_voice_recording(voice_active);
+            if !voice_active {
+                self.voice_prefix = None;
+                self.voice_committed.clear();
+            }
         }
         if let Some((path, name, mime)) = media::take_image() {
             let read = fs::read(&path);
@@ -2931,8 +2954,10 @@ pub fn run(dir: PathBuf) -> Result<()> {
             return Ok(());
         }
         a.voice_prefix = Some(ui.get_draft().to_string());
+        a.voice_committed.clear();
         if let Err(e) = media::start_voice() {
             a.voice_prefix = None;
+            a.voice_committed.clear();
             ui.set_problem(e.into());
         } else {
             ui.set_voice_recording(true);

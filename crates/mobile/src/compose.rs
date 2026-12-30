@@ -38,7 +38,7 @@ impl Default for Choice {
             provider: Provider::Claude,
             model: None,
             effort: None,
-            mode: RunMode::Manual,
+            mode: RunMode::Auto,
             workflow: Some("leader".into()),
             yolo: false,
         }
@@ -1255,7 +1255,7 @@ mod tests {
         a.place_chosen(&w, vm_place()).unwrap();
         assert_eq!(w.get_page(), 3);
         assert!(w.get_draft_open() && a.chat.is_none());
-        assert_eq!(w.get_cfg_line(), "Default · Manual");
+        assert_eq!(w.get_cfg_line(), "Default · Auto");
 
         // Claude, Opus 5.6, high, Plan och Full access.
         let opus = sc_core::models::index(&a.vm_models.claude, "claude-opus-5-6");
@@ -1311,8 +1311,8 @@ mod tests {
         assert_eq!(w.get_page(), 8);
         a.choose_host(&w, &id.to_string()).unwrap();
         a.choose_project(&w, &id.to_string()).unwrap();
-        // Vad "Default" är på datorn syns redan.
-        assert_eq!(w.get_cfg_line(), "Opus 5.6 · high · Manual");
+        // Vad "Default" är på datorn syns redan; nya chattar startar i Auto.
+        assert_eq!(w.get_cfg_line(), "Opus 5.6 · high · Auto");
         assert_eq!(
             w.get_cfg_models().row_data(0).unwrap(),
             "Opus 5.6 (default)"
@@ -1345,6 +1345,17 @@ mod tests {
             RunMode::Manual
         );
         assert_eq!(w.get_cfg_modes().row_count(), 1);
+
+        // Dator utan allow_approvals klampas till Manual även om default är Auto.
+        let mut restricted = computer(id, true);
+        restricted.capabilities.allow_approvals = false;
+        a.computers.hosts = vec![restricted];
+        a.list(&w);
+        a.new_chat(&w).unwrap();
+        assert_eq!(
+            a.settings.draft.as_ref().unwrap().choice.mode,
+            RunMode::Manual
+        );
 
         // Platsen finns inte längre: fråga igen, texten behålls.
         a.computers.hosts.clear();

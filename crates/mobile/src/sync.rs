@@ -214,6 +214,7 @@ impl Cache {
                         text: reply.into(),
                         error: false,
                         tool: None,
+                        images: Vec::new(),
                     };
                 }
                 let label = if role_str == "user" {
@@ -262,6 +263,7 @@ impl Cache {
                     text,
                     error: failed,
                     tool: is_tool.then(String::new),
+                    images: Vec::new(),
                 }
             })
             .collect();

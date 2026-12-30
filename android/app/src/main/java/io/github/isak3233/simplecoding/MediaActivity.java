@@ -38,15 +38,45 @@ public final class MediaActivity extends Activity {
     private static SpeechRecognizer recognizer;
     private static Context appContext;
     private static boolean voiceActive = false;
+    private static volatile boolean userStopped = false;
+    private static final Runnable STOP_CLEANUP = () -> {
+        synchronized (MediaActivity.class) {
+            if (pendingVoicePartial != null && !pendingVoicePartial.isEmpty()) {
+                appendCommitted(pendingVoicePartial);
+                pendingVoicePartial = "";
+            }
+        }
+        destroyRecognizer();
+    };
 
     private static String pendingVoicePartial = "";
+    private static String pendingVoiceCommitted = "";
     private static String pendingVoiceFinal = "";
     private static String pendingImage = "";
     private static String pendingError = "";
 
+    private static synchronized void appendCommitted(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return;
+        }
+        String t = text.trim();
+        if (pendingVoiceCommitted == null || pendingVoiceCommitted.isEmpty()) {
+            pendingVoiceCommitted = t;
+        } else {
+            pendingVoiceCommitted = pendingVoiceCommitted + " " + t;
+        }
+    }
+
     public static void startVoice(Context context) {
         final Context ctx = context.getApplicationContext();
         appContext = ctx;
+        userStopped = false;
+        synchronized (MediaActivity.class) {
+            pendingVoicePartial = "";
+            pendingVoiceCommitted = "";
+            pendingVoiceFinal = "";
+        }
+        MAIN.removeCallbacks(STOP_CLEANUP);
         if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             Intent intent = new Intent(context, MediaActivity.class);
@@ -59,11 +89,16 @@ public final class MediaActivity extends Activity {
     }
 
     public static void stopVoice() {
+        userStopped = true;
         MAIN.post(() -> {
             if (recognizer != null) {
                 try {
                     recognizer.stopListening();
                 } catch (Exception ignored) {}
+                MAIN.removeCallbacks(STOP_CLEANUP);
+                MAIN.postDelayed(STOP_CLEANUP, 450);
+            } else {
+                STOP_CLEANUP.run();
             }
         });
     }
@@ -86,8 +121,19 @@ public final class MediaActivity extends Activity {
         setVoiceActive(false);
     }
 
+    private static void scheduleRestart(Context ctx, long delayMs) {
+        MAIN.postDelayed(() -> {
+            if (!userStopped) {
+                startListeningInternal(ctx);
+            }
+        }, delayMs);
+    }
+
     private static void startRecognizerOnMain(Context ctx) {
         MAIN.post(() -> {
+            if (userStopped) {
+                return;
+            }
             try {
                 destroyRecognizer();
                 if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
@@ -105,9 +151,17 @@ public final class MediaActivity extends Activity {
 
                     @Override
                     public void onError(int error) {
+                        if (!userStopped && (error == SpeechRecognizer.ERROR_NO_MATCH
+                                || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                                || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY)) {
+                            // Keep listening seamlessly across short pauses until user stops.
+                            setVoiceActive(true);
+                            scheduleRestart(ctx, 200);
+                            return;
+                        }
                         if (error == SpeechRecognizer.ERROR_NO_MATCH
                                 || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                            // Silence or no match: finish quietly.
+                            // User stopped during silence.
                         } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                             setError("Microphone permission denied.");
                         } else if (error == SpeechRecognizer.ERROR_NETWORK
@@ -116,6 +170,7 @@ public final class MediaActivity extends Activity {
                         } else if (error != SpeechRecognizer.ERROR_CLIENT) {
                             setError("Speech recognition error (" + error + ").");
                         }
+                        MAIN.removeCallbacks(STOP_CLEANUP);
                         destroyRecognizer();
                     }
 
@@ -123,13 +178,31 @@ public final class MediaActivity extends Activity {
                     public void onResults(Bundle results) {
                         ArrayList<String> list =
                                 results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                        if (list != null && !list.isEmpty()) {
-                            String text = list.get(0);
-                            if (text != null && !text.trim().isEmpty()) {
-                                setVoiceFinal(text.trim());
+                        String text = (list != null && !list.isEmpty() && list.get(0) != null)
+                                ? list.get(0).trim()
+                                : "";
+                        synchronized (MediaActivity.class) {
+                            pendingVoicePartial = "";
+                            if (!text.isEmpty()) {
+                                if (userStopped) {
+                                    appendCommitted(text);
+                                    pendingVoiceFinal = pendingVoiceCommitted;
+                                    pendingVoiceCommitted = "";
+                                } else {
+                                    appendCommitted(text);
+                                }
+                            } else if (userStopped && !pendingVoiceCommitted.isEmpty()) {
+                                pendingVoiceFinal = pendingVoiceCommitted;
+                                pendingVoiceCommitted = "";
                             }
                         }
-                        destroyRecognizer();
+                        if (userStopped) {
+                            MAIN.removeCallbacks(STOP_CLEANUP);
+                            destroyRecognizer();
+                        } else {
+                            setVoiceActive(true);
+                            scheduleRestart(ctx, 100);
+                        }
                     }
 
                     @Override
@@ -144,19 +217,33 @@ public final class MediaActivity extends Activity {
                         }
                     }
                 });
-                Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                intent.putExtra(
-                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-                intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.getPackageName());
-                setVoiceActive(true);
-                recognizer.startListening(intent);
+                startListeningInternal(ctx);
             } catch (Exception e) {
                 setError(e.getMessage() != null ? e.getMessage() : "Could not start speech recognition");
                 destroyRecognizer();
             }
         });
+    }
+
+    private static void startListeningInternal(Context ctx) {
+        if (recognizer == null || userStopped) {
+            return;
+        }
+        try {
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.getPackageName());
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L);
+            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
+            setVoiceActive(true);
+            recognizer.startListening(intent);
+        } catch (Exception e) {
+            setError(e.getMessage() != null ? e.getMessage() : "Could not restart speech recognition");
+            destroyRecognizer();
+        }
     }
 
     public static void startImagePick(Context context) {
@@ -203,6 +290,12 @@ public final class MediaActivity extends Activity {
     public static synchronized String takeVoicePartial() {
         String v = pendingVoicePartial;
         pendingVoicePartial = "";
+        return v == null ? "" : v;
+    }
+
+    public static synchronized String takeVoiceCommitted() {
+        String v = pendingVoiceCommitted;
+        pendingVoiceCommitted = "";
         return v == null ? "" : v;
     }
 

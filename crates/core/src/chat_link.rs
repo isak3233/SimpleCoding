@@ -327,6 +327,11 @@ pub enum BridgeOp {
         #[serde(default)]
         wait_seconds: u64,
     },
+    SendImage {
+        path: String,
+        #[serde(default)]
+        caption: Option<String>,
+    },
 }
 
 /// Line-delimited JSON response returned by the loopback chat-to-chat TCP bridge.

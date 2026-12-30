@@ -29,6 +29,11 @@ pub fn take_voice_partial() -> Option<String> {
 }
 
 #[cfg(not(target_os = "android"))]
+pub fn take_voice_committed() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn take_voice() -> Option<String> {
     None
 }
@@ -163,6 +168,10 @@ mod android {
         take_string("takeVoicePartial")
     }
 
+    pub fn take_voice_committed() -> Option<String> {
+        take_string("takeVoiceCommitted")
+    }
+
     pub fn take_voice() -> Option<String> {
         take_string("takeVoice")
     }
@@ -217,5 +226,5 @@ mod android {
 #[cfg(target_os = "android")]
 pub use android::{
     copy_text, is_voice_active, open_url, start_image_pick, start_voice, stop_voice, take_error,
-    take_image, take_voice, take_voice_partial,
+    take_image, take_voice, take_voice_committed, take_voice_partial,
 };

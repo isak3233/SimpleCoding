@@ -475,6 +475,7 @@ pub fn chat_item_for(
         detail: ModelRc::new(VecModel::from(detail)),
         steps: ModelRc::new(VecModel::from(Vec::<ToolStep>::new())),
         images: ModelRc::default(),
+        image_paths: ModelRc::default(),
         open: side.is_none() && item.open,
         expanded: side.is_none() && item.expanded,
     }
@@ -561,6 +562,7 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
         detail: ModelRc::new(VecModel::from(Vec::<MdBlock>::new())),
         steps: ModelRc::new(VecModel::from(steps)),
         images: ModelRc::default(),
+        image_paths: ModelRc::default(),
         open: run.running,
         expanded,
     }

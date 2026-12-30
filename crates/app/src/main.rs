@@ -116,8 +116,22 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
-    agents::fetch_models();
-    sc_adapters::update::keep_current(agents::fetch_models);
+    let enabled_for_models = with_app(|a| a.config.enabled_providers())
+        .unwrap_or_else(|| sc_core::Provider::ALL.to_vec());
+    agents::fetch_models(enabled_for_models);
+    sc_adapters::update::keep_current_filtered(
+        || {
+            sc_core::config::load()
+                .unwrap_or_default()
+                .enabled_providers()
+        },
+        || {
+            app::post(|a| {
+                let enabled = a.config.enabled_providers();
+                agents::fetch_models(enabled);
+            });
+        },
+    );
     with_app(remote::reattach);
     // Förfallna lokala väckningar och hjälparrapporter körs direkt vid start.
     with_app(App::poll_wakeups);
@@ -199,6 +213,19 @@ fn wire(w: &MainWindow) {
     w.global::<ChatLinks>().on_open(|url| {
         with_app(|a| a.open_link(&url));
     });
+    w.on_open_link(|url| {
+        with_app(|a| a.open_link(&url));
+    });
+    {
+        let weak = w.as_weak();
+        w.global::<ChatLinks>().on_preview_image(move |img, path| {
+            if let Some(w) = weak.upgrade() {
+                w.set_lightbox_image(img);
+                w.set_lightbox_path(path);
+                w.set_lightbox_open(true);
+            }
+        });
+    }
     w.window().on_close_requested(|| {
         // Är appen upptagen just nu ligger fönstret kvar, annars kunde den bli osynlig men igång.
         with_app(App::on_close_requested).unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
@@ -304,6 +331,14 @@ fn wire(w: &MainWindow) {
     });
     w.on_remove_agent_account(|i| {
         with_app(|a| agents::remove_account(a, i));
+    });
+    w.on_disable_provider(|p| {
+        with_app(|a| agents::disable_provider(a, p));
+    });
+    w.on_enable_provider(|p| {
+        if let Some(&provider) = sc_core::Provider::ALL.get(p.max(0) as usize) {
+            with_app(|a| agents::enable_provider(a, provider));
+        }
     });
     w.on_pick_model(|i| {
         with_app(|a| {
@@ -490,6 +525,20 @@ fn wire(w: &MainWindow) {
     });
     w.on_summarize(|| {
         with_app(App::summarize);
+    });
+    w.on_open_home(|| {
+        with_app(App::open_home);
+    });
+    w.on_refresh_overview(|| {
+        with_app(App::refresh_project_overview);
+    });
+    w.on_open_home_project(|id| {
+        if let Some(id) = uuid(&id) {
+            with_app(|a| a.open_home_project(id));
+        }
+    });
+    w.on_close_home_project(|| {
+        with_app(App::close_home_project);
     });
     w.on_open_notes(|| {
         with_app(App::open_notes);

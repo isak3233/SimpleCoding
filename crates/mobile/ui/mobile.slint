@@ -810,6 +810,8 @@ export component Phone inherits Window {
     callback open-branch-sheet();
     callback switch-git-branch(string);
 
+    in-out property <bool> lightbox-open;
+    in-out property <image> lightbox-image;
     in property <[PendingImage]> pending-images;
     in property <bool> voice-recording;
     callback pick-image();
@@ -1903,17 +1905,24 @@ export component Phone inherits Window {
                                         spacing: 6px;
                                         alignment: start;
                                         for thumb in msg.images: Rectangle {
-                                            width: 96px;
-                                            height: 96px;
-                                            border-radius: 8px;
+                                            width: min(parent.width, 320px);
+                                            height: 240px;
+                                            border-radius: 10px;
                                             border-width: 1px;
                                             border-color: Theme.border;
+                                            background: Theme.surface;
                                             clip: true;
                                             Image {
                                                 source: thumb;
                                                 width: 100%;
                                                 height: 100%;
-                                                image-fit: cover;
+                                                image-fit: contain;
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.lightbox-image = thumb;
+                                                    root.lightbox-open = true;
+                                                }
                                             }
                                         }
                                     }
@@ -1956,17 +1965,24 @@ export component Phone inherits Window {
                                         spacing: 6px;
                                         alignment: start;
                                         for thumb in msg.images: Rectangle {
-                                            width: 96px;
-                                            height: 96px;
-                                            border-radius: 8px;
+                                            width: min(parent.width, 320px);
+                                            height: 240px;
+                                            border-radius: 10px;
                                             border-width: 1px;
                                             border-color: Theme.border;
+                                            background: Theme.surface;
                                             clip: true;
                                             Image {
                                                 source: thumb;
                                                 width: 100%;
                                                 height: 100%;
-                                                image-fit: cover;
+                                                image-fit: contain;
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.lightbox-image = thumb;
+                                                    root.lightbox-open = true;
+                                                }
                                             }
                                         }
                                     }
@@ -3455,6 +3471,34 @@ export component Phone inherits Window {
                             danger: true;
                             tapped => { root.delete-confirmed(); }
                         }
+                    }
+                }
+            }
+        }
+        if root.lightbox-open: Rectangle {
+            background: #000000dd;
+            TouchArea { clicked => { root.lightbox-open = false; } }
+            VerticalLayout {
+                padding-top: root.safe-area-insets.top + 12px;
+                padding-bottom: root.safe-area-insets.bottom + 12px;
+                padding-left: root.safe-area-insets.left + 12px;
+                padding-right: root.safe-area-insets.right + 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    Action {
+                        caption: "Close";
+                        primary: true;
+                        tapped => { root.lightbox-open = false; }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    Image {
+                        source: root.lightbox-image;
+                        width: 100%;
+                        height: 100%;
+                        image-fit: contain;
                     }
                 }
             }

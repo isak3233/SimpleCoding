@@ -178,6 +178,80 @@ pub fn save_attachments(
     Ok(paths)
 }
 
+/// Extracts local image paths referenced as Markdown images `![alt](path)` in `markdown`.
+/// Ignores remote `http://`/`https://` URLs, strips `file://`, resolves relative paths against
+/// `workdir`, and only returns existing files with supported image extensions.
+pub fn extract_markdown_image_paths(markdown: &str, workdir: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = markdown;
+    while let Some(start) = rest.find("![") {
+        rest = &rest[start + 2..];
+        let Some(alt_end) = rest.find(']') else {
+            break;
+        };
+        let alt = rest[..alt_end].trim().to_string();
+        let after_alt = &rest[alt_end + 1..];
+        if !after_alt.starts_with('(') {
+            continue;
+        }
+        let target_src = &after_alt[1..];
+        let Some(close) = target_src.find(')') else {
+            break;
+        };
+        let raw = target_src[..close].trim();
+        rest = &target_src[close + 1..];
+        let raw = raw
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(raw)
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if raw.is_empty() {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+        {
+            continue;
+        }
+        let cleaned = if let Some(after_scheme) = raw.strip_prefix("file://") {
+            let decoded = after_scheme.replace("%20", " ");
+            if cfg!(windows) && decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':')
+            {
+                decoded[1..].to_string()
+            } else if let Some(stripped) = decoded.strip_prefix("localhost/") {
+                format!("/{stripped}")
+            } else {
+                decoded
+            }
+        } else {
+            raw.replace("%20", " ")
+        };
+        let candidate = Path::new(&cleaned);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            workdir.join(candidate)
+        };
+        let ext_ok = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(mime_for_ext)
+            .is_some();
+        if ext_ok && resolved.is_file() && seen.insert(resolved.clone()) {
+            found.push((alt, resolved));
+            if found.len() >= MAX_IMAGES_PER_MESSAGE {
+                break;
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +275,28 @@ mod tests {
         assert_eq!(ext_for_mime("image/jpeg"), Some("jpg"));
         assert_eq!(mime_for_ext(".webp"), Some("image/webp"));
         assert_eq!(clean_file_stem("../../weird file!.png"), "weird-file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_local_markdown_images_only() {
+        let dir = std::env::temp_dir().join(format!("sc-core-mdimg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        let img2 = dir.join("shot2.jpg");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\ntest").unwrap();
+        std::fs::write(&img2, b"\xff\xd8\xff\xe0test").unwrap();
+        let md = format!(
+            "Here is ![Result](shot.png) and ![Dup]({}) and ![Web](https://example.com/a.png) and ![Missing](nope.png) and ![Abs]({})",
+            img.display(),
+            img2.display()
+        );
+        let extracted = extract_markdown_image_paths(&md, &dir);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].0, "Result");
+        assert_eq!(extracted[0].1, img);
+        assert_eq!(extracted[1].0, "Abs");
+        assert_eq!(extracted[1].1, img2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

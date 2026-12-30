@@ -83,6 +83,27 @@ pub fn open_count(markdown: &str) -> usize {
     open_items(markdown).len()
 }
 
+/// Returns `(open, done)` checklist counts for `markdown`.
+pub fn counts(markdown: &str) -> (usize, usize) {
+    let mut open = 0usize;
+    let mut done = 0usize;
+    for line in markdown.lines() {
+        if let Some((checked, _)) = parse_checklist_line(line) {
+            if checked {
+                done += 1;
+            } else {
+                open += 1;
+            }
+        }
+    }
+    (open, done)
+}
+
+/// Count of completed (`- [x]` / `* [x]`) checklist items in `markdown`.
+pub fn done_count(markdown: &str) -> usize {
+    counts(markdown).1
+}
+
 /// A parsed line or checklist entry from `ROADMAP.md` / `FIXES.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteEntry {
@@ -310,6 +331,8 @@ mod tests {
 ";
         assert_eq!(open_items(md), vec!["Open one continued here", "Open two"]);
         assert_eq!(open_count(md), 2);
+        assert_eq!(done_count(md), 2);
+        assert_eq!(counts(md), (2, 2));
         assert_eq!(
             open_markdown(md),
             "- [ ] Open one continued here\n- [ ] Open two"

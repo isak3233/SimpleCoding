@@ -15,6 +15,7 @@ pub struct Item {
     pub text: String,
     pub error: bool,
     pub tool: Option<String>,
+    pub images: Vec<slint::Image>,
 }
 /// En hjälpagents chat: samma vy som andra, men inte med i chattlistan.
 #[derive(Clone, Copy)]
@@ -252,6 +253,18 @@ impl Chat {
         })
     }
     fn push(&mut self, role: Role, label: &str, text: String, error: bool, at: i64) {
+        self.push_with_images(role, label, text, error, at, Vec::new());
+    }
+
+    fn push_with_images(
+        &mut self,
+        role: Role,
+        label: &str,
+        text: String,
+        error: bool,
+        at: i64,
+        images: Vec<slint::Image>,
+    ) {
         self.stream = None;
         self.items.push(Item {
             at,
@@ -261,6 +274,7 @@ impl Chat {
             text,
             error,
             tool: None,
+            images,
         });
     }
     pub fn history(&mut self, items: Vec<sc_core::protocol::HistoryItem>) {
@@ -277,7 +291,15 @@ impl Chat {
                 || (item.role == Role::Tool
                     && !sc_core::approval::is_approval(&item.label)
                     && sc_core::tools::parse_name(&item.label).1);
-            self.push(item.role, &item.label, item.text, failed, item.at);
+            let images: Vec<slint::Image> = item
+                .images
+                .iter()
+                .filter_map(|att| {
+                    let bytes = sc_core::attachments::decode_base64(&att.data_base64).ok()?;
+                    crate::render::decode_thumbnail(&bytes, 960)
+                })
+                .collect();
+            self.push_with_images(item.role, &item.label, item.text, failed, item.at, images);
             if item.role == Role::Tool {
                 let last = self.items.last_mut().unwrap();
                 last.tool = Some(String::new());
@@ -413,6 +435,22 @@ impl Chat {
                             self.push(Role::Assistant, self.info.provider.label(), text, false, at)
                         }
                     }
+                    E::Image { caption, image } => {
+                        let imgs: Vec<slint::Image> =
+                            sc_core::attachments::decode_base64(&image.data_base64)
+                                .ok()
+                                .and_then(|bytes| crate::render::decode_thumbnail(&bytes, 960))
+                                .into_iter()
+                                .collect();
+                        self.push_with_images(
+                            Role::Assistant,
+                            self.info.provider.label(),
+                            caption,
+                            false,
+                            at,
+                            imgs,
+                        );
+                    }
                     E::ApprovalResolved {
                         request,
                         answer,
@@ -485,6 +523,7 @@ fn computer_history_can_resume_a_partial_reply() {
         text: "Hel".into(),
         at: 123,
         streaming: true,
+        images: Vec::new(),
     }]);
     c.apply(ServerMsg::Event {
         session_id: c.info.session_id,
@@ -678,6 +717,7 @@ mod tests {
             text: compact.clone(),
             at: 101,
             streaming: false,
+            images: Vec::new(),
         }]);
         let hrows = sc_core::tools::group(&from_history.tool_entries(), false);
         let sc_core::tools::Row::ToolRun(hrun) = &hrows[0] else {
@@ -821,7 +861,6 @@ mod tests {
 
     #[test]
     fn existing_session_without_leader() {
-        use sc_core::workflow_text::QUESTION_PROTOCOL;
         let mut info = crate::session("/work", 1, "model", true);
         info.conversation_id = Some("previous".into());
         let mut chat = Chat::new(info.clone(), None, None);
@@ -839,7 +878,10 @@ mod tests {
         let ClientMsg::Start { run } = chat.start("continue".into()) else {
             panic!()
         };
-        assert_eq!(run.instructions.as_deref(), Some(QUESTION_PROTOCOL));
+        assert_eq!(
+            run.instructions.as_deref(),
+            Some(sc_core::workflows::format_instructions(None).as_str())
+        );
         assert_eq!(run.session_id, info.session_id);
         assert_eq!(run.provider, info.provider);
         assert_eq!(run.workdir, info.workdir);
@@ -853,12 +895,15 @@ mod tests {
         use sc_core::workflow_text::QUESTION_PROTOCOL;
         let info = crate::session("/repo", 0, "", false);
 
-        // No workflow -> only QUESTION_PROTOCOL.
+        // No workflow -> default format_instructions(None).
         let none_chat = Chat::new(info.clone(), None, None);
         let ClientMsg::Start { run } = none_chat.start("hello".into()) else {
             panic!()
         };
-        assert_eq!(run.instructions.as_deref(), Some(QUESTION_PROTOCOL));
+        assert_eq!(
+            run.instructions.as_deref(),
+            Some(sc_core::workflows::format_instructions(None).as_str())
+        );
 
         // Custom workflow -> QUESTION_PROTOCOL + workflow text.
         let body = "# Security Audit\n\nCheck every input for injection.";
@@ -870,6 +915,31 @@ mod tests {
         assert!(inst.starts_with(QUESTION_PROTOCOL));
         assert!(inst.contains("Follow this workflow chosen by the user:"));
         assert!(inst.ends_with(body));
+    }
+
+    #[test]
+    fn image_event_decodes_and_appends_assistant_screenshot() {
+        let mut img = image::RgbaImage::new(2, 2);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let att = sc_core::attachments::encode_png_attachment("shot.png", png.get_ref()).unwrap();
+
+        let mut c = Chat::new(crate::session("/repo", 0, "", false), None, None);
+        let id = c.info.session_id;
+        c.apply(ServerMsg::Event {
+            session_id: id,
+            seq: 1,
+            at: 100,
+            event: E::Image {
+                caption: "Preview".into(),
+                image: att,
+            },
+        });
+        assert_eq!(c.items.len(), 1);
+        assert_eq!(c.items[0].role, Role::Assistant);
+        assert_eq!(c.items[0].text, "Preview");
+        assert_eq!(c.items[0].images.len(), 1);
     }
 
     #[test]

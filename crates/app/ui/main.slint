@@ -37,6 +37,7 @@ export struct ChatItem {
     detail: [MdBlock],
     steps: [ToolStep],
     images: [image],
+    image-paths: [string],
     open: bool,
     expanded: bool,
 }
@@ -85,9 +86,24 @@ export struct CliRow {
     account-id: string,
     provider-index: int,
     removable: bool,
+    can-disable: bool,
     logout: bool,
 }
 export struct NoteItem { line-index: int, checkable: bool, checked: bool, text: string }
+export struct ProjectOverviewRow {
+    id: string,
+    name: string,
+    path: string,
+    location: string,
+    is-remote: bool,
+    roadmap-open: int,
+    roadmap-done: int,
+    fixes-open: int,
+    fixes-done: int,
+    loading: bool,
+    status: string,
+    chat-count: int,
+}
 export struct GitFileRow { path: string, name: string, status: string, additions: int, deletions: int, selected: bool }
 export struct DiffLine { kind: string, text: string }
 export struct PhoneRow { created: string, short: string, fingerprint: string, comment: string }
@@ -523,6 +539,7 @@ export global ChatClipboard {
 
 export global ChatLinks {
     callback open(string);
+    callback preview-image(image, string);
 }
 
 // A quiet copy control: an icon, with a label where there can be several.
@@ -709,18 +726,26 @@ component Bubble inherits Rectangle {
             if item.images.length > 0: HorizontalLayout {
                 spacing: Ui.xs;
                 alignment: start;
-                for thumb in item.images: Rectangle {
-                    width: 96px;
-                    height: 96px;
+                for thumb[ii] in item.images: Rectangle {
+                    property <bool> is-shot: item.role == "assistant";
+                    width: self.is-shot ? min(520px, max(180px, parent.width - Ui.md)) : 96px;
+                    height: self.is-shot ? 300px : 96px;
                     border-radius: 8px;
                     border-width: 1px;
-                    border-color: Ui.line;
+                    border-color: img-tap.has-hover ? Ui.accent : Ui.line;
+                    background: self.is-shot ? Ui.card : transparent;
                     clip: true;
                     Image {
                         source: thumb;
                         width: 100%;
                         height: 100%;
-                        image-fit: cover;
+                        image-fit: item.role == "assistant" ? contain : cover;
+                    }
+                    img-tap := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            ChatLinks.preview-image(thumb, ii < item.image-paths.length ? item.image-paths[ii] : "");
+                        }
                     }
                 }
             }
@@ -1139,7 +1164,18 @@ export component MainWindow inherits Window {
     in-out property <bool> notes-show-all;
     in property <bool> show-notes-buttons;
     in property <int> roadmap-open-count;
+    in property <int> roadmap-done-count;
     in property <int> fixes-open-count;
+    in property <int> fixes-done-count;
+    in property <[ProjectOverviewRow]> overview-projects;
+    in property <int> overview-total-open-roadmap;
+    in property <int> overview-total-open-fixes;
+    in-out property <string> home-project-id;
+    in property <string> home-project-location;
+    callback open-home();
+    callback refresh-overview();
+    callback open-home-project(string);
+    callback close-home-project();
     in property <bool> notes-busy;
     in property <string> notes-project;
     in property <string> notes-status;
@@ -1192,7 +1228,11 @@ export component MainWindow inherits Window {
     callback vm-install();
     callback vm-set-automatic(bool);
     in-out property <bool> update-automatically;
-    out property <bool> update-dialog: confirming || trusting-folder-id != "" || adding-project || settings-open || usage-open || deleting-project != "" || deleting-chat != "" || summary-open || notes-open || wf-open || wf-new-open || phones-open || editing || picking || switcher-open || pair-code != "" || confirming-token;
+    in-out property <bool> lightbox-open;
+    in-out property <image> lightbox-image;
+    in-out property <string> lightbox-path;
+    callback open-link(string);
+    out property <bool> update-dialog: confirming || trusting-folder-id != "" || adding-project || settings-open || usage-open || deleting-project != "" || deleting-chat != "" || summary-open || notes-open || wf-open || wf-new-open || phones-open || editing || picking || switcher-open || pair-code != "" || confirming-token || lightbox-open;
     out property <bool> update-input: input.text != "" || input.preedit-text != "" || side-input.text != "" || side-input.preedit-text != "" || search-text != "" || question-answer != "";
     callback check-update();
     callback download-update();
@@ -1438,6 +1478,11 @@ export component MainWindow inherits Window {
     callback logout-agent(int);
     callback add-agent-account(int, string);
     callback remove-agent-account(int);
+    callback disable-provider(int);
+    callback enable-provider(int);
+    in property <[string]> enabled-provider-names;
+    in property <[string]> disabled-provider-names;
+    in property <[int]> disabled-provider-indices;
     in-out property <int> new-account-provider;
     in-out property <string> new-account-name;
     in property <[string]> model-names;
@@ -1742,6 +1787,13 @@ export component MainWindow inherits Window {
                 }
                 return reject;
             }
+            if root.lightbox-open {
+                if event.text == Key.Escape {
+                    root.lightbox-open = false;
+                    return accept;
+                }
+                return reject;
+            }
             if root.confirming-token {
                 if event.text == Key.Escape {
                     root.confirming-token = false;
@@ -1883,6 +1935,13 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    if root.has-projects: Button {
+                        text: "Projects";
+                        icon: @image-url("icons/folder.svg");
+                        ghost: root.has-chat;
+                        primary: !root.has-chat && root.home-project-id == "";
+                        clicked => { root.open-home(); }
+                    }
                     if root.has-projects: Button { text: "New chat"; icon: @image-url("icons/plus.svg"); shortcut: "Ctrl+N";
                         primary: input.text == "" && !root.running && root.has-chat;
                         clicked => { root.new-chat(""); input.focus(); }
@@ -2137,25 +2196,302 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if !root.has-chat: VerticalLayout {
+                if !root.has-chat && root.home-project-id == "": VerticalLayout {
                     horizontal-stretch: 1;
                     vertical-stretch: 1;
-                    alignment: center;
+                    padding: Ui.xl;
                     spacing: Ui.md;
-                    HorizontalLayout { alignment: center; Image { source: @image-url("app-256.png"); width: 48px; height: 48px; } }
-                    Text { text: "Welcome to SimpleCoding"; font-size: Type.title; font-weight: 600; horizontal-alignment: center; }
-                    Text { text: !root.has-projects ? "No projects yet – click Add project" : root.has-chats ? "Select a chat or start a new one." : "No chats yet. Start a chat in your project."; horizontal-alignment: center; }
                     HorizontalLayout {
-                        alignment: center; spacing: Ui.sm;
-                        Button { text: "Add project"; primary: !root.has-projects; clicked => { root.folder-path = ""; root.adding-project = true; } }
-                        if root.has-projects: Button { text: "New chat"; primary: true; clicked => { root.new-chat(""); input.focus(); } }
-                    }
-                    for label[i] in ["New chat", "Switch chats", "Settings"]: HorizontalLayout {
-                        alignment: center; spacing: Ui.sm;
-                        Rectangle { width: 88px; height: 24px; background: Ui.hover; border-radius: Ui.radius;
-                            Text { text: ["Ctrl+N", "Ctrl+K", "Ctrl+,"][i]; font-size: Type.help; horizontal-alignment: center; vertical-alignment: center; }
+                        spacing: Ui.sm;
+                        Image { source: @image-url("app-256.png"); width: 32px; height: 32px; y: (parent.height - self.height) / 2; }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: "Projects"; font-size: Type.title; font-weight: 700; }
+                            Help {
+                                text: root.overview-projects.length == 0
+                                    ? "Add a local folder or VM project to track chats, Roadmap and Fixes."
+                                    : root.overview-projects.length + (root.overview-projects.length == 1 ? " project" : " projects")
+                                      + " · " + root.overview-total-open-roadmap + " open roadmap · " + root.overview-total-open-fixes + " open fixes";
+                            }
                         }
-                        Help { width: 108px; text: label; vertical-alignment: center; }
+                        if root.overview-projects.length > 0: Button {
+                            text: "Refresh";
+                            clicked => { root.refresh-overview(); }
+                        }
+                        Button {
+                            text: "Add project";
+                            icon: @image-url("icons/plus.svg");
+                            primary: root.overview-projects.length == 0;
+                            clicked => { root.folder-path = ""; root.adding-project = true; }
+                        }
+                    }
+                    if root.overview-projects.length == 0: VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        spacing: Ui.md;
+                        Text { text: "No projects yet"; font-size: Type.section; font-weight: 600; horizontal-alignment: center; }
+                        Help { text: "Add a project folder (local or on a VM) to see Roadmap and Fixes counts here."; horizontal-alignment: center; }
+                    }
+                    if root.overview-projects.length > 0: ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            padding-right: Ui.md;
+                            spacing: Ui.sm;
+                            alignment: start;
+                            for p in root.overview-projects: Rectangle {
+                                border-radius: Ui.round;
+                                border-width: 1px;
+                                border-color: card-tap.has-hover ? Ui.accent : Ui.line;
+                                background: card-tap.has-hover ? Ui.hover : Ui.card;
+                                card-tap := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-home-project(p.id); }
+                                }
+                                VerticalLayout {
+                                    padding: Ui.md;
+                                    spacing: Ui.xs;
+                                    HorizontalLayout {
+                                        spacing: Ui.sm;
+                                        Text {
+                                            text: p.name;
+                                            font-size: Type.section;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Rectangle {
+                                            height: 20px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 10px;
+                                            background: p.is-remote ? Ui.info.with-alpha(0.15) : Ui.hover;
+                                            border-width: 1px;
+                                            border-color: p.is-remote ? Ui.info.with-alpha(0.4) : Ui.line;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: p.location;
+                                                    font-size: Type.caption;
+                                                    color: p.is-remote ? Ui.info : Ui.muted;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        if p.loading: Help { text: "Loading…"; vertical-alignment: center; }
+                                        if !p.loading && p.status != "": Text {
+                                            text: p.status;
+                                            font-size: Type.caption;
+                                            color: Ui.warning;
+                                            vertical-alignment: center;
+                                        }
+                                        Help {
+                                            text: p.chat-count + (p.chat-count == 1 ? " chat" : " chats");
+                                            vertical-alignment: center;
+                                        }
+                                        Button {
+                                            text: "New chat";
+                                            ghost: true;
+                                            clicked => { root.new-chat(p.id); input.focus(); }
+                                        }
+                                        Glyph {
+                                            y: (parent.height - self.height) / 2;
+                                            source: @image-url("icons/chevron-right.svg");
+                                            colorize: Ui.muted;
+                                        }
+                                    }
+                                    Text {
+                                        text: p.path;
+                                        font-size: Type.caption;
+                                        color: Ui.muted;
+                                        overflow: elide;
+                                    }
+                                    HorizontalLayout {
+                                        padding-top: Ui.xs;
+                                        spacing: Ui.sm;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: Ui.radius;
+                                            background: p.roadmap-open > 0 ? Ui.info.with-alpha(0.08) : (p.roadmap-done > 0 ? Ui.success.with-alpha(0.08) : Ui.hover);
+                                            border-width: 1px;
+                                            border-color: p.roadmap-open > 0 ? Ui.info.with-alpha(0.25) : Ui.line;
+                                            VerticalLayout {
+                                                padding: Ui.sm;
+                                                spacing: 4px;
+                                                HorizontalLayout {
+                                                    Text { text: "Roadmap"; font-size: Type.caption; font-weight: 600; horizontal-stretch: 1; }
+                                                    Text {
+                                                        text: p.roadmap-open + " open · " + p.roadmap-done + " done";
+                                                        font-size: Type.caption;
+                                                        color: p.roadmap-open > 0 ? Ui.info : (p.roadmap-done > 0 ? Ui.success : Ui.muted);
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    height: 4px;
+                                                    border-radius: 2px;
+                                                    background: Ui.line;
+                                                    Rectangle {
+                                                        x: 0px;
+                                                        height: 4px;
+                                                        border-radius: 2px;
+                                                        width: (p.roadmap-open + p.roadmap-done) > 0
+                                                            ? parent.width * (p.roadmap-done / (p.roadmap-open + p.roadmap-done))
+                                                            : 0px;
+                                                        background: p.roadmap-open == 0 ? Ui.success : Ui.info;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: Ui.radius;
+                                            background: p.fixes-open > 0 ? Ui.warning.with-alpha(0.08) : (p.fixes-done > 0 ? Ui.success.with-alpha(0.08) : Ui.hover);
+                                            border-width: 1px;
+                                            border-color: p.fixes-open > 0 ? Ui.warning.with-alpha(0.25) : Ui.line;
+                                            VerticalLayout {
+                                                padding: Ui.sm;
+                                                spacing: 4px;
+                                                HorizontalLayout {
+                                                    Text { text: "Fixes"; font-size: Type.caption; font-weight: 600; horizontal-stretch: 1; }
+                                                    Text {
+                                                        text: p.fixes-open + " open · " + p.fixes-done + " done";
+                                                        font-size: Type.caption;
+                                                        color: p.fixes-open > 0 ? Ui.warning : (p.fixes-done > 0 ? Ui.success : Ui.muted);
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    height: 4px;
+                                                    border-radius: 2px;
+                                                    background: Ui.line;
+                                                    Rectangle {
+                                                        x: 0px;
+                                                        height: 4px;
+                                                        border-radius: 2px;
+                                                        width: (p.fixes-open + p.fixes-done) > 0
+                                                            ? parent.width * (p.fixes-done / (p.fixes-open + p.fixes-done))
+                                                            : 0px;
+                                                        background: p.fixes-open == 0 ? Ui.success : Ui.warning;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: Ui.lg;
+                        for label[i] in ["New chat", "Switch chats", "Settings"]: HorizontalLayout {
+                            spacing: Ui.xs;
+                            Rectangle { width: 64px; height: 22px; background: Ui.hover; border-radius: Ui.radius;
+                                Text { text: ["Ctrl+N", "Ctrl+K", "Ctrl+,"][i]; font-size: Type.caption; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            Help { text: label; vertical-alignment: center; }
+                        }
+                    }
+                }
+                if !root.has-chat && root.home-project-id != "": VerticalLayout {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    padding: Ui.xl;
+                    spacing: Ui.md;
+                    HorizontalLayout {
+                        spacing: Ui.sm;
+                        Button { text: "← Projects"; clicked => { root.close-home-project(); } }
+                        Text { text: root.notes-project; font-size: Type.title; font-weight: 700; vertical-alignment: center; overflow: elide; }
+                        Rectangle {
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 11px;
+                            background: Ui.hover;
+                            border-width: 1px;
+                            border-color: Ui.line;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text { text: root.home-project-location; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "New chat";
+                            icon: @image-url("icons/plus.svg");
+                            primary: true;
+                            clicked => { root.new-chat(root.home-project-id); input.focus(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Ui.sm;
+                        Button {
+                            text: "ROADMAP.md (" + root.roadmap-open-count + " open · " + root.roadmap-done-count + " done)";
+                            primary: root.notes-tab == 0;
+                            clicked => { root.select-notes-tab(0); }
+                        }
+                        Button {
+                            text: "FIXES.md (" + root.fixes-open-count + " open · " + root.fixes-done-count + " done)";
+                            primary: root.notes-tab == 1;
+                            clicked => { root.select-notes-tab(1); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        CheckBox {
+                            text: "Show completed";
+                            checked <=> root.notes-show-all;
+                            toggled => { root.toggle-notes-show-all(self.checked); }
+                        }
+                        if root.notes-copy-text != "": CopyButton { content: root.notes-copy-text; label: "Copy list"; hint: "Copy list"; }
+                        Button { text: "Refresh"; enabled: !root.notes-busy; clicked => { root.refresh-notes(); } }
+                    }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            padding-right: Ui.lg;
+                            spacing: Ui.xs;
+                            alignment: start;
+                            if root.notes-busy && root.notes-items.length == 0: Help { text: "Loading…"; }
+                            if !root.notes-busy && root.notes-items.length == 0: Help {
+                                text: root.notes-status != "" ? root.notes-status : root.notes-show-all
+                                    ? (root.notes-tab == 0 ? "No ROADMAP.md in this project yet." : "No FIXES.md in this project yet.")
+                                    : (root.notes-tab == 0 ? "No open items in ROADMAP.md." : "No open items in FIXES.md.");
+                            }
+                            for item in root.notes-items: HorizontalLayout {
+                                spacing: Ui.sm;
+                                alignment: start;
+                                if item.checkable: Rectangle {
+                                    width: 18px;
+                                    height: 18px;
+                                    y: 2px;
+                                    border-radius: 4px;
+                                    border-width: 1.5px;
+                                    border-color: item.checked ? Ui.info : Ui.edge;
+                                    background: item.checked ? Ui.info : transparent;
+                                    if item.checked: Image {
+                                        source: @image-url("icons/check.svg");
+                                        colorize: white;
+                                        width: 12px;
+                                        height: 12px;
+                                        x: 3px;
+                                        y: 3px;
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-note-item(item.line-index); }
+                                    }
+                                }
+                                TextInput {
+                                    horizontal-stretch: 1;
+                                    text: item.text;
+                                    read-only: true;
+                                    single-line: false;
+                                    wrap: word-wrap;
+                                    color: item.checkable ? (item.checked ? Ui.muted : Palette.foreground) : Ui.info;
+                                    font-weight: item.checkable ? 400 : 600;
+                                    font-size: item.checkable ? Type.body : Type.help;
+                                }
+                            }
+                        }
                     }
                 }
                 if root.has-chat && root.messages.length == 0: VerticalLayout {
@@ -3452,13 +3788,24 @@ export component MainWindow inherits Window {
                                 if cli.login: Button { width: 84px; text: "Log in"; clicked => { root.agent-login(i,false); } }
                                 if cli.login: Button { width: 120px; text: "Copy command"; clicked => { root.agent-login(i,true); } }
                                 if cli.removable: Button { width: 84px; danger: true; text: "Remove"; enabled: !root.agent-busy; clicked => { root.remove-agent-account(i); } }
+                                if cli.can-disable: Button { width: 84px; danger: true; text: "Remove"; enabled: !root.agent-busy; clicked => { root.disable-provider(cli.provider-index); } }
+                            }
+                            if root.disabled-provider-names.length > 0: HorizontalLayout {
+                                spacing: Ui.sm;
+                                alignment: start;
+                                Help { text: "Removed:"; vertical-alignment: center; }
+                                for dp[di] in root.disabled-provider-names: Button {
+                                    text: "+ Add " + dp;
+                                    enabled: !root.agent-busy;
+                                    clicked => { root.enable-provider(root.disabled-provider-indices[di]); }
+                                }
                             }
                             HorizontalLayout {
                                 spacing: Ui.sm;
                                 height: Ui.control;
                                 ComboBox {
                                     width: 140px;
-                                    model: ["Claude Code", "Codex", "Antigravity"];
+                                    model: root.enabled-provider-names;
                                     current-index <=> root.new-account-provider;
                                 }
                                 LineEdit {
@@ -3511,7 +3858,7 @@ export component MainWindow inherits Window {
                             Help { text: "Lets paired phones create, edit and delete global workflows on this computer. Off by default."; }
                             Section { title: "Chat defaults"; }
                             Text { text: "Default agent for new chats"; font-weight: 600; }
-                            ComboBox { model: root.providers; current-index <=> root.default-leader-index; }
+                            ComboBox { model: root.enabled-provider-names; current-index <=> root.default-leader-index; }
 
                             Section { title: "Workflows"; }
                             HorizontalLayout {
@@ -3877,6 +4224,43 @@ export component MainWindow inherits Window {
                             root.removing-phone-created = "";
                         }
                     } }
+                }
+            }
+        }
+    }
+    if root.lightbox-open: Rectangle {
+        background: #000000cc;
+        TouchArea { clicked => { root.lightbox-open = false; } }
+        VerticalLayout {
+            padding: Ui.lg;
+            spacing: Ui.sm;
+            HorizontalLayout {
+                spacing: Ui.sm;
+                Text {
+                    text: root.lightbox-path;
+                    color: #ffffffcc;
+                    font-size: Type.help;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if root.lightbox-path != "": Button {
+                    text: "Open file";
+                    clicked => { root.open-link(root.lightbox-path); }
+                }
+                Button {
+                    text: "Close";
+                    primary: true;
+                    clicked => { root.lightbox-open = false; }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                Image {
+                    source: root.lightbox-image;
+                    width: 100%;
+                    height: 100%;
+                    image-fit: contain;
                 }
             }
         }

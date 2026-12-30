@@ -229,7 +229,7 @@ impl Session {
             archived: false,
             effort: None,
             workflow: None,
-            mode: RunMode::Manual,
+            mode: RunMode::Auto,
             parent: None,
             created_by: None,
             continue_on_reset: false,
@@ -681,6 +681,9 @@ mod tests {
         assert_eq!(Provider::Antigravity.modes().len(), 3);
         assert!(Provider::Codex.modes().contains(&RunMode::Plan));
         assert!(Provider::Codex.modes().contains(&RunMode::Auto));
+        assert_eq!(RunMode::default(), RunMode::Manual);
+        let p = Project::new("/tmp/demo", Target::Local);
+        assert_eq!(Session::new(&p, Provider::Claude).mode, RunMode::Auto);
     }
 
     #[test]

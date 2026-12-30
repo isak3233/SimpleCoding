@@ -1734,6 +1734,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
             text: format!("Delayed question {i}"),
             at: sc_core::now(),
             streaming: false,
+            images: Vec::new(),
         });
         history_items.push(sc_core::protocol::HistoryItem {
             role: sc_core::Role::Assistant,
@@ -1741,6 +1742,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
             text: format!("Delayed answer {i}\n- detail 1\n- detail 2"),
             at: sc_core::now(),
             streaming: false,
+            images: Vec::new(),
         });
     }
     delayed.history(history_items);

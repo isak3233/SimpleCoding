@@ -37,6 +37,9 @@ pub struct Config {
     /// Extra AI subscriptions/accounts configured by the user (e.g. two Claude/Codex/Antigravity logins).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<AgentAccount>,
+    /// Providers hidden/disabled by the user (can be re-enabled from the agent selector).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_providers: Vec<crate::Provider>,
 }
 
 /// An additional subscription/login profile for a provider, stored in an isolated directory.
@@ -235,6 +238,22 @@ impl Config {
     pub fn target(&self, name: &str) -> Option<&RemoteTarget> {
         self.targets.iter().find(|t| t.name == name)
     }
+
+    pub fn is_provider_enabled(&self, p: crate::Provider) -> bool {
+        self.enabled_providers().contains(&p)
+    }
+
+    pub fn enabled_providers(&self) -> Vec<crate::Provider> {
+        let enabled: Vec<crate::Provider> = crate::Provider::ALL
+            .into_iter()
+            .filter(|p| !self.disabled_providers.contains(p))
+            .collect();
+        if enabled.is_empty() {
+            crate::Provider::ALL.to_vec()
+        } else {
+            enabled
+        }
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +337,23 @@ ssh_host = "opc@vm"
             account_env(crate::Provider::Claude, &dir)[0].0,
             "CLAUDE_CONFIG_DIR"
         );
+    }
+
+    #[test]
+    fn disabled_providers_round_trip_and_keep_fallback() {
+        let mut c = Config {
+            disabled_providers: vec![crate::Provider::Codex, crate::Provider::Antigravity],
+            ..Default::default()
+        };
+        assert_eq!(c.enabled_providers(), vec![crate::Provider::Claude]);
+        assert!(c.is_provider_enabled(crate::Provider::Claude));
+        assert!(!c.is_provider_enabled(crate::Provider::Codex));
+        assert!(!c.is_provider_enabled(crate::Provider::Antigravity));
+        let parsed = parse(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(parsed.disabled_providers, c.disabled_providers);
+        // Safety fallback: disabling all three never returns an empty list.
+        c.disabled_providers = crate::Provider::ALL.to_vec();
+        assert_eq!(c.enabled_providers(), crate::Provider::ALL.to_vec());
     }
 }
 

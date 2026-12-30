@@ -659,7 +659,21 @@ impl App {
                 match Provider::ALL.iter().find(|p| {
                     p.id() == want || p.program() == want || p.label().to_lowercase() == want
                 }) {
-                    Some(p) => self.leader_changed(p.index()),
+                    Some(p) if !self.config.is_provider_enabled(*p) => {
+                        self.status(format!(
+                            "{} is removed. Pick '+ Add {}' in the agent menu to enable it again.",
+                            p.label(),
+                            p.label()
+                        ));
+                    }
+                    Some(p) => {
+                        let idx = self
+                            .account_slots
+                            .iter()
+                            .position(|c| matches!(c, LeaderChoice::Active(x, None) if x == p))
+                            .unwrap_or(0);
+                        self.leader_changed(idx);
+                    }
                     None => self.status("Use /agent claude, /agent codex or /agent antigravity."),
                 }
             }

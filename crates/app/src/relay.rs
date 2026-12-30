@@ -44,6 +44,7 @@ pub fn capabilities(
     allow_yolo: bool,
     allow_approvals: bool,
     allow_workflows: bool,
+    enabled_providers: &[Provider],
 ) -> ComputerCapabilities {
     let workflows = |list: Vec<crate::workflow::Workflow>| {
         list.into_iter()
@@ -65,8 +66,9 @@ pub fn capabilities(
                 standalone: sc_core::is_standalone_project(p.id, &p.target),
             })
             .collect(),
-        providers: Provider::ALL
-            .into_iter()
+        providers: enabled_providers
+            .iter()
+            .copied()
             .map(|provider| {
                 let (models, model_names) = catalog.get(provider).iter().cloned().unzip();
                 ComputerProvider {
@@ -255,6 +257,7 @@ pub fn prepare_session(
         allow_yolo,
         advertised.allow_approvals,
         advertised.allow_workflows,
+        &Provider::ALL,
     );
     let session = new_session(Some(&project), &current, chat)?;
     if !advertised
@@ -609,7 +612,17 @@ const ONLY_YOLO_OFF: ChatSettings = ChatSettings {
     yolo: Some(false),
     continue_on_reset: None,
 };
+#[cfg(test)]
 pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
+    history_with_store(request_id, s, t, None)
+}
+
+pub fn history_with_store(
+    request_id: Uuid,
+    s: &Session,
+    t: &Transcript,
+    store: Option<&Store>,
+) -> ClientMsg {
     let items = t
         .items
         .iter()
@@ -620,6 +633,21 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
                 Role::Assistant if m.title.is_empty() => s.leader.label(),
                 _ if m.title.is_empty() => m.role.id(),
                 _ => &m.title,
+            };
+            let images = if let Some(store) = store
+                && matches!(m.role, Role::User | Role::Assistant)
+                && let Ok(Some(json)) = store.meta(&format!("msg_images:{}", m.id))
+                && let Ok(paths) = serde_json::from_str::<Vec<String>>(&json)
+            {
+                paths
+                    .into_iter()
+                    .take(sc_core::attachments::MAX_IMAGES_PER_MESSAGE)
+                    .filter_map(|p| {
+                        sc_core::attachments::read_image_file(std::path::Path::new(&p)).ok()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             };
             HistoryItem {
                 role: m.role,
@@ -635,6 +663,7 @@ pub fn history(request_id: Uuid, s: &Session, t: &Transcript) -> ClientMsg {
                 } else {
                     m.body.clone()
                 },
+                images,
             }
         })
         .collect();
@@ -1275,6 +1304,7 @@ mod tests {
             false,
             false,
             false,
+            &Provider::ALL,
         );
         assert_eq!(
             prepare_session(&db, &caps, &Default::default(), false, &request),

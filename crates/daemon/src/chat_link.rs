@@ -428,6 +428,9 @@ impl Daemon {
                 limit,
                 wait_seconds,
             } => self.handle_bridge_read_chat(auth, target_session_id, limit, wait_seconds),
+            BridgeOp::SendImage { path, caption } => {
+                self.handle_bridge_send_image(auth, &path, caption)
+            }
         };
         match outcome {
             Ok(text) => BridgeResponse { ok: true, text },
@@ -486,6 +489,42 @@ impl Daemon {
             projects.push(project);
         }
         Ok(projects)
+    }
+
+    fn handle_bridge_send_image(
+        &self,
+        auth: CallerAuth,
+        raw_path: &str,
+        caption: Option<String>,
+    ) -> Result<String, String> {
+        let runs = self.runs.lock().unwrap();
+        let info = self
+            .log
+            .lock()
+            .unwrap()
+            .sessions(&runs)
+            .map_err(|e| format!("Database error: {e}"))?
+            .into_iter()
+            .find(|s| s.session_id == auth.session_id)
+            .ok_or_else(|| "Session not found.".to_string())?;
+        drop(runs);
+        let p = Path::new(raw_path);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(&info.workdir).join(p)
+        };
+        let image = sc_core::attachments::read_image_file(&resolved)?;
+        self.emit(auth.session_id, info.provider, |seq| ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: auth.session_id,
+            seq,
+            event: AgentEvent::Image {
+                caption: caption.unwrap_or_default(),
+                image,
+            },
+        });
+        Ok(format!("Image sent to chat: {}", resolved.display()))
     }
 
     fn handle_bridge_list_projects(&self, auth: CallerAuth, token: &str) -> Result<String, String> {

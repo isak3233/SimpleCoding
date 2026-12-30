@@ -2167,6 +2167,7 @@ pub fn refresh_relay(app: &mut App) {
                     app.config.allow_phone_yolo,
                     app.config.allow_phone_approvals,
                     app.config.allow_phone_workflows,
+                    &app.config.enabled_providers(),
                 );
                 for p in &mut caps.providers {
                     (p.default_model, p.default_effort) =
@@ -2483,7 +2484,13 @@ fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) 
                     let _ = c.tx.send(msg);
                 }
             }
-            let _ = tx.send(relay::history(request_id, &s, app.transcript(id)));
+            let t = app.transcript(id).clone();
+            let _ = tx.send(relay::history_with_store(
+                request_id,
+                &s,
+                &t,
+                Some(&app.store),
+            ));
             publish_queue(app, id);
         }
         Action::Answer(answer) => app.answer_approval(id, answer, "Phone"),

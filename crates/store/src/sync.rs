@@ -609,7 +609,12 @@ mod tests {
         assert!(a.pending_changes().unwrap().is_empty());
 
         sync(&b, &mut Direct(&server)).unwrap();
-        assert_eq!(b.sessions().unwrap(), a.sessions().unwrap());
+        let mut expected = a.sessions().unwrap();
+        // Synkade chattar startar alltid i Manual som säkerhetsspärr.
+        for s in &mut expected {
+            s.mode = sc_core::RunMode::Manual;
+        }
+        assert_eq!(b.sessions().unwrap(), expected);
         assert_eq!(
             b.messages(session.id).unwrap(),
             a.messages(session.id).unwrap()

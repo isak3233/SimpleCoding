@@ -70,13 +70,21 @@ fn in_use(name: &str) -> bool {
 /// Uppdaterar strax efter start och sedan var sjätte timme, men aldrig medan en agent kör.
 /// `done` anropas efter varje varv. Stängs av med `SIMPLECODING_NO_CLI_UPDATE=1`.
 pub fn keep_current(done: impl Fn() + Send + 'static) {
+    keep_current_filtered(|| Provider::ALL.to_vec(), done);
+}
+
+/// Som [`keep_current`], men hoppar över leverantörer som `enabled` inte returnerar.
+pub fn keep_current_filtered(
+    enabled: impl Fn() -> Vec<Provider> + Send + 'static,
+    done: impl Fn() + Send + 'static,
+) {
     if std::env::var_os("SIMPLECODING_NO_CLI_UPDATE").is_some() {
         return;
     }
     std::thread::spawn(move || {
         std::thread::sleep(START_DELAY);
         loop {
-            for name in Provider::ALL.map(|p| p.program()) {
+            for name in enabled().into_iter().map(|p| p.program()) {
                 // En utpekad fil väljer användaren själv version på.
                 if std::env::var_os(format!("SIMPLECODING_{}_PATH", name.to_uppercase())).is_some()
                 {

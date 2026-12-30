@@ -108,6 +108,7 @@ fn hostless(workdir: &Path, depth: u32) -> (Server, Uuid) {
         depth,
         timeout: Duration::from_secs(60),
         provider: Some(Provider::Claude),
+        disabled_providers: Vec::new(),
         bridge_addr: None,
         bridge_token: None,
     };
@@ -1723,4 +1724,64 @@ fn get_task_result_returns_saved_snapshot_while_follow_up_is_running() {
     assert!(text.contains("leader original result"), "{text}");
     assert!(store.task_report_snapshot(task_id).unwrap().is_none());
     assert!(store.due_task_reports(sc_core::now()).unwrap().is_empty());
+}
+
+#[test]
+fn send_image_tool_validates_and_forwards_over_bridge() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let work = tmp("send-img");
+    let img_path = work.join("shot.png");
+    std::fs::write(&img_path, b"\x89PNG\r\n\x1a\ntest").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let received = Arc::new(Mutex::new(None::<BridgeRequest>));
+    let received_bg = received.clone();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let req: BridgeRequest = serde_json::from_str(&line).unwrap();
+        *received_bg.lock().unwrap() = Some(req);
+        let resp = BridgeResponse {
+            ok: true,
+            text: "Image sent".into(),
+        };
+        let _ = writeln!(stream, "{}", serde_json::to_string(&resp).unwrap());
+    });
+
+    let (mut s, _session) = hostless(&work, 0);
+    s.ctx.bridge_addr = Some(addr);
+    s.ctx.bridge_token = Some("tok".into());
+
+    let listed = s
+        .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .unwrap();
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"send_image"));
+
+    let (text, is_error) = call(
+        &s,
+        "send_image",
+        json!({"path": "shot.png", "caption": "UI screenshot"}),
+    );
+    assert!(!is_error, "{text}");
+    let req = received.lock().unwrap().take().unwrap();
+    assert!(matches!(
+        req.op,
+        BridgeOp::SendImage { path, caption }
+            if path.ends_with("shot.png") && caption.as_deref() == Some("UI screenshot")
+    ));
+
+    let (_err_text, missing_err) = call(&s, "send_image", json!({"path": "missing.png"}));
+    assert!(missing_err);
 }

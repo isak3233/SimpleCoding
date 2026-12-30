@@ -176,10 +176,12 @@ fn selected(app: &App) -> (Target, Option<RemoteTarget>) {
 /// Visar det som är sparat för den valda datorn.
 pub fn show(app: &App) {
     let (target, _) = selected(app);
-    let rows: Vec<UsageRow> = P::ALL
-        .iter()
+    let rows: Vec<UsageRow> = app
+        .config
+        .enabled_providers()
+        .into_iter()
         .map(|p| {
-            let saved = limits(app, *p, &target);
+            let saved = limits(app, p, &target);
             UsageRow {
                 provider: p.label().into(),
                 source: match &saved {
@@ -506,9 +508,10 @@ pub fn refresh(app: &mut App, force: bool) {
         return;
     }
     let (target, remote) = selected(app);
+    let enabled = app.config.enabled_providers();
     let wanted: Vec<P> = {
         let probed = PROBED.lock().unwrap();
-        P::ALL
+        enabled
             .into_iter()
             .filter(|p| {
                 force

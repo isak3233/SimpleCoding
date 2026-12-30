@@ -32,6 +32,7 @@ pub const ENV_MODE: &str = "SIMPLECODING_MODE";
 pub const ENV_TRUSTED: &str = "SIMPLECODING_TRUSTED";
 pub const ENV_DEPTH: &str = "SIMPLECODING_DEPTH";
 pub const ENV_PROVIDER: &str = "SIMPLECODING_PROVIDER";
+pub const ENV_DISABLED_PROVIDERS: &str = "SIMPLECODING_DISABLED_PROVIDERS";
 pub const ENV_BRIDGE_ADDR: &str = "SIMPLECODING_BRIDGE_ADDR";
 pub const ENV_BRIDGE_TOKEN: &str = "SIMPLECODING_BRIDGE_TOKEN";
 
@@ -79,6 +80,8 @@ pub struct Context {
     pub timeout: Duration,
     /// Ledarens egen leverantör (för att markera "you" i `list_agents`).
     pub provider: Option<Provider>,
+    /// Leverantörer som användaren stängt av och inte vill se eller köra.
+    pub disabled_providers: Vec<Provider>,
     /// Loopback TCP address (`127.0.0.1:<port>`) for the chat-to-chat bridge.
     pub bridge_addr: Option<String>,
     /// Per-turn capability token for the chat-to-chat bridge.
@@ -111,6 +114,14 @@ impl Context {
             provider: std::env::var(ENV_PROVIDER)
                 .ok()
                 .and_then(|v| Provider::from_id(&v)),
+            disabled_providers: std::env::var(ENV_DISABLED_PROVIDERS)
+                .ok()
+                .map(|raw| {
+                    raw.split(',')
+                        .filter_map(|id| Provider::from_id(id.trim()))
+                        .collect()
+                })
+                .unwrap_or_default(),
             bridge_addr: opt(ENV_BRIDGE_ADDR),
             bridge_token: opt(ENV_BRIDGE_TOKEN),
         })
@@ -132,6 +143,15 @@ impl Context {
         ];
         if let Some(p) = self.provider {
             env.push((ENV_PROVIDER.into(), p.id().into()));
+        }
+        if !self.disabled_providers.is_empty() {
+            let list = self
+                .disabled_providers
+                .iter()
+                .map(|p| p.id())
+                .collect::<Vec<_>>()
+                .join(",");
+            env.push((ENV_DISABLED_PROVIDERS.into(), list));
         }
         if let Some(addr) = &self.bridge_addr {
             env.push((ENV_BRIDGE_ADDR.into(), addr.clone()));
@@ -181,6 +201,7 @@ pub fn server_for_with_bridge(
         depth: 0,
         timeout: Duration::ZERO,
         provider: Some(run.provider),
+        disabled_providers: Vec::new(),
         bridge_addr: bridge.map(|(addr, _)| addr.to_string()),
         bridge_token: bridge.map(|(_, token)| token.to_string()),
     };
@@ -219,9 +240,10 @@ fn text_result(text: impl Into<String>, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text.into()}], "isError": is_error})
 }
 
-fn tools() -> Value {
+fn tools(disabled: &[Provider]) -> Value {
     let mut tools: Vec<Value> = Provider::ALL
         .iter()
+        .filter(|p| !disabled.contains(p))
         .map(|p| {
             json!({
                 "name": format!("delegate_to_{}", p.id()),
@@ -350,6 +372,18 @@ fn tools() -> Value {
                 "wait_seconds": {"type": "integer", "description": "Seconds to wait if the chat is currently running, 0-50 (default 0)"}
             },
             "required": ["chat_id"]
+        }
+    }));
+    tools.push(json!({
+        "name": "send_image",
+        "description": "Send a local screenshot or image file (png, jpg, webp, gif, max 8 MB) directly into this SimpleCoding chat so it is displayed inline on desktop and mobile.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the image file (absolute or relative to the project workdir)"},
+                "caption": {"type": "string", "description": "Optional short caption displayed with the image"}
+            },
+            "required": ["path"]
         }
     }));
     json!({ "tools": tools })
@@ -650,7 +684,7 @@ impl Server {
                 "serverInfo": {"name": "simplecoding", "version": env!("CARGO_PKG_VERSION")}
             }),
             "ping" => json!({}),
-            "tools/list" => tools(),
+            "tools/list" => tools(&self.ctx.disabled_providers),
             "tools/call" => self.call(
                 params["name"].as_str().unwrap_or_default(),
                 &params["arguments"],
@@ -668,7 +702,14 @@ impl Server {
             .strip_prefix("delegate_to_")
             .and_then(Provider::from_id)
         {
-            self.delegate(p, args)
+            if self.ctx.disabled_providers.contains(&p) {
+                Err(anyhow::anyhow!(
+                    "{} is disabled in SimpleCoding. Re-enable it from the agent selector to delegate to it.",
+                    p.label()
+                ))
+            } else {
+                self.delegate(p, args)
+            }
         } else {
             match name {
                 "list_agents" => self.list_agents(),
@@ -682,6 +723,7 @@ impl Server {
                 "list_chats" => self.list_chats(args),
                 "send_to_chat" => self.send_to_chat(args),
                 "read_chat" => self.read_chat(args),
+                "send_image" => self.send_image(args),
                 _ => Err(anyhow::anyhow!("unknown tool {name}")),
             }
         };
@@ -697,6 +739,9 @@ impl Server {
         {
             let cache = self.quota_cache.lock().unwrap();
             for p in Provider::ALL {
+                if self.ctx.disabled_providers.contains(&p) {
+                    continue;
+                }
                 if let Some((at, status)) = cache.get(&p)
                     && at.elapsed() < QUOTA_CACHE_TTL
                 {
@@ -731,6 +776,9 @@ impl Server {
         )];
         let statuses = self.agent_statuses();
         for p in Provider::ALL {
+            if self.ctx.disabled_providers.contains(&p) {
+                continue;
+            }
             let you = if self.ctx.provider == Some(p) {
                 " [you]"
             } else {
@@ -1119,6 +1167,34 @@ impl Server {
                 wait_seconds,
             },
             wait_seconds,
+        )
+    }
+
+    fn send_image(&self, args: &Value) -> Result<String> {
+        let raw_path = args["path"].as_str().unwrap_or_default().trim();
+        if raw_path.is_empty() {
+            anyhow::bail!("Missing required `path` argument.");
+        }
+        let path = Path::new(raw_path);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            Path::new(&self.ctx.workdir).join(path)
+        };
+        // Fast local validation before forwarding over the bridge.
+        let _ =
+            sc_core::attachments::read_image_file(&resolved).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let caption = args["caption"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.call_bridge(
+            BridgeOp::SendImage {
+                path: resolved.display().to_string(),
+                caption,
+            },
+            0,
         )
     }
 

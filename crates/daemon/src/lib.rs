@@ -835,6 +835,8 @@ impl Daemon {
         let mut turn_limits: Vec<sc_core::LimitWindow> = Vec::new();
         // Modellen turen faktiskt körde på, för kvotfönstren per modell.
         let mut turn_model = run.model.clone();
+        let turn_workdir = run.workdir.clone();
+        let mut sent_md_images = std::collections::HashSet::<PathBuf>::new();
         // Antigravity och Codex frågar inte om planen: en klar tur i plan-läge är en färdig plan.
         let planning = run.provider != sc_core::Provider::Claude && run.mode == RunMode::Plan;
         let me = self.clone();
@@ -967,12 +969,37 @@ impl Daemon {
                         }
                         other => other,
                     };
+                    let md_images = if let AgentEvent::Text { text } = &event
+                        && main
+                    {
+                        sc_core::attachments::extract_markdown_image_paths(
+                            text,
+                            Path::new(&turn_workdir),
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     me.emit(id, provider, |seq| ServerMsg::Event {
                         at: sc_core::now(),
                         session_id: id,
                         seq,
                         event,
                     });
+                    for (alt, img_path) in md_images {
+                        if sent_md_images.insert(img_path.clone())
+                            && let Ok(image) = sc_core::attachments::read_image_file(&img_path)
+                        {
+                            me.emit(id, provider, |seq| ServerMsg::Event {
+                                at: sc_core::now(),
+                                session_id: id,
+                                seq,
+                                event: AgentEvent::Image {
+                                    caption: alt,
+                                    image,
+                                },
+                            });
+                        }
+                    }
                     if let Some((kind, request)) = ask {
                         me.notify(id, kind, Some(&request));
                     }
@@ -2180,7 +2207,9 @@ async fn ws_handler(
         Some("desktop") => "Desktop",
         _ => "User",
     };
-    ws.on_upgrade(move |socket| connection(socket, daemon, client))
+    ws.max_message_size(16 * 1024 * 1024)
+        .max_frame_size(16 * 1024 * 1024)
+        .on_upgrade(move |socket| connection(socket, daemon, client))
 }
 
 #[derive(Clone)]

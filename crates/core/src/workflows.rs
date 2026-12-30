@@ -340,6 +340,9 @@ pub fn delete(dir: &Path, id: &str) -> Result<(), String> {
 /// Builds the full turn instructions string: question protocol plus the optional workflow body.
 pub fn format_instructions(body: Option<&str>) -> String {
     let mut text = QUESTION_PROTOCOL.to_string();
+    text.push_str(
+        "\n\nTo show a screenshot or image directly in the chat, call the `send_image` MCP tool with the image path (or include Markdown `![caption](path/to/image.png)`).",
+    );
     if let Some(body) = body
         && !body.trim().is_empty()
     {

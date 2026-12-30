@@ -16,6 +16,8 @@ pub(crate) const OLD_AGENT_SERVICE: &str =
 
 #[derive(Default)]
 pub(crate) struct ProjectNotes {
+    project_id: Option<Uuid>,
+    target: Target,
     project: String,
     workdir: String,
     tab: i32,
@@ -25,6 +27,14 @@ pub(crate) struct ProjectNotes {
     status: String,
     loading: bool,
     request_id: u64,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct ProjectNoteCache {
+    roadmap: Option<String>,
+    fixes: Option<String>,
+    loading: bool,
+    status: String,
 }
 
 fn read_local_notes(workdir: &std::path::Path) -> (Option<String>, Option<String>, String) {
@@ -703,6 +713,156 @@ impl App {
 
     // ---- Projektanteckningar (ROADMAP.md / FIXES.md) ----
 
+    pub fn open_home(&mut self) {
+        self.current = None;
+        self.home_project = None;
+        self.window.set_home_project_id("".into());
+        self.show_chat();
+        self.refresh_sidebar();
+        self.refresh_project_overview();
+    }
+
+    pub fn open_home_project(&mut self, project_id: Uuid) {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id).cloned() else {
+            return;
+        };
+        self.current = None;
+        self.home_project = Some(project_id);
+        self.notes.project_id = Some(project.id);
+        self.notes.target = project.target.clone();
+        self.notes.workdir = project.path.clone();
+        self.notes.project = project.name.clone();
+        self.notes.tab = 0;
+        if let Some(cached) = self.project_notes.get(&project_id) {
+            self.notes.roadmap.clone_from(&cached.roadmap);
+            self.notes.fixes.clone_from(&cached.fixes);
+            self.notes.status.clone_from(&cached.status);
+            self.notes.loading = cached.loading;
+        } else {
+            self.notes.roadmap = None;
+            self.notes.fixes = None;
+            self.notes.status.clear();
+            self.notes.loading = false;
+        }
+        self.window
+            .set_home_project_id(project.id.to_string().into());
+        self.window
+            .set_home_project_location(project.target.label().into());
+        self.show_chat();
+        self.refresh_sidebar();
+        self.show_notes();
+        self.refresh_notes_for_target(project.id, project.target, project.path, project.name);
+    }
+
+    pub fn close_home_project(&mut self) {
+        self.home_project = None;
+        self.window.set_home_project_id("".into());
+        self.show_project_overview();
+    }
+
+    pub fn refresh_project_overview(&mut self) {
+        let projects = self.projects.clone();
+        for p in &projects {
+            if sc_core::is_standalone_project(p.id, &p.target) {
+                continue;
+            }
+            match &p.target {
+                Target::Local => {
+                    let dir = std::path::Path::new(&p.path);
+                    if dir.is_dir() {
+                        sc_core::notes::ensure_project_files(dir);
+                        let (roadmap, fixes, status) = read_local_notes(dir);
+                        self.project_notes.insert(
+                            p.id,
+                            ProjectNoteCache {
+                                roadmap,
+                                fixes,
+                                loading: false,
+                                status,
+                            },
+                        );
+                    } else {
+                        self.project_notes.insert(
+                            p.id,
+                            ProjectNoteCache {
+                                roadmap: None,
+                                fixes: None,
+                                loading: false,
+                                status: "Folder not found".into(),
+                            },
+                        );
+                    }
+                }
+                Target::Remote { name } => {
+                    let sent = crate::remote::read_vm_notes(self, name, &p.path);
+                    let entry = self.project_notes.entry(p.id).or_default();
+                    if sent {
+                        entry.loading = true;
+                        entry.status.clear();
+                    } else if entry.roadmap.is_none() && entry.fixes.is_none() {
+                        entry.loading = false;
+                        entry.status = "VM offline".into();
+                    }
+                }
+            }
+        }
+        self.show_project_overview();
+    }
+
+    pub(crate) fn show_project_overview(&self) {
+        let mut projects: Vec<&Project> = self
+            .projects
+            .iter()
+            .filter(|p| !sc_core::is_standalone_project(p.id, &p.target))
+            .collect();
+        projects.sort_by_key(|p| match &p.target {
+            Target::Local => (0, String::new(), p.name.to_lowercase()),
+            Target::Remote { name } => (1, name.to_lowercase(), p.name.to_lowercase()),
+        });
+        let mut total_r_open = 0i32;
+        let mut total_f_open = 0i32;
+        let rows: Vec<crate::ProjectOverviewRow> = projects
+            .into_iter()
+            .map(|p| {
+                let cache = self.project_notes.get(&p.id);
+                let (r_open, r_done) = cache
+                    .and_then(|c| c.roadmap.as_deref())
+                    .map_or((0, 0), sc_core::notes::counts);
+                let (f_open, f_done) = cache
+                    .and_then(|c| c.fixes.as_deref())
+                    .map_or((0, 0), sc_core::notes::counts);
+                total_r_open += r_open as i32;
+                total_f_open += f_open as i32;
+                let chat_count = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.project_id == p.id && !s.archived)
+                    .count() as i32;
+                crate::ProjectOverviewRow {
+                    id: p.id.to_string().into(),
+                    name: p.name.as_str().into(),
+                    path: p.path.as_str().into(),
+                    location: match &p.target {
+                        Target::Local => "Local".into(),
+                        Target::Remote { name } => name.as_str().into(),
+                    },
+                    is_remote: p.target != Target::Local,
+                    roadmap_open: r_open as i32,
+                    roadmap_done: r_done as i32,
+                    fixes_open: f_open as i32,
+                    fixes_done: f_done as i32,
+                    loading: cache.is_some_and(|c| c.loading),
+                    status: cache.map_or("", |c| c.status.as_str()).into(),
+                    chat_count,
+                }
+            })
+            .collect();
+        self.window
+            .set_overview_projects(ModelRc::new(VecModel::from(rows)));
+        self.window.set_overview_total_open_roadmap(total_r_open);
+        self.window.set_overview_total_open_fixes(total_f_open);
+    }
+
     pub fn open_notes(&mut self) {
         self.window.set_notes_open(true);
         self.refresh_notes();
@@ -741,6 +901,8 @@ impl App {
         }
         self.window.set_show_notes_buttons(true);
         let workdir = session.workdir.clone();
+        self.notes.project_id = Some(session.project_id);
+        self.notes.target = session.target.clone();
         self.notes.workdir = workdir.clone();
         match session.target {
             Target::Local => {
@@ -759,18 +921,20 @@ impl App {
     }
 
     fn update_note_counts(&self) {
-        let r = self
+        let (r_open, r_done) = self
             .notes
             .roadmap
             .as_deref()
-            .map_or(0, sc_core::notes::open_count);
-        let f = self
+            .map_or((0, 0), sc_core::notes::counts);
+        let (f_open, f_done) = self
             .notes
             .fixes
             .as_deref()
-            .map_or(0, sc_core::notes::open_count);
-        self.window.set_roadmap_open_count(r as i32);
-        self.window.set_fixes_open_count(f as i32);
+            .map_or((0, 0), sc_core::notes::counts);
+        self.window.set_roadmap_open_count(r_open as i32);
+        self.window.set_roadmap_done_count(r_done as i32);
+        self.window.set_fixes_open_count(f_open as i32);
+        self.window.set_fixes_done_count(f_done as i32);
     }
 
     pub(crate) fn on_notes_synced(
@@ -780,6 +944,24 @@ impl App {
         roadmap: String,
         fixes: String,
     ) {
+        let mut overview_changed = false;
+        for p in &self.projects {
+            if p.path == remote_workdir || (!local_path.is_empty() && p.path == local_path) {
+                self.project_notes.insert(
+                    p.id,
+                    ProjectNoteCache {
+                        roadmap: Some(roadmap.clone()),
+                        fixes: Some(fixes.clone()),
+                        loading: false,
+                        status: String::new(),
+                    },
+                );
+                overview_changed = true;
+            }
+        }
+        if overview_changed {
+            self.show_project_overview();
+        }
         let cur = self.current_session().map(|s| s.workdir.clone());
         let matches = cur
             .as_deref()
@@ -792,47 +974,89 @@ impl App {
             self.notes.status.clear();
             self.notes.loading = false;
             self.update_note_counts();
-            if self.window.get_notes_open() {
+            if self.window.get_notes_open() || self.home_project.is_some() {
                 self.show_notes();
             }
         }
     }
 
     pub(crate) fn on_notes_error(&mut self, workdir: &str, error: String) {
+        let mut overview_changed = false;
+        for p in &self.projects {
+            if p.path == workdir {
+                let entry = self.project_notes.entry(p.id).or_default();
+                entry.loading = false;
+                entry.status = error.clone();
+                overview_changed = true;
+            }
+        }
+        if overview_changed {
+            self.show_project_overview();
+        }
         if self.notes.workdir == workdir {
             self.notes.loading = false;
             self.notes.status = error;
-            if self.window.get_notes_open() {
+            if self.window.get_notes_open() || self.home_project.is_some() {
                 self.show_notes();
             }
         }
     }
 
     pub fn refresh_notes(&mut self) {
+        if let Some(pid) = self.home_project
+            && self.current.is_none()
+            && let Some(project) = self.projects.iter().find(|p| p.id == pid).cloned()
+        {
+            self.refresh_notes_for_target(project.id, project.target, project.path, project.name);
+            return;
+        }
         let Some(session) = self.current_session().cloned() else {
             self.window.set_notes_open(false);
             return;
         };
         let workdir = session.workdir.clone();
-        self.notes.workdir = workdir.clone();
-        self.notes.project = self
+        let name = self
             .projects
             .iter()
             .find(|p| p.id == session.project_id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| Project::new(&workdir, Target::Local).name);
+        self.refresh_notes_for_target(session.project_id, session.target, workdir, name);
+    }
+
+    fn refresh_notes_for_target(
+        &mut self,
+        project_id: Uuid,
+        target: Target,
+        workdir: String,
+        project_name: String,
+    ) {
+        self.notes.project_id = Some(project_id);
+        self.notes.target = target.clone();
+        self.notes.workdir = workdir.clone();
+        self.notes.project = project_name;
         self.notes.request_id = self.notes.request_id.wrapping_add(1);
         let request_id = self.notes.request_id;
 
-        match session.target {
+        match target {
             Target::Local => {
                 sc_core::notes::ensure_project_files(std::path::Path::new(&workdir));
                 let (roadmap, fixes, status) = read_local_notes(std::path::Path::new(&workdir));
+                self.project_notes.insert(
+                    project_id,
+                    ProjectNoteCache {
+                        roadmap: roadmap.clone(),
+                        fixes: fixes.clone(),
+                        loading: false,
+                        status: status.clone(),
+                    },
+                );
                 self.notes.roadmap = roadmap;
                 self.notes.fixes = fixes;
                 self.notes.status = status;
                 self.notes.loading = false;
                 self.update_note_counts();
+                self.show_project_overview();
                 self.show_notes();
                 crate::remote::sync_project_notes(self, None);
             }
@@ -871,6 +1095,15 @@ impl App {
                         a.notes.loading = false;
                         match result {
                             Ok((roadmap, fixes)) => {
+                                a.project_notes.insert(
+                                    project_id,
+                                    ProjectNoteCache {
+                                        roadmap: roadmap.clone(),
+                                        fixes: fixes.clone(),
+                                        loading: false,
+                                        status: String::new(),
+                                    },
+                                );
                                 a.notes.roadmap = roadmap;
                                 a.notes.fixes = fixes;
                                 a.notes.status.clear();
@@ -882,6 +1115,7 @@ impl App {
                             }
                         }
                         a.update_note_counts();
+                        a.show_project_overview();
                         a.show_notes();
                     });
                 });
@@ -890,12 +1124,11 @@ impl App {
     }
 
     pub fn toggle_note_item(&mut self, line_index: i32) {
-        if line_index < 0 {
+        if line_index < 0 || self.notes.workdir.is_empty() {
             return;
         }
-        let Some(session) = self.current_session().cloned() else {
-            return;
-        };
+        let target = self.notes.target.clone();
+        let workdir = self.notes.workdir.clone();
         let tab = self.notes.tab;
         let current = if tab == 0 {
             self.notes.roadmap.as_deref()
@@ -913,11 +1146,19 @@ impl App {
             self.notes.fixes = Some(updated.clone());
             (None, Some(updated.clone()))
         };
+        if let Some(pid) = self.notes.project_id {
+            let entry = self.project_notes.entry(pid).or_default();
+            if tab == 0 {
+                entry.roadmap = Some(updated.clone());
+            } else {
+                entry.fixes = Some(updated.clone());
+            }
+        }
         self.update_note_counts();
+        self.show_project_overview();
         self.show_notes();
 
-        let workdir = session.workdir.clone();
-        match session.target {
+        match target {
             Target::Local => {
                 let file_name = if tab == 0 {
                     sc_core::notes::ROADMAP_FILE
@@ -1289,5 +1530,45 @@ mod tests {
         let (r, f) = parse_remote_notes("# R\n__MARK__\n# F\n", "__MARK__");
         assert_eq!(r.as_deref(), Some("# R"));
         assert_eq!(f.as_deref(), Some("# F"));
+    }
+
+    #[test]
+    fn start_page_overview_counts_and_toggles_project_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("ROADMAP.md"),
+            "# Roadmap\n- [ ] Build start page\n- [x] Ship images\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("FIXES.md"),
+            "# Fixes\n- [ ] Fix toggle\n- [ ] Second bug\n",
+        )
+        .unwrap();
+        let project = Project::new(&dir.path().display().to_string(), Target::Local);
+        let store = sc_store::Store::in_memory().unwrap();
+        store.upsert_project(&project).unwrap();
+        let mut app = App::new(crate::MainWindow::new().unwrap(), store, Default::default());
+
+        assert!(app.current.is_none());
+        let rows = app.window.get_overview_projects();
+        assert_eq!(rows.row_count(), 1);
+        let row = rows.row_data(0).unwrap();
+        assert_eq!((row.roadmap_open, row.roadmap_done), (1, 1));
+        assert_eq!((row.fixes_open, row.fixes_done), (2, 0));
+
+        app.open_home_project(project.id);
+        assert_eq!(
+            app.window.get_home_project_id().as_str(),
+            project.id.to_string()
+        );
+        app.toggle_note_item(1);
+
+        let updated_disk = std::fs::read_to_string(dir.path().join("ROADMAP.md")).unwrap();
+        assert!(updated_disk.contains("- [x] Build start page"));
+        let row_after = app.window.get_overview_projects().row_data(0).unwrap();
+        assert_eq!((row_after.roadmap_open, row_after.roadmap_done), (0, 2));
+        assert_eq!(app.window.get_overview_total_open_roadmap(), 0);
+        assert_eq!(app.window.get_overview_total_open_fixes(), 2);
     }
 }

@@ -17,26 +17,32 @@ struct AccountSlot {
     account_id: Option<String>,
     label: String,
     removable: bool,
+    can_disable: bool,
 }
 
 fn slots_for_target(app: &App, t: Option<&RemoteTarget>) -> Vec<AccountSlot> {
     let target_name = t.map(|t| t.name.as_str());
-    let mut out: Vec<AccountSlot> = P::ALL
-        .into_iter()
+    let enabled = app.config.enabled_providers();
+    let can_disable = enabled.len() > 1;
+    let mut out: Vec<AccountSlot> = enabled
+        .iter()
+        .copied()
         .map(|p| AccountSlot {
             provider: p,
             account_id: None,
             label: p.label().into(),
             removable: false,
+            can_disable,
         })
         .collect();
     for acc in &app.config.accounts {
-        if acc.target.as_deref() == target_name {
+        if acc.target.as_deref() == target_name && enabled.contains(&acc.provider) {
             out.push(AccountSlot {
                 provider: acc.provider,
                 account_id: Some(acc.id.clone()),
                 label: format!("{} · {}", acc.provider.label(), acc.label),
                 removable: true,
+                can_disable: false,
             });
         }
     }
@@ -246,6 +252,7 @@ fn row(
         account_id: slot.account_id.clone().unwrap_or_default().into(),
         provider_index: slot.provider.index() as i32,
         removable: slot.removable,
+        can_disable: slot.can_disable,
         ..Default::default()
     };
     r.detail = match result {
@@ -533,8 +540,11 @@ pub fn logout(a: &mut App, i: i32) {
     });
 }
 
-pub fn add_account(a: &mut App, provider_index: i32, label: &str) {
-    let p = P::ALL[(provider_index.clamp(0, 2)) as usize];
+pub fn add_account(a: &mut App, enabled_index: i32, label: &str) {
+    let enabled = a.config.enabled_providers();
+    let Some(&p) = enabled.get(enabled_index.max(0) as usize) else {
+        return;
+    };
     let label = label.trim();
     if label.is_empty() {
         a.window
@@ -614,20 +624,90 @@ pub fn remove_account(a: &mut App, i: i32) {
     });
 }
 
-pub fn fetch_models() {
-    std::thread::spawn(|| {
+pub fn disable_provider(a: &mut App, provider_index: i32) {
+    let Some(&p) = P::ALL.get(provider_index.max(0) as usize) else {
+        return;
+    };
+    let enabled = a.config.enabled_providers();
+    if enabled.len() <= 1 || !enabled.contains(&p) {
+        a.window
+            .set_agent_message("Keep at least one agent enabled.".into());
+        return;
+    }
+    let mut c = a.config.clone();
+    if !c.disabled_providers.contains(&p) {
+        c.disabled_providers.push(p);
+    }
+    let remaining = c.enabled_providers();
+    if crate::app::default_leader(&c) == p
+        && let Some(&first) = remaining.first()
+    {
+        c.default_leader = Some(first.id().into());
+    }
+    if let Err(e) = sc_core::config::save(&c) {
+        a.window
+            .set_agent_message(format!("Could not save config: {e}").into());
+        return;
+    }
+    a.config = c;
+    a.refresh_provider_lists();
+    a.show_toolbar();
+    crate::remote::refresh_relay(a);
+    crate::usage::show(a);
+    let msg = format!(
+        "{} removed. You can add it back anytime from the agent menu.",
+        p.label()
+    );
+    a.window.set_agent_message(msg.clone().into());
+    a.status(msg);
+    refresh(a, None);
+}
+
+pub fn enable_provider(a: &mut App, p: P) {
+    if a.config.is_provider_enabled(p) {
+        return;
+    }
+    let mut c = a.config.clone();
+    c.disabled_providers.retain(|x| *x != p);
+    if let Err(e) = sc_core::config::save(&c) {
+        a.status(format!("Could not save config: {e}"));
+        return;
+    }
+    a.config = c;
+    a.refresh_provider_lists();
+    a.show_toolbar();
+    crate::remote::refresh_relay(a);
+    crate::usage::show(a);
+    fetch_models(vec![p]);
+    let msg = format!("{} added back.", p.label());
+    a.window.set_agent_message(msg.clone().into());
+    a.status(msg);
+    if a.window.get_settings_open() {
+        refresh(a, None);
+    }
+}
+
+pub fn fetch_models(enabled: Vec<P>) {
+    if enabled.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
         discover::search_dirs();
-        let codex = sc_core::models::codex_models();
-        post(move |a| {
-            a.catalog.codex = codex;
-            refresh_toolbar(a, P::Codex);
-        });
-        let (agy, agy_efforts) = discover::agy_models_with_efforts(15);
-        post(move |a| {
-            a.catalog.antigravity = agy;
-            a.catalog.antigravity_efforts = agy_efforts;
-            refresh_toolbar(a, P::Antigravity);
-        });
+        if enabled.contains(&P::Codex) {
+            let codex = sc_core::models::codex_models();
+            post(move |a| {
+                a.catalog.codex = codex;
+                refresh_toolbar(a, P::Codex);
+            });
+        }
+        if enabled.contains(&P::Antigravity) {
+            let (agy, agy_efforts) = discover::agy_models_with_efforts(15);
+            post(move |a| {
+                a.catalog.antigravity = agy;
+                a.catalog.antigravity_efforts = agy_efforts;
+                refresh_toolbar(a, P::Antigravity);
+            });
+        }
     });
 }
 
@@ -712,6 +792,7 @@ mod tests {
             account_id: id.map(str::to_string),
             label: p.label().into(),
             removable: id.is_some(),
+            can_disable: id.is_none(),
         };
         assert!(row(&slot(P::Codex, None), Ok((None, false, None)), None, true).missing);
         assert!(

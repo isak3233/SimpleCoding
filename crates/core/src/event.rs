@@ -32,6 +32,12 @@ pub enum AgentEvent {
     Text {
         text: String,
     },
+    /// An image/screenshot sent by the AI directly into the conversation.
+    Image {
+        #[serde(default)]
+        caption: String,
+        image: crate::protocol::ImageAttachment,
+    },
     ToolCall {
         id: String,
         name: String,

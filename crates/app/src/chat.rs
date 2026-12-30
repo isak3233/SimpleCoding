@@ -277,6 +277,12 @@ impl Transcript {
                 }
                 None => {}
             },
+            AgentEvent::Image { caption, .. } => {
+                done.extend(self.close_text());
+                let m = self.new_message(Role::Assistant, "image", caption);
+                self.push_item(m.clone(), false, None);
+                done.push(m);
+            }
             AgentEvent::ToolCall { id, name, input } => {
                 done.extend(self.close_text());
                 let body = describe_tool_input(name, input);

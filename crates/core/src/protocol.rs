@@ -141,6 +141,8 @@ pub struct HistoryItem {
     pub at: i64,
     #[serde(default)]
     pub streaming: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

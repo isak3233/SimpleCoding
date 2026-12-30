@@ -1294,6 +1294,42 @@ enum DispatchState {
     TimedOut,
 }
 
+fn dispatch_local_send_image(
+    app: &mut App,
+    auth: CallerAuth,
+    raw_path: &str,
+    caption: Option<String>,
+) -> BridgeResponse {
+    let Some(session) = app.session(auth.session_id).cloned() else {
+        return BridgeResponse {
+            ok: false,
+            text: "Session not found.".into(),
+        };
+    };
+    let p = std::path::Path::new(raw_path);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::path::Path::new(&session.workdir).join(p)
+    };
+    let image = match sc_core::attachments::read_image_file(&resolved) {
+        Ok(img) => img,
+        Err(e) => return BridgeResponse { ok: false, text: e },
+    };
+    let caption_text = caption.unwrap_or_default();
+    let event = sc_core::AgentEvent::Image {
+        caption: caption_text,
+        image,
+    };
+    let out = sc_adapters::process::RunOutput::Event(event);
+    crate::remote::publish(app, auth.session_id, &out);
+    app.on_output(auth.session_id, out);
+    BridgeResponse {
+        ok: true,
+        text: format!("Image sent to chat: {}", resolved.display()),
+    }
+}
+
 fn handle_bridge_op(auth: CallerAuth, op: BridgeOp, token: String) -> BridgeResponse {
     let is_create = matches!(op, BridgeOp::CreateChat(_));
     let state = is_create.then(|| Arc::new(Mutex::new(DispatchState::Pending)));
@@ -1329,6 +1365,9 @@ fn handle_bridge_op(auth: CallerAuth, op: BridgeOp, token: String) -> BridgeResp
                 limit,
                 wait_seconds,
             } => dispatch_local_bridge_read(app, auth, target_session_id, limit, wait_seconds),
+            BridgeOp::SendImage { path, caption } => {
+                BridgeAction::Immediate(dispatch_local_send_image(app, auth, &path, caption))
+            }
         };
         let _ = tx.send(action);
     });
@@ -2243,7 +2282,14 @@ mod tests {
 
     #[test]
     fn relay_capabilities_advertises_allow_chat_link() {
-        let caps = crate::relay::capabilities(&[], &Default::default(), false, false, false);
+        let caps = crate::relay::capabilities(
+            &[],
+            &Default::default(),
+            false,
+            false,
+            false,
+            &sc_core::Provider::ALL,
+        );
         assert!(caps.allow_chat_link);
         assert!(!caps.allow_yolo);
         assert!(!caps.allow_approvals);
