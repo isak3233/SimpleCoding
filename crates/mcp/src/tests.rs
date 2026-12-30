@@ -397,8 +397,14 @@ fn filters_from_the_repo_need_trust() {
         git(&r, &["config", "--unset", before_next]).unwrap();
         for b in branches().lines().map(|b| b.trim_start_matches(['+', ' '])) {
             if !before.contains(b) {
+                let common = git(
+                    &r,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .unwrap();
                 let wt = sc_core::data_dir()
                     .join("worktrees")
+                    .join(shared_target::repo_key(&common))
                     .join(b.trim_start_matches("simplecoding/"));
                 remove_worktree(&r, &wt.display().to_string(), b);
             }

@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod attachments;
+pub mod build_rules;
 pub mod chat_link;
 pub mod config;
 pub mod delete;

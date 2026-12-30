@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub mod host;
+mod shared_target;
 
 pub const ENV_DB: &str = "SIMPLECODING_DB";
 pub const ENV_SESSION: &str = "SIMPLECODING_SESSION";
@@ -459,10 +460,23 @@ pub fn create_worktree(
     check(&top)?;
     let short = &task_id.simple().to_string()[..8];
     let branch = format!("simplecoding/{short}");
-    let path = sc_core::data_dir().join("worktrees").join(short);
-    if let Some(parent) = path.parent() {
-        sc_core::private::create_dir(parent)?;
+    // En mapp per repo, så att dess worktrees kan dela byggkonfiguration.
+    let Some(common) = git(
+        &top,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return Ok(None);
+    };
+    let key = shared_target::repo_key(&common);
+    let root = sc_core::data_dir().join("worktrees");
+    sc_core::private::create_dir(&root)?;
+    let repo_dir = root.join(&key);
+    sc_core::private::create_dir(&repo_dir)?;
+    // Bara snabbare byggen; utan filen går det ändå att arbeta.
+    if let Err(e) = shared_target::write_config(&repo_dir, &common, &key) {
+        eprintln!("Could not write the shared Cargo config: {e}");
     }
+    let path = repo_dir.join(short);
     let path_s = path.display().to_string();
     let add = ["worktree", "add", "--no-checkout", "-b"];
     if git(&top, &[&add[..], &[&branch, &path_s, "HEAD"]].concat()).is_none() {

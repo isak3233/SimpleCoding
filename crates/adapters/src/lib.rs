@@ -6,12 +6,15 @@ pub mod git;
 pub mod parse;
 pub mod process;
 mod project;
+mod target_cleanup;
 pub mod update;
 pub mod usage;
 pub mod usage_api;
 
 pub use project::{agy_customizations, git_root, has_agent_settings, has_claude_settings};
+pub use target_cleanup::shared_target_root;
 
+use sc_core::build_rules::{BUILD_ENV, BUILD_RULES};
 use sc_core::protocol::RunSpec;
 use sc_core::{AgentAdapter, CommandSpec, EventParser, McpServer, Provider, RunMode, RunRequest};
 use std::path::{Path, PathBuf};
@@ -588,6 +591,17 @@ fn prepare_inner(
         && !run.yolo
         && !trusted
         && project::has_claude_settings(workdir);
+    // Sidouppgifter, sammanfattningar och liknande bygger aldrig något. Hjälpagenter är dolda
+    // men kör i ledarens processgrupp.
+    let builds = !run.edits_only && !(run.hidden && own_group);
+    let mut instructions = run.instructions.clone();
+    if builds {
+        let text = instructions.get_or_insert_default();
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(BUILD_RULES);
+    }
     let request = RunRequest {
         prompt: run.prompt.clone(),
         model: run.model.clone(),
@@ -595,7 +609,7 @@ fn prepare_inner(
         yolo: run.yolo,
         mcp,
         effort: run.effort.clone(),
-        instructions: run.instructions.clone(),
+        instructions,
         edits_only: run.edits_only,
         ignore_project_settings: ignored_settings,
         mode: run.mode,
@@ -637,6 +651,14 @@ fn prepare_inner(
         }
         spec.env
             .extend(sc_core::config::account_env(run.provider, &dir));
+    }
+    // Användarens eget värde gäller.
+    let (key, value) = BUILD_ENV;
+    if builds && std::env::var_os(key).is_none() {
+        spec.env.push((key.into(), value.into()));
+    }
+    if builds {
+        target_cleanup::start();
     }
     let piped = !stream && prompt_from_stdin(run.provider, &mut spec, &run.prompt);
     let mut cmd = if own_group {
