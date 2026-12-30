@@ -1620,6 +1620,7 @@ echo '{"type":"result","is_error":false,"usage":{}}'
     store.upsert_session(&s)?;
     let w = MainWindow::new()?;
     let mut app = App::new(w.clone_strong(), store, Default::default());
+    app.select_chat(s.id);
     app.send("start");
     app.send("first");
     app.send("second");

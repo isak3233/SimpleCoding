@@ -1534,6 +1534,38 @@ mod tests {
 
     #[test]
     fn start_page_overview_counts_and_toggles_project_notes() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        struct Hidden;
+        impl slint::platform::Platform for Hidden {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError>
+            {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        if std::env::var_os("SC_TEST_HOME_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let none = dir.path().join("no-cli");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::helpers::tests::start_page_overview_counts_and_toggles_project_notes",
+                ])
+                .env("SC_TEST_HOME_CHILD", "1")
+                .env("SIMPLECODING_CLAUDE_PATH", &none)
+                .env("SIMPLECODING_CODEX_PATH", &none)
+                .env("SIMPLECODING_AGY_PATH", &none)
+                .env("SIMPLECODING_NO_SHELL_PATH", "1")
+                .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+                .env("SIMPLECODING_DATA_DIR", dir.path().join("data"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        slint::platform::set_platform(Box::new(Hidden)).unwrap();
+
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("ROADMAP.md"),
