@@ -27,7 +27,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - run: cargo build --release -p simplecoding --target ${{ matrix.target }}
-      - name: Paketera
+      - name: Package
         shell: bash
         run: |
           mkdir dist
