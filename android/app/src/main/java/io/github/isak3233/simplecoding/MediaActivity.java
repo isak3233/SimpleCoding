@@ -39,6 +39,11 @@ public final class MediaActivity extends Activity {
     private static Context appContext;
     private static boolean voiceActive = false;
     private static volatile boolean userStopped = false;
+    private static String pendingVoicePartial = "";
+    private static String pendingVoiceCommitted = "";
+    private static String pendingVoiceFinal = "";
+    private static String pendingImage = "";
+    private static String pendingError = "";
     private static final Runnable STOP_CLEANUP = () -> {
         synchronized (MediaActivity.class) {
             if (pendingVoicePartial != null && !pendingVoicePartial.isEmpty()) {
@@ -48,12 +53,6 @@ public final class MediaActivity extends Activity {
         }
         destroyRecognizer();
     };
-
-    private static String pendingVoicePartial = "";
-    private static String pendingVoiceCommitted = "";
-    private static String pendingVoiceFinal = "";
-    private static String pendingImage = "";
-    private static String pendingError = "";
 
     private static synchronized void appendCommitted(String text) {
         if (text == null || text.trim().isEmpty()) {

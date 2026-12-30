@@ -2375,6 +2375,7 @@ mod helper_chats {
                 depth: 0,
                 timeout,
                 provider: Some(Provider::Claude),
+                disabled_providers: Vec::new(),
                 bridge_addr: None,
                 bridge_token: None,
             })

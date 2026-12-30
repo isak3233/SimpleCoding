@@ -230,6 +230,7 @@ fn computer_host() {
         false,
         false,
         false,
+        &Provider::ALL,
     );
     send(&mut ws, relay::registration(&store, caps.clone()).unwrap());
     send(
