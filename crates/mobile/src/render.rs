@@ -228,6 +228,8 @@ pub fn bubble(label: &str, body: &str, error: bool, tool: bool, at: i64) -> Bubb
     }
     Bubble {
         label: label.into(),
+        own: false,
+        from_other: false,
         sent: sc_core::message_time::label(at).into(),
         body: if tool {
             body.lines().next().unwrap_or_default()
@@ -286,6 +288,8 @@ pub fn tool_run(
     Bubble {
         sent: SharedString::new(),
         label: run.summary.as_str().into(),
+        own: false,
+        from_other: false,
         body: SharedString::new(),
         error: run.failed > 0,
         tool: true,

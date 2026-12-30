@@ -534,12 +534,17 @@ impl App {
             return;
         }
         self.helper_turns.insert(id, turn);
-        let message = self.transcript(id).prompt(None, &task.prompt);
+        // Ledaren skrev uppgiften, inte användaren.
+        let sender = sc_core::Sender::chat(parent.leader, &parent.title);
+        let message = self
+            .transcript(id)
+            .prompt_from(None, &task.prompt, sender.clone());
         self.persist(&[message]);
         crate::remote::publish(
             self,
             id,
             &RunOutput::Event(AgentEvent::User {
+                sender: Some(sender),
                 during_work: false,
                 text: task.prompt.clone(),
             }),

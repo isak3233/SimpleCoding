@@ -247,13 +247,19 @@ impl Daemon {
         prompt: String,
         runs: &mut HashMap<Uuid, Run>,
         kind: TurnKind,
+        sender: sc_core::Sender,
     ) -> Result<(), String> {
         let id = spec.session_id;
         // En hjälparrapport får inte avpausa en pausad kö.
         let hand_over = kind != TurnKind::HelperReport
             || !self.log.lock().unwrap().is_paused(id).unwrap_or(false);
         spec.prompt = prompt;
-        self.start_locked_inner(spec, runs, None, kind)?;
+        let opts = StartOptions {
+            kind,
+            sender: Some(sender),
+            ..Default::default()
+        };
+        self.start_locked_with(spec, runs, opts)?;
         if hand_over && let Err(e) = self.hand_over_queued(runs, id) {
             eprintln!("Queue: {e}");
         }
@@ -319,6 +325,7 @@ impl Daemon {
                 resume_prompt(&claimed.note),
                 &mut runs,
                 TurnKind::Wakeup,
+                sc_core::Sender::App,
             ) {
                 Ok(()) => {
                     let _ = store.complete_wakeup(id, HOST);

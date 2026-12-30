@@ -316,6 +316,58 @@ fn sidebar_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()
     Ok(())
 }
 
+/// Användarens egna meddelanden bredvid de som en agent eller SimpleCoding har skickat.
+fn sender_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    use sc_core::Sender;
+    let project = Project::new("/demo/Senders", Target::Local);
+    app.store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Release checklist".into();
+    app.store.upsert_session(&chat)?;
+    let incoming = sc_core::chat_link::format_incoming(
+        "Fix the login timeout",
+        Uuid::nil(),
+        "local",
+        "The timeout fix is merged. Please add it to the release notes.",
+    );
+    let report = "[Helper results]\nSimpleCoding started this turn because a helper finished.";
+    let resume = sc_core::wakeup::resume_prompt("Check that the release build passed.");
+    let messages = [
+        (Sender::User, "", "Prepare the release notes."),
+        (
+            Sender::chat(Provider::Codex, "Fix the login timeout"),
+            "",
+            incoming.as_str(),
+        ),
+        (Sender::helpers([Provider::Codex]), "", report),
+        (Sender::App, "", resume.as_str()),
+        (
+            Sender::chat(Provider::Claude, "A chat with a very long title that has to be cut off"),
+            sc_core::queue::DURING_WORK,
+            "Also mention the new settings page.",
+        ),
+    ];
+    for (i, (sender, title, text)) in messages.into_iter().enumerate() {
+        let mut m = Message::new(chat.id, Role::User, title, text);
+        m.created_at += i as i64;
+        m.sender = Some(sender);
+        app.store.add_message(&m)?;
+    }
+    app.reload();
+    app.select_chat(chat.id);
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            w.window().take_snapshot()?;
+        }
+        w.invoke_scroll_to_bottom();
+        save(&format!("senders-{theme}.png"))?;
+    }
+    Ok(())
+}
+
 pub fn run(dir: &Path) -> Result<()> {
     let data = tempfile::tempdir()?;
     // SAFETY: Anropas direkt från main innan några andra trådar startats.
@@ -1557,6 +1609,9 @@ pub fn run(dir: &Path) -> Result<()> {
         w.invoke_apply_zoom(1.0);
         w.window().set_size(PhysicalSize::new(1160, 900));
     }
+    app.select_chat(id);
+
+    sender_views(&mut app, &w, &save)?;
     app.select_chat(id);
 
     w.invoke_set_dark(false);
@@ -3059,6 +3114,7 @@ fn desktop_notifications_for_local_and_vm_chats() -> Result<()> {
         handle_for_test(app, "vm", msg);
     };
     let user = || AgentEvent::User {
+        sender: None,
         text: "go".into(),
         during_work: false,
     };

@@ -221,7 +221,9 @@ impl Approvals {
                 self.pending.retain(|r| r.id != request.id);
             }
             AgentEvent::User {
-                during_work: false, ..
+                sender: None,
+                during_work: false,
+                ..
             } => *self = Self::default(),
             _ => {}
         }

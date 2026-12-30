@@ -607,7 +607,9 @@ pub fn extract_transcript_from_events(
 
     for event in events {
         match event {
-            AgentEvent::User { text, .. } => {
+            AgentEvent::User {
+                sender: None, text, ..
+            } => {
                 flush_pending(&mut pending, &mut lines);
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
@@ -1020,6 +1022,7 @@ mod tests {
     fn extract_transcript_from_events_reconstructs_turns_and_limits() {
         let events = vec![
             AgentEvent::User {
+                sender: None,
                 text: "First question".into(),
                 during_work: false,
             },
@@ -1035,6 +1038,7 @@ mod tests {
                 text: "Answer 1".into(),
             },
             AgentEvent::User {
+                sender: None,
                 text: "Second question".into(),
                 during_work: false,
             },

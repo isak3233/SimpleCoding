@@ -1,6 +1,7 @@
 //! Chat-to-chat bridge, waiter registry, access control, and VM ↔ Desktop routing.
 
 use super::*;
+use sc_core::Sender;
 use sc_core::chat_link::{
     BridgeOp, BridgeRequest, BridgeResponse, BridgeTokens, CREATED_CHAT_LIMIT, CallerAuth,
     ChatSummary, CreateChat, DEFAULT_READ_LIMIT, MAX_READ_LIMIT, MAX_TRANSCRIPT_CHARS,
@@ -570,6 +571,7 @@ impl Daemon {
             caller_id: caller.session_id,
             caller_title: caller.title.clone(),
             caller_location: "vm".into(),
+            caller_agent: Some(caller.provider),
             restrict_approvals,
             wait_seconds: request.wait_seconds.min(MAX_WAIT_SECS),
         };
@@ -659,6 +661,10 @@ impl Daemon {
                 StartOptions {
                     title: Some(title),
                     created_by: Some(creation.caller_id),
+                    sender: Some(Sender::Chat {
+                        agent: creation.caller_agent,
+                        title: creation.caller_title.clone(),
+                    }),
                     restrict_approvals: creation.restrict_approvals,
                     notify_sessions: true,
                     ..Default::default()
@@ -735,12 +741,25 @@ impl Daemon {
         Ok(text)
     }
 
-    fn session_title(&self, session_id: Uuid) -> String {
+    pub(super) fn session_provider(&self, session_id: Uuid) -> Option<sc_core::Provider> {
+        let template = self.log.lock().unwrap().template(session_id);
+        template.ok().flatten().map(|t| t.provider)
+    }
+
+    pub(super) fn session_title(&self, session_id: Uuid) -> String {
         let runs = self.runs.lock().unwrap();
+        self.session_title_locked(&runs, session_id)
+    }
+
+    pub(super) fn session_title_locked(
+        &self,
+        runs: &HashMap<Uuid, Run>,
+        session_id: Uuid,
+    ) -> String {
         self.log
             .lock()
             .unwrap()
-            .session(session_id, &runs)
+            .session(session_id, runs)
             .ok()
             .flatten()
             .map(|s| s.title)
@@ -810,10 +829,12 @@ impl Daemon {
         }
 
         let caller_title = self.session_title(auth.session_id);
+        let caller_agent = self.session_provider(auth.session_id);
         if let Some(res) = self.send_to_vm_chat(
             auth.session_id,
             &caller_title,
             "vm",
+            caller_agent,
             auth.full_access,
             target_id,
             trimmed,
@@ -859,6 +880,7 @@ impl Daemon {
                 caller_session_id: auth.session_id,
                 caller_title,
                 caller_location: "vm".into(),
+                caller_agent,
                 caller_full_access: auth.full_access,
                 session_id: target_id,
                 message: trimmed.to_string(),
@@ -973,6 +995,7 @@ impl Daemon {
         caller_session_id: Uuid,
         caller_title: &str,
         caller_location: &str,
+        caller_agent: Option<sc_core::Provider>,
         caller_full_access: bool,
         target_session_id: Uuid,
         message: &str,
@@ -994,6 +1017,7 @@ impl Daemon {
             caller_session_id,
             caller_title,
             caller_location,
+            caller_agent,
             caller_full_access,
             target_session_id,
             trimmed,
@@ -1035,12 +1059,17 @@ impl Daemon {
         caller_id: Uuid,
         caller_title: &str,
         caller_location: &str,
+        caller_agent: Option<sc_core::Provider>,
         caller_full_access: bool,
         target_id: Uuid,
         message: &str,
         wait_seconds: u64,
     ) -> Option<Result<String, String>> {
         let formatted = format_incoming(caller_title, caller_id, caller_location, message);
+        let sender = Sender::Chat {
+            agent: caller_agent,
+            title: caller_title.into(),
+        };
         let wait = wait_seconds.min(MAX_WAIT_SECS);
         let (_guard, waiter_rx) = self.chat_link.register_waiter(target_id);
         let mut turn_start_seq: Option<u64>;
@@ -1069,6 +1098,7 @@ impl Daemon {
                     target_id,
                     formatted.clone(),
                     !caller_full_access,
+                    sender.clone(),
                 );
                 if let Err(e) = queued {
                     return Some(Err(e.to_string()));
@@ -1088,6 +1118,7 @@ impl Daemon {
                     target_id,
                     formatted.clone(),
                     !caller_full_access,
+                    sender.clone(),
                 ) {
                     Ok(id) => id,
                     Err(e) => return Some(Err(e.to_string())),
@@ -1112,7 +1143,11 @@ impl Daemon {
                 }
                 let start_seq = self.log.lock().unwrap().last_seq(target_id);
                 spec.prompt = formatted.clone();
-                if let Err(e) = self.start_locked(spec, &mut runs, None) {
+                let opts = StartOptions {
+                    sender: Some(sender.clone()),
+                    ..Default::default()
+                };
+                if let Err(e) = self.start_locked_with(spec, &mut runs, opts) {
                     return Some(Err(e));
                 }
                 if let Err(e) = self.hand_over_queued(&runs, target_id) {

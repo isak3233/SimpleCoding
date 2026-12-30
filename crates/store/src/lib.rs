@@ -123,7 +123,7 @@ END;
 
 /// Kolumner som lagts till efter version 2: (tabell, kolumn, definition).
 /// `owned` synkas aldrig: raden skapades eller togs över på den här datorn, se `sync`.
-const ADDED_COLUMNS: [(&str, &str, &str); 12] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 13] = [
     ("projects", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "owned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -140,6 +140,7 @@ const ADDED_COLUMNS: [(&str, &str, &str); 12] = [
     ("sessions", "account", "TEXT"),
     ("task_reports", "status", "TEXT"),
     ("task_reports", "result", "TEXT"),
+    ("messages", "sender", "TEXT"),
 ];
 
 /// Tokens per leverantör och modell under en period.
@@ -313,7 +314,7 @@ fn project_row(row: &Row) -> Result<Project> {
     })
 }
 
-const MESSAGE_COLS: &str = "id, session_id, role, title, body, detail, created_at";
+const MESSAGE_COLS: &str = "id, session_id, role, title, body, detail, created_at, sender";
 
 fn message_row(row: &Row) -> Result<Message> {
     Ok(Message {
@@ -324,6 +325,7 @@ fn message_row(row: &Row) -> Result<Message> {
         body: row.get(4)?,
         detail: row.get(5)?,
         created_at: row.get(6)?,
+        sender: sc_core::Sender::from_column(row.get(7)?),
     })
 }
 
@@ -689,8 +691,8 @@ impl Store {
     /// Läggs bara till; samma id två gånger ignoreras.
     pub fn add_message(&self, m: &Message) -> Result<()> {
         self.0.execute(
-            "INSERT OR IGNORE INTO messages (id, session_id, role, title, body, detail, created_at, dirty)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,1)",
+            "INSERT OR IGNORE INTO messages (id, session_id, role, title, body, detail, created_at, sender, dirty)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1)",
             params![
                 m.id.to_string(),
                 m.session_id.to_string(),
@@ -698,7 +700,8 @@ impl Store {
                 m.title,
                 m.body,
                 m.detail,
-                m.created_at
+                m.created_at,
+                m.sender.as_ref().map(sc_core::Sender::to_column)
             ],
         )?;
         Ok(())
@@ -1903,6 +1906,22 @@ pub(crate) mod tests {
         assert_eq!(store.messages(session.id).unwrap(), [m]);
         let orphan = Message::new(Uuid::new_v4(), Role::User, "", "x");
         assert!(store.add_message(&orphan).is_err());
+    }
+
+    #[test]
+    fn a_message_keeps_its_sender_and_old_rows_have_none() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        let mut m = Message::new(session.id, Role::User, "", "[Message from chat]");
+        m.sender = Some(sc_core::Sender::chat(Provider::Codex, "Other"));
+        store.add_message(&m).unwrap();
+        assert_eq!(store.messages(session.id).unwrap(), [m.clone()]);
+        // En rad skriven av en äldre version.
+        store
+            .0
+            .execute("UPDATE messages SET sender=NULL", [])
+            .unwrap();
+        assert_eq!(store.messages(session.id).unwrap()[0].sender, None);
     }
 
     #[test]

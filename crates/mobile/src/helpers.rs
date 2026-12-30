@@ -715,6 +715,7 @@ mod tests {
 
     fn said(text: &str) -> E {
         E::User {
+            sender: None,
             during_work: false,
             text: text.into(),
         }

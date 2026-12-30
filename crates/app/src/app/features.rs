@@ -218,6 +218,7 @@ impl App {
         self.on_output(
             id,
             RunOutput::Event(AgentEvent::User {
+                sender: Some(m.sender()),
                 text: m.text,
                 during_work: true,
             }),
@@ -298,9 +299,7 @@ impl App {
         if let (Some((i, item)), _) = taken {
             let item_id = item.id;
             let before_msg_count = self.transcript(id).items.len();
-            let from_user = item.source == sc_core::queue::Source::User
-                && !item.text.starts_with(sc_core::chat_link::INCOMING_PREFIX);
-            self.start_turn_from(id, &item.text, &item.text, item.from_phone, from_user);
+            self.start_turn_as(id, &item.text, item.from_phone, item.sender());
             if !self.runs.contains_key(&id) {
                 self.queued.entry(id).or_default().0.insert(i, item);
                 self.paused_queues.insert(id);

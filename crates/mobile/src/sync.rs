@@ -215,20 +215,24 @@ impl Cache {
                         error: false,
                         tool: None,
                         images: Vec::new(),
+                        own: false,
                     };
                 }
-                let label = if role_str == "user" {
-                    if m.data["title"] == sc_core::queue::DURING_WORK {
-                        sc_core::queue::DURING_WORK
-                    } else {
-                        "You"
-                    }
-                } else {
-                    m.data["title"]
+                let sender = (role_str == "user").then(|| {
+                    let stored =
+                        sc_core::Sender::from_column(m.data["sender"].as_str().map(str::to_string));
+                    sc_core::Sender::resolve(stored.as_ref(), body)
+                });
+                let heading = sender
+                    .as_ref()
+                    .map(|s| s.heading(m.data["title"] == sc_core::queue::DURING_WORK));
+                let label = match &heading {
+                    Some(heading) => heading.as_str(),
+                    None => m.data["title"]
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .or(if role_str == "assistant" { agent } else { None })
-                        .unwrap_or(role_str)
+                        .unwrap_or(role_str),
                 };
                 let is_tool = role_str == "tool";
                 let is_approval = is_tool && sc_core::approval::is_approval(label);
@@ -264,6 +268,7 @@ impl Cache {
                     error: failed,
                     tool: is_tool.then(String::new),
                     images: Vec::new(),
+                    own: sender.is_some_and(|s| s.is_user()),
                 }
             })
             .collect();

@@ -32,6 +32,7 @@ pub fn log_entries(log: &str) -> Vec<(String, String)> {
 /// och resultatet.
 pub fn replay(task: &Task) -> Vec<AgentEvent> {
     let mut out = vec![AgentEvent::User {
+        sender: None,
         during_work: false,
         text: task.prompt.clone(),
     }];

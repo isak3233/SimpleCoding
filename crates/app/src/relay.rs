@@ -628,11 +628,13 @@ pub fn history_with_store(
         .iter()
         .map(|i| {
             let m = &i.msg;
-            let label = match m.role {
-                Role::User if m.title.is_empty() => "You",
-                Role::Assistant if m.title.is_empty() => s.leader.label(),
-                _ if m.title.is_empty() => m.role.id(),
-                _ => &m.title,
+            let sender = (m.role == Role::User)
+                .then(|| sc_core::Sender::resolve(m.sender.as_ref(), &m.body));
+            let label = match (&sender, m.role) {
+                (Some(sender), _) => sender.heading(m.title == sc_core::queue::DURING_WORK),
+                (None, Role::Assistant) if m.title.is_empty() => s.leader.label().into(),
+                (None, _) if m.title.is_empty() => m.role.id().into(),
+                (None, _) => m.title.clone(),
             };
             let images = if let Some(store) = store
                 && matches!(m.role, Role::User | Role::Assistant)
@@ -651,7 +653,8 @@ pub fn history_with_store(
             };
             HistoryItem {
                 role: m.role,
-                label: label.into(),
+                label,
+                sender,
                 at: m.created_at / 1000,
                 streaming: i.open,
                 text: if m.role == Role::Tool {

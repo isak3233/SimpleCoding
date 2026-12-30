@@ -19,6 +19,9 @@ pub enum AgentEvent {
         text: String,
         #[serde(default)]
         during_work: bool,
+        /// Vem som skrev den. `None`: från en äldre version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<crate::Sender>,
     },
     /// Ledarens konversations-id, för att kunna fortsätta chatten.
     Started {

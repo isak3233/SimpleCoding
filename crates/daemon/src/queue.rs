@@ -276,6 +276,7 @@ impl Daemon {
             seq,
             at: sc_core::now(),
             event: AgentEvent::User {
+                sender: Some(m.sender()),
                 during_work: true,
                 text: m.text,
             },
@@ -390,9 +391,10 @@ impl Daemon {
         session_id: Uuid,
         text: String,
         no_full_access: bool,
+        sender: sc_core::Sender,
     ) -> anyhow::Result<Uuid> {
         let mut q = self.log.lock().unwrap().queue(session_id)?;
-        let queue_id = q.add(text, Source::User);
+        let queue_id = q.add_from(text, sender);
         if no_full_access {
             q.mark_no_full_access(queue_id);
         }
@@ -567,9 +569,14 @@ impl Daemon {
         let Some((_, m)) = q.take_sendable_for(true, spec.yolo) else {
             return Ok(());
         };
+        let sender = m.sender();
         spec.prompt = m.text;
         let provider = spec.provider;
-        match self.start_locked(spec, runs, None) {
+        let opts = StartOptions {
+            sender: Some(sender),
+            ..Default::default()
+        };
+        match self.start_locked_with(spec, runs, opts) {
             Ok(()) => {
                 self.save(id, q)?;
                 self.hand_over_queued(runs, id)

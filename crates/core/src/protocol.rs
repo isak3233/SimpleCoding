@@ -96,6 +96,9 @@ pub struct VmChatCreation {
     pub caller_id: Uuid,
     pub caller_title: String,
     pub caller_location: String,
+    /// Agenten som ber om chatten, för avsändarnamnet. Saknas från äldre appar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_agent: Option<crate::Provider>,
     pub restrict_approvals: bool,
     pub wait_seconds: u64,
 }
@@ -136,6 +139,9 @@ pub struct ComputerInfo {
 pub struct HistoryItem {
     pub role: crate::Role,
     pub label: String,
+    /// Vem som skrev ett `User`-inlägg. Saknas från äldre datorer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<crate::Sender>,
     pub text: String,
     #[serde(default)]
     pub at: i64,
@@ -529,6 +535,8 @@ pub enum ClientMsg {
         caller_session_id: Uuid,
         caller_title: String,
         caller_location: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_agent: Option<crate::Provider>,
         caller_full_access: bool,
         target_session_id: Uuid,
         message: String,
@@ -967,6 +975,8 @@ pub enum ServerMsg {
         caller_session_id: Uuid,
         caller_title: String,
         caller_location: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_agent: Option<crate::Provider>,
         caller_full_access: bool,
         session_id: Uuid,
         message: String,
@@ -1455,6 +1465,7 @@ mod tests {
                 session_id: id,
                 seq: 1,
                 event: AgentEvent::User {
+                    sender: None,
                     during_work: false,
                     text: "hej".into(),
                 },
@@ -1841,6 +1852,7 @@ mod tests {
                     caller_session_id,
                     caller_title: "Frontend".into(),
                     caller_location: "Local".into(),
+                    caller_agent: None,
                     caller_full_access: true,
                     target_session_id,
                     message: "Please check API".into(),
@@ -1890,6 +1902,7 @@ mod tests {
                     caller_session_id,
                     caller_title: "Worker".into(),
                     caller_location: "VM: dev".into(),
+                    caller_agent: None,
                     caller_full_access: false,
                     session_id: target_session_id,
                     message: "Run tests".into(),

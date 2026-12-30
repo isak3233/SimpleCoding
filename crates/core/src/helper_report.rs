@@ -17,6 +17,18 @@ pub fn is_report(text: &str) -> bool {
     text.lines().next() == Some(HEADER)
 }
 
+/// Agenten i en rapport om en enda hjälpare. Raderna före resultatet är SimpleCodings egna.
+pub fn single_agent(text: &str) -> Option<crate::Provider> {
+    let mut lines = text.lines().skip(1);
+    if !lines.next()?.contains("because a helper finished") {
+        return None;
+    }
+    let label = lines.find_map(|l| l.strip_prefix("agent: "))?;
+    crate::Provider::ALL
+        .into_iter()
+        .find(|p| p.label() == label.trim_end())
+}
+
 /// Bygger prompten för den automatiska turen när hjälpagenter har blivit klara.
 pub fn prompt(finished: &[Task], still_running: usize) -> String {
     let mut out = String::from(HEADER);
@@ -182,6 +194,12 @@ mod tests {
         assert!(!text.contains("status: cancelled"));
         assert!(text.contains("1 helper is still running"));
         assert!(text.contains("new turn"));
+
+        assert_eq!(single_agent(&text), None);
+        assert_eq!(
+            single_agent(&prompt(std::slice::from_ref(&done), 0)),
+            Some(Provider::Codex)
+        );
 
         let no_more = prompt(&[done], 0);
         assert!(!no_more.contains("still running"));

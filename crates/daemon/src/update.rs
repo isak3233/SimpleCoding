@@ -692,6 +692,7 @@ mod tests {
         });
         assert_eq!(since(), Some(100));
         say(sc_core::AgentEvent::User {
+            sender: None,
             during_work: false,
             text: "The first".into(),
         });

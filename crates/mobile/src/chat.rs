@@ -16,6 +16,8 @@ pub struct Item {
     pub error: bool,
     pub tool: Option<String>,
     pub images: Vec<slint::Image>,
+    /// Skrivet av användaren, inte av en agent eller av SimpleCoding.
+    pub own: bool,
 }
 /// En hjälpagents chat: samma vy som andra, men inte med i chattlistan.
 #[derive(Clone, Copy)]
@@ -275,7 +277,13 @@ impl Chat {
             error,
             tool: None,
             images,
+            own: false,
         });
+    }
+    /// Ett användarinlägg, märkt med vem som egentligen skrev det.
+    fn push_user(&mut self, sender: &sc_core::Sender, label: &str, text: String, at: i64) {
+        self.push(Role::User, label, text, false, at);
+        self.items.last_mut().unwrap().own = sender.is_user();
     }
     pub fn history(&mut self, items: Vec<sc_core::protocol::HistoryItem>) {
         self.items.clear();
@@ -299,7 +307,17 @@ impl Chat {
                     crate::render::decode_thumbnail(&bytes, 960)
                 })
                 .collect();
-            self.push_with_images(item.role, &item.label, item.text, failed, item.at, images);
+            let sender = (item.role == Role::User)
+                .then(|| sc_core::Sender::resolve(item.sender.as_ref(), &item.text));
+            // En äldre dator skickar ingen avsändare och kallar allt för "You".
+            let label = match &sender {
+                Some(sender) if item.sender.is_none() => {
+                    sender.heading(item.label == sc_core::queue::DURING_WORK)
+                }
+                _ => item.label,
+            };
+            self.push_with_images(item.role, &label, item.text, failed, item.at, images);
+            self.items.last_mut().unwrap().own = sender.is_some_and(|s| s.is_user());
             if item.role == Role::Tool {
                 let last = self.items.last_mut().unwrap();
                 last.tool = Some(String::new());
@@ -399,18 +417,19 @@ impl Chat {
                         }
                     }
                     E::Model { model, effort } => self.used = Some((model, effort)),
-                    E::User { text, during_work } => {
+                    E::User {
+                        text,
+                        during_work,
+                        sender,
+                    } => {
                         self.plan_dismissed &= during_work;
                         if self.info.title.is_empty() {
                             self.info.title = text.chars().take(80).collect();
                         }
                         let stream = self.stream;
-                        let label = if during_work {
-                            sc_core::queue::DURING_WORK
-                        } else {
-                            "You"
-                        };
-                        self.push(Role::User, label, text, false, at);
+                        let sender = sc_core::Sender::resolve(sender.as_ref(), &text);
+                        let label = sender.heading(during_work);
+                        self.push_user(&sender, &label, text, at);
                         if during_work {
                             self.stream = stream;
                         }
@@ -520,6 +539,7 @@ fn computer_history_can_resume_a_partial_reply() {
     c.history(vec![HistoryItem {
         role: Role::Assistant,
         label: "Claude".into(),
+        sender: None,
         text: "Hel".into(),
         at: 123,
         streaming: true,
@@ -714,6 +734,7 @@ mod tests {
         from_history.history(vec![sc_core::protocol::HistoryItem {
             role: Role::Tool,
             label: entry.title.clone(),
+            sender: None,
             text: compact.clone(),
             at: 101,
             streaming: false,
@@ -748,6 +769,7 @@ mod tests {
         c.info.session_id = session_id;
         for (i, event) in [
             E::User {
+                sender: None,
                 during_work: false,
                 text: "hello".into(),
             },
@@ -869,6 +891,7 @@ mod tests {
             seq: 7,
             at: 0,
             event: E::User {
+                sender: None,
                 during_work: false,
                 text: "unrelated".into(),
             },
@@ -951,6 +974,7 @@ mod tests {
             seq: 1,
             at: 100,
             event: E::User {
+                sender: None,
                 during_work: false,
                 text: "run".into(),
             },
@@ -988,6 +1012,67 @@ mod tests {
                 .is_some_and(|i| i.text.contains("Will continue automatically at "))
         );
     }
+}
+
+#[test]
+fn only_the_users_own_messages_are_shown_as_theirs() {
+    use sc_core::Sender;
+    let mut c = Chat::new(crate::session("p", 0, "", false), None, None);
+    let session_id = c.info.session_id;
+    let agent = Sender::chat(sc_core::Provider::Codex, "Build");
+    let incoming = "[Message from chat \"Build\" (x, local)]\nhi";
+    for (seq, sender, during_work, text) in [
+        (1, Some(Sender::User), false, incoming),
+        (2, Some(agent.clone()), false, "go"),
+        (3, Some(Sender::App), true, "wake"),
+        // En äldre daemon skickar ingen avsändare.
+        (4, None, false, incoming),
+    ] {
+        c.apply(ServerMsg::Event {
+            session_id,
+            at: 0,
+            seq,
+            event: E::User {
+                text: text.into(),
+                during_work,
+                sender,
+            },
+        });
+    }
+    let shown: Vec<_> = c.items.iter().map(|i| (i.label.as_str(), i.own)).collect();
+    assert_eq!(
+        shown,
+        [
+            ("You", true),
+            ("Codex · Build", false),
+            ("SimpleCoding · sent during work", false),
+            ("Agent · Build", false),
+        ]
+    );
+    // Historik från en dator: samma sak, även från en äldre som kallar allt "You".
+    let item = |label: &str, sender, text: &str| sc_core::protocol::HistoryItem {
+        role: Role::User,
+        label: label.into(),
+        sender,
+        text: text.into(),
+        at: 0,
+        streaming: false,
+        images: Vec::new(),
+    };
+    c.history(vec![
+        item("Codex · Build", Some(agent), "go"),
+        item("You", None, incoming),
+        item("You", None, "mine"),
+    ]);
+    let shown: Vec<_> = c.items.iter().map(|i| (i.label.as_str(), i.own)).collect();
+    assert_eq!(
+        shown,
+        [
+            ("Codex · Build", false),
+            ("Agent · Build", false),
+            ("You", true),
+        ]
+    );
 }
 
 #[test]

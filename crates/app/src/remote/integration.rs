@@ -321,6 +321,7 @@ fn computer_host() {
                         .output(
                             id,
                             &RunOutput::Event(AgentEvent::User {
+                                sender: None,
                                 during_work: false,
                                 text: text.clone(),
                             }),

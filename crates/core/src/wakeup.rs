@@ -155,10 +155,13 @@ pub fn quota_resume_at(windows: &[LimitWindow], now: i64) -> Option<(i64, i64)> 
     (wake_at <= now.saturating_add(MAX_WAKEUP_SECS)).then_some((reset, wake_at))
 }
 
+/// Så börjar prompten för en väckning.
+pub const RESUME_PREFIX: &str = "[Automatic resume]";
+
 /// Prompten som skickas när en schemalagd väckning startar en ny tur.
 pub fn resume_prompt(note: &str) -> String {
     format!(
-        "[Automatic resume] This chat was automatically resumed as scheduled.\n\n\
+        "{RESUME_PREFIX} This chat was automatically resumed as scheduled.\n\n\
          Handover note:\n{note}"
     )
 }

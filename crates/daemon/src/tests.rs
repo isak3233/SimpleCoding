@@ -365,6 +365,7 @@ fn sessions_keep_first_title_and_replay_prompts() {
         (
             1,
             AgentEvent::User {
+                sender: None,
                 during_work: false,
                 text: "hej\n världen".into()
             }
@@ -691,6 +692,7 @@ fn replay_preserves_emission_time_even_for_older_event_json() {
         seq: 1,
         at: 1_700_000_000,
         event: AgentEvent::User {
+            sender: None,
             during_work: false,
             text: "hello".into(),
         },
@@ -999,7 +1001,10 @@ mod queues {
             .into_iter()
             .filter_map(|m| match m {
                 ServerMsg::Event {
-                    event: AgentEvent::User { text, during_work },
+                    event:
+                        AgentEvent::User {
+                            text, during_work, ..
+                        },
                     ..
                 } => Some(if during_work {
                     format!("+{text}")
@@ -2296,6 +2301,7 @@ fn a_message_queued_for_plan_mode_does_not_enter_a_running_turn() {
     assert!(!events.iter().any(|(_, e)| matches!(
         e,
         AgentEvent::User {
+            sender: None,
             during_work: true,
             ..
         }
@@ -3353,6 +3359,7 @@ mod helper_report_logic_tests {
             session_id: leader,
             seq,
             event: AgentEvent::User {
+                sender: None,
                 during_work: false,
                 text: "leader prompt".into(),
             },
@@ -3479,6 +3486,7 @@ mod helper_report_logic_tests {
             session_id: leader,
             seq,
             event: AgentEvent::User {
+                sender: None,
                 during_work: false,
                 text: "ask me".into(),
             },
@@ -3522,6 +3530,7 @@ mod helper_report_logic_tests {
             session_id: plan_leader,
             seq,
             event: AgentEvent::User {
+                sender: None,
                 during_work: false,
                 text: "plan it".into(),
             },
@@ -3842,7 +3851,7 @@ mod wakeup_tests {
             matches!(
                 m,
                 ServerMsg::Event {
-                    event: AgentEvent::User { text, during_work: false },
+                    event: AgentEvent::User { text, during_work: false, .. },
                     ..
                 } if text.contains("[Automatic resume]") && text.contains("continue after reset")
             )
@@ -4705,7 +4714,10 @@ mod wakeup_tests {
             .into_iter()
             .filter_map(|m| match m {
                 ServerMsg::Event {
-                    event: AgentEvent::User { during_work, text },
+                    event:
+                        AgentEvent::User {
+                            during_work, text, ..
+                        },
                     ..
                 } => Some((during_work, text)),
                 _ => None,
@@ -4818,6 +4830,7 @@ mod chat_link_tests {
             session_id: id,
             seq,
             event: AgentEvent::User {
+                sender: None,
                 during_work: false,
                 text: format!("Question for {title}"),
             },
@@ -5206,6 +5219,7 @@ mod chat_link_tests {
                     caller_session_id: desktop_caller,
                     caller_title: "Desktop".into(),
                     caller_location: "Local".into(),
+                    caller_agent: None,
                     caller_full_access: false,
                     target_session_id: target,
                     message: "hi".into(),
@@ -5260,6 +5274,7 @@ mod chat_link_tests {
                 caller_session_id: vm_normal,
                 caller_title: "Self".into(),
                 caller_location: "Local".into(),
+                caller_agent: None,
                 caller_full_access: true,
                 target_session_id: vm_normal,
                 message: "hi".into(),
@@ -5288,6 +5303,7 @@ mod chat_link_tests {
                 caller_session_id: desktop_caller,
                 caller_title: "Desktop".into(),
                 caller_location: "Local".into(),
+                caller_agent: None,
                 caller_full_access: true,
                 target_session_id: vm_archived,
                 message: "hi".into(),
@@ -5459,6 +5475,7 @@ mod chat_link_tests {
                 caller_session_id,
                 caller_title,
                 caller_location,
+                caller_agent: _,
                 caller_full_access,
                 session_id,
                 message,
@@ -5668,6 +5685,7 @@ mod chat_link_tests {
             session_id: target_id,
             seq,
             event: AgentEvent::User {
+                sender: None,
                 during_work: false,
                 text: queued_text,
             },
@@ -5838,6 +5856,7 @@ mod chat_link_tests {
                 caller_session_id: Uuid::new_v4(),
                 caller_title: "Local Desktop".into(),
                 caller_location: "Local".into(),
+                caller_agent: None,
                 caller_full_access: false,
                 target_session_id: target_id,
                 message: "FOLLOW from desktop".into(),
@@ -5967,7 +5986,13 @@ mod chat_link_tests {
         let qid_idle = {
             let runs = daemon.runs.lock().unwrap();
             daemon
-                .enqueue_chat_locked(&runs, target_id, "blocked idle force".into(), true)
+                .enqueue_chat_locked(
+                    &runs,
+                    target_id,
+                    "blocked idle force".into(),
+                    true,
+                    other_chat(),
+                )
                 .unwrap()
         };
         let (_guard, waiter_rx) = daemon.chat_link.register_waiter(target_id);
@@ -6005,7 +6030,13 @@ mod chat_link_tests {
         let qid_running = {
             let runs = daemon.runs.lock().unwrap();
             daemon
-                .enqueue_chat_locked(&runs, target_id, "blocked running force".into(), true)
+                .enqueue_chat_locked(
+                    &runs,
+                    target_id,
+                    "blocked running force".into(),
+                    true,
+                    other_chat(),
+                )
                 .unwrap()
         };
         daemon
@@ -6502,6 +6533,7 @@ mod chat_link_tests {
             session_id: target_id,
             seq,
             event: AgentEvent::User {
+                sender: None,
                 during_work: false,
                 text: queued_text,
             },
@@ -6534,13 +6566,17 @@ mod chat_link_tests {
     fn queue_limited(daemon: &Daemon, target: Uuid, text: &str) -> Uuid {
         let runs = daemon.runs.lock().unwrap();
         daemon
-            .enqueue_chat_locked(&runs, target, text.into(), true)
+            .enqueue_chat_locked(&runs, target, text.into(), true, other_chat())
             .unwrap()
     }
 
     fn queued_ids(daemon: &Daemon, target: Uuid) -> Vec<Uuid> {
         let q = daemon.log.lock().unwrap().queue(target).unwrap();
         q.0.iter().map(|m| m.id).collect()
+    }
+
+    fn other_chat() -> sc_core::Sender {
+        sc_core::Sender::chat(sc_core::Provider::Claude, "Other")
     }
 
     fn full_access(on: bool) -> sc_core::protocol::ChatSettings {
@@ -6766,6 +6802,7 @@ mod chat_link_tests {
                 caller_session_id: Uuid::new_v4(),
                 caller_title: "Desktop".into(),
                 caller_location: "Local".into(),
+                caller_agent: None,
                 caller_full_access: false,
                 target_session_id: target,
                 message: "ping from desktop".into(),
@@ -6832,6 +6869,7 @@ mod chat_link_tests {
                 caller_session_id: Uuid::new_v4(),
                 caller_title: "Desktop".into(),
                 caller_location: "Local".into(),
+                caller_agent: None,
                 caller_full_access: false,
                 target_session_id: target,
                 message: "FOLLOW from desktop".into(),
@@ -6958,6 +6996,7 @@ mod chat_link_tests {
                 caller_id: Uuid::new_v4(),
                 caller_title: "Caller".into(),
                 caller_location: "Local".into(),
+                caller_agent: None,
                 restrict_approvals: false,
                 wait_seconds: 0,
             }
@@ -7066,6 +7105,7 @@ mod chat_link_tests {
                     caller_id,
                     caller_title: "Desktop Leader".into(),
                     caller_location: "MyPC".into(),
+                    caller_agent: None,
                     restrict_approvals: true,
                     wait_seconds: 15,
                 }),
@@ -7138,6 +7178,23 @@ mod chat_link_tests {
         };
         assert!(read_text.contains("[Message from chat"), "{read_text}");
         assert!(read_text.contains("Desktop Leader"), "{read_text}");
+        let first = daemon
+            .log
+            .lock()
+            .unwrap()
+            .after(created_id, 0)
+            .into_iter()
+            .find_map(|m| match m {
+                ServerMsg::Event {
+                    event: AgentEvent::User { sender, .. },
+                    ..
+                } => sender,
+                _ => None,
+            });
+        assert_eq!(
+            first.map(|s| s.label()).as_deref(),
+            Some("Agent · Desktop Leader")
+        );
 
         // 2. VM agent ListProjects & CreateChat: seed a main chat in work_b.
         let mut main_run = spec("seed");

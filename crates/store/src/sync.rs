@@ -94,6 +94,7 @@ const TABLES: [TableDef; 4] = [
             "body",
             "detail",
             "created_at",
+            "sender",
         ],
         stamp: "created_at",
         append_only: true,
@@ -627,6 +628,20 @@ mod tests {
         sync(&b, &mut Direct(&server)).unwrap();
         sync(&a, &mut Direct(&server)).unwrap();
         assert_eq!(a.session(session.id).unwrap().unwrap().title, "Från B");
+    }
+
+    #[test]
+    fn the_sender_of_a_message_is_synced() {
+        let server = ServerStore::in_memory().unwrap();
+        let a = Store::in_memory().unwrap();
+        let b = Store::in_memory().unwrap();
+        let (_, session) = sample(&a);
+        let mut m = Message::new(session.id, Role::User, "", "hi");
+        m.sender = Some(sc_core::Sender::App);
+        a.add_message(&m).unwrap();
+        sync(&a, &mut Direct(&server)).unwrap();
+        sync(&b, &mut Direct(&server)).unwrap();
+        assert_eq!(b.messages(session.id).unwrap(), [m]);
     }
 
     #[test]

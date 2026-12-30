@@ -10,7 +10,7 @@ use sc_core::chat_link::{
 };
 use sc_core::config::RemoteTarget;
 use sc_core::protocol::ClientMsg;
-use sc_core::{Role, RunStatus, Session, Target};
+use sc_core::{Provider, Role, RunStatus, Sender, Session, Target};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -675,6 +675,7 @@ pub(crate) fn start_local_send(
     caller_id: Uuid,
     caller_title: &str,
     caller_location: &str,
+    caller_agent: Option<Provider>,
     caller_full_access: bool,
     target_id: Uuid,
     message: &str,
@@ -708,6 +709,10 @@ pub(crate) fn start_local_send(
     }
 
     let formatted = format_incoming(caller_title, caller_id, caller_location, message);
+    let sender = Sender::Chat {
+        agent: caller_agent,
+        title: caller_title.into(),
+    };
     let wait_seconds = wait_seconds.min(MAX_WAIT_SECS);
 
     if !app.is_chat_running(target_id) {
@@ -719,11 +724,12 @@ pub(crate) fn start_local_send(
             &formatted,
             wait_seconds,
             false,
+            sender,
         )
     } else {
         let queue_item_id = {
             let q = app.queued.entry(target_id).or_default();
-            let queue_id = q.add(formatted, sc_core::queue::Source::User);
+            let queue_id = q.add_from(formatted, sender);
             if !caller_full_access {
                 q.mark_no_full_access(queue_id);
             }
@@ -778,9 +784,10 @@ fn start_idle_send(
     formatted: &str,
     wait_seconds: u64,
     phone: bool,
+    sender: Sender,
 ) -> LocalSendOutcome {
     let before_msg_count = app.transcript(target_id).items.len();
-    app.start_turn_from(target_id, formatted, formatted, phone, false);
+    app.start_turn_as(target_id, formatted, phone, sender);
     if !app.is_chat_running(target_id) {
         let err = extract_reply_after(&app.transcript(target_id).items, before_msg_count, None);
         let text = if err.is_empty() {
@@ -1512,6 +1519,7 @@ fn create_in_project(
                 caller_id: caller.id,
                 caller_title: caller.title.clone(),
                 caller_location: crate::relay::computer_name(),
+                caller_agent: Some(caller.leader),
                 restrict_approvals: !approvals,
                 wait_seconds: wait,
             }),
@@ -1546,7 +1554,8 @@ fn create_in_project(
         app.remove_chat(id);
         return Err(e.to_string());
     }
-    match start_idle_send(app, caller.id, full, id, &formatted, wait, phone) {
+    let sender = Sender::chat(caller.leader, &caller.title);
+    match start_idle_send(app, caller.id, full, id, &formatted, wait, phone, sender) {
         LocalSendOutcome::Immediate(resp) if !resp.ok => {
             app.remove_chat(id);
             Err(resp.text)
@@ -1587,9 +1596,9 @@ pub(crate) fn dispatch_local_bridge_send(
             text: format!("Chat {target_id} not found."),
         });
     };
-    let caller_title = app
+    let (caller_title, caller_agent) = app
         .session(auth.session_id)
-        .map(|s| s.title.clone())
+        .map(|s| (s.title.clone(), Some(s.leader)))
         .unwrap_or_default();
 
     match target.target.clone() {
@@ -1598,6 +1607,7 @@ pub(crate) fn dispatch_local_bridge_send(
             auth.session_id,
             &caller_title,
             "local",
+            caller_agent,
             auth.full_access,
             target_id,
             &message,
@@ -1630,6 +1640,7 @@ pub(crate) fn dispatch_local_bridge_send(
                 caller_session_id: auth.session_id,
                 caller_title,
                 caller_location: crate::relay::computer_name(),
+                caller_agent,
                 caller_full_access: auth.full_access,
                 target_session_id: target_id,
                 message,
@@ -2089,6 +2100,7 @@ mod tests {
 
         // Simulate Claude `handle.inject()` pushing a DURING_WORK user bubble while assistant is open.
         t.apply(&sc_core::AgentEvent::User {
+            sender: None,
             text: "Injected chat-link question".into(),
             during_work: true,
         });

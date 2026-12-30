@@ -549,6 +549,8 @@ struct StartOptions {
     created_by: Option<Uuid>,
     restrict_approvals: bool,
     notify_sessions: bool,
+    /// Vem som skrev turens första inlägg. `None`: användaren.
+    sender: Option<sc_core::Sender>,
 }
 
 struct Run {
@@ -788,6 +790,7 @@ impl Daemon {
         }
         // Det användaren skrev, även om agenten får med uppgiften också.
         let shown = run.prompt.clone();
+        let sender = opts.sender.clone().unwrap_or(sc_core::Sender::User);
         let helper = self.helper_turn(&store, &mut run)?;
         let parent = helper.as_ref().map(|t| t.session_id);
         let trusted = opts.ordered.unwrap_or_else(|| {
@@ -1162,6 +1165,7 @@ impl Daemon {
                 session_id: id,
                 seq,
                 event: AgentEvent::User {
+                    sender: Some(sender),
                     during_work: false,
                     text: shown,
                 },
@@ -1896,6 +1900,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         caller_session_id,
                         caller_title,
                         caller_location,
+                        caller_agent,
                         caller_full_access,
                         target_session_id,
                         message,
@@ -1908,6 +1913,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                                 caller_session_id,
                                 &caller_title,
                                 &caller_location,
+                                caller_agent,
                                 caller_full_access,
                                 target_session_id,
                                 &message,

@@ -19,6 +19,7 @@ pub mod pairing;
 pub mod private;
 pub mod protocol;
 pub mod queue;
+pub mod sender;
 pub mod side;
 pub mod summary;
 pub mod tools;
@@ -28,6 +29,7 @@ pub mod workflows;
 
 pub use delete::DeleteGuard;
 pub use event::{AgentEvent, LimitWindow};
+pub use sender::Sender;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -390,6 +392,9 @@ pub struct Message {
     /// Verktygets utdata (bara för `Role::Tool`).
     pub detail: String,
     pub created_at: i64,
+    /// Vem som skrev ett `Role::User`-inlägg. `None`: sparat före fältet fanns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Sender>,
 }
 
 impl Message {
@@ -402,6 +407,7 @@ impl Message {
             body: body.into(),
             detail: String::new(),
             created_at: now_millis(),
+            sender: None,
         }
     }
 }

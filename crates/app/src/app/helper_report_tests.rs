@@ -388,6 +388,8 @@ fn report_turn_fires_when_all_done_or_on_first_error_waits_for_busy_and_quota_st
     let body = app.transcript(id).items.last().unwrap().msg.body.clone();
     assert!(helper_report::is_report(&body), "{body}");
     assert!(body.contains("res 1") && body.contains("res 2"), "{body}");
+    let sent = app.transcript(id).items.last().unwrap().msg.sender.clone();
+    assert_eq!(sent.map(|s| s.label()).as_deref(), Some("Helper agents"));
 
     // När den senare rapportturen slutar Done (utan körande hjälpagenter) kommer notisen som vanligt.
     app.sync_task_counts();
@@ -589,6 +591,7 @@ fn wakeup_survives_report_turn_and_other_chat_messages_but_not_user_messages() {
         caller_id,
         "Caller",
         "local",
+        Some(sc_core::Provider::Claude),
         false,
         target_id,
         "ping from caller",
@@ -612,6 +615,7 @@ fn wakeup_survives_report_turn_and_other_chat_messages_but_not_user_messages() {
         caller_id,
         "Caller",
         "local",
+        Some(sc_core::Provider::Claude),
         false,
         target_id,
         "queued from caller",
@@ -629,6 +633,23 @@ fn wakeup_survives_report_turn_and_other_chat_messages_but_not_user_messages() {
         app.store.wakeup(target_id).unwrap().unwrap().note,
         "keep me",
         "köat send_to_chat-meddelande får inte avboka väckningen"
+    );
+    // Det köade meddelandet visas som agentens, inte som användarens.
+    let labels: Vec<_> = app
+        .store
+        .messages(target_id)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == sc_core::Role::User)
+        .map(|m| m.sender.as_ref().map(sc_core::Sender::label))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            Some("Claude (helper)".to_string()),
+            Some("Claude · Caller".to_string()),
+            Some("Claude · Caller".to_string())
+        ]
     );
     end_run(&mut app, target_id);
 

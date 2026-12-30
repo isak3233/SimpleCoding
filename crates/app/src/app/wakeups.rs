@@ -263,6 +263,7 @@ impl App {
         &mut self,
         session: &Session,
         shown: String,
+        sender: sc_core::Sender,
         auto_resume: bool,
         keep_paused: bool,
     ) -> Result<(), String> {
@@ -303,7 +304,9 @@ impl App {
         self.plan_done.remove(&id);
         self.presence.remove(&id);
         let clear = self.transcript(id).approvals.card().is_some();
-        let m = self.transcript(id).prompt(None, &shown);
+        let m = self
+            .transcript(id)
+            .prompt_from(None, &shown, sender.clone());
         if clear {
             self.save_card(id);
         }
@@ -316,6 +319,7 @@ impl App {
             self,
             id,
             &RunOutput::Event(AgentEvent::User {
+                sender: Some(sender),
                 during_work: false,
                 text: shown,
             }),
@@ -365,7 +369,7 @@ impl App {
     fn start_wakeup_turn(&mut self, session: &Session, wakeup: &Wakeup, now: i64) {
         let id = session.id;
         let shown = resume_prompt(&wakeup.note);
-        match self.start_auto_turn(session, shown, true, false) {
+        match self.start_auto_turn(session, shown, sc_core::Sender::App, true, false) {
             Ok(()) => {
                 let _ = self.store.complete_wakeup(id, HOST);
                 let _ = self.store.clear_quota_state(id);
@@ -404,7 +408,8 @@ impl App {
         let still_running = self.store.waiting_helpers(id).unwrap_or(0);
         let shown = sc_core::helper_report::prompt(tasks, still_running);
         let task_ids: Vec<Uuid> = tasks.iter().map(|t| t.id).collect();
-        match self.start_auto_turn(session, shown, false, true) {
+        let sender = sc_core::Sender::helpers(tasks.iter().map(|t| t.provider));
+        match self.start_auto_turn(session, shown, sender, false, true) {
             Ok(()) => {
                 let _ = self.store.complete_task_reports(&task_ids);
                 self.report_attempts.remove(&id);

@@ -48,6 +48,9 @@ export struct Bubble {
     steps: [ToolStep],
     images: [image],
     blocks: [MdBlock],
+    // Skrivet av användaren, respektive en tur som en agent eller SimpleCoding startat.
+    own: bool,
+    from-other: bool,
 }
 export struct Destination { id:string, title:string, online:bool }
 export struct LocalProject { id:string, name:string, path:string }
@@ -1930,19 +1933,27 @@ export component Phone inherits Window {
                                 }
                             }
                             if !msg.tool && msg.label != "Side agent": Rectangle {
-                                background: msg.label.starts-with("You") ? Theme.accent-soft
+                                background: msg.own ? Theme.accent-soft
                                     : msg.error ? Theme.danger.with-alpha(0.12)
+                                    : msg.from-other ? Theme.surface
                                     : Theme.card;
                                 border-radius: 14px;
-                                border-width: msg.error ? 1px : 0px;
-                                border-color: Theme.danger.with-alpha(0.45);
+                                border-width: msg.error || msg.from-other ? 1px : 0px;
+                                border-color: msg.error ? Theme.danger.with-alpha(0.45) : Theme.border;
                                 VerticalLayout {
                                     padding: 14px; spacing: 8px;
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Hint { text: msg.label; color: msg.error ? Theme.danger : Theme.accent; font-weight: 600; }
-                                        if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; }
-                                        Rectangle { horizontal-stretch: 1; }
+                                        Hint {
+                                            text: msg.label;
+                                            color: msg.error ? Theme.danger : msg.from-other ? Theme.muted : Theme.accent;
+                                            font-weight: 600;
+                                            // A long chat title wraps instead of hiding the time.
+                                            wrap: word-wrap;
+                                            horizontal-stretch: msg.from-other ? 1 : 0;
+                                        }
+                                        if msg.sent != "": Hint { text: "·  " + msg.sent; font-size: 12px; min-width: self.preferred-width; }
+                                        if !msg.from-other: Rectangle { horizontal-stretch: 1; }
                                         if msg.body != "": Rectangle {
                                             width: 28px;
                                             height: 24px;

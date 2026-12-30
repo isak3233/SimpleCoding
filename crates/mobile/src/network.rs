@@ -268,11 +268,7 @@ async fn direct_daemon() -> Result<()> {
             }
         }
     }
-    ensure!(
-        chat.items
-            .iter()
-            .any(|i| i.text.contains("OK") && i.label != "You")
-    );
+    ensure!(chat.items.iter().any(|i| i.text.contains("OK") && !i.own));
     println!(
         "Sessions, Start, {} sequenced events including Done, Sessions",
         chat.seq

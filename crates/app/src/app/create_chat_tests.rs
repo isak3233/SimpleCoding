@@ -302,6 +302,13 @@ fn create_chat_local_access_limits_workflow_ui_and_send_wakeup() {
     assert_eq!(created.created_by, Some(caller_id));
     assert!(app.is_chat_running(created_id));
 
+    // Det första inlägget är den anropande agentens, även efter omstart.
+    let first = app.store.messages(created_id).unwrap().remove(0);
+    assert_eq!(
+        first.sender,
+        Some(sc_core::Sender::chat(caller.leader, "Lead Chat"))
+    );
+
     // Returned chat_id works with read_chat and shows format_incoming header.
     let BridgeAction::Immediate(read_resp) =
         dispatch_local_bridge_read(&mut app, auth, created_id, 10, 0)

@@ -98,6 +98,7 @@ fn features(w: &Phone, dir: &Path) -> Result<()> {
             chat.used = Some(("claude-opus-5-6".into(), Some("high".into())));
             for (seq, event) in [
                 E::User {
+                    sender: None,
                     during_work: false,
                     text: "Review the search panel.".into(),
                 },
@@ -184,6 +185,7 @@ fn features(w: &Phone, dir: &Path) -> Result<()> {
             a.open_helper(w, &task.id.to_string());
             for (seq, event) in [
                 E::User {
+                    sender: None,
                     during_work: false,
                     text: task.prompt.clone(),
                 },
@@ -237,6 +239,47 @@ fn features(w: &Phone, dir: &Path) -> Result<()> {
         }
     }
     let _ = fs::remove_dir_all(data);
+    Ok(())
+}
+
+/// Användarens egna meddelanden bredvid de som en agent eller SimpleCoding har skickat.
+fn sender_views(w: &Phone, save: &dyn Fn(i32, &str) -> Result<()>, from: &Chat) -> Result<()> {
+    use sc_core::{Provider, Sender};
+    let mut c = Chat::new(from.info.clone(), None, None);
+    let report = "[Helper results]\nSimpleCoding started this turn because a helper finished.";
+    let events = [
+        (Sender::User, "Prepare the release notes.", false),
+        (
+            Sender::chat(Provider::Codex, "Fix the login timeout"),
+            "The timeout fix is merged. Please add it to the release notes.",
+            false,
+        ),
+        (Sender::helpers([Provider::Codex]), report, false),
+        (
+            Sender::chat(Provider::Claude, "A chat with a very long title that has to be cut off"),
+            "Also mention the new settings page.",
+            true,
+        ),
+    ];
+    for (seq, (sender, text, during_work)) in events.into_iter().enumerate() {
+        c.apply(ServerMsg::Event {
+            at: sc_core::now(),
+            session_id: from.info.session_id,
+            seq: seq as u64 + 1,
+            event: E::User {
+                sender: Some(sender),
+                during_work,
+                text: text.into(),
+            },
+        });
+    }
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+    show_chat(w, &mut c);
+    w.invoke_preview_light();
+    save(3, "senders-light.png")?;
+    w.invoke_preview_dark();
+    save(3, "senders-dark.png")?;
+    w.invoke_preview_light();
     Ok(())
 }
 
@@ -445,7 +488,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     let events = [
         E::Limits { windows: providers[0].windows.clone() },
         E::Context { used: 45000, window: 1000000 },
-        E::User { during_work:false,
+        E::User { sender: None, during_work:false,
             text: "Review the search panel and summarize what needs fixing.".into(),
         },
         E::ToolCall {
@@ -615,6 +658,9 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     save(3, "summary-light.png")?;
     w.set_summary_open(false);
     save(3, "chat-light.png")?;
+    sender_views(&w, &|p, n| save(p, n), &c)?;
+    w.set_bubbles(ModelRc::new(VecModel::default()));
+    show_chat(&w, &mut c);
     let now = sc_core::now_millis();
     let done = sc_core::Task {
         id: Uuid::new_v4(), session_id: c.info.session_id,
@@ -892,6 +938,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
             push(
                 &mut mc,
                 E::User {
+                    sender: None,
                     during_work: false,
                     text: format!("Check step {i} of the mobile refactor."),
                 },
@@ -906,6 +953,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         push(
             &mut mc,
             E::User {
+                sender: None,
                 during_work: false,
                 text: "Run the test suite and fix the scrolling regression.".into(),
             },
@@ -1071,6 +1119,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         push(
             &mut mc,
             E::User {
+                sender: None,
                 during_work: false,
                 text: "Run all checks again.".into(),
             },
@@ -1132,6 +1181,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
                 session_id: long_mc.info.session_id,
                 seq: lseq,
                 event: E::User {
+                    sender: None,
                     during_work: false,
                     text: format!("Check item {i} in the migration checklist."),
                 },
@@ -1186,6 +1236,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         let mut aseq = 0u64;
         for event in [
             E::User {
+                sender: None,
                 during_work: false,
                 text: "Check git status, gh version, and clean /tmp/demo.".into(),
             },
@@ -1273,6 +1324,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         let mut tseq = 0u64;
         for event in [
             E::User {
+                sender: None,
                 during_work: false,
                 text: "Show a summary table, a box-drawn table, and the project tree.".into(),
             },
@@ -1331,6 +1383,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         let mut wseq = 0u64;
         for event in [
             E::User {
+                sender: None,
                 during_work: false,
                 text: "Show the 7-column cluster table and wide diagram.".into(),
             },
@@ -1512,6 +1565,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
         push(
             &mut c,
             E::User {
+                sender: None,
                 during_work: false,
                 text: format!("Mobile message {i}"),
             },
@@ -1768,6 +1822,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
             session_id: very_long.info.session_id,
             seq: lseq,
             event: E::User {
+                sender: None,
                 during_work: false,
                 text: format!("Earlier mobile prompt {i}"),
             },
@@ -2359,6 +2414,7 @@ fn mobile_helper_scrolling() -> Result<()> {
         push(
             &mut c,
             E::User {
+                sender: None,
                 during_work: false,
                 text: format!("Mobile helper prompt {i}"),
             },
@@ -2602,6 +2658,7 @@ fn mobile_tables_render_scroll_and_stream() -> Result<()> {
         push(
             &mut c,
             E::User {
+                sender: None,
                 during_work: false,
                 text: format!("Earlier prompt {i}"),
             },

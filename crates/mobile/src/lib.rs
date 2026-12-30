@@ -658,10 +658,12 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
                 item.tool.is_some(),
                 item.at,
             );
+            b.own = item.own;
+            b.from_other = item.role == sc_core::Role::User && !item.own;
             if !item.images.is_empty() {
                 b.images = ModelRc::from(item.images.as_slice());
             } else if item.tool.is_none()
-                && item.label.starts_with("You")
+                && item.own
                 && let Some(imgs) = c.sent_thumbs.get(&item.text)
                 && !imgs.is_empty()
             {

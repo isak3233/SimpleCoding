@@ -227,6 +227,7 @@ mod tests {
             session_id: id,
             seq: 1,
             event: E::User {
+                sender: None,
                 during_work: false,
                 text: "recent".into(),
             },

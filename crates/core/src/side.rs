@@ -177,9 +177,12 @@ pub fn split_reply(text: &str) -> Reply {
     reply
 }
 
+/// Så börjar [`to_main`].
+pub const TO_MAIN_PREFIX: &str = "[From the side agent, which tracks";
+
 /// Meddelandet som huvudagenten får.
 pub fn to_main(reply: &Reply) -> String {
-    let mut s = format!("[From the side agent, which tracks the user's notes in {FILES}]");
+    let mut s = format!("{TO_MAIN_PREFIX} the user's notes in {FILES}]");
     if !reply.tasks.is_empty() {
         s.push_str("\nThe user asked for these tasks. Do them as part of your work (or right after the current step), then say in your reply that they are done:");
         for t in &reply.tasks {

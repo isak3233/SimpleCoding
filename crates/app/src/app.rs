@@ -5,7 +5,9 @@ use crate::{MainWindow, ui};
 use sc_adapters::process::{RunHandle, RunOutput};
 use sc_core::config::Config;
 use sc_core::protocol::RunSpec;
-use sc_core::{AgentEvent, Message, Project, Provider, Role, RunMode, RunStatus, Session, Target};
+use sc_core::{
+    AgentEvent, Message, Project, Provider, Role, RunMode, RunStatus, Sender, Session, Target,
+};
 use sc_store::Store;
 use slint::{Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -1729,6 +1731,13 @@ impl App {
         self.start_turn_from_with_attachments(id, text, shown, phone, from_user, Vec::new());
     }
 
+    /// En tur med en känd avsändare: en annan chat eller ett köat meddelande. Bara
+    /// användarens egna avbokar väckningar.
+    pub(crate) fn start_turn_as(&mut self, id: Uuid, text: &str, phone: bool, sender: Sender) {
+        let from_user = sender.is_user();
+        self.start_turn_sent_by(id, text, text, phone, from_user, Vec::new(), sender);
+    }
+
     pub(crate) fn start_turn_from_with_attachments(
         &mut self,
         id: Uuid,
@@ -1737,6 +1746,20 @@ impl App {
         phone: bool,
         from_user: bool,
         attachments: Vec<sc_core::protocol::ImageAttachment>,
+    ) {
+        self.start_turn_sent_by(id, text, shown, phone, from_user, attachments, Sender::User);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_turn_sent_by(
+        &mut self,
+        id: Uuid,
+        text: &str,
+        shown: &str,
+        phone: bool,
+        from_user: bool,
+        attachments: Vec<sc_core::protocol::ImageAttachment>,
+        sender: Sender,
     ) {
         let Some(session) = self.session(id).cloned() else {
             return;
@@ -1774,7 +1797,7 @@ impl App {
         };
         self.transcript(id).quota_hit = false;
         let clear = self.transcript(id).approvals.card().is_some();
-        let m = self.transcript(id).prompt(seq, shown);
+        let m = self.transcript(id).prompt_from(seq, shown, sender.clone());
         let msg_id = m.id;
         if clear {
             self.save_card(id);
@@ -1850,6 +1873,7 @@ impl App {
                 self,
                 id,
                 &RunOutput::Event(AgentEvent::User {
+                    sender: Some(sender),
                     during_work: false,
                     text: shown.into(),
                 }),

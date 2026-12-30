@@ -40,6 +40,9 @@ export struct ChatItem {
     image-paths: [string],
     open: bool,
     expanded: bool,
+    // Who wrote a user turn, and whether that was someone else than the user.
+    from: string,
+    from-other: bool,
 }
 
 // kind: section (rubrik Local eller VM-namn), project, chat, group eller task. status: idle, running, waiting, done, error, cancelled
@@ -591,13 +594,16 @@ component Bubble inherits Rectangle {
     callback toggle-step(int);
     property <string> stamp: item.sent == "" ? "" : "  ·  " + item.sent;
     property <bool> is-tool: item.role == "tool";
-    background: item.role == "user" ? Ui.info.with-alpha(Ui.dark ? 0.2 : 0.08)
+    // A user turn that an agent or SimpleCoding started is neutral, not the user's blue.
+    property <bool> own: item.role == "user" && !item.from-other;
+    background: root.own ? Ui.info.with-alpha(Ui.dark ? 0.2 : 0.08)
+    : item.from-other ? Ui.card
     : item.role == "error" ? Ui.danger.with-alpha(Ui.dark ? 0.15 : 0.07)
     : is-tool ? Ui.card
     : transparent;
     border-radius: Ui.round;
     border-width: is-tool || item.role == "user" || item.role == "error" ? 1px : 0px;
-    border-color: item.role == "user" ? Ui.info.with-alpha(0.4)
+    border-color: root.own ? Ui.info.with-alpha(0.4)
     : item.role == "error" ? Ui.danger.with-alpha(0.4)
     : is-tool && item.failed-label != "" ? Ui.danger.with-alpha(0.4)
     : Ui.line;
@@ -634,8 +640,13 @@ component Bubble inherits Rectangle {
         }
         if item.role == "user" || item.role == "assistant": HorizontalLayout {
             spacing: Ui.sm;
+            if item.from-other: Glyph {
+                y: (parent.height - self.height) / 2;
+                source: @image-url("icons/message-circle.svg");
+                colorize: Ui.muted;
+            }
             Text {
-                text: (item.role == "user" ? (item.title == "" ? "You" : item.title) : root.agent) + root.stamp;
+                text: (item.role == "user" ? (item.from == "" ? "You" : item.from) : root.agent) + root.stamp;
                 font-size: Type.help * Zoom.factor; font-weight: 600; color: Ui.muted;
                 horizontal-stretch: 1;
                 overflow: elide;

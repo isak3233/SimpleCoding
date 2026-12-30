@@ -211,7 +211,17 @@ impl Daemon {
         self.helpers.lock().unwrap().insert(id, turn);
         let spec = host::run_spec(id, request.spec);
         let provider = spec.provider;
-        if let Err(e) = self.start_locked(spec, runs, Some(request.trusted)) {
+        // Ledaren skrev uppgiften, inte användaren.
+        let sender = sc_core::Sender::Chat {
+            agent: self.session_provider(leader),
+            title: self.session_title_locked(runs, leader),
+        };
+        let opts = StartOptions {
+            ordered: Some(request.trusted),
+            sender: Some(sender),
+            ..Default::default()
+        };
+        if let Err(e) = self.start_locked_with(spec, runs, opts) {
             self.end_turn(id, &e);
             start_failed(self, id, provider, e);
             let _ = self.tx.send(self.sessions_msg_locked(runs));
@@ -367,7 +377,8 @@ impl Daemon {
             let still_running = store.waiting_helpers(id).unwrap_or(0);
             let prompt = sc_core::helper_report::prompt(&finished, still_running);
             let provider = spec.provider;
-            match self.start_auto_turn(spec, prompt, &mut runs, TurnKind::HelperReport) {
+            let sender = sc_core::Sender::helpers(finished.iter().map(|t| t.provider));
+            match self.start_auto_turn(spec, prompt, &mut runs, TurnKind::HelperReport, sender) {
                 Ok(()) => {
                     let _ = store.complete_task_reports(&task_ids);
                     drop(runs);

@@ -128,6 +128,7 @@ fn local_wakeup_fires_when_due_waits_when_busy_skips_vm_and_cancels() {
             .items
             .iter()
             .any(|i| i.msg.role == Role::User
+                && i.msg.sender == Some(sc_core::Sender::App)
                 && i.msg.body.contains("[Automatic resume]")
                 && i.msg.body.contains("resume later"))
     );
@@ -427,6 +428,7 @@ fn local_quota_exit_schedules_skips_on_cancel_and_post_done_vm_text_stays_idle()
             session_id: vm_id,
             seq: 1,
             event: AgentEvent::User {
+                sender: None,
                 during_work: false,
                 text: "vm work".into(),
             },

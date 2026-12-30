@@ -1,7 +1,7 @@
 //! Chattens innehåll: gör om agenthändelser till inlägg. Ren logik utan UI, så
 //! att den kan testas här (utseendet kan inte verifieras på en headless server).
 
-use sc_core::{AgentEvent, Message, Role, RunStatus};
+use sc_core::{AgentEvent, Message, Role, RunStatus, Sender};
 use serde_json::Value;
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -216,10 +216,17 @@ impl Transcript {
 
     /// A failed connection may leave a local prompt without consuming a daemon
     /// sequence number. Keep both prompts if the user retries.
+    /// Användarens egen prompt.
+    #[cfg(test)]
     pub fn prompt(&mut self, seq: Option<u64>, text: &str) -> Message {
+        self.prompt_from(seq, text, Sender::User)
+    }
+
+    pub fn prompt_from(&mut self, seq: Option<u64>, text: &str, sender: Sender) -> Message {
         self.approvals = Default::default();
         self.remote_seq = seq;
         let mut m = self.new_message(Role::User, "", text);
+        m.sender = Some(sender);
         self.remote_seq = None;
         if seq.is_some() && self.items.iter().any(|item| item.msg.id == m.id) {
             m.id = Uuid::new_v4();
@@ -247,13 +254,20 @@ impl Transcript {
         let mut done = Vec::new();
         self.approvals.apply(event);
         match event {
-            AgentEvent::User { text, during_work } => {
+            AgentEvent::User {
+                text,
+                during_work,
+                sender,
+            } => {
                 let title = if *during_work {
                     sc_core::queue::DURING_WORK
                 } else {
                     ""
                 };
-                done.push(self.add(Role::User, title, text));
+                let mut m = self.new_message(Role::User, title, text);
+                m.sender.clone_from(sender);
+                self.push_item(m.clone(), false, None);
+                done.push(m);
             }
             AgentEvent::TextDelta { text } => match self.open_assistant() {
                 Some(i) => {
@@ -520,6 +534,7 @@ mod tests {
         let mut t = Transcript::new(Uuid::new_v4());
         t.apply(&delta("He"));
         t.apply(&AgentEvent::User {
+            sender: None,
             text: "extra".into(),
             during_work: true,
         });

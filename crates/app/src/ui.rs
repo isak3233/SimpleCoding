@@ -377,7 +377,11 @@ pub fn update_chat_item_in_place(
     let Some(mut cur) = model.row_data(row_idx) else {
         return false;
     };
-    if cur.role == "tool" || next.role == "tool" || cur.role != next.role || cur.title != next.title
+    if cur.role == "tool"
+        || next.role == "tool"
+        || cur.role != next.role
+        || cur.title != next.title
+        || cur.from != next.from
     {
         return false;
     }
@@ -462,7 +466,13 @@ pub fn chat_item_for(
     } else {
         tool_output(&m.detail)
     };
+    let sender =
+        (m.role == Role::User).then(|| sc_core::Sender::resolve(m.sender.as_ref(), &m.body));
     ChatItem {
+        from: sender.as_ref().map_or_else(SharedString::new, |s| {
+            s.heading(m.title == sc_core::queue::DURING_WORK).into()
+        }),
+        from_other: sender.is_some_and(|s| !s.is_user()),
         role: m.role.id().into(),
         sent: sc_core::message_time::label(m.created_at / 1000).into(),
         title: side.map_or(m.title.as_str(), |_| "side").into(),
@@ -550,6 +560,8 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
         Vec::new()
     };
     ChatItem {
+        from: SharedString::new(),
+        from_other: false,
         role: Role::Tool.id().into(),
         sent: SharedString::new(),
         title: run.summary.as_str().into(),
@@ -1345,6 +1357,30 @@ mod tests {
                 .unwrap()
                 .text,
             "z"
+        );
+    }
+
+    #[test]
+    fn a_user_turn_is_marked_with_who_wrote_it() {
+        let item = |title: &str, sender| {
+            let mut msg = sc_core::Message::new(uuid::Uuid::new_v4(), Role::User, title, "hi");
+            msg.sender = sender;
+            chat_item(&Item {
+                msg,
+                open: false,
+                tool_id: None,
+                expanded: false,
+            })
+        };
+        let own = item("", Some(sc_core::Sender::User));
+        assert_eq!((own.from.as_str(), own.from_other), ("You", false));
+        let old = item("", None);
+        assert_eq!((old.from.as_str(), old.from_other), ("You", false));
+        let agent = sc_core::Sender::chat(sc_core::Provider::Claude, "Fix login");
+        let other = item(sc_core::queue::DURING_WORK, Some(agent));
+        assert_eq!(
+            (other.from.as_str(), other.from_other),
+            ("Claude · Fix login · sent during work", true)
         );
     }
 

@@ -1,4 +1,5 @@
 //! Shared queue and presentation for local, daemon and relayed chats.
+use crate::Sender;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -28,13 +29,20 @@ pub struct QueuedMessage {
     /// Queued by a non-Full-access chat; must never run if the target chat later enables Full access.
     #[serde(default)]
     pub no_full_access: bool,
+    /// Vem som skrev det. `None`: sparat före fältet fanns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Sender>,
 }
 impl QueuedMessage {
-    pub fn badge(&self) -> &'static str {
-        match self.source {
-            Source::User => "You",
-            Source::Side => "Side agent",
+    /// Vem meddelandet kommer från, även för det som sparats utan avsändare.
+    pub fn sender(&self) -> Sender {
+        match (&self.sender, self.source) {
+            (None, Source::Side) => Sender::SideAgent,
+            (stored, _) => Sender::resolve(stored.as_ref(), &self.text),
         }
+    }
+    pub fn badge(&self) -> String {
+        self.sender().label()
     }
     pub fn time(&self) -> String {
         crate::message_time::label(self.created_at)
@@ -43,10 +51,7 @@ impl QueuedMessage {
     pub fn text_during_work(&self) -> String {
         // Ett CLI-kommando fungerar bara om det är hela texten.
         // Another chat's message is not from the user, so it asks for no answer to them.
-        if self.source == Source::Side
-            || self.text.trim_start().starts_with('/')
-            || self.text.starts_with(crate::chat_link::INCOMING_PREFIX)
-        {
+        if !self.sender().is_user() || self.text.trim_start().starts_with('/') {
             return self.text.clone();
         }
         format!("{}\n\n{ANSWER_FIRST}", self.text)
@@ -97,8 +102,20 @@ impl Queue {
         self.add_with_id(id, text, source);
         id
     }
+    /// Ett meddelande som någon annan än användaren ligger bakom.
+    pub fn add_from(&mut self, text: String, sender: Sender) -> Uuid {
+        let id = self.add(text, Source::User);
+        if let Some(m) = self.0.last_mut() {
+            m.sender = Some(sender);
+        }
+        id
+    }
     pub fn add_with_id(&mut self, id: Uuid, text: String, source: Source) {
         self.0.push(QueuedMessage {
+            sender: Some(match source {
+                Source::User => Sender::User,
+                Source::Side => Sender::SideAgent,
+            }),
             id,
             text,
             source,
@@ -228,9 +245,15 @@ mod tests {
         q.add("Why SQLite?".into(), Source::User);
         q.add("/context".into(), Source::User);
         q.add("[From the side agent]".into(), Source::Side);
+        q.add_from(
+            "Do it".into(),
+            Sender::chat(crate::Provider::Codex, "Other"),
+        );
         let sent: Vec<_> = q.0.iter().map(QueuedMessage::text_during_work).collect();
         assert!(sent[0].starts_with("Why SQLite?\n\n[SimpleCoding: "));
-        assert_eq!(sent[1..], ["/context", "[From the side agent]"]);
+        assert_eq!(sent[1..], ["/context", "[From the side agent]", "Do it"]);
+        assert_eq!(q.0[0].badge(), "You");
+        assert_eq!(q.0[3].badge(), "Codex · Other");
         assert_eq!(q.0[0].text, "Why SQLite?");
     }
 
@@ -303,7 +326,10 @@ mod tests {
     #[test]
     fn dropping_limited_messages_spares_those_a_turn_already_holds() {
         let mut q = Queue::default();
-        let held = q.add("[Message from chat \"a\"]\nhi".into(), Source::User);
+        let held = q.add_from(
+            "[Message from chat \"a\"]\nhi".into(),
+            Sender::chat(crate::Provider::Claude, "a"),
+        );
         let waiting = q.add("waiting".into(), Source::User);
         let mine = q.add("mine".into(), Source::User);
         q.mark_no_full_access(held);
@@ -320,6 +346,7 @@ mod tests {
         let legacy_json = format!(r#"[{{"id":"{id}","text":"legacy"}}]"#);
         let legacy: Queue = serde_json::from_str(&legacy_json).unwrap();
         assert_eq!(legacy.0.len(), 1);
+        assert!(legacy.0[0].sender.is_none() && legacy.0[0].sender().is_user());
         assert!(!legacy.0[0].no_full_access);
         assert!(!legacy.0[0].from_phone);
 
