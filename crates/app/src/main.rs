@@ -68,13 +68,25 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     };
     let store_path = delegation::db_path();
+    // Måste avgöras före Store::open, som skapar databasen.
+    let first_start =
+        sc_core::config::is_first_start(sc_core::config::path().as_deref(), &store_path);
     let store = sc_store::Store::open(&store_path)
         .map_err(|e| anyhow::anyhow!("could not open {}: {e}", store_path.display()))?;
     app::helpers::recover_startup(&store);
-    let (config, config_error) = match sc_core::config::load() {
+    let (mut config, config_error) = match sc_core::config::load() {
         Ok(c) => (c, None),
         Err(e) => (Default::default(), Some(format!("{e:#}"))),
     };
+    if first_start {
+        config.awaiting_first_provider = true;
+        // Sparas direkt: nästa start har en databas men ska visa samma sak tills något läggs till.
+        let marker = sc_core::config::Config {
+            awaiting_first_provider: true,
+            ..Default::default()
+        };
+        let _ = sc_core::config::save(&marker);
+    }
 
     update::cleanup();
     let mut backend = slint::BackendSelector::new();
@@ -144,6 +156,8 @@ fn main() -> anyhow::Result<()> {
         || {
             with_app(App::poll_tasks);
             with_app(remote::poll);
+            // Fångar det som ändras utan att chatten ritas om, t.ex. en VM som tappas.
+            with_app(|a| a.show_continue());
             with_app(|a| {
                 if a.config.update_automatically
                     && a.window.get_update_state() == "ready"
@@ -314,6 +328,9 @@ fn wire(w: &MainWindow) {
     w.on_stop(|| {
         with_app(App::stop);
     });
+    w.on_continue_chat(|| {
+        with_app(App::continue_chat);
+    });
     w.on_leader_changed(|i| {
         with_app(|a| a.leader_changed(i.max(0) as usize));
     });
@@ -334,11 +351,6 @@ fn wire(w: &MainWindow) {
     });
     w.on_disable_provider(|p| {
         with_app(|a| agents::disable_provider(a, p));
-    });
-    w.on_enable_provider(|p| {
-        if let Some(&provider) = sc_core::Provider::ALL.get(p.max(0) as usize) {
-            with_app(|a| agents::enable_provider(a, provider));
-        }
     });
     w.on_pick_model(|i| {
         with_app(|a| {

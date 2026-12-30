@@ -2,14 +2,18 @@ use crate::{App, CliRow, app::post, vm_setup};
 use sc_adapters::{discover, process::clean_env};
 use sc_core::{
     Provider as P,
-    config::{AgentAccount, RemoteTarget},
+    config::{Added, RemoteTarget},
 };
-use slint::{ModelRc, VecModel};
+use slint::{Model, ModelRc, VecModel};
 use std::process::Command;
 
 const PATH: &str = r#"export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; "#;
 const NODE: &str =
     "Node.js and npm are required. Install both from https://nodejs.org and restart SimpleCoding.";
+const CHECKING: &str = "Checking agents…";
+
+/// En rad i Settings: leverantören och det extra kontots id (`None` = den vanliga inloggningen).
+type SlotKey = (P, Option<String>);
 
 #[derive(Clone, Debug)]
 struct AccountSlot {
@@ -20,7 +24,17 @@ struct AccountSlot {
     can_disable: bool,
 }
 
+impl AccountSlot {
+    fn key(&self) -> SlotKey {
+        (self.provider, self.account_id.clone())
+    }
+}
+
+/// Allt som är tillagt, i den ordning det visas. Tomt tills något har lagts till.
 fn slots_for_target(app: &App, t: Option<&RemoteTarget>) -> Vec<AccountSlot> {
+    if app.config.awaiting_first_provider {
+        return Vec::new();
+    }
     let target_name = t.map(|t| t.name.as_str());
     let enabled = app.config.enabled_providers();
     let can_disable = enabled.len() > 1;
@@ -30,7 +44,7 @@ fn slots_for_target(app: &App, t: Option<&RemoteTarget>) -> Vec<AccountSlot> {
         .map(|p| AccountSlot {
             provider: p,
             account_id: None,
-            label: p.label().into(),
+            label: app.config.default_label(p),
             removable: false,
             can_disable,
         })
@@ -302,24 +316,104 @@ fn target(app: &App) -> Option<RemoteTarget> {
         .cloned()
 }
 
+/// Raderna medan något kontrolleras: det som redan är känt står kvar och nya poster får
+/// "Checking…". Namn och knappar tas alltid från den aktuella listan. Första träffen i
+/// `known` gäller.
+fn list_rows(
+    slots: &[AccountSlot],
+    known: &[(SlotKey, CliRow)],
+    updating: Option<P>,
+) -> Vec<CliRow> {
+    slots
+        .iter()
+        .map(|slot| {
+            let key = slot.key();
+            let mut r = known.iter().find(|(k, _)| *k == key).map_or_else(
+                || CliRow {
+                    detail: "Checking…".into(),
+                    busy: true,
+                    ..Default::default()
+                },
+                |(_, r)| r.clone(),
+            );
+            r.name = slot.label.as_str().into();
+            r.account_id = slot.account_id.clone().unwrap_or_default().into();
+            r.provider_index = slot.provider.index() as i32;
+            r.removable = slot.removable;
+            r.can_disable = slot.can_disable;
+            if updating == Some(slot.provider) {
+                r.busy = true;
+                r.detail = if r.missing {
+                    "Installing…".into()
+                } else {
+                    "Updating…".into()
+                };
+            }
+            r
+        })
+        .collect()
+}
+
+/// Visar en rad för varje post. Raderna töms aldrig: `fresh` är nya svar och övriga poster
+/// behåller det de visade (om det gällde samma dator).
+fn show_rows(
+    app: &mut App,
+    t: Option<&RemoteTarget>,
+    slots: &[AccountSlot],
+    fresh: Vec<(SlotKey, CliRow)>,
+    updating: Option<P>,
+) {
+    let target_name = t.map(|t| t.name.clone());
+    let mut known = fresh;
+    if app.cli_target == target_name {
+        let shown = app.window.get_cli_rows();
+        known.extend(app.cli_slots.iter().cloned().zip(shown.iter()));
+    }
+    let rows = list_rows(slots, &known, updating);
+    app.cli_slots = slots.iter().map(AccountSlot::key).collect();
+    app.cli_target = target_name;
+    app.window.set_cli_rows(ModelRc::new(VecModel::from(rows)));
+}
+
+/// Lägger till och tar bort rader i listan utan att kontrollera något på nytt.
+pub fn sync_list(app: &mut App, updating: Option<P>) {
+    let t = target(app);
+    let slots = slots_for_target(app, t.as_ref());
+    show_rows(app, t.as_ref(), &slots, Vec::new(), updating);
+}
+
+/// När Settings öppnas: kontrollera på nytt om listan saknas eller inte längre stämmer.
+pub fn settings_opened(app: &mut App) {
+    let t = target(app);
+    let slots = slots_for_target(app, t.as_ref());
+    if app.window.get_cli_rows().row_count() == 0
+        || app.cli_target != t.map(|t| t.name)
+        || !slots.iter().map(AccountSlot::key).eq(app.cli_slots.clone())
+    {
+        refresh(app, None);
+    }
+}
+
 pub fn refresh(app: &mut App, installing: Option<P>) {
     if app.window.get_agent_busy() {
+        // Listan ska ändå visa allt tillagt. Det pågående jobbet kontrollerar resten sen.
+        sync_list(app, None);
         return;
     }
     let t = target(app);
     let slots = slots_for_target(app, t.as_ref());
-    app.cli_slots = slots
-        .iter()
-        .map(|s| (s.provider, s.account_id.clone()))
-        .collect();
+    show_rows(app, t.as_ref(), &slots, Vec::new(), installing);
     let w = &app.window;
-    w.set_agent_busy(true);
     w.set_needs_node(false);
+    if slots.is_empty() {
+        w.set_agent_message("".into());
+        return;
+    }
+    w.set_agent_busy(true);
     w.set_agent_message(installing.map_or_else(
-        || "Checking agents…".into(),
+        || CHECKING.into(),
         |p| format!("Getting the latest {}…", p.label()).into(),
     ));
-    w.set_cli_rows(Default::default());
     std::thread::spawn(move || {
         let message = installing
             .map(|p| match install(p, t.as_ref()) {
@@ -355,14 +449,22 @@ pub fn refresh(app: &mut App, installing: Option<P>) {
                 return;
             }
             w.set_needs_node(message.contains("https://nodejs.org"));
-            w.set_agent_message(message.into());
-            w.set_cli_rows(ModelRc::new(VecModel::from(
-                slots
-                    .iter()
-                    .zip(results)
-                    .map(|(s, r)| row(s, r, default_agy_email.as_deref(), is_local))
-                    .collect::<Vec<_>>(),
-            )));
+            // Ett meddelande som kommit under kontrollen (t.ex. "added") får stå kvar.
+            if !message.is_empty() || w.get_agent_message() == CHECKING {
+                w.set_agent_message(message.into());
+            }
+            let done: Vec<(SlotKey, CliRow)> = slots
+                .iter()
+                .zip(results)
+                .map(|(s, r)| (s.key(), row(s, r, default_agy_email.as_deref(), is_local)))
+                .collect();
+            // Något kan ha lagts till under tiden.
+            let now = slots_for_target(a, t.as_ref());
+            let unchecked = now.iter().any(|s| !done.iter().any(|(k, _)| *k == s.key()));
+            show_rows(a, t.as_ref(), &now, done, None);
+            if unchecked {
+                refresh(a, None);
+            }
         });
     });
 }
@@ -540,41 +642,95 @@ pub fn logout(a: &mut App, i: i32) {
     });
 }
 
-pub fn add_account(a: &mut App, enabled_index: i32, label: &str) {
-    let enabled = a.config.enabled_providers();
-    let Some(&p) = enabled.get(enabled_index.max(0) as usize) else {
+/// Leverantörer som har chattar med innehåll.
+fn providers_in_use(a: &App) -> Vec<P> {
+    a.sessions()
+        .iter()
+        .filter(|s| a.store.messages(s.id).is_ok_and(|m| !m.is_empty()))
+        .map(|s| s.leader)
+        .collect()
+}
+
+/// Flyttar tomma chattar från leverantörer som inte lagts till till `p`.
+fn move_empty_chats(a: &mut App, p: P) {
+    let empty: Vec<uuid::Uuid> = a
+        .sessions()
+        .iter()
+        .filter(|s| {
+            !a.config.is_provider_enabled(s.leader)
+                && s.conversation_id.is_none()
+                && a.store.messages(s.id).is_ok_and(|m| m.is_empty())
+        })
+        .map(|s| s.id)
+        .collect();
+    for id in empty {
+        a.update_session(id, |s| {
+            s.leader = p;
+            s.account = None;
+            s.model = None;
+            s.effort = None;
+        });
+    }
+}
+
+/// `provider_index` är platsen i `Provider::ALL`, alltså selecten i Settings.
+pub fn add_account(a: &mut App, provider_index: i32, label: &str) {
+    let Some(&p) = P::ALL.get(provider_index.max(0) as usize) else {
         return;
     };
-    let label = label.trim();
-    if label.is_empty() {
-        a.window
-            .set_agent_message("Enter a name for the subscription (e.g. Work).".into());
-        return;
-    }
     let target_name = target(a).map(|t| t.name);
-    let id = sc_core::config::make_account_id(p, label, &a.config.accounts);
-    if target_name.is_none()
-        && let Some(dir) = sc_core::config::account_dir(&sc_core::data_dir(), p, &id)
+    let first = a.config.awaiting_first_provider;
+    let in_use = if first {
+        providers_in_use(a)
+    } else {
+        Vec::new()
+    };
+    let mut c = a.config.clone();
+    let added = match c.add_subscription(p, label, target_name.clone(), &in_use) {
+        Ok(added) => added,
+        Err(e) => {
+            a.window.set_agent_message(e.into());
+            return;
+        }
+    };
+    if let Added::Extra(id) = &added
+        && target_name.is_none()
+        && let Some(dir) = sc_core::config::account_dir(&sc_core::data_dir(), p, id)
     {
         let _ = sc_core::private::create_dir(&dir);
     }
-    a.config.accounts.push(AgentAccount {
-        id,
-        provider: p,
-        label: label.to_string(),
-        target: target_name,
-    });
-    if let Err(e) = sc_core::config::save(&a.config) {
+    if let Err(e) = sc_core::config::save(&c) {
         a.window
             .set_agent_message(format!("Could not save config: {e}").into());
         return;
     }
+    a.config = c;
     a.window.set_new_account_name("".into());
-    a.refresh_account_choices();
-    a.show_toolbar();
-    a.window
-        .set_agent_message("Subscription added. Click Log in next to it to sign in.".into());
+    let msg = match added {
+        Added::Default => {
+            if first {
+                move_empty_chats(a, p);
+            }
+            provider_added(a, p);
+            format!("{} added.", p.label())
+        }
+        Added::Extra(_) => {
+            a.refresh_provider_lists();
+            a.show_toolbar();
+            "Subscription added. Click Log in next to it to sign in.".into()
+        }
+    };
     refresh(a, None);
+    a.window.set_agent_message(msg.into());
+}
+
+/// Det som behöver veta att en leverantör har kommit till.
+fn provider_added(a: &mut App, p: P) {
+    a.refresh_provider_lists();
+    a.show_toolbar();
+    crate::remote::refresh_relay(a);
+    crate::usage::show(a);
+    fetch_models(vec![p]);
 }
 
 pub fn remove_account(a: &mut App, i: i32) {
@@ -599,6 +755,7 @@ pub fn remove_account(a: &mut App, i: i32) {
     }
     a.refresh_account_choices();
     a.show_toolbar();
+    sync_list(a, None);
     a.window.set_agent_busy(true);
     a.window.set_agent_message("Removing subscription…".into());
     std::thread::spawn(move || {
@@ -638,6 +795,7 @@ pub fn disable_provider(a: &mut App, provider_index: i32) {
     if !c.disabled_providers.contains(&p) {
         c.disabled_providers.push(p);
     }
+    c.default_names.remove(p.id());
     let remaining = c.enabled_providers();
     if crate::app::default_leader(&c) == p
         && let Some(&first) = remaining.first()
@@ -655,12 +813,12 @@ pub fn disable_provider(a: &mut App, provider_index: i32) {
     crate::remote::refresh_relay(a);
     crate::usage::show(a);
     let msg = format!(
-        "{} removed. You can add it back anytime from the agent menu.",
+        "{} removed. You can add it back anytime here or from the agent menu.",
         p.label()
     );
-    a.window.set_agent_message(msg.clone().into());
-    a.status(msg);
+    a.status(msg.clone());
     refresh(a, None);
+    a.window.set_agent_message(msg.into());
 }
 
 pub fn enable_provider(a: &mut App, p: P) {
@@ -674,17 +832,13 @@ pub fn enable_provider(a: &mut App, p: P) {
         return;
     }
     a.config = c;
-    a.refresh_provider_lists();
-    a.show_toolbar();
-    crate::remote::refresh_relay(a);
-    crate::usage::show(a);
-    fetch_models(vec![p]);
+    provider_added(a, p);
     let msg = format!("{} added back.", p.label());
-    a.window.set_agent_message(msg.clone().into());
-    a.status(msg);
+    a.status(msg.clone());
     if a.window.get_settings_open() {
         refresh(a, None);
     }
+    a.window.set_agent_message(msg.into());
 }
 
 pub fn fetch_models(enabled: Vec<P>) {
@@ -812,5 +966,40 @@ mod tests {
         );
         assert_eq!(ok.detail, "Installed v1.2");
         assert!(ok.logout);
+    }
+    #[test]
+    fn the_list_stays_complete_while_updating() {
+        let slot = |p: P, id: Option<&str>| AccountSlot {
+            provider: p,
+            account_id: id.map(str::to_string),
+            label: p.label().into(),
+            removable: id.is_some(),
+            can_disable: id.is_none(),
+        };
+        let slots = [
+            slot(P::Claude, None),
+            slot(P::Codex, None),
+            slot(P::Claude, Some("work")),
+        ];
+        let known: Vec<(SlotKey, CliRow)> = slots[..2]
+            .iter()
+            .map(|s| {
+                let done = Ok((Some("1.0".into()), true, None));
+                (s.key(), row(s, done, None, true))
+            })
+            .collect();
+        let rows = list_rows(&slots, &known, Some(P::Codex));
+        let shown: Vec<(&str, bool)> = rows.iter().map(|r| (r.detail.as_str(), r.busy)).collect();
+        assert_eq!(
+            shown,
+            [
+                ("Installed v1.0", false),
+                ("Updating…", true),
+                ("Checking…", true)
+            ]
+        );
+        assert!(rows[1].ok, "the buttons stay while updating");
+        // En borttagen post försvinner, resten står kvar.
+        assert_eq!(list_rows(&slots[1..], &known, None).len(), 2);
     }
 }

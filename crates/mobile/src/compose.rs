@@ -1,6 +1,7 @@
 //! En ny chat som utkast, och raden vid textfältet med agent, modell, nivå och läge.
 
 use super::*;
+use sc_core::composer::CONTINUE_PROMPT;
 use sc_core::wakeup::format_clock;
 use sc_core::{
     RunMode, models,
@@ -1125,6 +1126,21 @@ impl App {
         Ok(())
     }
 
+    /// Continue-knappen: en kort uppmaning, skickad den vanliga vägen.
+    pub(super) fn continue_chat(&mut self, w: &Phone) -> Result<()> {
+        let idle = !self.drafting
+            && w.get_draft().is_empty()
+            && self.pending_images.is_empty()
+            && !w.get_running()
+            && w.get_waiting_helpers() == 0
+            && !w.get_plan_strip()
+            && self.chat.as_ref().is_some_and(Chat::can_continue);
+        if !idle {
+            return Ok(());
+        }
+        self.send_text(w, CONTINUE_PROMPT.into())
+    }
+
     pub(super) fn carry_out_plan(&mut self, w: &Phone) -> Result<()> {
         if !w.get_online() || !w.get_plan_strip() || self.sending_state.is_some() {
             return Ok(());
@@ -1206,6 +1222,71 @@ mod tests {
         a.poll(&w);
         assert!(!w.get_vm_update_supported());
         assert_eq!(w.get_vm_update_label(), sc_core::protocol::OLD_VM_UPDATE);
+    }
+
+    #[test]
+    fn continue_sends_from_an_idle_chat_with_an_empty_field() {
+        use sc_core::AgentEvent as E;
+        let (w, mut a, mut rx, _dir) = setup();
+        let vm = session("/repo", 0, "", false);
+        let id = vm.session_id;
+        a.daemon = vec![vm.clone()];
+        a.render(&w);
+        a.open(&w, Chat::new(vm, None, None));
+        sent(&mut rx);
+        let prompts = |msgs: Vec<ClientMsg>| -> Vec<String> {
+            msgs.into_iter()
+                .filter_map(|m| match m {
+                    ClientMsg::Start { run } => Some(run.prompt),
+                    ClientMsg::ComputerSend { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        // En ny chat har inget att fortsätta.
+        assert!(!w.get_can_continue());
+        a.continue_chat(&w).unwrap();
+        assert!(prompts(sent(&mut rx)).is_empty());
+
+        // Användaren stoppade en tur.
+        let c = a.chat.as_mut().unwrap();
+        c.apply(ServerMsg::Event {
+            at: 0,
+            session_id: id,
+            seq: 1,
+            event: E::User {
+                during_work: false,
+                text: "Fix it".into(),
+            },
+        });
+        show_chat(&w, c);
+        assert!(!w.get_can_continue(), "the agent is working");
+        c.apply(ServerMsg::Done {
+            at: 0,
+            session_id: id,
+            seq: 2,
+            status: sc_core::RunStatus::Cancelled,
+        });
+        show_chat(&w, c);
+        assert!(w.get_can_continue());
+        w.set_draft("Something else".into());
+        a.continue_chat(&w).unwrap();
+        assert!(prompts(sent(&mut rx)).is_empty(), "the field is not empty");
+        w.set_draft("".into());
+        a.continue_chat(&w).unwrap();
+        assert_eq!(prompts(sent(&mut rx)), [CONTINUE_PROMPT]);
+        a.continue_chat(&w).unwrap();
+        assert!(prompts(sent(&mut rx)).is_empty(), "already sending");
+
+        // En chatt på en dator går samma väg som ett vanligt meddelande.
+        a.sending_state = None;
+        w.set_running(false);
+        a.computers.current = Some(Uuid::new_v4());
+        a.continue_chat(&w).unwrap();
+        assert!(matches!(
+            &sent(&mut rx)[..],
+            [ClientMsg::ComputerSend { text, .. }, ..] if text == CONTINUE_PROMPT
+        ));
     }
 
     fn computer(id: Uuid, can_configure: bool) -> ComputerInfo {
