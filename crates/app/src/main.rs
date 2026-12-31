@@ -111,6 +111,9 @@ fn main() -> anyhow::Result<()> {
     window.invoke_set_theme(app::theme_index(&config));
     wire(&window);
     let mut app = App::new(window.clone_strong(), store, config);
+    voice::set_language(app.config.voice_language);
+    // Bara den riktiga appen hämtar röstmodellen på egen hand.
+    voice::start_background_downloads();
     // Bara den riktiga appen får mäta och rensa den delade byggcachen.
     app.build_cache.root = sc_adapters::shared_target_root();
     if let Some(e) = config_error {

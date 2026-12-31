@@ -49,6 +49,49 @@ pub struct Config {
     /// Namn som användaren gett leverantörens vanliga inloggning, med `Provider::id` som nyckel.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub default_names: std::collections::BTreeMap<String, String>,
+    /// Språk för röstinmatningen.
+    #[serde(skip_serializing_if = "VoiceLanguage::is_auto")]
+    pub voice_language: VoiceLanguage,
+}
+
+/// Language for voice input. Unknown values read as `Auto`, so a newer file still loads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "&'static str")]
+pub enum VoiceLanguage {
+    #[default]
+    Auto,
+    Swedish,
+    English,
+}
+
+impl VoiceLanguage {
+    pub fn id(self) -> &'static str {
+        match self {
+            VoiceLanguage::Auto => "auto",
+            VoiceLanguage::Swedish => "sv",
+            VoiceLanguage::English => "en",
+        }
+    }
+
+    pub fn is_auto(&self) -> bool {
+        *self == VoiceLanguage::Auto
+    }
+}
+
+impl From<String> for VoiceLanguage {
+    fn from(id: String) -> Self {
+        match id.as_str() {
+            "sv" => VoiceLanguage::Swedish,
+            "en" => VoiceLanguage::English,
+            _ => VoiceLanguage::Auto,
+        }
+    }
+}
+
+impl From<VoiceLanguage> for &'static str {
+    fn from(language: VoiceLanguage) -> Self {
+        language.id()
+    }
 }
 
 /// An additional subscription/login profile for a provider, stored in an isolated directory.
@@ -341,6 +384,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_language_defaults_to_auto_and_round_trips() {
+        assert_eq!(parse("").unwrap().voice_language, VoiceLanguage::Auto);
+        let c = parse("voice_language = 'sv'").unwrap();
+        assert_eq!(c.voice_language, VoiceLanguage::Swedish);
+        assert_eq!(parse(&toml::to_string(&c).unwrap()).unwrap(), c);
+        // A value from a newer version must not break the whole file.
+        let c = parse("voice_language = 'fi'").unwrap();
+        assert_eq!(c.voice_language, VoiceLanguage::Auto);
+        assert!(!toml::to_string(&c).unwrap().contains("voice_language"));
+    }
 
     #[test]
     fn targets_parse_with_defaults() {

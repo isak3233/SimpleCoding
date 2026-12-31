@@ -5861,6 +5861,7 @@ dependencies = [
  "sc-store",
  "serde",
  "serde_json",
+ "sha2",
  "sherpa-onnx",
  "simplecoding-daemon",
  "simplecoding-mcp",

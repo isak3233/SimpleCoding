@@ -1634,6 +1634,20 @@ impl App {
         }
     }
 
+    /// Saves and applies the voice input language.
+    #[allow(dead_code)] // For the voice section in Settings.
+    pub fn set_voice_language(&mut self, language: sc_core::config::VoiceLanguage) {
+        let mut c = self.config.clone();
+        c.voice_language = language;
+        match sc_core::config::save(&c) {
+            Ok(()) => {
+                self.config = c;
+                crate::voice::set_language(language);
+            }
+            Err(e) => self.status(format!("Could not save the voice language: {e:#}")),
+        }
+    }
+
     pub fn toggle_voice(&mut self) {
         if let Some(rec) = self.voice_rec.take() {
             let voice_gen = self.voice_gen;
