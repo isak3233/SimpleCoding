@@ -1135,12 +1135,6 @@ export component Phone inherits Window {
     in-out property <string> draft;
     private property <bool> confirming;
 
-    in-out property <bool> summary-open;
-    in property <bool> summary-busy;
-    in property <string> summary-time;
-    in property <[MdBlock]> summary-blocks;
-    callback summarize();
-
     in property <bool> show-notes-buttons;
     in property <int> roadmap-open-count;
     in property <int> fixes-open-count;
@@ -1293,6 +1287,9 @@ export component Phone inherits Window {
     in property <bool> show-settings;
     callback scan(bool);
     callback camera-settings();
+    // 0 Swedish, 1 English, 2 Automatic.
+    in-out property <int> voice-language: 2;
+    callback pick-voice-language(int);
     in property <bool> push-available;
     in-out property <bool> push-on;
     in-out property <bool> push-approval;
@@ -1384,7 +1381,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.confirm-delete { root.delete-cancelled(); } else if root.branch-sheet-open { root.branch-sheet-open = false; } else if root.notes-open { root.notes-open = false; } else if root.summary-open { root.summary-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if Rules.confirm-delete { Rules.confirm-delete = false; } else if Rules.confirm-discard { Rules.confirm-discard = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.confirm-delete { root.delete-cancelled(); } else if root.branch-sheet-open { root.branch-sheet-open = false; } else if root.notes-open { root.notes-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if Rules.confirm-delete { Rules.confirm-delete = false; } else if Rules.confirm-discard { Rules.confirm-discard = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -2733,6 +2730,16 @@ export component Phone inherits Window {
                         if root.push-status != "": Hint { text: root.push-status; wrap: word-wrap; }
                         Action { caption: "Send test"; enabled: root.push-on && root.online; tapped => { root.push-test(); } }
                     }
+                    VerticalLayout {
+                        spacing: 6px;
+                        Label { text: "Voice input language"; font-size: 14px; font-weight: 700; }
+                        Segments {
+                            name: "Voice input language";
+                            items: ["Swedish", "English", "Automatic"];
+                            current: root.voice-language;
+                            picked(i) => { root.pick-voice-language(i); }
+                        }
+                    }
                     Hint { text: "Paired VM"; }
                     Label { text: root.vm; }
                     Action { caption: root.confirming ? "Confirm forget pairing" : "Forget pairing"; danger: true; tapped => {
@@ -3544,59 +3551,6 @@ export component Phone inherits Window {
                 }
             }
         }
-        if root.summary-open && root.page == 3: Rectangle {
-            background: #0008;
-            TouchArea { clicked => { root.summary-open = false; } }
-            Rectangle {
-                x: 12px + root.safe-area-insets.left;
-                width: parent.width - self.x - 12px - root.safe-area-insets.right;
-                height: min(summary-body.preferred-height + 166px, parent.height - 60px - root.safe-area-insets.top - root.safe-area-insets.bottom);
-                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
-                background: Theme.card;
-                border-radius: 22px;
-                TouchArea {}
-                VerticalLayout {
-                    padding: 18px; spacing: 14px;
-                    HorizontalLayout {
-                        height: 48px;
-                        Label { text: "Summary"; font-size: 22px; font-weight: 700; horizontal-stretch: 1; }
-                        IconButton {
-                            icon: @image-url("icons/x.svg"); label: "Close";
-                            tapped => { root.summary-open = false; }
-                        }
-                    }
-                    Flickable {
-                        content-width: self.width;
-                        content-height: summary-body.height;
-                        summary-body := VerticalLayout {
-                            width: parent.width;
-                            height: self.preferred-height;
-                            spacing: 10px;
-                            if root.summary-blocks.length == 0: Hint {
-                                text: root.summary-busy ? "Reviewing recent activity…" : root.online ? "Tap Refresh to try again." : "Connect to the VM to summarize.";
-                            }
-                            for b in root.summary-blocks: MdBlockView { block: b; }
-                        }
-                    }
-                    HorizontalLayout {
-                        height: 50px; spacing: 8px;
-                        Hint {
-                            horizontal-stretch: 1;
-                            text: root.summary-busy ? "Summarizing…" : root.summary-time;
-                            color: root.summary-busy ? Theme.accent : Theme.muted;
-                        }
-                        Action {
-                            width: root.summary-busy ? 148px : 102px;
-                            caption: root.summary-busy ? "Summarizing…" : "Refresh";
-                            primary: true;
-                            busy: root.summary-busy;
-                            enabled: root.online && !root.summary-busy;
-                            tapped => { root.summarize(); }
-                        }
-                    }
-                }
-            }
-        }
         if root.cfg-open && root.page == 3: Scrim {
             dismissed => { root.custom-model(); root.cfg-open = false; }
             private property <length> bottom: max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
@@ -3815,13 +3769,6 @@ export component Phone inherits Window {
                         text: root.sheet-title;
                         font-size: 18px;
                         font-weight: 700;
-                    }
-                    if root.page == 3 && root.computer == "" && root.readonly == "": Action {
-                        caption: root.summary-busy ? "Summarizing…" : "Summarize";
-                        tapped => {
-                            root.sheet-open = false;
-                            root.summarize();
-                        }
                     }
                     Action {
                         caption: root.sheet-archived ? "Unarchive" : "Archive";

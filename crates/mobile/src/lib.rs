@@ -19,7 +19,6 @@ mod qr;
 mod render;
 mod rules;
 mod side;
-mod summary;
 mod sync;
 mod update;
 mod usage;
@@ -81,8 +80,6 @@ struct Settings {
     #[serde(default)]
     sides: HashMap<Uuid, side::Side>,
     #[serde(default)]
-    summaries: HashMap<Uuid, summary::Saved>,
-    #[serde(default)]
     leaders: HashMap<Uuid, bool>,
     #[serde(default)]
     session_workflows: HashMap<Uuid, Option<String>>,
@@ -108,6 +105,8 @@ struct Settings {
     vm_defaults: HashMap<Provider, (Option<String>, Option<String>)>,
     #[serde(default)]
     push: push::Prefs,
+    #[serde(default)]
+    voice_language: media::VoiceLanguage,
 }
 impl Settings {
     /// Migrates legacy `leaders[id]` entries into `session_workflows`.
@@ -120,6 +119,15 @@ impl Settings {
             }
         }
         changed
+    }
+
+    /// Forgets everything that belongs to the VM. The phone's own choices stay.
+    fn forget_vm(&mut self) {
+        *self = Settings {
+            push: std::mem::take(&mut self.push),
+            voice_language: self.voice_language,
+            ..Default::default()
+        };
     }
 
     fn workflow_for(&self, session_id: Uuid) -> Option<String> {
@@ -816,7 +824,6 @@ struct App {
     sessions: Vec<SessionInfo>,
     chat: Option<Chat>,
     readonly_chat: Option<Chat>,
-    summary_runs: HashMap<Uuid, String>,
     tasks: HashMap<Uuid, Vec<sc_core::Task>>,
     list_helpers: helpers::ListHelpers,
     daemon_task_subs: HashSet<Uuid>,
@@ -882,7 +889,6 @@ impl App {
             sessions: vec![],
             chat: None,
             readonly_chat: None,
-            summary_runs: Default::default(),
             tasks: Default::default(),
             list_helpers: Default::default(),
             daemon_task_subs: Default::default(),
@@ -1339,7 +1345,6 @@ impl App {
         w.set_chat_can_archive(false);
         w.set_sending(false);
         self.sending_state = None;
-        w.set_summary_open(false);
         w.set_notes_open(false);
         w.set_show_notes_buttons(false);
         w.set_git_is_repo(false);
@@ -1495,10 +1500,6 @@ impl App {
         if self.wf.is_ai_run(id) {
             self.wf_ai_event(w, msg);
             return Ok(());
-        }
-        let main = sc_core::summary::summary_id(id);
-        if self.summary_runs.contains_key(&main) {
-            return self.summary_event(w, main, msg);
         }
         let main = sc_core::side::side_id(id);
         let mut save = false;
@@ -1969,8 +1970,6 @@ impl App {
                     self.daemon_task_subs.clear();
                     self.computer_task_subs.clear();
                     self.disconnect_computers(w);
-                    self.summary_runs.clear();
-                    w.set_summary_busy(false);
                     self.usage_pending = None;
                     usage::stop(w);
                     self.sending_state = None;
@@ -2570,6 +2569,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
     w.window().set_size(slint::LogicalSize::new(412., 915.));
     let mut app = App::new(settings, path, tokio::runtime::Runtime::new()?);
     app.show_push(&w);
+    w.set_voice_language(app.settings.voice_language.index());
     if let Some(p) = app.settings.pairing.clone() {
         app.connect(&w, p);
         w.set_page(1);
@@ -2642,16 +2642,11 @@ pub fn run(dir: PathBuf) -> Result<()> {
     callback!(on_forget, |a, ui| {
         let cache = a.cache_path();
         a.push_leave();
-        // Valen för notiser följer telefonen, inte VM:en.
-        a.settings = Settings {
-            push: std::mem::take(&mut a.settings.push),
-            ..Default::default()
-        };
+        a.settings.forget_vm();
         a.tasks.clear();
         a.list_helpers.clear();
         a.daemon_task_subs.clear();
         a.computer_task_subs.clear();
-        a.summary_runs.clear();
         a.settings.save(&a.path)?;
         a.link = None;
         a.cache = Default::default();
@@ -2890,11 +2885,6 @@ pub fn run(dir: PathBuf) -> Result<()> {
             Err(e) => ui.set_folder_error(e.to_string().into()),
         }
     });
-    callback!(on_summarize, |a, ui| {
-        if a.computers.current.is_none() {
-            a.summarize(ui)?;
-        }
-    });
     callback!(on_open_notes_tab, |a, ui, tab| {
         a.notes_tab = if tab == 1 { 1 } else { 0 };
         ui.set_notes_open(true);
@@ -2971,13 +2961,18 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
         a.voice_prefix = Some(ui.get_draft().to_string());
         a.voice_committed.clear();
-        if let Err(e) = media::start_voice() {
+        if let Err(e) = media::start_voice(a.settings.voice_language) {
             a.voice_prefix = None;
             a.voice_committed.clear();
             ui.set_problem(e.into());
         } else {
             ui.set_voice_recording(true);
         }
+    });
+    callback!(on_pick_voice_language, |a, ui, index| {
+        a.settings.voice_language = media::VoiceLanguage::from_index(index);
+        ui.set_voice_language(a.settings.voice_language.index());
+        a.settings.save(&a.path)?;
     });
     callback!(on_new_standalone_vm_chat, |a, ui| {
         let place = compose::Place {
