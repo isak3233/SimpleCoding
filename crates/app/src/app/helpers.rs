@@ -1,11 +1,9 @@
-//! Hjälpagenter i sidopanelen (fäll ut en chat och se agenterna den startat) och
-//! "Summarize": en kort AI-sammanfattning av vad chatten gör och har gjort.
+//! Hjälpagenter i sidopanelen: fäll ut en chat och se agenterna den startat.
 
 use super::*;
 use sc_adapters::process::Permissions;
 use sc_core::Task;
 use sc_core::summary;
-pub use sc_core::summary::summary_id;
 use sc_mcp::host::{self, HelperTurn};
 use sc_store::TaskRequest;
 
@@ -226,15 +224,6 @@ impl ChatHelperExpansion {
     pub(crate) fn remove_chat(&mut self, chat: Uuid) {
         self.expanded.remove(&chat);
         self.collapsed.remove(&chat);
-    }
-}
-
-fn activity(i: &chat::Item) -> summary::Activity<'_> {
-    summary::Activity {
-        role: i.msg.role,
-        title: &i.msg.title,
-        body: &i.msg.body,
-        open: i.open,
     }
 }
 
@@ -1223,121 +1212,6 @@ impl App {
         w.set_notes_copy_text(shown.as_str().into());
         w.set_notes_blocks(ui::message_blocks(&shown).as_slice().into());
     }
-
-    // ---- Sammanfattning ----
-
-    pub fn summarize(&mut self) {
-        let Some(id) = self.current else { return };
-        let w = &self.window;
-        w.set_summary_open(true);
-        self.show_summary();
-        if self.summary_runs.contains_key(&id) {
-            return;
-        }
-        let Some(session) = self.session(id).cloned() else {
-            return;
-        };
-        let running = self.runs.contains_key(&id);
-        let tasks = self.store.tasks(id).unwrap_or_default();
-        let spec = match summary::run(
-            id,
-            &session.title,
-            session.leader,
-            &session.workdir,
-            self.transcript(id).items.iter().map(activity),
-            &tasks,
-            running,
-        ) {
-            Ok(spec) => spec,
-            Err(message) => {
-                self.summaries.insert(id, (message.into(), now_label()));
-                self.show_summary();
-                return;
-            }
-        };
-        match self.start_spec(&session.target, spec, false) {
-            Ok(ctl) => {
-                self.summary_runs.insert(
-                    id,
-                    SideRun {
-                        ctl,
-                        text: String::new(),
-                        denied: false,
-                        command: false,
-                    },
-                );
-            }
-            Err(e) => {
-                self.summaries
-                    .insert(id, (format!("Could not summarize: {e}"), now_label()));
-            }
-        }
-        self.show_summary();
-    }
-
-    pub(crate) fn show_summary(&self) {
-        let w = &self.window;
-        let Some(id) = self.current else {
-            w.set_summary_open(false);
-            return;
-        };
-        w.set_summary_busy(self.summary_runs.contains_key(&id));
-        let (text, at) = self.summaries.get(&id).cloned().unwrap_or_default();
-        w.set_summary_blocks(ui::message_blocks(&text).as_slice().into());
-        w.set_summary_time(age(&at).into());
-    }
-
-    pub(crate) fn on_summary_output(&mut self, main: Uuid, out: RunOutput) {
-        match out {
-            RunOutput::Event(AgentEvent::Usage {
-                input_tokens,
-                output_tokens,
-                cost_usd,
-            }) => {
-                if let Some(s) = self.session(main) {
-                    let _ = self.store.add_usage(
-                        main,
-                        s.leader,
-                        "summary",
-                        input_tokens,
-                        output_tokens,
-                        cost_usd,
-                    );
-                }
-            }
-            RunOutput::Event(event) => {
-                if let Some(r) = self.summary_runs.get_mut(&main) {
-                    summary::apply(&mut r.text, &event);
-                }
-            }
-            RunOutput::Delivered(_) => {}
-            RunOutput::Exit(status) => {
-                let text = self
-                    .summary_runs
-                    .remove(&main)
-                    .map(|r| r.text)
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| format!("No summary ({}).", status.label()));
-                self.summaries.insert(main, (text, now_label()));
-                if self.current == Some(main) {
-                    self.show_summary();
-                }
-            }
-        }
-    }
-}
-
-/// "Updated 14:05" i lokal tid är svårt utan tidszonsbibliotek; visa hur länge sedan i stället.
-fn now_label() -> String {
-    format!("@{}", sc_core::now())
-}
-
-/// Text för när sammanfattningen gjordes.
-pub fn age(label: &str) -> String {
-    let Some(at) = label.strip_prefix('@').and_then(|s| s.parse::<i64>().ok()) else {
-        return String::new();
-    };
-    summary::age(at)
 }
 
 #[cfg(test)]
@@ -1361,46 +1235,6 @@ mod tests {
                 ("Tool".into(), "Shell cargo test".into()),
             ]
         );
-    }
-
-    #[test]
-    fn digest_mentions_helpers_and_ids_differ() {
-        let project = sc_core::Project::new("/p", sc_core::Target::Local);
-        let session = Session::new(&project, Provider::Claude);
-        let mut t = chat::Transcript::new(session.id);
-        t.add(Role::User, "", "Fix the login bug");
-        let task = sc_core::Task {
-            id: Uuid::new_v4(),
-            session_id: session.id,
-            provider: Provider::Codex,
-            model: None,
-            prompt: "Write tests".into(),
-            workdir: "/p".into(),
-            worktree: None,
-            status: RunStatus::Running,
-            result: String::new(),
-            log: "Tool: Shell cargo test\n".into(),
-            created_at: 0,
-            updated_at: 0,
-        };
-        let d = summary::run(
-            session.id,
-            &session.title,
-            session.leader,
-            &session.workdir,
-            t.items.iter().map(activity),
-            &[task],
-            true,
-        )
-        .unwrap()
-        .prompt;
-        assert!(d.contains("User: Fix the login bug"));
-        assert!(
-            d.contains("Codex (running): task \"Write tests\"; latest: Tool: Shell cargo test")
-        );
-        assert_ne!(summary_id(session.id), sc_core::side::side_id(session.id));
-        assert_eq!(age("x"), "");
-        assert_eq!(age(&now_label()), "Updated just now");
     }
 
     fn make_task(session_id: Uuid, prompt: &str, status: RunStatus) -> sc_core::Task {

@@ -712,7 +712,7 @@ fn provider_and_continue_views(
 }
 
 /// Mitten på knappen längst ner till höger i fönstret 1160 × 900.
-const CONTINUE_AT: (f32, f32) = (1090., 800.);
+const CONTINUE_AT: (f32, f32) = (1071., 787.);
 
 /// Projekt på en VM med långt namn, och hjälpagenter under en chat.
 fn sidebar_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
@@ -825,6 +825,149 @@ fn sender_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>
 
 /// Git-panelen mot ett riktigt, tillfälligt repo med ändrade, nya, borttagna och
 /// omdöpta filer.
+/// The chat view: the message field with its choices, the chat menu, images and quota.
+fn chat_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let settle = || -> Result<()> {
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            w.window().take_snapshot()?;
+        }
+        Ok(())
+    };
+    let both = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            settle()?;
+            save(&format!("chat-{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    let click = |x: f32, y: f32| {
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        w.window().dispatch_event(WindowEvent::PointerExited);
+    };
+    let escape = || {
+        let text: slint::SharedString = slint::platform::Key::Escape.into();
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    let size = |width, height| w.window().set_size(PhysicalSize::new(width, height));
+
+    let project = Project::new("/demo/Webshop", Target::Local);
+    app.store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Faster product search".into();
+    chat.model = Some("claude-opus-5-6".into());
+    app.store.upsert_session(&chat)?;
+    let quota = |app: &mut App, five_hours: f64, week: f64| {
+        let window = |name: &str, used, hours: i64| sc_core::LimitWindow {
+            name: name.into(),
+            used_percent: used,
+            resets_at: Some(sc_core::now() + hours * 3600),
+        };
+        let windows = vec![window("5 hours", five_hours, 2), window("Week", week, 80)];
+        crate::usage::save_limits(app, Provider::Claude, &Target::Local, None, windows);
+    };
+    quota(app, 23.0, 41.0);
+    app.reload();
+    app.select_chat(chat.id);
+    let transcript = app.transcript(chat.id);
+    transcript.add(Role::User, "", "Why is the product search slow?");
+    transcript.add(
+        Role::Assistant,
+        "",
+        "The search reads **every product** for each request. An index on the name column \
+         makes it fast:\n\n```sql\nCREATE INDEX products_name ON products (name);\n```",
+    );
+    app.select_chat(chat.id);
+    size(1160, 900);
+    both("idle")?;
+    size(960, 640);
+    both("smallest")?;
+    w.set_running(true);
+    w.invoke_set_input_text("Also add a test.".into());
+    both("smallest-running")?;
+    size(1160, 900);
+    both("running")?;
+    w.set_running(false);
+    w.invoke_set_input_text("".into());
+
+    quota(app, 93.0, 82.0);
+    app.show_footer();
+    both("low-quota")?;
+    w.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(QUOTA_AT.0, QUOTA_AT.1),
+    });
+    slint::platform::update_timers_and_animations();
+    std::thread::sleep(std::time::Duration::from_millis(550));
+    both("quota-tooltip")?;
+    w.window().dispatch_event(WindowEvent::PointerExited);
+    quota(app, 23.0, 41.0);
+    app.show_footer();
+
+    let mut png = Vec::new();
+    for color in [[37, 99, 235, 255u8], [21, 128, 61, 255]] {
+        png.clear();
+        let pixels = color.repeat(64 * 48);
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            &pixels,
+            64,
+            48,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        let att = sc_core::attachments::encode_png_attachment("demo.png", &png)
+            .map_err(anyhow::Error::msg)?;
+        app.add_pending_image(att);
+    }
+    app.status("");
+    w.set_drag_hover(true);
+    both("drop-images")?;
+    w.set_drag_hover(false);
+    both("images")?;
+    app.remove_pending_image(0);
+    app.remove_pending_image(0);
+
+    for (name, at) in [
+        ("more-menu", MORE_AT),
+        ("agent-menu", AGENT_AT),
+        ("model-menu", MODEL_AT),
+    ] {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            settle()?;
+            click(at.0, at.1);
+            settle()?;
+            save(&format!("chat-{name}-{theme}.png"))?;
+            escape();
+        }
+    }
+
+    let fresh = Session::new(&project, Provider::Claude);
+    app.store.upsert_session(&fresh)?;
+    app.reload();
+    app.select_chat(fresh.id);
+    w.set_yolo(true);
+    both("full-access")?;
+    w.set_yolo(false);
+    both("empty")?;
+    app.delete_project(project.id);
+    Ok(())
+}
+
+/// Controls of the chat view in a 1160 × 900 window.
+const QUOTA_AT: (f32, f32) = (960., 872.);
+const MORE_AT: (f32, f32) = (1127., 32.);
+const AGENT_AT: (f32, f32) = (725., 787.);
+const MODEL_AT: (f32, f32) = (822., 787.);
+
 fn git_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     let repo = tempfile::tempdir()?;
     let dir = repo.path();
@@ -1284,7 +1427,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.select_chat(other_id);
     w.window().set_size(PhysicalSize::new(960, 640));
     save("model-toolbar.png")?;
-    let position = slint::LogicalPosition::new(530., 77.);
+    let position = slint::LogicalPosition::new(645., 527.);
     let button = PointerEventButton::Left;
     w.window()
         .dispatch_event(WindowEvent::PointerPressed { position, button });
@@ -1292,7 +1435,7 @@ pub fn run(dir: &Path) -> Result<()> {
         .dispatch_event(WindowEvent::PointerReleased { position, button });
     save("model-picker.png")?;
     w.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: slint::LogicalPosition::new(530., 150.),
+        position: slint::LogicalPosition::new(600., 400.),
         delta_x: 0.,
         delta_y: -800.,
     });
@@ -1334,7 +1477,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.select_chat(id);
     w.window()
         .dispatch_event(slint::platform::WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(1010., 75.),
+            position: slint::LogicalPosition::new(1127., 32.),
         });
     slint::platform::update_timers_and_animations();
     std::thread::sleep(std::time::Duration::from_millis(550));
@@ -1365,7 +1508,9 @@ pub fn run(dir: &Path) -> Result<()> {
     // v0.4: frågeflöde, kommandoförslag, sidfot, varning, användning, arkiv.
     w.set_context_label("Context 45k / 1.0M (4%)".into());
     w.set_context_percent(0.045);
-    w.set_limits_label("5h 31% · Week 32%".into());
+    w.set_quota_meters(slint::ModelRc::new(slint::VecModel::from(
+        crate::usage::meters(None, 0),
+    )));
     sidebar_views(&mut app, &w, &save)?;
     app.select_chat(id);
     let mut question = QuestionView {
@@ -1568,17 +1713,6 @@ pub fn run(dir: &Path) -> Result<()> {
     w.window().set_size(PhysicalSize::new(1160, 900));
     w.invoke_set_dark(false);
     app.back_to_parent();
-    w.set_summary_open(true);
-    w.set_summary_time("Updated just now".into());
-    w.set_summary_blocks(
-        crate::ui::blocks(
-            "**Goal**\n- Show a default title for unnamed chats.\n\n**Done**\n- Changed `src/chat.rs` to use \"New chat\".\n- A Claude helper added and ran the tests; both pass.\n\n**Now**\n- Idle, waiting for your next message.\n\n**Next / blocked**\n- Quota for Codex is exhausted until 14:00.",
-        )
-        .as_slice()
-        .into(),
-    );
-    save("summary.png")?;
-    w.set_summary_open(false);
     w.set_update_state("".into());
     app.archive_chat(other_id, true);
     app.toggle_archived();
@@ -2494,6 +2628,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.select_chat(id);
 
     sender_views(&mut app, &w, &save)?;
+    chat_views(&mut app, &w, &save)?;
     git_views(&mut app, &w, &save)?;
     actions_views(&mut app, &w, &save)?;
     app.select_chat(id);
@@ -4310,6 +4445,23 @@ fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
     assert_eq!(w.invoke_input_text().as_str(), "");
     assert!((w.invoke_input_height() - one_line).abs() <= 0.5);
     assert!(w.invoke_input_scroll_y().abs() <= 0.5);
+
+    // Ctrl+V offers the clipboard's image to the app; without one the field takes the key.
+    let asked = Rc::new(std::cell::Cell::new(0));
+    let seen = asked.clone();
+    w.on_paste_clipboard(move || {
+        seen.set(seen.get() + 1);
+        true
+    });
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    press("v".into())?;
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    assert_eq!(asked.get(), 1);
+    assert_eq!(w.invoke_input_text().as_str(), "");
 
     // Saving settings stores the notification choices.
     app.open_settings();

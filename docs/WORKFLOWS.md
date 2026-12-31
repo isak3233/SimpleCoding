@@ -3,7 +3,7 @@
 ## Workflows
 
 A workflow is a short Markdown file that says how the agent should work. You choose it per chat in
-the *Workflow: …* list (or `/workflow <name>`), and it applies from the next message.
+the workflow list under the message field (or `/workflow <name>`), and it applies from the next message.
 
 The files are here:
 
@@ -118,7 +118,6 @@ of the work. This is how it goes today:
    Stop kills the leader and all helper agents.
 7. **You see everything:** each delegated task becomes a card in the chat, and the chat can be expanded in
    the sidebar. Click a helper agent to see its text, tools, errors and result live.
-   **Summarize** summarizes what the leader and the helper agents are doing.
 
 Current limitations:
 

@@ -2,7 +2,7 @@
 //! chat, och panelen "Usage" (Ctrl+U eller /usage).
 
 use crate::app::{App, post};
-use crate::{LimitBar, TokenRow, UsageRow, vm_setup};
+use crate::{LimitBar, QuotaMeter, TokenRow, UsageRow, vm_setup};
 use sc_adapters::{
     parse,
     usage::{self as adapter_usage, Reading},
@@ -117,17 +117,48 @@ pub fn context_label(used: u64, window: u64) -> String {
     }
 }
 
-/// T.ex. "5h 31% · Week 32%" för sidfoten.
-pub fn short_limits(windows: &[LimitWindow]) -> String {
-    windows
-        .iter()
-        .take(3)
-        .map(|w| {
-            let name = w.name.replace("5 hours", "5h");
-            format!("{name} {:.0}%", w.used_percent)
+/// The bars by the message field: what is left of the 5 hour and weekly quota. Antigravity
+/// has one window per model group; the group with the least left is shown.
+pub fn meters(saved: Option<&Saved>, now_ms: i64) -> Vec<QuotaMeter> {
+    let now = now_ms / 1000;
+    [("5 h", "5 hours"), ("Week", "Week")]
+        .map(|(name, window)| {
+            let found = saved
+                .into_iter()
+                .flat_map(|s| &s.windows)
+                .filter(|w| crate::overview::general(w))
+                .filter(|w| w.name.rsplit(" · ").next() == Some(window))
+                // A window that has reset since it was read says nothing about the new one.
+                .filter(|w| w.resets_at.is_none_or(|at| at > now))
+                .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
+            let Some(w) = found else {
+                return QuotaMeter {
+                    name: name.into(),
+                    left: -1.0,
+                    label: "unknown".into(),
+                    hint: format!("{window} quota: unknown. Click to open Usage.").into(),
+                };
+            };
+            let left = (100.0 - w.used_percent).clamp(0.0, 100.0);
+            let exact = (left * 10.0).round() / 10.0;
+            let mut hint = format!("{}: {exact}% left", w.name);
+            if let Some(at) = w.resets_at {
+                let wait = crate::overview::duration(at - now);
+                hint.push_str(&format!(" · resets in {wait}"));
+            }
+            let age = saved.map_or(0, |s| (now_ms - s.at) / 1000);
+            if age > 3600 {
+                let age = crate::overview::duration(age);
+                hint.push_str(&format!(" · read {age} ago"));
+            }
+            QuotaMeter {
+                name: name.into(),
+                left: (left / 100.0) as f32,
+                label: format!("{left:.0}%").into(),
+                hint: hint.into(),
+            }
         })
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .into()
 }
 
 fn ago(ms: i64) -> String {
@@ -935,22 +966,50 @@ esac"#,
         assert_eq!(context_label(45_000, 1_000_000), "Context 45k / 1.0M (4%)");
         assert_eq!(context_label(45_000, 0), "Context 45k");
         assert_eq!(context_label(0, 0), "");
-        let w = [
-            LimitWindow {
-                name: "5 hours".into(),
-                used_percent: 31.2,
-                resets_at: None,
-            },
-            LimitWindow {
-                name: "Week".into(),
-                used_percent: 32.0,
-                resets_at: None,
-            },
-        ];
-        assert_eq!(short_limits(&w), "5h 31% · Week 32%");
         assert_eq!(
             resets(Some(sc_core::now() + 3 * 3600 + 120)),
             "resets in 3h 2m"
         );
+    }
+
+    #[test]
+    fn meters_show_what_is_left_and_when_it_resets() {
+        let now = 1_000_000_000;
+        let window = |name: &str, used: f64, resets_in: Option<i64>| LimitWindow {
+            name: name.into(),
+            used_percent: used,
+            resets_at: resets_in.map(|s| now / 1000 + s),
+        };
+        let saved = Saved {
+            windows: vec![
+                window("5 hours", 31.25, Some(7200)),
+                window("Week", 92.0, None),
+                window("Week (Opus)", 100.0, None),
+            ],
+            at: now,
+        };
+        let m = meters(Some(&saved), now);
+        assert_eq!((m[0].name.as_str(), m[0].label.as_str()), ("5 h", "69%"));
+        assert_eq!(m[0].hint.as_str(), "5 hours: 68.8% left · resets in 2 h");
+        // A model's own window does not count.
+        assert_eq!((m[1].label.as_str(), m[1].left), ("8%", 0.08));
+
+        // The group with the least left; an old reading says when it was made.
+        let saved = Saved {
+            windows: vec![
+                window("Gemini · Week", 10.0, None),
+                window("Claude/GPT · Week", 60.0, None),
+                window("5 hours", 50.0, Some(-1)),
+            ],
+            at: now - 2 * 3600 * 1000,
+        };
+        let m = meters(Some(&saved), now);
+        assert_eq!(
+            m[1].hint.as_str(),
+            "Claude/GPT · Week: 40% left · read 2 h ago"
+        );
+        // A window that has reset since is unknown, and so is a missing reading.
+        assert_eq!((m[0].left, m[0].label.as_str()), (-1.0, "unknown"));
+        assert!(meters(None, now).iter().all(|m| m.left < 0.0));
     }
 }
