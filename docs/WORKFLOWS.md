@@ -18,7 +18,7 @@ deleted one. If the same workflow has been changed on both sides, the computer's
 is saved as *Name (VM name)*. The projects' files are not synced.
 
 You create, read, edit, delete and reset workflows directly in the desktop app via
-*Edit workflows…* in the chat's workflow list or via *Settings → Workflows → Manage workflows…*
+*Edit workflows…* in the chat's workflow list or via *Settings → Agents → Manage workflows…*
 (the *Open folder* button in the dialog opens the folder on the computer). In edit mode you can also have
 the default leader write or improve the text for you (*Write with AI* / *Improve with AI*); the reply
 is inserted as an unsaved draft so that you can review it before you save. Built-in default files
@@ -28,7 +28,7 @@ Saved changes apply from the next message.
 In the mobile app you reach workflows via *Settings → Workflows* (or via the workflow picker in an open
 VM chat). There you can switch between the VM and connected computers to read, create, edit, delete
 and AI-write global workflows (AI generation always runs on the VM). For computers, editing is
-off by default and is turned on under *Settings → Allow editing workflows from the phone* on
+off by default and is turned on under *Settings → Phone → Allow editing workflows from the phone* on
 the respective computer. In a new and an open VM chat you choose which workflow to use, and the change
 applies from the next message.
 

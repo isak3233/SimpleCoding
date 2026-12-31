@@ -43,7 +43,7 @@ The binaries are not signed:
   Update the daemon and keep the desktop app open. Choose a chat under *computer name · Online*
   to see the history, send messages and follow the replies live. The agent runs on the computer
   with the chat's usual settings and permissions.
-- **Requirements:** a VM with the SimpleCoding daemon v0.5.0 or newer (Settings → Edit VM →
+- **Requirements:** a VM with the SimpleCoding daemon v0.5.0 or newer (Settings → Sync & VMs → Edit →
   **Install or update on VM** in the desktop app). An older daemon gives no chat list. The folder
   picker requires the VM's daemon to be v0.7.0 or newer (**Install or update on VM**); with an older
   daemon you type the path yourself.
@@ -52,7 +52,7 @@ The binaries are not signed:
   Play Protect may warn about an unknown developer: choose *Install anyway*. The APK is signed with
   the project's own key (not Google Play), SHA-256 fingerprint of the certificate:
   `54:1C:37:AB:17:31:B9:45:BD:6F:38:55:5F:BA:C5:E3:A8:9D:DC:AE:95:26:7C:80:D2:A9:1E:30:A4:B5:39:CA`.
-- **Pair:** in the desktop app **Settings → Remote machines (VMs) → Edit → Pair phone…**.
+- **Pair:** in the desktop app **Settings → Sync & VMs → Edit → Pair phone…**.
   The app creates a separate SSH key for the phone and adds it to the VM's `~/.ssh/authorized_keys`
   with `restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:<port>"` and
   `permitlisten="127.0.0.1:1"`, so that the key can only reach the daemon and the sync server. Open SimpleCoding on the phone, tap **Scan QR code** and
@@ -100,21 +100,21 @@ The binaries are not signed:
 ### Update
 
 The desktop app checks at startup and every six hours. Choose **Update to x.y.z** and then
-**Restart to update**, or turn on **Settings → Updates → Update automatically**.
+**Restart to update**, or turn on **Settings → System → Update automatically**.
 The new version is then downloaded in the background. The app waits until local agents are
 finished and you have left the window untouched for five minutes or hidden it. The app also waits if you have
 text in an input field, a dialog open or a wake-up due within five minutes. The program file must be
 in a folder you can write to.
 
 On the phone there is **Update VM to x.y.z** in the settings for the selected VM.
-The same button is under **Settings → Edit VM** on the computer. The VM waits until
+The same button is under **Settings → Sync & VMs → Edit** on the computer. The VM waits until
 the chats are finished. While it waits you can choose **Cancel**. The connection comes
 back when the services have restarted. With **Update the VM automatically** the
 VM itself checks for a new version every six hours. Both automatic options are off
 to begin with. The desktop app and the VM check the download's SHA-256 before installing.
 
 If you have an older daemon, wait until the chats on the VM are finished and choose
-**Settings → Edit VM → Install or update on VM** on the computer once.
+**Settings → Sync & VMs → Edit → Install or update on VM** on the computer once.
 Updating from the phone requires the VM services to run as systemd user services.
 
 ### Prerequisites
@@ -124,7 +124,7 @@ run: `claude`, `codex`, `agy`.
 
 ### VM / Oracle server
 
-The normal way: **Settings → Remote machines (VMs) → Add VM**, fill in the SSH host,
+The normal way: **Settings → Sync & VMs → Add VM**, fill in the SSH host,
 press **Test connection** and then **Install or update on VM**. Both the daemon and the sync server
 are then installed and started. A VM that has already been set up by hand keeps working.
 The app opens the SSH tunnel itself, so no ports need to be opened in Oracle's firewall.
@@ -177,7 +177,7 @@ dark/light theme.
 - **Sender:** messages caused by an agent or by SimpleCoding show who sent them.
 - **GitHub Actions:** a new tab in the right panel on desktop.
 - **Git diff:** the improved tab in the right panel on desktop can show the whole file and has **Open file**.
-- **Rust build cache:** **Clear Rust build cache** in Settings clears it by hand; it is never cleared automatically.
+- **Rust build cache:** **Clear…** under **Settings → System** clears it by hand; it is never cleared automatically.
 - **Cheaper builds:** all agents get the same rules for cheap verification, see [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
 
 ### Features
@@ -193,6 +193,16 @@ dark/light theme.
   native folder dialog locally, or a built-in folder picker over SSH for a VM. In it you can also
   create a new folder (**New folder**). You can also paste the path. The project name is the folder's name. **New chat** starts a chat in the
   selected project.
+- **Settings** (desktop) has a menu of categories; in a narrow window the menu is above the content.
+  **Save** and **Cancel** apply to all categories, so unsaved changes are kept when you switch.
+  - **Agents:** agents and accounts, the default agent for new chats, workflows and agent rules.
+  - **Appearance:** theme (*System*, *Light* or *Dark*), previewed right away and kept with **Save**.
+  - **Voice:** the language for voice input. *Automatic* gives the fastest live text; *Swedish* is more
+    accurate for Swedish speech, but the text comes a few seconds later; *English* is for English
+    speech only. The download size and the state of the speech model are shown, with **Retry** if
+    the download failed. A newly chosen model is downloaded only after **Save**.
+  - **Notifications**, **Phone** (phone access and what the phone may do), **Sync & VMs**,
+    **Shortcuts** and **System** (updates and the Rust build cache).
 - **Keyboard shortcuts:** Ctrl/Cmd+N *New chat*, Ctrl/Cmd+K *Switch chats*, Ctrl/Cmd+, *Settings*,
   Enter sends, Shift+Enter new line. **Stop** kills the leader and all helper agents.
 - **The chat view:** the choices for a chat are in one row under the message field: attach
@@ -232,7 +242,7 @@ dark/light theme.
     `codex login`, `agy login`; for a VM it is run through `ssh -t`). **Copy command**
     copies the command instead. You do the login yourself in the terminal.
   - **Check again** reads the status again.
-- **Settings → Remote machines (VMs):** **Add VM** opens a dialog with
+- **Settings → Sync & VMs:** under *Remote machines (VMs)*, **Add VM** opens a dialog with
   - *Name* (the projects' destination),
   - *SSH host*: type `user@host` or choose an alias from `~/.ssh/config` in the list,
   - *Key file (optional)* with **Browse…** (otherwise your usual SSH keys are used),
@@ -251,15 +261,15 @@ dark/light theme.
   `systemd --user` or `nohup`. The sync server listens on `127.0.0.1:7878` and uses
   `~/.config/simplecoding/server.env` and `~/.local/share/simplecoding-server/sync.db`.
   Existing service files and chats are kept. The VM needs `curl` and `openssl`.
-- **Let the phone use chats on this computer** is on by default in Settings. Turn it off to
+- **Let the phone use chats on this computer** is on by default in **Settings → Phone**. Turn it off to
   prevent paired phones from controlling local chats. The connection goes through
   the VM with sync enabled, otherwise the first VM.
-- **Allow Full access from the phone** is off by default. Turn it on in Settings if the phone
+- **Allow Full access from the phone** is off by default. Turn it on in **Settings → Phone** if the phone
   should be allowed to start chats where the agent may run commands and change files without approval.
 - **Pair phone…** (Edit VM) connects the Android app to the VM, see *Android* above.
 - **Sync:** Choose **Edit VM → Sync chats through this VM**. The installation turns on sync
   if no other VM is selected. The app opens the SSH tunnel itself and syncs at startup, every
-  five minutes, after runs and with **Sync now**. When the app is connected it
+  five minutes, after runs and with **Sync now** (**Settings → Sync & VMs**). When the app is connected it
   also fetches VM chats from the phone or other computers every minute. Manual URL and token
   under **Sync server** are used for sync when no VM is selected.
 - **Allow remote access** (the chat's remote control, in the chat's **⋯** menu): Claude starts `claude remote-control` for
@@ -370,7 +380,7 @@ existing projects, stop agents and deny tools. The rest you decide on the comput
 | *Allow Full access from the phone* (`allow_phone_yolo`) | off | start or write in chats with *Full access* |
 | *Approve tools from the phone* (`allow_phone_approvals`) | **off (new)** | approve tools in local chats |
 
-All three are under **Settings → Phone access**. *Always allow* can only be chosen on
+All three are under **Settings → Phone**. *Always allow* can only be chosen on
 the computer for local chats.
 
 - **Sync** cannot turn on *Full access*, change folder or move a chat between computer and VM. On
@@ -396,7 +406,7 @@ the computer for local chats.
   remain and continue when you send a new message. Other phones and computers have to be connected again.
 - **In the desktop app:** trusted folders are shown above the input field (**Trust this folder**) and can
   be removed in the chat's **⋯** menu (**Stop trusting this folder**); *Always allow* is reset with
-  **Reset always allowed tools** in the same menu; paired phones are managed under **Settings → Edit VM → Paired
+  **Reset always allowed tools** in the same menu; paired phones are managed under **Settings → Sync & VMs → Edit → Paired
   phones…** (**Remove** / **Remove and change token**).
   The token can also be changed without removing any phone, with **Change token…** in the same dialog.
 - **Helper agents** stick to the chat's project when *Full access* is off. They are stopped after two
@@ -420,6 +430,8 @@ the computer for local chats.
 ![Empty state](docs/screenshots/empty.png)
 
 ![Settings](docs/screenshots/settings.png)
+
+![Voice settings](docs/screenshots/settings-voice.png)
 
 ![Add VM (light theme)](docs/screenshots/add-vm-light.png)
 

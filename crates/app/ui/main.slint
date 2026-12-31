@@ -360,6 +360,39 @@ component TokenWarning inherits Rectangle {
         }
     }
 }
+// One category in the menu of the Settings dialog.
+component SettingsTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> current;
+    in property <bool> centred;
+    callback picked();
+    height: Ui.control;
+    border-radius: Ui.radius;
+    background: current ? Ui.hover : touch.has-hover ? Ui.hover : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Ui.info;
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-action-default => { root.picked(); }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            font-weight: root.current ? 600 : 400;
+            color: root.current ? Palette.foreground : Ui.muted;
+            vertical-alignment: center;
+            horizontal-alignment: root.centred ? center : left;
+        }
+    }
+    focus := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.picked(); return accept; }
+            reject
+        }
+        touch := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
+    }
+}
 component Section inherits VerticalLayout {
     in property <string> title;
     padding-top: Ui.lg;
@@ -2017,8 +2050,9 @@ export component MainWindow inherits Window {
     property <bool> recording;
     property <string> agent: providers[leader-index];
     property <string> locked: "Locked while the agent runs";
-    in-out property <bool> settings-bottom;
-    in-out property <bool> settings-notifications;
+    // The category shown in Settings; the names are in `settings-tabs`.
+    in-out property <int> settings-tab: 0;
+    property <[string]> settings-tabs: ["Agents", "Appearance", "Voice", "Notifications", "Phone", "Sync & VMs", "Shortcuts", "System"];
     function access(on: bool) {
         root.yolo = on;
         root.yolo-toggled(on);
@@ -2028,7 +2062,14 @@ export component MainWindow inherits Window {
     public function set-theme(theme: int) { Palette.color-scheme = theme == 1 ? ColorScheme.light : theme == 2 ? ColorScheme.dark : ColorScheme.unknown; }
     icon: @image-url("app-256.png");
     // A conditional control can disappear before receiving a pointer exit.
-    changed settings-open => { root.recording = false; root.confirming-cache-clear = false; Tip.message = ""; }
+    changed settings-open => {
+        root.recording = false;
+        root.confirming-cache-clear = false;
+        Tip.message = "";
+        // Cancel, the close button and Escape undo what was only previewed.
+        if !root.settings-open { root.settings-closed(); }
+    }
+    changed settings-tab => { root.recording = false; Tip.message = ""; }
     changed adding-project => {
         Tip.message = "";
         root.add-project-error = "";
@@ -2494,6 +2535,19 @@ export component MainWindow inherits Window {
     in property <[CliRow]> cli-rows;
     in property <string> settings-message;
     callback save-settings();
+    callback settings-closed();
+    // Settings → Voice. 0 = Swedish, 1 = English, 2 = Automatic.
+    in-out property <int> voice-language-index: 2;
+    in property <string> voice-size;
+    in property <string> voice-state;
+    in property <string> voice-note;
+    // Share of the download, 0 to 1; negative when nothing is being fetched.
+    in property <float> voice-progress: -1;
+    in property <bool> voice-failed;
+    in property <bool> voice-can-retry;
+    // Asked about once a second while the Voice category is shown.
+    callback poll-voice();
+    callback retry-voice-download();
     callback refresh-cli();
     callback sync-now();
     callback open-settings();
@@ -3913,6 +3967,12 @@ export component MainWindow inherits Window {
                                 enabled: root.has-chat;
                                 clicked => { input.focus(); }
                             }
+                            // Outside the row of choices, where each would add a gap.
+                            workflow-measure := Text { visible: false; width: 0px; text: root.workflow-names[root.workflow-index]; }
+                            mode-measure := Text { visible: false; width: 0px; text: root.mode-names[root.mode-index]; }
+                            agent-measure := Text { visible: false; width: 0px; text: root.providers[root.leader-index]; }
+                            model-measure := Text { visible: false; width: 0px; text: root.model-names[root.model-index]; }
+                            effort-measure := Text { visible: false; width: 0px; text: root.effort-names[root.effort-index]; }
                             composer := VerticalLayout {
                                 if root.has-chat && (root.pending-images.length > 0): HorizontalLayout {
                                     padding: Ui.md;
@@ -4091,13 +4151,10 @@ export component MainWindow inherits Window {
                                     property <length> needed-4: self.needed-3 - (self.small-send ? self.send-buttons * 72px : 0px);
                                     property <bool> small-agent: self.needed-4 > self.room;
                                     padding: Ui.sm;
+                                    // The paperclip starts where the message text does.
+                                    padding-left: Ui.xs;
                                     padding-top: Ui.xs;
                                     spacing: Ui.xs;
-                                    workflow-measure := Text { visible: false; width: 0px; text: root.workflow-names[root.workflow-index]; }
-                                    mode-measure := Text { visible: false; width: 0px; text: root.mode-names[root.mode-index]; }
-                                    agent-measure := Text { visible: false; width: 0px; text: root.providers[root.leader-index]; }
-                                    model-measure := Text { visible: false; width: 0px; text: root.model-names[root.model-index]; }
-                                    effort-measure := Text { visible: false; width: 0px; text: root.effort-names[root.effort-index]; }
                                     Tooltip {
                                         horizontal-stretch: 0;
                                         hint: "Attach images (png, jpg, webp, gif). You can also paste or drop them.";
@@ -5004,202 +5061,303 @@ export component MainWindow inherits Window {
         }
         if root.settings-open && !root.editing: Rectangle {
             background: Ui.veil; TouchArea {}
-            Panel {
-                width: 640px;
-                height: min(root.height - root.dialog-margin, settings-body.preferred-height + 120px);
+            settings-panel := Panel {
+                // In a narrow window the menu moves above the content.
+                property <bool> compact: root.width < 1000px;
+                property <int> tab: root.settings-tab;
+                changed tab => { settings-scroll.content-y = 0px; }
+                width: min(880px, root.width - 2 * Ui.lg);
+                height: min(root.height - root.dialog-margin, 680px);
                 VerticalLayout {
                     padding: Ui.lg; spacing: Ui.sm;
                     HorizontalLayout {
                         Text { text: "Settings"; font-size: Type.title; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
                         Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Cancel"; clicked => { root.settings-open = false; } } }
                     }
-                    ScrollView {
-                        content-y: root.settings-bottom ? min(0px, self.visible-height - self.content-height)
-                            : root.settings-notifications ? max(min(0px, self.visible-height - self.content-height), -notifications-section.y)
-                            : 0px;
-                        settings-body := VerticalLayout {
-                            padding-right: Ui.lg; spacing: Ui.sm;
+                    Rule {}
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        if !settings-panel.compact: VerticalLayout {
+                            x: 0px;
+                            width: 152px;
                             alignment: start;
-                            HorizontalLayout {
-                                spacing: Ui.sm;
-                                Text { text: "Agents"; font-size: Type.section; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                                if !root.first-provider: Help { text: "Run agents on"; vertical-alignment: center; }
-                                if !root.first-provider: ComboBox {
-                                    enabled: !root.agent-busy;
-                                    model: root.targets;
-                                    current-index <=> root.agent-target;
-                                    selected => { root.refresh-cli(); }
-                                }
-                                if !root.first-provider: Button { text: "Check again"; enabled: !root.agent-busy; clicked => { root.refresh-cli(); } }
+                            spacing: 2px;
+                            for name[i] in root.settings-tabs: SettingsTab {
+                                label: name;
+                                current: root.settings-tab == i;
+                                picked => { root.settings-tab = i; }
                             }
-                            for cli[i] in root.cli-rows: HorizontalLayout {
-                                spacing: Ui.sm;
-                                min-height: 32px;
-                                Rectangle {
-                                    width: 16px;
-                                    if !cli.busy: Glyph { y: (parent.height - self.height) / 2; source: cli.ok ? @image-url("icons/check.svg") : @image-url("icons/triangle-alert.svg"); colorize: cli.ok ? Ui.success : Ui.warning; }
-                                    if cli.busy: StatusDot { status: "running"; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-                                }
-                                Text { text: cli.name; font-weight: 600; width: 160px; overflow: elide; vertical-alignment: center; }
-                                Text { text: cli.detail; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-                                if cli.missing: Button { width: 100px; text: "Install"; enabled: !root.agent-busy; clicked => { root.install-agent(i); } }
-                                if cli.ok && !cli.removable: Button { width: 84px; text: "Update"; enabled: !root.agent-busy; clicked => { root.install-agent(i); } }
-                                if cli.logout: Button { width: 84px; text: "Log out"; enabled: !root.agent-busy; clicked => { root.logout-agent(i); } }
-                                if cli.login: Button { width: 84px; text: "Log in"; clicked => { root.agent-login(i,false); } }
-                                if cli.login: Button { width: 120px; text: "Copy command"; clicked => { root.agent-login(i,true); } }
-                                if cli.removable: Button { width: 84px; danger: true; text: "Remove"; enabled: !root.agent-busy; clicked => { root.remove-agent-account(i); } }
-                                if cli.can-disable: Button { width: 84px; danger: true; text: "Remove"; enabled: !root.agent-busy; clicked => { root.disable-provider(cli.provider-index); } }
+                        }
+                        if !settings-panel.compact: Rectangle { x: 160px; width: 1px; background: Ui.line; }
+                        if settings-panel.compact: HorizontalLayout {
+                            y: 0px;
+                            height: Ui.control;
+                            spacing: 2px;
+                            for name[i] in root.settings-tabs: SettingsTab {
+                                horizontal-stretch: 1;
+                                centred: true;
+                                label: name;
+                                current: root.settings-tab == i;
+                                picked => { root.settings-tab = i; }
                             }
-                            add-row := HorizontalLayout {
-                                // En leverantör som inte är tillagd får sin vanliga inloggning, då är namnet valfritt.
-                                property <bool> added: root.provider-added[root.new-account-provider];
-                                property <bool> ready: !root.agent-busy && (!self.added || root.new-account-name != "");
-                                spacing: Ui.sm;
-                                height: Ui.control;
-                                ComboBox {
-                                    width: 140px;
-                                    model: root.all-provider-names;
-                                    current-index <=> root.new-account-provider;
-                                }
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: add-row.added ? "Subscription name (e.g. Work)" : "Subscription name (optional)";
-                                    text <=> root.new-account-name;
-                                    accepted => { if add-row.ready { root.add-agent-account(root.new-account-provider, root.new-account-name); } }
-                                }
-                                Button {
-                                    text: "Add +";
-                                    enabled: add-row.ready;
-                                    clicked => { root.add-agent-account(root.new-account-provider, root.new-account-name); }
-                                }
-                            }
-                            if root.agent-message != "": Help { text: root.agent-message; }
-                            if root.needs-node: Button { text: "Get Node.js and npm"; clicked => { Platform.open-url("https://nodejs.org"); } }
-
-                            Section { title: "Appearance"; }
-                            Text { text: "Theme"; font-weight: 600; }
-                            ComboBox {
-                                model: ["System", "Light", "Dark"];
-                                current-index <=> root.theme-index;
-                                selected => { root.theme-changed(self.current-index); }
-                            }
-
-                            notifications-section := Section { title: "Notifications"; }
-                            CheckBox { text: "Show notifications"; checked <=> root.notify-enabled; }
-                            HorizontalLayout {
-                                padding-left: Ui.lg;
-                                VerticalLayout {
+                        }
+                        settings-scroll := ScrollView {
+                            x: settings-panel.compact ? 0px : 176px;
+                            y: settings-panel.compact ? Ui.control + Ui.sm : 0px;
+                            width: parent.width - self.x;
+                            height: parent.height - self.y;
+                            // Never wider than the view: rows wrap instead of being cut off on the right.
+                            content-width: self.visible-width;
+                            horizontal-scrollbar-policy: always-off;
+                            VerticalLayout {
+                                width: settings-scroll.visible-width;
+                                padding-right: Ui.lg;
+                                alignment: start;
+                                if root.settings-tab == 0: VerticalLayout {
                                     spacing: Ui.sm;
-                                    CheckBox { text: "When an agent asks for permission"; enabled: root.notify-enabled; checked <=> root.notify-approval; }
-                                    CheckBox { text: "When a plan is ready"; enabled: root.notify-enabled; checked <=> root.notify-plan; }
-                                    CheckBox { text: "When a run is complete"; enabled: root.notify-enabled; checked <=> root.notify-run; }
-                                }
-                            }
-                            HorizontalLayout {
-                                alignment: start;
-                                Button { text: "Send test notification"; clicked => { root.test-notification(); } }
-                            }
-
-                            Section { title: "Phone access"; }
-                            CheckBox { text: "Let the phone use chats on this computer"; checked <=> root.computer-relay; }
-                            Help { text: "Paired phones can read, start and continue local chats while this app is open. Each chat keeps its agent and permissions."; }
-                            CheckBox { text: "Allow Full access from the phone"; checked <=> root.phone-yolo; }
-                            Help { text: "Lets paired phones start chats that can run commands and change files without approval. Off by default."; }
-                            CheckBox { text: "Approve tools from the phone"; checked <=> root.phone-approvals; }
-                            Help { text: "Lets the phone approve tool calls for chats on this computer. The phone can always deny."; }
-                            CheckBox { text: "Allow editing workflows from the phone"; checked <=> root.phone-workflows; }
-                            Help { text: "Lets paired phones create, edit and delete global workflows on this computer. Off by default."; }
-                            CheckBox { text: "Allow editing agent rules from the phone"; checked <=> root.phone-rules; }
-                            Help { text: "Lets paired phones create, edit and delete agent rule files (CLAUDE.md, AGENTS.md, GEMINI.md) on this computer, global ones and those in your projects. Agents obey them. Off by default."; }
-                            Section { title: "Chat defaults"; }
-                            Text { text: "Default agent for new chats"; font-weight: 600; }
-                            ComboBox { model: root.enabled-provider-names; current-index <=> root.default-leader-index; }
-
-                            Section { title: "Workflows"; }
-                            HorizontalLayout {
-                                spacing: Ui.sm;
-                                alignment: start;
-                                Button { text: "Manage workflows…"; clicked => { root.open-workflows(); } }
-                                Button { text: "Agent rules…"; clicked => { Rules.show(); } }
-                            }
-
-                            Section { title: "Sync"; }
-                            if root.sync-vm != "": Text { text: "Syncing through " + root.sync-vm; font-weight: 600; overflow: elide; }
-                            if root.sync-status != "": Help { text: root.sync-status; }
-                            Text { text: "Sync server"; font-weight: 600; }
-                            LineEdit { placeholder-text: "http://127.0.0.1:7878 (via SSH tunnel)"; text <=> root.server-url; }
-                            LineEdit { placeholder-text: "Sync access token"; text <=> root.token; input-type: password; }
-                            Help { text: root.sync-vm == "" ? "Save the server URL and matching token before syncing." : "Manual server settings apply when VM sync is off."; }
-
-                            Section { title: "Remote machines (VMs)"; }
-                            HorizontalLayout { spacing: Ui.sm;
-                                Help { horizontal-stretch: 1; text: root.vm-list.length == 0 ? "No remote machines yet. Add one to run agents on a server over SSH." : ""; vertical-alignment: center; }
-                                Button { text: "Add VM"; clicked => { root.edit-vm(-1); } }
-                            }
-                            for vm[i] in root.vm-list: HorizontalLayout {
-                                spacing: Ui.sm;
-                                Text { text: vm; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
-                                Button { text: "Edit"; clicked => { root.edit-vm(i); } }
-                                Tooltip {
-                                    hint: "Remove this connection immediately. Files on the VM are unchanged.";
-                                    Button { text: "Remove"; clicked => { root.remove-vm(i); } }
-                                }
-                            }
-
-                            Section { title: "Rust build cache"; }
-                            HorizontalLayout {
-                                spacing: Ui.sm;
-                                Text { text: root.build-cache-text; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; vertical-alignment: center; }
-                                Button {
-                                    text: "Clear…";
-                                    accessible-label: "Clear Rust build cache";
-                                    enabled: root.build-cache-can-clear && !root.build-cache-busy;
-                                    clicked => { root.confirming-cache-clear = true; }
-                                }
-                            }
-                            Help { text: "Build folders that the worktrees of a repository share. It is only cleared when you press Clear."; }
-                            if root.build-cache-result != "": Help { text: root.build-cache-result; }
-
-                            Section { title: "Updates"; }
-                            CheckBox { text: "Update automatically"; checked <=> root.update-automatically; }
-                            HorizontalLayout {
-                                spacing: Ui.sm;
-                                Text { text: "SimpleCoding " + root.app-version; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                                if root.update-state == "available": Button { text: "Update to " + root.update-version; primary: true; clicked => { root.download-update(); } }
-                                if (root.update-state == "ready" || root.update-state == "restart-failed"): Button { text: "Restart to update"; primary: true; clicked => { root.restart-update(); } }
-                                Button { text: "Check for updates"; enabled: root.update-state != "downloading"; clicked => { root.check-update(); } }
-                            }
-                            if root.update-message != "": Help { text: root.update-message; }
-
-                            Section { title: "Shortcuts"; }
-                            HorizontalLayout {
-                                spacing: Ui.sm; alignment: start;
-                                Text { text: "Global shortcut"; font-weight: 600; vertical-alignment: center; }
-                                for key in root.shortcut-keys: Rectangle {
-                                    height: 24px; background: Ui.hover; border-radius: Ui.radius;
                                     HorizontalLayout {
-                                        padding-left: Ui.sm; padding-right: Ui.sm;
-                                        Text { text: key; font-size: Type.help; vertical-alignment: center; }
+                                        spacing: Ui.sm;
+                                        Text { text: "Agents"; font-size: Type.section; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                        if !root.first-provider: Help { text: "Run agents on"; vertical-alignment: center; }
+                                        if !root.first-provider: ComboBox {
+                                            width: 220px;
+                                            enabled: !root.agent-busy;
+                                            model: root.targets;
+                                            current-index <=> root.agent-target;
+                                            selected => { root.refresh-cli(); }
+                                        }
+                                        if !root.first-provider: Button { text: "Check again"; enabled: !root.agent-busy; clicked => { root.refresh-cli(); } }
+                                    }
+                                    for cli[i] in root.cli-rows: HorizontalLayout {
+                                        spacing: Ui.sm;
+                                        Rectangle {
+                                            width: 16px;
+                                            min-height: Ui.control;
+                                            if !cli.busy: Glyph { y: (parent.height - self.height) / 2; source: cli.ok ? @image-url("icons/check.svg") : @image-url("icons/triangle-alert.svg"); colorize: cli.ok ? Ui.success : Ui.warning; }
+                                            if cli.busy: StatusDot { status: "running"; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            Text { text: cli.name; font-weight: 600; wrap: word-wrap; min-width: 0px; }
+                                            Help { text: cli.detail; min-width: 0px; }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            HorizontalLayout {
+                                                spacing: Ui.sm;
+                                                if cli.missing: Button { width: 100px; text: "Install"; enabled: !root.agent-busy; clicked => { root.install-agent(i); } }
+                                                if cli.ok && !cli.removable: Button { width: 84px; text: "Update"; enabled: !root.agent-busy; clicked => { root.install-agent(i); } }
+                                                if cli.logout: Button { width: 84px; text: "Log out"; enabled: !root.agent-busy; clicked => { root.logout-agent(i); } }
+                                                if cli.login: Button { width: 84px; text: "Log in"; clicked => { root.agent-login(i,false); } }
+                                                if cli.login: Button { width: 120px; text: "Copy command"; clicked => { root.agent-login(i,true); } }
+                                                if cli.removable: Button { width: 84px; danger: true; text: "Remove"; enabled: !root.agent-busy; clicked => { root.remove-agent-account(i); } }
+                                                if cli.can-disable: Button { width: 84px; danger: true; text: "Remove"; enabled: !root.agent-busy; clicked => { root.disable-provider(cli.provider-index); } }
+                                            }
+                                        }
+                                    }
+                                    add-row := HorizontalLayout {
+                                        // En leverantör som inte är tillagd får sin vanliga inloggning, då är namnet valfritt.
+                                        property <bool> added: root.provider-added[root.new-account-provider];
+                                        property <bool> ready: !root.agent-busy && (!self.added || root.new-account-name != "");
+                                        spacing: Ui.sm;
+                                        height: Ui.control;
+                                        ComboBox {
+                                            width: 140px;
+                                            model: root.all-provider-names;
+                                            current-index <=> root.new-account-provider;
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: add-row.added ? "Subscription name (e.g. Work)" : "Subscription name (optional)";
+                                            text <=> root.new-account-name;
+                                            accepted => { if add-row.ready { root.add-agent-account(root.new-account-provider, root.new-account-name); } }
+                                        }
+                                        Button {
+                                            text: "Add +";
+                                            enabled: add-row.ready;
+                                            clicked => { root.add-agent-account(root.new-account-provider, root.new-account-name); }
+                                        }
+                                    }
+                                    if root.agent-message != "": Help { text: root.agent-message; }
+                                    if root.needs-node: Button { text: "Get Node.js and npm"; clicked => { Platform.open-url("https://nodejs.org"); } }
+                                    if !root.first-provider: Section { title: "New chats"; }
+                                    if !root.first-provider: Text { text: "Default agent for new chats"; font-weight: 600; }
+                                    if !root.first-provider: ComboBox { model: root.enabled-provider-names; current-index <=> root.default-leader-index; }
+                                    if !root.first-provider: Section { title: "Workflows and rules"; }
+                                    if !root.first-provider: HorizontalLayout {
+                                        spacing: Ui.sm;
+                                        alignment: start;
+                                        Button { text: "Manage workflows…"; clicked => { root.open-workflows(); } }
+                                        Button { text: "Agent rules…"; clicked => { Rules.show(); } }
                                     }
                                 }
-                            }
-                            HorizontalLayout { spacing: Ui.sm;
-                                VerticalLayout { horizontal-stretch: 1; LineEdit { text <=> root.hotkey; } }
-                                Button { text: root.recording ? "Press keys…" : "Record"; clicked => { root.recording = !root.recording; } }
+                                if root.settings-tab == 1: VerticalLayout {
+                                    spacing: Ui.sm;
+                                    Text { text: "Appearance"; font-size: Type.section; font-weight: 600; }
+                                    Text { text: "Theme"; font-weight: 600; }
+                                    ComboBox {
+                                        model: ["System", "Light", "Dark"];
+                                        current-index <=> root.theme-index;
+                                        selected => { root.theme-changed(self.current-index); }
+                                    }
+                                    Help { text: "The theme is shown right away and kept when you press Save."; }
+                                }
+                                if root.settings-tab == 2: VerticalLayout {
+                                    spacing: Ui.sm;
+                                    init => { root.poll-voice(); }
+                                    Timer { interval: 1s; triggered => { root.poll-voice(); } }
+                                    Text { text: "Voice"; font-size: Type.section; font-weight: 600; }
+                                    Text { text: "Language"; font-weight: 600; }
+                                    ComboBox {
+                                        model: ["Swedish", "English", "Automatic"];
+                                        current-index <=> root.voice-language-index;
+                                        selected => { root.poll-voice(); }
+                                    }
+                                    Help { text: "Automatic gives the fastest live text. Swedish is more accurate for Swedish speech, but the text comes a few seconds later. English is for English speech only."; }
+                                    Section { title: "Speech model"; }
+                                    Help { text: root.voice-size; }
+                                    Text { text: root.voice-state; wrap: word-wrap; min-width: 0px; color: root.voice-failed ? Ui.danger : Palette.foreground; }
+                                    if root.voice-progress >= 0: Rectangle {
+                                        height: 4px;
+                                        border-radius: 2px;
+                                        background: Ui.line;
+                                        accessible-role: progress-indicator;
+                                        accessible-label: root.voice-state;
+                                        Rectangle {
+                                            x: 0px;
+                                            width: parent.width * clamp(root.voice-progress, 0, 1);
+                                            border-radius: 2px;
+                                            background: Ui.accent;
+                                        }
+                                    }
+                                    if root.voice-note != "": Help { text: root.voice-note; }
+                                    if root.voice-can-retry: HorizontalLayout {
+                                        alignment: start;
+                                        Button { text: "Retry"; clicked => { root.retry-voice-download(); } }
+                                    }
+                                }
+                                if root.settings-tab == 3: VerticalLayout {
+                                    spacing: Ui.sm;
+                                    Text { text: "Notifications"; font-size: Type.section; font-weight: 600; }
+                                    CheckBox { text: "Show notifications"; checked <=> root.notify-enabled; }
+                                    HorizontalLayout {
+                                        padding-left: Ui.lg;
+                                        VerticalLayout {
+                                            spacing: Ui.sm;
+                                            CheckBox { text: "When an agent asks for permission"; enabled: root.notify-enabled; checked <=> root.notify-approval; }
+                                            CheckBox { text: "When a plan is ready"; enabled: root.notify-enabled; checked <=> root.notify-plan; }
+                                            CheckBox { text: "When a run is complete"; enabled: root.notify-enabled; checked <=> root.notify-run; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        Button { text: "Send test notification"; clicked => { root.test-notification(); } }
+                                    }
+                                }
+                                if root.settings-tab == 4: VerticalLayout {
+                                    spacing: Ui.sm;
+                                    Text { text: "Phone access"; font-size: Type.section; font-weight: 600; }
+                                    CheckBox { text: "Let the phone use chats on this computer"; checked <=> root.computer-relay; }
+                                    Help { text: "Paired phones can read, start and continue local chats while this app is open. Each chat keeps its agent and permissions."; }
+                                    Section { title: "What the phone may do"; }
+                                    CheckBox { text: "Allow Full access from the phone"; checked <=> root.phone-yolo; }
+                                    Help { text: "Lets paired phones start chats that can run commands and change files without approval. Off by default."; }
+                                    CheckBox { text: "Approve tools from the phone"; checked <=> root.phone-approvals; }
+                                    Help { text: "Lets the phone approve tool calls for chats on this computer. The phone can always deny."; }
+                                    CheckBox { text: "Allow editing workflows from the phone"; checked <=> root.phone-workflows; }
+                                    Help { text: "Lets paired phones create, edit and delete global workflows on this computer. Off by default."; }
+                                    CheckBox { text: "Allow editing agent rules from the phone"; checked <=> root.phone-rules; }
+                                    Help { text: "Lets paired phones create, edit and delete agent rule files (CLAUDE.md, AGENTS.md, GEMINI.md) on this computer, global ones and those in your projects. Agents obey them. Off by default."; }
+                                    Help { text: "Phones are paired under Sync & VMs → Edit → Pair phone…"; }
+                                }
+                                if root.settings-tab == 5: VerticalLayout {
+                                    spacing: Ui.sm;
+                                    Text { text: "Sync"; font-size: Type.section; font-weight: 600; }
+                                    if root.sync-vm != "": Text { text: "Syncing through " + root.sync-vm; font-weight: 600; wrap: word-wrap; min-width: 0px; }
+                                    if root.sync-status != "": Help { text: root.sync-status; }
+                                    Text { text: "Sync server"; font-weight: 600; }
+                                    LineEdit { placeholder-text: "http://127.0.0.1:7878 (via SSH tunnel)"; text <=> root.server-url; }
+                                    LineEdit { placeholder-text: "Sync access token"; text <=> root.token; input-type: password; }
+                                    Help { text: root.sync-vm == "" ? "Save the server URL and matching token before syncing." : "Manual server settings apply when VM sync is off."; }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        Button { text: "Sync now"; clicked => { root.sync-now(); } }
+                                    }
+                                    Section { title: "Remote machines (VMs)"; }
+                                    HorizontalLayout { spacing: Ui.sm;
+                                        Help { horizontal-stretch: 1; min-width: 0px; text: root.vm-list.length == 0 ? "No remote machines yet. Add one to run agents on a server over SSH." : ""; vertical-alignment: center; }
+                                        Button { text: "Add VM"; clicked => { root.edit-vm(-1); } }
+                                    }
+                                    for vm[i] in root.vm-list: HorizontalLayout {
+                                        spacing: Ui.sm;
+                                        Text { text: vm; wrap: word-wrap; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; }
+                                        Button { text: "Edit"; clicked => { root.edit-vm(i); } }
+                                        Tooltip {
+                                            horizontal-stretch: 0;
+                                            hint: "Remove this connection immediately. Files on the VM are unchanged.";
+                                            Button { text: "Remove"; clicked => { root.remove-vm(i); } }
+                                        }
+                                    }
+                                }
+                                if root.settings-tab == 6: VerticalLayout {
+                                    spacing: Ui.sm;
+                                    Text { text: "Shortcuts"; font-size: Type.section; font-weight: 600; }
+                                    HorizontalLayout {
+                                        spacing: Ui.sm; alignment: start;
+                                        Text { text: "Global shortcut"; font-weight: 600; vertical-alignment: center; }
+                                        for key in root.shortcut-keys: Rectangle {
+                                            height: 24px; background: Ui.hover; border-radius: Ui.radius;
+                                            HorizontalLayout {
+                                                padding-left: Ui.sm; padding-right: Ui.sm;
+                                                Text { text: key; font-size: Type.help; vertical-alignment: center; }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout { spacing: Ui.sm;
+                                        VerticalLayout { horizontal-stretch: 1; LineEdit { text <=> root.hotkey; } }
+                                        Button { text: root.recording ? "Press keys…" : "Record"; clicked => { root.recording = !root.recording; } }
+                                    }
+                                }
+                                if root.settings-tab == 7: VerticalLayout {
+                                    spacing: Ui.sm;
+                                    Text { text: "Updates"; font-size: Type.section; font-weight: 600; }
+                                    CheckBox { text: "Update automatically"; checked <=> root.update-automatically; }
+                                    HorizontalLayout {
+                                        spacing: Ui.sm;
+                                        Text { text: "SimpleCoding " + root.app-version; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                                        if root.update-state == "available": Button { text: "Update to " + root.update-version; primary: true; clicked => { root.download-update(); } }
+                                        if (root.update-state == "ready" || root.update-state == "restart-failed"): Button { text: "Restart to update"; primary: true; clicked => { root.restart-update(); } }
+                                        Button { text: "Check for updates"; enabled: root.update-state != "downloading"; clicked => { root.check-update(); } }
+                                    }
+                                    if root.update-message != "": Help { text: root.update-message; }
+                                    Section { title: "Rust build cache"; }
+                                    HorizontalLayout {
+                                        spacing: Ui.sm;
+                                        Text { text: root.build-cache-text; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; vertical-alignment: center; }
+                                        Button {
+                                            text: "Clear…";
+                                            accessible-label: "Clear Rust build cache";
+                                            enabled: root.build-cache-can-clear && !root.build-cache-busy;
+                                            clicked => { root.confirming-cache-clear = true; }
+                                        }
+                                    }
+                                    Help { text: "Build folders that the worktrees of a repository share. It is only cleared when you press Clear."; }
+                                    if root.build-cache-result != "": Help { text: root.build-cache-result; }
+                                }
                             }
                         }
                     }
                     Rule {}
                     HorizontalLayout {
                         spacing: Ui.sm; height: Ui.control;
-                        Button { ghost: true; text: "Sync now"; clicked => { root.sync-now(); } }
-
                         Tooltip { horizontal-stretch: 1; hint: settings-line.preferred-width > self.width ? root.settings-message : "";
                             settings-line := Text { text: root.settings-message; overflow: elide; color: Ui.muted; vertical-alignment: center; }
                         }
                         Button { width: 88px; text: "Cancel"; clicked => { root.settings-open = false; } }
                         Button { width: 88px; text: "Save"; primary: true; clicked => { root.save-settings(); } }
-
                     }
                 }
             }

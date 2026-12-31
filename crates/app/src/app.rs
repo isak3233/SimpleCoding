@@ -4,7 +4,7 @@ use crate::chat::{self, Transcript};
 use crate::{MainWindow, ui};
 use sc_adapters::process::{RunHandle, RunOutput};
 use sc_core::composer::{CONTINUE_PROMPT, ContinueState};
-use sc_core::config::Config;
+use sc_core::config::{Config, VoiceLanguage};
 use sc_core::protocol::RunSpec;
 use sc_core::{
     AgentEvent, Message, Project, Provider, Role, RunMode, RunStatus, Sender, Session, Target,
@@ -264,6 +264,26 @@ fn target_choices(config: &Config) -> Vec<Target> {
 }
 
 /// 0 = system, 1 = ljust, 2 = mörkt.
+/// The order of the languages in Settings → Voice.
+const VOICE_LANGUAGES: [VoiceLanguage; 3] = [
+    VoiceLanguage::Swedish,
+    VoiceLanguage::English,
+    VoiceLanguage::Auto,
+];
+
+fn voice_language(index: i32) -> VoiceLanguage {
+    *VOICE_LANGUAGES
+        .get(index.max(0) as usize)
+        .unwrap_or(&VoiceLanguage::Auto)
+}
+
+fn voice_language_index(language: VoiceLanguage) -> i32 {
+    VOICE_LANGUAGES
+        .iter()
+        .position(|l| *l == language)
+        .unwrap_or(2) as i32
+}
+
 pub fn theme_index(config: &Config) -> i32 {
     match config.theme.as_deref() {
         Some("light") => 1,
@@ -1640,8 +1660,7 @@ impl App {
     }
 
     /// Saves and applies the voice input language.
-    #[allow(dead_code)] // For the voice section in Settings.
-    pub fn set_voice_language(&mut self, language: sc_core::config::VoiceLanguage) {
+    pub fn set_voice_language(&mut self, language: VoiceLanguage) {
         let mut c = self.config.clone();
         c.voice_language = language;
         match sc_core::config::save(&c) {
@@ -2600,6 +2619,9 @@ impl App {
         let def = default_leader(c);
         w.set_default_leader_index(enabled.iter().position(|p| *p == def).unwrap_or(0) as i32);
         w.set_theme_index(theme_index(c));
+        w.invoke_set_theme(theme_index(c));
+        w.set_voice_language_index(voice_language_index(c.voice_language));
+        w.set_settings_tab(0);
         crate::settings::refresh(self);
         self.window.set_settings_message("".into());
         self.window.set_settings_open(true);
@@ -2608,20 +2630,36 @@ impl App {
         self.refresh_provider_lists();
     }
 
+    /// Shows the theme picked in Settings; Save keeps it.
     pub fn theme_changed(&mut self, index: i32) {
         self.window.invoke_set_theme(index);
-        let mut c = self.config.clone();
-        c.theme = match index {
-            1 => Some("light".into()),
-            2 => Some("dark".into()),
-            _ => None,
-        };
-        match sc_core::config::save(&c) {
-            Ok(()) => self.config = c,
-            Err(e) => self
-                .window
-                .set_settings_message(format!("Could not save: {e}").into()),
-        }
+    }
+
+    /// Settings was closed: whatever was only previewed goes back to the saved choice.
+    pub fn settings_closed(&mut self) {
+        self.window.invoke_set_theme(theme_index(&self.config));
+    }
+
+    /// Updates Settings → Voice for the language picked there.
+    pub fn poll_voice(&mut self) {
+        let selected = voice_language(self.window.get_voice_language_index());
+        let view = crate::voice::model_view(
+            crate::voice::model_state(selected),
+            selected,
+            self.config.voice_language,
+        );
+        let w = &self.window;
+        w.set_voice_size(view.size.into());
+        w.set_voice_state(view.state.into());
+        w.set_voice_note(view.note.into());
+        w.set_voice_progress(view.progress);
+        w.set_voice_failed(view.failed);
+        w.set_voice_can_retry(view.can_retry);
+    }
+
+    pub fn retry_voice_download(&mut self) {
+        crate::voice::retry_model_download();
+        self.poll_voice();
     }
 
     pub fn save_settings(&mut self) {
@@ -2640,6 +2678,12 @@ impl App {
         c.server_url = Some(w.get_server_url().trim().to_string()).filter(|s| !s.is_empty());
         c.token = Some(w.get_token().trim().to_string()).filter(|s| !s.is_empty());
         c.hotkey = Some(w.get_hotkey().trim().to_string()).filter(|s| !s.is_empty());
+        c.theme = match w.get_theme_index() {
+            1 => Some("light".into()),
+            2 => Some("dark".into()),
+            _ => None,
+        };
+        let language = voice_language(w.get_voice_language_index());
         let enabled = c.enabled_providers();
         let def_idx = w.get_default_leader_index().max(0) as usize;
         c.default_leader = Some(
@@ -2668,6 +2712,9 @@ impl App {
                     .set_settings_message(format!("Saved to {path}").into());
                 self.show_shortcut();
                 crate::desktop::apply_hotkey(self);
+                if language != self.config.voice_language {
+                    self.set_voice_language(language);
+                }
             }
             Err(e) => w.set_settings_message(format!("Could not save: {e}").into()),
         }
