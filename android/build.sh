@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Bygger libsimplecoding_mobile.so med NDK:ns länkare och paketerar APK:n med Gradle.
-# Användning: android/build.sh [release|debug] [aarch64-linux-android|x86_64-linux-android]
-# Kräver ANDROID_HOME, ANDROID_NDK_ROOT och JAVA_HOME (JDK 17) på en x86_64-Linux.
+# Builds libsimplecoding_mobile.so with the NDK linker and packages the APK with Gradle.
+# Usage: android/build.sh [release|debug] [aarch64-linux-android|x86_64-linux-android]
+# Requires ANDROID_HOME, ANDROID_NDK_ROOT and JAVA_HOME (JDK 17) on x86_64 Linux.
 set -euo pipefail
 
 profile="${1:-release}"
@@ -31,7 +31,7 @@ cd "$android/.."
 cargo build -p simplecoding-mobile --lib --target "$target" "${flags[@]}"
 rm -rf "$android/build/jniLibs"
 mkdir -p "$android/build/jniLibs/$abi"
-# Target-mappen kan ligga utanför repot, t.ex. när worktrees delar den.
+# The target folder can be outside the repo, e.g. when worktrees share it.
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 cp "$target_dir/$target/$profile/libsimplecoding_mobile.so" "$android/build/jniLibs/$abi/"
 "$android/gradlew" -p "$android" --no-daemon "$task" "-Pabi=$abi"

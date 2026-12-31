@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kontrollerar en byggd APK: paket, version, behörigheter, arkitektur och Java-klasser.
+# Checks a built APK: package, version, permissions, architecture and Java classes.
 set -euo pipefail
 apk="$1"
 tools="$(ls -d "${ANDROID_HOME:?}"/build-tools/* | sort -V | tail -n 1)"

@@ -2,7 +2,7 @@ plugins {
     id "com.android.application"
 }
 
-// Versionen står bara i workspace-filen Cargo.toml.
+// The version is only stated in the workspace file Cargo.toml.
 def cargo = rootProject.file("../Cargo.toml").text
 def found = cargo =~ /(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)/
 if (!found.find()) {
@@ -21,25 +21,25 @@ android {
         applicationId "io.github.isak3233.simplecoding"
         minSdk 28
         targetSdk 34
-        // cargo-apk använde (1 << 24) + semver. 2 << 24 ligger över alla sådana släpp.
+        // cargo-apk used (1 << 24) + semver. 2 << 24 is above all such releases.
         versionCode((2 << 24) | (major << 16) | (minor << 8) | patch)
         versionName "${major}.${minor}.${patch}"
         ndk {
-            // Släpp är bara arm64. Emulatortesterna bygger med -Pabi=x86_64.
+            // Releases are arm64 only. The emulator tests build with -Pabi=x86_64.
             abiFilters((project.findProperty("abi") ?: "arm64-v8a") as String)
         }
     }
 
     sourceSets.main {
-        // Appikonen delas med crates/mobile.
+        // The app icon is shared with crates/mobile.
         res.srcDirs = ["src/main/res", "../../crates/mobile/res"]
-        // android/build.sh lägger libsimplecoding_mobile.so här.
+        // android/build.sh puts libsimplecoding_mobile.so here.
         jniLibs.srcDirs = ["../build/jniLibs"]
     }
 
     buildTypes {
         release {
-            // Ingen signering här: APK:n signeras med apksigner efteråt.
+            // No signing here: the APK is signed with apksigner afterwards.
             minifyEnabled false
             proguardFiles "proguard-rules.pro"
         }
@@ -51,7 +51,7 @@ android {
     }
 
     packaging {
-        // Komprimerat bibliotek som packas upp vid installation, som med cargo-apk.
+        // Compressed library that is unpacked at installation, as with cargo-apk.
         jniLibs.useLegacyPackaging = true
     }
 

@@ -1,69 +1,69 @@
-# Push-notiser till telefonen
+# Push notifications to the phone
 
-Telefonen får en notis när en chat på VM:en eller på en ansluten dator ställer en fråga om lov,
-har en plan klar eller en tur blir klar eller misslyckas, även när appen inte körs. Notiserna går
-genom Firebase Cloud Messaging i ditt eget Firebase-projekt.
+The phone gets a notification when a chat on the VM or on a connected computer asks for permission,
+has a plan ready or a turn finishes or fails, even when the app is not running. The notifications go
+through Firebase Cloud Messaging in your own Firebase project.
 
-För chattar på en dator meddelar skrivbordsappen daemonen på VM:en (med chattens titel och id),
-och daemonen skickar notisen via samma Firebase-inställning. Det kräver att datorn är på, ansluten
-till VM:en och har datorreläet aktiverat. Samma 5-minutersregel gäller, besvarade frågor och
-avslutade/omstartade turer notisas inte, och ett tryck på notisen öppnar datorns chatt i
-mobilappen.
+For chats on a computer, the desktop app notifies the daemon on the VM (with the chat's title and id),
+and the daemon sends the notification through the same Firebase setup. This requires the computer to be on, connected
+to the VM and to have the computer relay enabled. The same 5-minute rule applies, answered questions and
+cancelled/restarted turns are not notified, and tapping the notification opens the computer's chat in
+the mobile app.
 
-## När du sitter vid datorn
+## When you are at the computer
 
-Medan du använder tangentbordet eller musen på en dator där skrivbordsappen är ansluten till VM:en
-väntar telefonens notiser. Efter fem minuters stillhet skickas det som hänt under tiden, högst en
-notis per chat, och sedan skickas allt direkt. En klar eller misslyckad tur släpps om du varit
-aktiv efter att den slutade; en obesvarad fråga ligger kvar tills den besvaras. Testnotisen
-skickas alltid direkt. Appen talar bara om för din egen VM hur många sekunder datorn stått orörd;
-inget om det går till Google. På Linux utan X11 (till exempel Wayland) räknas bara inmatning i
-appens fönster.
+While you are using the keyboard or mouse on a computer where the desktop app is connected to the VM,
+the phone's notifications wait. After five minutes of inactivity, what happened in the meantime is sent, at most one
+notification per chat, and after that everything is sent immediately. A finished or failed turn is dropped if you were
+active after it ended; an unanswered question stays until it is answered. The test notification
+is always sent immediately. The app only tells your own VM how many seconds the computer has been untouched;
+nothing about that goes to Google. On Linux without X11 (for example Wayland) only input in
+the app's window counts.
 
-## Ställ in
+## Set up
 
-1. Öppna [Firebase-konsolen](https://console.firebase.google.com/) och skapa ett projekt.
-   Google Analytics behövs inte.
-2. Lägg till en Android-app med paketnamnet `io.github.isak3233.simplecoding`.
-3. Ladda ner `google-services.json` (erbjuds när appen läggs till, och finns sedan under
+1. Open the [Firebase console](https://console.firebase.google.com/) and create a project.
+   Google Analytics is not needed.
+2. Add an Android app with the package name `io.github.isak3233.simplecoding`.
+3. Download `google-services.json` (offered when the app is added, and available afterwards under
    *Project settings → General*).
-4. Under *Project settings → Service accounts*: välj *Generate new private key* och spara filen
-   som `service-account.json`. Den är hemlig. Lägg den aldrig i ett repo.
-5. Skapa mappen på VM:en:
+4. Under *Project settings → Service accounts*: choose *Generate new private key* and save the file
+   as `service-account.json`. It is secret. Never put it in a repo.
+5. Create the folder on the VM:
 
    ```sh
    mkdir -p -m 700 ~/.local/share/simplecoding/daemon/firebase
    ```
 
-6. Kopiera dit båda filerna från din dator (byt ut `användare@vm`):
+6. Copy both files there from your computer (replace `user@vm`):
 
    ```sh
-   scp google-services.json service-account.json användare@vm:.local/share/simplecoding/daemon/firebase/
+   scp google-services.json service-account.json user@vm:.local/share/simplecoding/daemon/firebase/
    ```
 
-7. Stäng nyckeln för andra användare, annars vägrar daemonen att läsa den:
+7. Close the key off from other users, otherwise the daemon refuses to read it:
 
    ```sh
    chmod 600 ~/.local/share/simplecoding/daemon/firebase/service-account.json
    ```
 
-8. I appen: *Settings → Notifications*, slå på, tillåt notiser och tryck *Send test*.
+8. In the app: *Settings → Notifications*, turn on, allow notifications and tap *Send test*.
 
-Filerna läses när de behövs, så tjänsten behöver inte startas om. Körs daemonen med
-`SIMPLECODING_DATA_DIR` eller `XDG_DATA_HOME` är mappen i stället `$SIMPLECODING_DATA_DIR/daemon/firebase`
-respektive `$XDG_DATA_HOME/simplecoding/daemon/firebase`.
+The files are read when they are needed, so the service does not have to be restarted. If the daemon runs with
+`SIMPLECODING_DATA_DIR` or `XDG_DATA_HOME`, the folder is instead `$SIMPLECODING_DATA_DIR/daemon/firebase`
+or `$XDG_DATA_HOME/simplecoding/daemon/firebase` respectively.
 
-*Not set up on the VM* betyder att en fil saknas eller inte går att använda, eller att daemonen
-är för gammal. Daemonens logg säger varför.
+*Not set up on the VM* means that a file is missing or cannot be used, or that the daemon
+is too old. The daemon's log says why.
 
-## Vad som går genom Google
+## What goes through Google
 
-Varje notis innehåller bara:
+Each notification contains only:
 
-- sorten (`approval`, `plan`, `done` eller `failed`),
-- chattens titel (högst 100 tecken),
-- chattens id.
+- the kind (`approval`, `plan`, `done` or `failed`),
+- the chat's title (at most 100 characters),
+- the chat's id.
 
-Titeln på en chat är början av chattens första meddelande (både på VM:en och på en ansluten
-dator), så de orden går genom Google. Prompter i övrigt, svar, kod och kommandon skickas aldrig.
-Nyckeln i `service-account.json` lämnar VM:en bara som signatur, till `oauth2.googleapis.com`.
+The title of a chat is the beginning of the chat's first message (both on the VM and on a connected
+computer), so those words go through Google. Otherwise prompts, replies, code and commands are never sent.
+The key in `service-account.json` leaves the VM only as a signature, to `oauth2.googleapis.com`.
