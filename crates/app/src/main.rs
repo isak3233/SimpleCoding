@@ -568,6 +568,27 @@ fn wire(w: &MainWindow) {
     w.on_open_git_file(|| {
         with_app(App::open_git_file);
     });
+    w.on_refresh_actions(|| {
+        with_app(App::refresh_actions);
+    });
+    w.on_toggle_action_run(|run| {
+        with_app(|a| a.toggle_action_run(&run));
+    });
+    w.on_toggle_action_job(|job| {
+        with_app(|a| a.toggle_action_job(&job));
+    });
+    w.on_show_action_log(|run, job| {
+        with_app(|a| a.show_action_log(&run, &job));
+    });
+    w.on_open_action_url(|url| {
+        // Aldrig en fil eller ett annat schema, även om en VM skickar något annat.
+        if url.starts_with("https://") {
+            with_app(|a| a.open_link(&url));
+        }
+    });
+    w.on_close_action_log(|| {
+        with_app(App::close_action_log);
+    });
     w.on_refresh_git(|| {
         with_app(App::refresh_git);
     });

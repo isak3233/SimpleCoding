@@ -1592,6 +1592,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
     let (chat_tx, mut chat_rx) = tokio::sync::mpsc::channel(64);
     let mut model_jobs = tokio::task::JoinSet::new();
     let mut push_jobs = tokio::task::JoinSet::new();
+    let mut github_jobs = tokio::task::JoinSet::new();
     let mut rx = daemon.tx.subscribe();
     // Sessioner som klienten följer, med senast skickade seq.
     let mut following: HashMap<Uuid, u64> = HashMap::new();
@@ -1618,6 +1619,9 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                 if let Ok(reply) = reply && !send(&mut socket, &reply).await { break; }
             }
             Some(reply) = push_jobs.join_next(), if !push_jobs.is_empty() => {
+                if let Ok(reply) = reply && !send(&mut socket, &reply).await { break; }
+            }
+            Some(reply) = github_jobs.join_next(), if !github_jobs.is_empty() => {
                 if let Ok(reply) = reply && !send(&mut socket, &reply).await { break; }
             }
             incoming = socket.recv() => {
@@ -2112,6 +2116,16 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                         .await
                         {
                             break;
+                        }
+                    }
+                    ClientMsg::GitHubActions { workdir, request } => {
+                        // Vid sidan om, så att ett långsamt nät inte stoppar chatten.
+                        if github_jobs.len() < 4 {
+                            github_jobs.spawn_blocking(move || {
+                                let reply =
+                                    sc_adapters::github::handle(Path::new(&workdir), request);
+                                ServerMsg::GitHubActions { workdir, reply }
+                            });
                         }
                     }
                     ClientMsg::GitFileDiff {

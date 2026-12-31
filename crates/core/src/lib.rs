@@ -1,5 +1,6 @@
 //! Delade typer för app, daemon, server och MCP.
 
+pub mod actions;
 pub mod approval;
 pub mod attachments;
 pub mod build_rules;

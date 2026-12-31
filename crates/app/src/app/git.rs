@@ -29,6 +29,7 @@ pub(crate) struct GitUi {
 
 impl App {
     pub fn refresh_git(&mut self) {
+        self.follow_actions();
         let Some(session) = self.current_session().cloned() else {
             self.clear_git_ui();
             return;
@@ -168,6 +169,13 @@ impl App {
         self.window.set_diff_panel_open(open);
         if open {
             self.refresh_git();
+        }
+    }
+
+    /// Fliken Actions följer med när chatten byts.
+    fn follow_actions(&mut self) {
+        if self.window.get_diff_panel_open() && self.window.get_side_tab() == 1 {
+            self.refresh_actions();
         }
     }
 
@@ -470,7 +478,7 @@ impl App {
     }
 }
 
-fn rows_differ<T: PartialEq + Clone + 'static>(old: &ModelRc<T>, new: &[T]) -> bool {
+pub(super) fn rows_differ<T: PartialEq + Clone + 'static>(old: &ModelRc<T>, new: &[T]) -> bool {
     old.row_count() != new.len() || old.iter().zip(new).any(|(a, b)| a != *b)
 }
 

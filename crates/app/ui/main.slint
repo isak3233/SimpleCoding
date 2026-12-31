@@ -110,6 +110,20 @@ export struct ProjectOverviewRow {
 export struct GitFileRow { path: string, name: string, folder: string, status: string, additions: int, deletions: int, selected: bool }
 // kind: ctx, add, del, hunk, note, removed. old och new är radnummer eller tomma.
 export struct DiffLine { kind: string, old: string, new: string, text: string }
+// GitHub Actions. kind: run, job, step, note. state: running, waiting, failed, success, cancelled, skipped.
+export struct ActionRow {
+    kind: string,
+    run-id: string,
+    job-id: string,
+    state: string,
+    title: string,
+    detail: string,
+    status: string,
+    time: string,
+    open: bool,
+    can-log: bool,
+    url: string,
+}
 export struct PhoneRow { created: string, short: string, fingerprint: string, comment: string }
 export struct WorkflowRow {
     id: string,
@@ -626,7 +640,8 @@ component DiffView inherits Rectangle {
     // Ändras när en annan fil eller ett annat läge visas.
     in property <int> serial;
     private property <length> row-height: 18px;
-    private property <length> gutter: 38px;
+    // 0 för ren text utan radnummer, t.ex. en logg.
+    in property <length> gutter: 38px;
     private property <length> code-x: 2 * gutter + 20px;
     measure := Text { visible: false; text: "0000000000"; font-family: Mono.family; font-size: Type.caption; }
     private property <length> content: code-x + root.columns * measure.preferred-width / 10 + Ui.lg;
@@ -684,7 +699,7 @@ component DiffView inherits Rectangle {
             if !row.band: Rectangle {
                 x: 0px;
                 width: row.full;
-                for number[i] in [line.old, line.new]: Text {
+                for number[i] in root.gutter > 0px ? [line.old, line.new] : []: Text {
                     x: i * root.gutter;
                     width: root.gutter - 4px;
                     height: parent.height;
@@ -695,7 +710,7 @@ component DiffView inherits Rectangle {
                     horizontal-alignment: right;
                     vertical-alignment: center;
                 }
-                Rectangle { x: 2 * root.gutter; width: 1px; background: Ui.line; }
+                if root.gutter > 0px: Rectangle { x: 2 * root.gutter; width: 1px; background: Ui.line; }
                 Text {
                     x: 2 * root.gutter + 6px;
                     width: 12px;
@@ -720,6 +735,110 @@ component DiffView inherits Rectangle {
                     color: Palette.foreground;
                 }
             }
+        }
+    }
+}
+
+// En körning, ett jobb eller ett steg i fliken Actions.
+component ActionLine inherits Rectangle {
+    in property <ActionRow> entry;
+    callback toggle();
+    callback open-url();
+    callback show-log();
+    property <bool> is-run: entry.kind == "run";
+    property <bool> is-step: entry.kind == "step";
+    property <bool> failed: entry.state == "failed";
+    property <color> ink: entry.state == "failed" ? Ui.danger
+        : entry.state == "success" ? Ui.success
+        : entry.state == "running" ? Ui.info
+        : entry.state == "waiting" ? Ui.waiting
+        : Ui.muted;
+    property <length> indent: is-run ? 0px : is-step ? 36px : 18px;
+    height: is-run ? 46px : is-step ? 22px : entry.kind == "job" ? 30px : 24px;
+    border-radius: Ui.radius;
+    background: failed && !is-run ? Ui.danger.with-alpha(0.10)
+        : area.has-hover && !is-step && entry.kind != "note" ? Ui.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: entry.title + " " + entry.status;
+    accessible-action-default => { root.toggle(); }
+    area := TouchArea {
+        enabled: root.entry.kind == "run" || root.entry.kind == "job";
+        mouse-cursor: self.enabled ? pointer : default;
+        clicked => { root.toggle(); }
+    }
+    HorizontalLayout {
+        padding-left: Ui.xs + root.indent;
+        padding-right: Ui.xs;
+        spacing: 6px;
+        if root.entry.kind == "run" || root.entry.kind == "job": Glyph {
+            source: root.entry.open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
+            colorize: Ui.muted;
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+        }
+        if root.entry.kind != "note": Text {
+            width: 12px;
+            text: root.entry.state == "failed" ? "✕"
+                : root.entry.state == "success" ? "✓"
+                : root.entry.state == "skipped" || root.entry.state == "cancelled" ? "–"
+                : "●";
+            color: root.ink;
+            font-size: Type.help;
+            font-weight: 700;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                min-width: 0px;
+                text: root.entry.title;
+                font-size: root.is-step || root.entry.kind == "note" ? Type.caption : Type.help;
+                font-weight: root.is-run ? 600 : 400;
+                color: root.entry.kind == "note" ? Ui.muted : root.is-step && root.failed ? Ui.danger : Palette.foreground;
+                overflow: elide;
+            }
+            if root.is-run: Text {
+                min-width: 0px;
+                text: root.entry.detail;
+                font-size: Type.caption;
+                color: Ui.muted;
+                overflow: elide;
+            }
+        }
+        if root.entry.can-log: Button {
+            text: "Show log";
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.show-log(); }
+        }
+        if !root.is-step && root.entry.kind != "note": VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            if root.is-run: Text {
+                text: root.entry.status;
+                font-size: Type.caption;
+                font-weight: 600;
+                color: root.ink;
+                horizontal-alignment: right;
+            }
+            Text {
+                text: root.entry.time;
+                font-size: Type.caption;
+                color: Ui.muted;
+                horizontal-alignment: right;
+            }
+        }
+        if root.is-run: Button {
+            text: "Open";
+            accessible-label: "Open in the browser";
+            ghost: true;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.open-url(); }
         }
     }
 }
@@ -1389,6 +1508,26 @@ export component MainWindow inherits Window {
     property <length> side-panel-size: root.side-panel-covers ? root.side-room
         : root.side-panel-width > 0px ? min(root.side-room - 800px, max(390px, root.side-panel-width))
         : min(660px, root.side-room - 800px);
+    // Sidopanelens flik: 0 ändringar, 1 GitHub Actions.
+    in-out property <int> side-tab: 0;
+    in property <[ActionRow]> actions-rows;
+    in property <bool> actions-loading;
+    in property <bool> actions-loaded;
+    // Något pågår, så listan uppdateras oftare.
+    in property <bool> actions-active;
+    in property <string> actions-problem;
+    // Jobbet vars logg visas; tom när ingen visas.
+    in property <string> actions-log-job;
+    in property <string> actions-log-note;
+    in property <string> actions-log-raw;
+    in property <[DiffLine]> actions-log-lines;
+    in property <int> actions-log-columns;
+    callback refresh-actions();
+    callback toggle-action-run(string);
+    callback toggle-action-job(string);
+    callback show-action-log(string, string);
+    callback open-action-url(string);
+    callback close-action-log();
     callback set-git-whole(bool);
     callback open-git-file();
     callback toggle-diff-panel();
@@ -3496,181 +3635,254 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: Ui.xs;
                     height: Ui.control;
-                    Glyph {
-                        source: @image-url("icons/git-branch.svg");
-                        colorize: Ui.info;
-                        width: 15px;
-                        height: 15px;
+                    Segments {
                         y: (parent.height - self.height) / 2;
+                        labels: ["Changes", "Actions"];
+                        current: root.side-tab;
+                        picked(i) => {
+                            root.side-tab = i;
+                            if i == 0 { root.refresh-git(); } else { root.refresh-actions(); }
+                        }
                     }
-                    Text {
-                        text: "Changes vs " + (root.git-base-ref != "" ? root.git-base-ref : "main");
-                        font-size: Type.body;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                    }
+                    Rectangle {}
                     if root.side-panel-fits: Button {
                         text: root.side-panel-wide ? "Shrink" : "Expand";
                         ghost: true;
                         clicked => { root.side-panel-wide = !root.side-panel-wide; }
                     }
-                    Button { text: "Refresh"; ghost: true; enabled: !root.git-loading; clicked => { root.refresh-git(); } }
+                    Button {
+                        text: "Refresh";
+                        ghost: true;
+                        enabled: root.side-tab == 0 ? !root.git-loading : !root.actions-loading;
+                        clicked => {
+                            if root.side-tab == 0 { root.refresh-git(); } else { root.refresh-actions(); }
+                        }
+                    }
                     Tooltip { hint: "Close panel"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.diff-panel-open = false; } } }
                 }
-                if root.git-error != "": Text {
-                    text: root.git-error;
-                    color: Ui.danger;
-                    font-size: Type.help;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
+                if root.side-tab == 0: VerticalLayout {
+                    vertical-stretch: 1;
                     spacing: Ui.sm;
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.git-files.length == 0
-                            ? (root.git-loading ? "Reading changes…" : "No changes: the folder matches " + (root.git-base-ref != "" ? root.git-base-ref : "main") + ".")
-                            : root.git-files.length == 1 ? "1 file changed" : root.git-files.length + " files changed";
-                        color: Ui.muted;
+                    if root.git-error != "": Text {
+                        text: root.git-error;
+                        color: Ui.danger;
                         font-size: Type.help;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
-                    if root.git-added > 0: Text { text: "+" + root.git-added; font-family: Mono.family; font-size: Type.help; color: Ui.success; }
-                    if root.git-removed > 0: Text { text: "−" + root.git-removed; font-family: Mono.family; font-size: Type.help; color: Ui.danger; }
-                }
-                if root.git-files.length > 0: ListView {
-                    height: min(max(90px, root.height * 0.24), root.git-files.length * 30px);
-                    for f in root.git-files: file-row := Rectangle {
-                        property <color> ink: f.status == "D" || f.status == "U" ? Ui.danger : f.status == "A" ? Ui.success : f.status == "R" ? Ui.waiting : Ui.info;
-                        height: 30px;
-                        border-radius: Ui.radius;
-                        background: f.selected ? Ui.info.with-alpha(0.16) : (ft.has-hover ? Ui.hover : transparent);
-                        accessible-role: list-item;
-                        accessible-label: f.status + " " + f.path;
-                        accessible-action-default => { root.select-diff-file(f.path); }
-                        HorizontalLayout {
-                            padding-left: Ui.xs;
-                            padding-right: Ui.sm;
-                            spacing: 6px;
-                            Rectangle {
-                                width: 18px;
-                                height: 18px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 4px;
-                                background: file-row.ink.with-alpha(0.16);
+                    HorizontalLayout {
+                        spacing: Ui.sm;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.git-files.length == 0
+                                ? (root.git-loading ? "Reading changes…" : "No changes: the folder matches " + (root.git-base-ref != "" ? root.git-base-ref : "main") + ".")
+                                : (root.git-files.length == 1 ? "1 file changed" : root.git-files.length + " files changed") + " compared with " + (root.git-base-ref != "" ? root.git-base-ref : "main");
+                            color: Ui.muted;
+                            font-size: Type.help;
+                            overflow: elide;
+                        }
+                        if root.git-added > 0: Text { text: "+" + root.git-added; font-family: Mono.family; font-size: Type.help; color: Ui.success; }
+                        if root.git-removed > 0: Text { text: "−" + root.git-removed; font-family: Mono.family; font-size: Type.help; color: Ui.danger; }
+                    }
+                    if root.git-files.length > 0: ListView {
+                        height: min(max(90px, root.height * 0.24), root.git-files.length * 30px);
+                        for f in root.git-files: file-row := Rectangle {
+                            property <color> ink: f.status == "D" || f.status == "U" ? Ui.danger : f.status == "A" ? Ui.success : f.status == "R" ? Ui.waiting : Ui.info;
+                            height: 30px;
+                            border-radius: Ui.radius;
+                            background: f.selected ? Ui.info.with-alpha(0.16) : (ft.has-hover ? Ui.hover : transparent);
+                            accessible-role: list-item;
+                            accessible-label: f.status + " " + f.path;
+                            accessible-action-default => { root.select-diff-file(f.path); }
+                            HorizontalLayout {
+                                padding-left: Ui.xs;
+                                padding-right: Ui.sm;
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 18px;
+                                    height: 18px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 4px;
+                                    background: file-row.ink.with-alpha(0.16);
+                                    Text {
+                                        text: f.status;
+                                        font-family: Mono.family;
+                                        font-size: Type.caption;
+                                        font-weight: 700;
+                                        color: file-row.ink;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
                                 Text {
-                                    text: f.status;
+                                    text: f.name;
+                                    font-size: Type.help;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    text: f.folder;
+                                    font-size: Type.caption;
+                                    color: Ui.muted;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if f.additions > 0: Text {
+                                    text: "+" + f.additions;
                                     font-family: Mono.family;
                                     font-size: Type.caption;
-                                    font-weight: 700;
-                                    color: file-row.ink;
-                                    horizontal-alignment: center;
+                                    color: Ui.success;
+                                    vertical-alignment: center;
+                                }
+                                if f.deletions > 0: Text {
+                                    text: "−" + f.deletions;
+                                    font-family: Mono.family;
+                                    font-size: Type.caption;
+                                    color: Ui.danger;
                                     vertical-alignment: center;
                                 }
                             }
-                            Text {
-                                text: f.name;
-                                font-size: Type.help;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                text: f.folder;
-                                font-size: Type.caption;
-                                color: Ui.muted;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            if f.additions > 0: Text {
-                                text: "+" + f.additions;
-                                font-family: Mono.family;
-                                font-size: Type.caption;
-                                color: Ui.success;
-                                vertical-alignment: center;
-                            }
-                            if f.deletions > 0: Text {
-                                text: "−" + f.deletions;
-                                font-family: Mono.family;
-                                font-size: Type.caption;
-                                color: Ui.danger;
-                                vertical-alignment: center;
+                            ft := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-diff-file(f.path); }
                             }
                         }
-                        ft := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.select-diff-file(f.path); }
+                    }
+                    if root.git-selected-file != "": Rule {}
+                    if root.git-selected-file != "": VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: root.git-selected-file;
+                            font-family: Mono.family;
+                            font-size: Type.help;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.git-selected-status;
+                            font-size: Type.caption;
+                            color: Ui.muted;
+                            overflow: elide;
                         }
                     }
-                }
-                if root.git-selected-file != "": Rule {}
-                if root.git-selected-file != "": VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: root.git-selected-file;
-                        font-family: Mono.family;
-                        font-size: Type.help;
-                        overflow: elide;
+                    if root.git-selected-file != "": HorizontalLayout {
+                        spacing: Ui.sm;
+                        Segments {
+                            y: (parent.height - self.height) / 2;
+                            labels: ["Changes", "Whole file"];
+                            current: root.git-whole ? 1 : 0;
+                            picked(i) => { root.set-git-whole(i == 1); }
+                        }
+                        Rectangle {}
+                        Button {
+                            text: "Open file";
+                            enabled: root.git-open-note == "";
+                            clicked => { root.open-git-file(); }
+                        }
+                        if root.git-diff-raw != "": CopyButton {
+                            content: root.git-diff-raw;
+                            hint: "Copy diff";
+                        }
                     }
-                    Text {
-                        text: root.git-selected-status;
+                    if root.git-selected-file != "" && root.git-open-note != "": Text {
+                        text: root.git-open-note;
                         font-size: Type.caption;
                         color: Ui.muted;
-                        overflow: elide;
+                        wrap: word-wrap;
+                        horizontal-alignment: right;
+                    }
+                    if root.git-diff-note != "": Text {
+                        text: root.git-diff-note;
+                        font-size: Type.caption;
+                        color: Ui.warning;
+                        wrap: word-wrap;
+                    }
+                    if root.git-diff-truncated: Text {
+                        text: "This file is very large: only the first part is shown.";
+                        font-size: Type.caption;
+                        color: Ui.warning;
+                        wrap: word-wrap;
+                    }
+                    if root.git-selected-file != "" && root.git-diff-lines.length > 0: DiffView {
+                        vertical-stretch: 1;
+                        lines: root.git-diff-lines;
+                        columns: root.git-diff-columns;
+                        first-change: root.git-first-change;
+                        serial: root.git-view-serial;
+                    }
+                    if root.git-selected-file == "" || root.git-diff-lines.length == 0: Text {
+                        vertical-stretch: 1;
+                        text: root.git-selected-file == "" ? "" : root.git-loading ? "Loading…" : "No changes in this file.";
+                        font-size: Type.help;
+                        color: Ui.muted;
                     }
                 }
-                if root.git-selected-file != "": HorizontalLayout {
+                if root.side-tab == 1: VerticalLayout {
+                    vertical-stretch: 1;
                     spacing: Ui.sm;
-                    Segments {
-                        y: (parent.height - self.height) / 2;
-                        labels: ["Changes", "Whole file"];
-                        current: root.git-whole ? 1 : 0;
-                        picked(i) => { root.set-git-whole(i == 1); }
+                    // Bara medan fliken visas.
+                    Timer {
+                        interval: root.actions-active ? 10s : 60s;
+                        triggered => { root.refresh-actions(); }
                     }
-                    Rectangle {}
-                    Button {
-                        text: "Open file";
-                        enabled: root.git-open-note == "";
-                        clicked => { root.open-git-file(); }
+                    if root.actions-problem != "": Text {
+                        text: root.actions-problem;
+                        font-size: Type.help;
+                        color: root.actions-rows.length > 0 ? Ui.warning : Palette.foreground;
+                        wrap: word-wrap;
                     }
-                    if root.git-diff-raw != "": CopyButton {
-                        content: root.git-diff-raw;
-                        hint: "Copy diff";
+                    if root.actions-rows.length == 0 && root.actions-problem == "": Text {
+                        text: root.actions-loaded ? "No runs yet." : "Reading runs from GitHub…";
+                        font-size: Type.help;
+                        color: Ui.muted;
                     }
-                }
-                if root.git-selected-file != "" && root.git-open-note != "": Text {
-                    text: root.git-open-note;
-                    font-size: Type.caption;
-                    color: Ui.muted;
-                    wrap: word-wrap;
-                    horizontal-alignment: right;
-                }
-                if root.git-diff-note != "": Text {
-                    text: root.git-diff-note;
-                    font-size: Type.caption;
-                    color: Ui.warning;
-                    wrap: word-wrap;
-                }
-                if root.git-diff-truncated: Text {
-                    text: "This file is very large: only the first part is shown.";
-                    font-size: Type.caption;
-                    color: Ui.warning;
-                    wrap: word-wrap;
-                }
-                if root.git-selected-file != "" && root.git-diff-lines.length > 0: DiffView {
-                    vertical-stretch: 1;
-                    lines: root.git-diff-lines;
-                    columns: root.git-diff-columns;
-                    first-change: root.git-first-change;
-                    serial: root.git-view-serial;
-                }
-                if root.git-selected-file == "" || root.git-diff-lines.length == 0: Text {
-                    vertical-stretch: 1;
-                    text: root.git-selected-file == "" ? "" : root.git-loading ? "Loading…" : "No changes in this file.";
-                    font-size: Type.help;
-                    color: Ui.muted;
+                    ListView {
+                        vertical-stretch: 1;
+                        for entry in root.actions-rows: ActionLine {
+                            entry: entry;
+                            toggle => {
+                                if entry.kind == "run" { root.toggle-action-run(entry.run-id); }
+                                else { root.toggle-action-job(entry.job-id); }
+                            }
+                            open-url => {
+                                // Bara webbadresser: svaret kan komma från en VM.
+                                if entry.url != "" { root.open-action-url(entry.url); }
+                            }
+                            show-log => { root.show-action-log(entry.run-id, entry.job-id); }
+                        }
+                    }
+                    if root.actions-log-job != "": Rule {}
+                    if root.actions-log-job != "": HorizontalLayout {
+                        spacing: Ui.sm;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: "Failed steps · " + root.actions-log-job;
+                            font-size: Type.help;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.actions-log-raw != "": CopyButton {
+                            content: root.actions-log-raw;
+                            hint: "Copy log";
+                        }
+                        Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close log"; height: 28px; clicked => { root.close-action-log(); } }
+                    }
+                    if root.actions-log-job != "" && root.actions-log-note != "": Text {
+                        text: root.actions-log-note;
+                        font-size: Type.caption;
+                        color: Ui.muted;
+                        wrap: word-wrap;
+                    }
+                    if root.actions-log-job != "" && root.actions-log-lines.length > 0: DiffView {
+                        height: max(160px, root.height * 0.42);
+                        gutter: 0px;
+                        lines: root.actions-log-lines;
+                        columns: root.actions-log-columns;
+                        // Felet står oftast sist.
+                        first-change: max(0, root.actions-log-lines.length - 8);
+                    }
                 }
             }
             // Dra i vänsterkanten för att ändra bredden.

@@ -654,6 +654,12 @@ pub enum ClientMsg {
     GitChanges {
         workdir: String,
     },
+    /// GitHub Actions for the repo in `workdir`, read with `gh` where the project lives.
+    #[serde(rename = "github_actions")]
+    GitHubActions {
+        workdir: String,
+        request: crate::actions::Request,
+    },
     /// Reads unified diff for one relative path in `workdir`.
     GitFileDiff {
         workdir: String,
@@ -1059,6 +1065,11 @@ pub enum ServerMsg {
         whole: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    #[serde(rename = "github_actions")]
+    GitHubActions {
+        workdir: String,
+        reply: crate::actions::Reply,
     },
     ComputerGitBranches {
         request_id: Uuid,

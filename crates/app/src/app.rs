@@ -21,6 +21,7 @@ mod background_tests;
 #[cfg(test)]
 mod create_chat_tests;
 mod features;
+mod actions;
 mod git;
 #[cfg(test)]
 mod helper_report_tests;
@@ -195,6 +196,7 @@ pub struct App {
     home_project: Option<Uuid>,
     /// Git branch and changed-files diff panel state.
     pub(crate) git: git::GitUi,
+    pub(crate) actions: actions::ActionsUi,
     /// Rows currently displayed in Settings → Agents.
     pub(crate) cli_slots: Vec<(Provider, Option<String>)>,
     /// Account choices currently displayed in the chat toolbar provider dropdown.
@@ -340,6 +342,7 @@ impl App {
             project_notes: HashMap::new(),
             home_project: None,
             git: Default::default(),
+            actions: Default::default(),
             cli_slots: Vec::new(),
             account_slots: initial_slots,
             phones_gen: 0,

@@ -1663,6 +1663,16 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             app.apply_git_file_diff(&workdir, &path, diff, truncated, whole, error);
             Ok(())
         }
+        ServerMsg::GitHubActions { workdir, reply } => {
+            app.apply_actions(Some(name), &workdir, reply);
+            Ok(())
+        }
+        ServerMsg::Error { ref message }
+            if message.contains("unknown variant `github_actions`") =>
+        {
+            app.actions_unsupported(name);
+            Ok(())
+        }
         ServerMsg::ComputerGitBranches {
             request_id,
             session_id,

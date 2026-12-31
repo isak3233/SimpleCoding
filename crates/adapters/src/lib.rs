@@ -3,6 +3,7 @@
 
 pub mod discover;
 pub mod git;
+pub mod github;
 pub mod parse;
 pub mod process;
 mod project;
