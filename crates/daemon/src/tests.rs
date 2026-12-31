@@ -365,7 +365,7 @@ fn sessions_keep_first_title_and_replay_prompts() {
         (
             1,
             AgentEvent::User {
-                sender: None,
+                sender: Some(sc_core::Sender::User),
                 during_work: false,
                 text: "hej\n världen".into()
             }
