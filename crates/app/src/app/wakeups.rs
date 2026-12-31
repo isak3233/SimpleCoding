@@ -512,11 +512,13 @@ impl App {
         if let Some(windows) = &probed
             && !windows.is_empty()
         {
-            crate::usage::save_limits(self, job.provider, &Target::Local, windows.clone());
+            crate::usage::save_limits(self, job.provider, &Target::Local, None, windows.clone());
         }
         let windows = probed
             .filter(|w| !w.is_empty())
-            .or_else(|| crate::usage::limits(self, job.provider, &Target::Local).map(|s| s.windows))
+            .or_else(|| {
+                crate::usage::limits(self, job.provider, &Target::Local, None).map(|s| s.windows)
+            })
             .unwrap_or_default();
         let now = sc_core::now();
         let outcome = self

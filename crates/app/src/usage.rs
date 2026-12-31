@@ -23,31 +23,49 @@ pub struct Saved {
     pub at: i64,
 }
 
-fn limits_key(p: P, target: &Target) -> String {
-    format!("limits:{}:{}", p.id(), target.key())
+/// `account` är ett extra konto; `None` är den vanliga inloggningen.
+fn limits_key(p: P, target: &Target, account: Option<&str>) -> String {
+    let key = format!("limits:{}:{}", p.id(), target.key());
+    match account {
+        Some(account) => format!("{key}:account:{account}"),
+        None => key,
+    }
 }
 
-pub fn save_limits(app: &App, p: P, target: &Target, windows: Vec<LimitWindow>) {
-    save_limits_at(app, p, target, windows, sc_core::now_millis());
+pub fn save_limits(
+    app: &App,
+    p: P,
+    target: &Target,
+    account: Option<&str>,
+    windows: Vec<LimitWindow>,
+) {
+    save_limits_at(app, p, target, account, windows, sc_core::now_millis());
 }
 
-pub fn save_limits_at(app: &App, p: P, target: &Target, windows: Vec<LimitWindow>, at_ms: i64) {
+pub fn save_limits_at(
+    app: &App,
+    p: P,
+    target: &Target,
+    account: Option<&str>,
+    windows: Vec<LimitWindow>,
+    at_ms: i64,
+) {
     if windows.is_empty() {
         return;
     }
-    if let Some(existing) = limits(app, p, target)
+    if let Some(existing) = limits(app, p, target, account)
         && at_ms / 1000 < existing.at / 1000
     {
         return;
     }
     let saved = Saved { windows, at: at_ms };
     if let Ok(json) = serde_json::to_string(&saved) {
-        let _ = app.store.set_meta(&limits_key(p, target), &json);
+        let _ = app.store.set_meta(&limits_key(p, target, account), &json);
     }
 }
 
-pub fn limits(app: &App, p: P, target: &Target) -> Option<Saved> {
-    let json = app.store.meta(&limits_key(p, target)).ok()??;
+pub fn limits(app: &App, p: P, target: &Target, account: Option<&str>) -> Option<Saved> {
+    let json = app.store.meta(&limits_key(p, target, account)).ok()??;
     serde_json::from_str(&json).ok()
 }
 
@@ -152,7 +170,7 @@ fn bars(windows: &[LimitWindow]) -> Vec<LimitBar> {
         .collect()
 }
 
-fn targets(app: &App) -> Vec<(Target, Option<RemoteTarget>)> {
+pub fn targets(app: &App) -> Vec<(Target, Option<RemoteTarget>)> {
     let mut v = vec![(Target::Local, None)];
     v.extend(app.config.targets.iter().map(|t| {
         (
@@ -181,7 +199,7 @@ pub fn show(app: &App) {
         .enabled_providers()
         .into_iter()
         .map(|p| {
-            let saved = limits(app, p, &target);
+            let saved = limits(app, p, &target, None);
             UsageRow {
                 provider: p.label().into(),
                 source: match &saved {
@@ -458,7 +476,7 @@ impl Sections {
 
 /// Läser kvoten (lokalt eller på VM via SSH). `found` får varje svar så
 /// fort det är klart.
-fn probe(
+pub fn probe(
     t: Option<&RemoteTarget>,
     providers: &[P],
     mut found: impl FnMut(Reading),
@@ -492,6 +510,7 @@ fn apply(app: &mut App, target: &Target, reading: Reading) {
             app,
             reading.provider,
             target,
+            None,
             windows,
             reading.at.saturating_mul(1000),
         );
@@ -499,6 +518,7 @@ fn apply(app: &mut App, target: &Target, reading: Reading) {
     if selected(app).0 == *target {
         show(app);
     }
+    crate::overview::show(app);
     app.show_footer();
 }
 

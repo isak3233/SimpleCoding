@@ -388,6 +388,8 @@ impl App {
         };
         let _ = app.store.release_claimed_wakeups(wakeups::HOST);
         app.restore_zoom();
+        app.window
+            .on_grid_columns(|width| crate::overview::grid_columns(width) as i32);
         app.task_counts = app.store.task_counts().unwrap_or_default();
         app.waiting_counts = app.store.waiting_helper_counts().unwrap_or_default();
         if let Some(dir) = crate::workflow::global_dir() {
@@ -2201,7 +2203,13 @@ impl App {
                     self.turn_limits.insert(id, windows.clone());
                 }
                 if let Some(s) = self.session(id) {
-                    crate::usage::save_limits(self, s.leader, &s.target, windows);
+                    crate::usage::save_limits(
+                        self,
+                        s.leader,
+                        &s.target,
+                        s.account.as_deref(),
+                        windows,
+                    );
                 }
                 if self.current == Some(id) {
                     self.show_footer();

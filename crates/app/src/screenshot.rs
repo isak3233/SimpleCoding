@@ -105,6 +105,189 @@ fn app_store_task(app: &App, chat: Uuid) -> Uuid {
     app.store.tasks(chat).unwrap()[0].id
 }
 
+/// Startsidan *Projects*: kort, kvot och rangordning, och ett projekts Roadmap.
+fn start_page_views(
+    app: &mut App,
+    w: &MainWindow,
+    save: &dyn Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let sizes = [
+        ("wide", 1700, 960),
+        ("normal", 1160, 900),
+        ("narrow", 960, 640),
+    ];
+    let size = w.window().size();
+    let both = |name: &str| -> Result<()> {
+        for (width_name, width, height) in sizes {
+            w.window().set_size(PhysicalSize::new(width, height));
+            for theme in ["light", "dark"] {
+                w.invoke_set_dark(theme == "dark");
+                for _ in 0..3 {
+                    slint::platform::update_timers_and_animations();
+                    w.window().take_snapshot()?;
+                }
+                save(&format!("start-{name}-{width_name}-{theme}.png"))?;
+            }
+        }
+        Ok(())
+    };
+    let temp = tempfile::tempdir()?;
+    let notes = |open: usize, done: usize| {
+        "- [ ] Make the settings page easier to read, with shorter texts and clearer groups.\n"
+            .repeat(open)
+            + &"- [x] Add a dark theme.\n".repeat(done)
+    };
+    let names = [
+        ("website", 3, 5),
+        ("mobile-app", 0, 8),
+        ("design-system-with-a-very-long-name", 6, 1),
+        ("api", 1, 0),
+        ("scripts", 0, 0),
+    ];
+    let mut projects = Vec::new();
+    for (name, open, done) in names {
+        let dir = temp.path().join(name);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("ROADMAP.md"), notes(open, done))?;
+        std::fs::write(dir.join("FIXES.md"), notes(done / 2, open))?;
+        let project = Project::new(&dir.to_string_lossy(), Target::Local);
+        app.store.upsert_project(&project)?;
+        projects.push(project);
+    }
+    app.config.accounts.push(sc_core::config::AgentAccount {
+        id: "work".into(),
+        provider: Provider::Claude,
+        label: "Work".into(),
+        target: None,
+    });
+    let mut chat = Session::new(&projects[0], Provider::Claude);
+    chat.title = "Start page demo".into();
+    app.store.upsert_session(&chat)?;
+    for (provider, turns) in [(Provider::Claude, 14), (Provider::Codex, 6)] {
+        for _ in 0..turns {
+            app.store
+                .add_usage(chat.id, provider, "", 1000, 100, None)?;
+        }
+    }
+    app.reload();
+
+    let clear = |app: &App| -> Result<()> {
+        for key in [
+            "limits:claude:local",
+            "limits:claude:local:account:work",
+            "limits:codex:local",
+            "limits:antigravity:local",
+        ] {
+            app.store.set_meta(key, "")?;
+        }
+        Ok(())
+    };
+    let set = |app: &App, provider, account, used: &[(&str, f64, i64)]| {
+        let windows = used
+            .iter()
+            .map(|&(name, used_percent, resets_in)| sc_core::LimitWindow {
+                name: name.into(),
+                used_percent,
+                resets_at: Some(sc_core::now() + resets_in),
+            })
+            .collect();
+        crate::usage::save_limits(app, provider, &Target::Local, account, windows);
+    };
+
+    clear(app)?;
+    set(
+        app,
+        Provider::Claude,
+        None,
+        &[("5 hours", 100.0, 7200), ("Week", 64.0, 300_000)],
+    );
+    set(
+        app,
+        Provider::Claude,
+        Some("work"),
+        &[("5 hours", 82.0, 3600), ("Week", 91.0, 90_000)],
+    );
+    set(
+        app,
+        Provider::Codex,
+        None,
+        &[("5 hours", 23.0, 9000), ("Week", 48.0, 400_000)],
+    );
+    set(
+        app,
+        Provider::Antigravity,
+        None,
+        &[
+            ("Gemini · Week", 30.0, 400_000),
+            ("Claude/GPT · Week", 5.0, 400_000),
+        ],
+    );
+    app.open_home();
+    both("mixed")?;
+
+    clear(app)?;
+    set(
+        app,
+        Provider::Claude,
+        None,
+        &[("5 hours", 100.0, 7200), ("Week", 64.0, 300_000)],
+    );
+    set(
+        app,
+        Provider::Claude,
+        Some("work"),
+        &[("5 hours", 40.0, 3600), ("Week", 100.0, 190_000)],
+    );
+    set(
+        app,
+        Provider::Codex,
+        None,
+        &[("5 hours", 100.0, 12_600), ("Week", 48.0, 400_000)],
+    );
+    set(
+        app,
+        Provider::Antigravity,
+        None,
+        &[
+            ("Gemini · Week", 100.0, 400_000),
+            ("Claude/GPT · Week", 100.0, 500_000),
+        ],
+    );
+    app.open_home();
+    ensure!(
+        w.get_agent_headline()
+            .contains("work again in 2\u{a0}h (Claude Code)"),
+        "headline: {}",
+        w.get_agent_headline()
+    );
+    both("all-out")?;
+
+    clear(app)?;
+    set(
+        app,
+        Provider::Claude,
+        None,
+        &[("5 hours", 100.0, 7200), ("Week", 64.0, 300_000)],
+    );
+    w.set_rank_days(30);
+    app.open_home();
+    both("unknown")?;
+    w.set_rank_days(7);
+
+    app.open_home_project(projects[2].id);
+    both("notes")?;
+    app.close_home_project();
+
+    w.window().set_size(size);
+    w.invoke_set_dark(false);
+    for project in projects {
+        app.delete_project(project.id);
+    }
+    app.config.accounts.pop();
+    clear(app)?;
+    Ok(())
+}
+
 /// Dialogen "Agent rules", med alla filer i tillfälliga mappar.
 fn rules_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     use crate::app::rules::{Next, Selected};
@@ -2259,6 +2442,7 @@ pub fn run(dir: &Path) -> Result<()> {
     }
 
     rules_views(&mut app, &w, &save)?;
+    start_page_views(&mut app, &w, &save)?;
     app.select_chat(id);
 
     mode_and_plan_views(&mut app, &w, &save)?;

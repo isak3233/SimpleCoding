@@ -13,6 +13,7 @@ mod frame;
 mod instance;
 use sc_core::markdown;
 mod open_file;
+mod overview;
 mod pair_phone;
 mod permissions;
 mod phones;
@@ -152,6 +153,16 @@ fn main() -> anyhow::Result<()> {
     with_app(App::poll_wakeups);
     with_app(App::poll_helper_reports);
 
+    // Kvoten på startsidan: läs nu och håll texterna ("om 2 h") aktuella.
+    with_app(|a| overview::probe(a, false));
+    let overview_timer = slint::Timer::default();
+    overview_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(60),
+        || {
+            with_app(overview::tick);
+        },
+    );
     let tasks_timer = slint::Timer::default();
     tasks_timer.start(
         slint::TimerMode::Repeated,
@@ -543,10 +554,19 @@ fn wire(w: &MainWindow) {
         with_app(App::summarize);
     });
     w.on_open_home(|| {
-        with_app(App::open_home);
+        with_app(|a| {
+            a.open_home();
+            overview::probe(a, false);
+        });
     });
     w.on_refresh_overview(|| {
-        with_app(App::refresh_project_overview);
+        with_app(|a| {
+            a.refresh_project_overview();
+            overview::probe(a, true);
+        });
+    });
+    w.on_rank_days_changed(|| {
+        with_app(|a| overview::show(a));
     });
     w.on_open_home_project(|id| {
         if let Some(id) = uuid(&id) {
@@ -554,7 +574,10 @@ fn wire(w: &MainWindow) {
         }
     });
     w.on_close_home_project(|| {
-        with_app(App::close_home_project);
+        with_app(|a| {
+            a.close_home_project();
+            overview::probe(a, false);
+        });
     });
     w.on_open_notes(|| {
         with_app(App::open_notes);

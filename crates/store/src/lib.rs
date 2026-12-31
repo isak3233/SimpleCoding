@@ -1704,6 +1704,26 @@ impl Store {
         .collect()
     }
 
+    /// Ledarturer och hjälpagentkörningar per leverantör sedan `since` (ms), på den här
+    /// datorn. Tokens sparas inte för hjälpagenter, så antalet körningar är måttet.
+    pub fn agent_activity_since(&self, since: i64) -> Result<Vec<(Provider, u64, u64)>> {
+        let mut q = self.0.prepare(
+            "SELECT provider, SUM(turns), SUM(helpers) FROM (
+                 SELECT provider, 1 AS turns, 0 AS helpers FROM usage WHERE created_at >= ?1
+                 UNION ALL
+                 SELECT provider, 0, 1 FROM tasks WHERE created_at >= ?1
+             ) GROUP BY provider",
+        )?;
+        q.query_map([since], |r| {
+            Ok((
+                provider_col(r, 0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        })?
+        .collect()
+    }
+
     pub fn approval_card(&self, id: Uuid) -> Result<sc_core::Approvals> {
         Ok(self
             .meta(&format!("approval-card:{id}"))?
@@ -2204,6 +2224,41 @@ pub(crate) mod tests {
         assert_eq!(totals[0].input_tokens, 30);
         assert_eq!(totals[0].turns, 2);
         assert_eq!(totals[0].cost_usd, 0.5);
+    }
+
+    #[test]
+    fn activity_counts_turns_and_helper_runs() {
+        let store = Store::in_memory().unwrap();
+        let (_, session) = sample(&store);
+        for _ in 0..2 {
+            store
+                .add_usage(session.id, Provider::Claude, "opus", 1, 1, None)
+                .unwrap();
+        }
+        store
+            .upsert_task(&Task {
+                id: Uuid::new_v4(),
+                session_id: session.id,
+                provider: Provider::Codex,
+                model: None,
+                prompt: "test".into(),
+                workdir: "/tmp/repo".into(),
+                worktree: None,
+                status: RunStatus::Done,
+                result: String::new(),
+                log: String::new(),
+                created_at: sc_core::now_millis(),
+                updated_at: sc_core::now_millis(),
+            })
+            .unwrap();
+        let mut activity = store.agent_activity_since(0).unwrap();
+        activity.sort_by_key(|a| a.1);
+        assert_eq!(
+            activity,
+            [(Provider::Codex, 0, 1), (Provider::Claude, 2, 0)]
+        );
+        let later = sc_core::now_millis() + 60_000;
+        assert!(store.agent_activity_since(later).unwrap().is_empty());
     }
 
     #[test]

@@ -869,6 +869,7 @@ impl App {
             .set_overview_projects(ModelRc::new(VecModel::from(rows)));
         self.window.set_overview_total_open_roadmap(total_r_open);
         self.window.set_overview_total_open_fixes(total_f_open);
+        crate::overview::show(self);
     }
 
     pub fn open_notes(&mut self) {

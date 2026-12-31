@@ -1043,7 +1043,7 @@ impl App {
             0.0
         });
         w.set_limits_label(
-            usage::limits(self, s.leader, &s.target)
+            usage::limits(self, s.leader, &s.target, s.account.as_deref())
                 .map(|l| usage::short_limits(&l.windows))
                 .unwrap_or_default()
                 .into(),
@@ -1196,7 +1196,7 @@ impl App {
             }
             RunOutput::Event(AgentEvent::Limits { windows }) => {
                 if let Some(s) = self.session(main) {
-                    usage::save_limits(self, s.leader, &s.target, windows);
+                    usage::save_limits(self, s.leader, &s.target, None, windows);
                 }
             }
             RunOutput::Event(AgentEvent::Usage {
