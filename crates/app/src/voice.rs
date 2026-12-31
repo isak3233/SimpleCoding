@@ -1,25 +1,33 @@
 //! Built-in real-time streaming speech-to-text for desktop (Swedish & English).
 //!
-//! - Uses embedded `sherpa-onnx` with NVIDIA Parakeet TDT 0.6B v3 (INT8, 25 European languages
-//!   including Swedish and English with automatic language detection, punctuation & capitalization).
-//! - On first use, automatically downloads the model into `<data_dir>/models/` with live progress
-//!   updates and caches the initialized recognizer in memory for instant subsequent dictations.
+//! - Uses embedded `sherpa-onnx`. With the voice language on Automatic it runs NVIDIA Parakeet
+//!   TDT 0.6B v3, which picks the language itself. Parakeet cannot be locked to a language, so
+//!   Swedish uses KB-Whisper small and English uses Whisper small.en (all INT8).
+//! - The model for the chosen language is downloaded in the background after start into
+//!   `<data_dir>/models/` (see [`models`]); the loaded recognizer is kept for the next dictation.
 //! - Uses a constant-time streaming pipeline (`StreamingSession`):
 //!   - 100 ms 16 kHz mono PCM capture (`winmm` `waveIn*` on Windows; `pw-record`/`arecord`/`rec` on Unix).
 //!   - Adaptive RMS voice activity detection with 200 ms pre-roll so word onsets are never clipped.
 //!   - Short pauses (800 ms) commit the completed utterance and KEEP RECORDING until explicit Stop.
 //!   - Partial decode runs every ~250 ms on only the active speech segment so words appear live and
-//!     preliminary words refine in place.
+//!     preliminary words refine in place. A slower model is asked less often.
 //!   - Continuous speech longer than 10 s applies LocalAgreement + token-timestamp window trimming
 //!     so latency stays flat no matter how long the user speaks.
 //! - Never triggers Windows Voice Typing (`Win+H`).
 //! - Power users / tests may still override the backend via `SIMPLECODING_STT_CMD`.
 
+mod models;
+
+use models::ModelId;
+pub use models::ModelState;
+
+use sc_core::config::VoiceLanguage;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 const CHUNK_SAMPLES: usize = (SAMPLE_RATE as usize) / 10; // 100 ms
@@ -31,18 +39,75 @@ const PAUSE_COMMIT_MS: u32 = 800;
 const WINDOW_CAP_SAMPLES: usize = (SAMPLE_RATE as usize) * 10; // 10 s max active window
 const KEEP_TAIL_SAMPLES: usize = (SAMPLE_RATE as usize) * 2; // Keep last 2 s uncommitted
 const MIN_KEEP_WORDS: usize = 3;
+/// Without token timestamps the window cannot be cut between words, so the whole utterance is
+/// committed here, before Whisper's 30 s limit.
+const UNTIMED_CAP_SAMPLES: usize = (SAMPLE_RATE as usize) * 25;
 
-const MODEL_DIR_NAME: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
-const MODEL_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2";
-const EXPECTED_ARCHIVE_BYTES: u64 = 665_000_000;
-const REQUIRED_MODEL_FILES: [&str; 4] = [
-    "encoder.int8.onnx",
-    "decoder.int8.onnx",
-    "joiner.int8.onnx",
-    "tokens.txt",
-];
+static LANGUAGE: AtomicU8 = AtomicU8::new(0);
+/// Only the running app downloads on its own, never tests or screenshots.
+static AUTO_DOWNLOAD: AtomicBool = AtomicBool::new(false);
+type Loaded = (ModelId, Arc<sherpa_onnx::OfflineRecognizer>);
+static RECOGNIZER: Mutex<Option<Loaded>> = Mutex::new(None);
+/// Held while a model is read into memory, so that it only happens once at a time.
+static LOADING: Mutex<()> = Mutex::new(());
 
-static RECOGNIZER: OnceLock<Mutex<Option<Arc<sherpa_onnx::OfflineRecognizer>>>> = OnceLock::new();
+pub fn language() -> VoiceLanguage {
+    match LANGUAGE.load(Ordering::Acquire) {
+        1 => VoiceLanguage::Swedish,
+        2 => VoiceLanguage::English,
+        _ => VoiceLanguage::Auto,
+    }
+}
+
+fn current_model() -> ModelId {
+    ModelId::for_language(language())
+}
+
+fn is_wanted(id: ModelId) -> bool {
+    current_model() == id
+}
+
+/// Applies the voice language. A new one frees the old recognizer and, in the running app,
+/// starts fetching the model it needs.
+pub fn set_language(language: VoiceLanguage) {
+    let value = match language {
+        VoiceLanguage::Auto => 0,
+        VoiceLanguage::Swedish => 1,
+        VoiceLanguage::English => 2,
+    };
+    if LANGUAGE.swap(value, Ordering::AcqRel) == value {
+        return;
+    }
+    // A dictation in progress keeps its own handle until it ends.
+    RECOGNIZER.lock().unwrap().take();
+    if AUTO_DOWNLOAD.load(Ordering::Acquire) {
+        models::ensure_started(current_model(), is_wanted);
+    }
+}
+
+/// Fetches the model for the chosen language a little after the app has started.
+pub fn start_background_downloads() {
+    if find_custom_stt_cmd().is_some() {
+        return;
+    }
+    AUTO_DOWNLOAD.store(true, Ordering::Release);
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(5));
+        models::ensure_started(current_model(), is_wanted);
+    });
+}
+
+/// How far the model for the chosen language has come. Cheap enough to poll every second.
+#[allow(dead_code)] // For the voice section in Settings.
+pub fn model_state() -> ModelState {
+    models::state(current_model())
+}
+
+/// Download size of the model for `language`, in bytes.
+#[allow(dead_code)] // For the voice section in Settings.
+pub fn model_download_bytes(language: VoiceLanguage) -> u64 {
+    ModelId::for_language(language).spec().download_bytes()
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct DecodeResult {
@@ -71,16 +136,6 @@ pub fn compose_transcript(committed: &str, live: &str) -> String {
     join_voice_text(committed, live)
 }
 
-fn model_dir() -> PathBuf {
-    sc_core::data_dir().join("models").join(MODEL_DIR_NAME)
-}
-
-fn model_ready(dir: &Path) -> bool {
-    REQUIRED_MODEL_FILES
-        .iter()
-        .all(|name| dir.join(name).is_file())
-}
-
 fn find_custom_stt_cmd() -> Option<String> {
     std::env::var("SIMPLECODING_STT_CMD")
         .ok()
@@ -98,6 +153,10 @@ pub struct StreamingSession {
     noise_floor: f32,
     prev_words: Vec<String>,
     last_decode_samples: usize,
+    /// Audio that came after the pause that ended an utterance.
+    pending: Vec<f32>,
+    /// New audio needed before the next partial decode.
+    decode_step: usize,
 }
 
 impl Default for StreamingSession {
@@ -124,7 +183,15 @@ impl StreamingSession {
             noise_floor: 0.004,
             prev_words: Vec::new(),
             last_decode_samples: 0,
+            pending: Vec::new(),
+            decode_step: DECODE_STEP_SAMPLES,
         }
+    }
+
+    /// Spaces the partial decodes so that a slow model spends at most about half the time on them.
+    pub fn set_decode_cost(&mut self, took: Duration) {
+        let samples = (took.as_secs_f32() * 2.0 * SAMPLE_RATE as f32) as usize;
+        self.decode_step = samples.max(DECODE_STEP_SAMPLES);
     }
 
     fn rms(samples: &[f32]) -> f32 {
@@ -138,7 +205,9 @@ impl StreamingSession {
     /// Feeds 16 kHz mono f32 PCM samples (`[-1.0, 1.0]`) and returns the next streaming action.
     pub fn push_samples(&mut self, samples: &[f32]) -> StreamAction {
         let mut saw_commit = false;
-        for frame in samples.chunks(FRAME_SAMPLES) {
+        let mut input = std::mem::take(&mut self.pending);
+        input.extend_from_slice(samples);
+        for (index, frame) in input.chunks(FRAME_SAMPLES).enumerate() {
             let energy = Self::rms(frame);
             let frame_ms = ((frame.len() as u32) * 1000) / SAMPLE_RATE;
             let threshold = (self.noise_floor * 2.8).clamp(0.010, 0.045);
@@ -168,6 +237,8 @@ impl StreamingSession {
                     self.silence_ms = self.silence_ms.saturating_add(frame_ms);
                     if self.silence_ms >= PAUSE_COMMIT_MS {
                         saw_commit = true;
+                        let used = (index * FRAME_SAMPLES + frame.len()).min(input.len());
+                        self.pending = input[used..].to_vec();
                         break;
                     }
                 }
@@ -179,7 +250,7 @@ impl StreamingSession {
         }
         if self.in_speech
             && self.active.len() >= MIN_DECODE_SAMPLES
-            && self.active.len() >= self.last_decode_samples + DECODE_STEP_SAMPLES
+            && self.active.len() >= self.last_decode_samples + self.decode_step
         {
             return StreamAction::DecodePartial;
         }
@@ -196,7 +267,12 @@ impl StreamingSession {
             .map(str::to_string)
             .collect();
 
-        if self.active.len() > WINDOW_CAP_SAMPLES && !words.is_empty() {
+        let timed =
+            !decoded.timestamps.is_empty() && decoded.tokens.len() == decoded.timestamps.len();
+        if !timed && self.active.len() > UNTIMED_CAP_SAMPLES && !words.is_empty() {
+            return self.commit_active(&decoded.text);
+        }
+        if timed && self.active.len() > WINDOW_CAP_SAMPLES && !words.is_empty() {
             // Find the longest common prefix with the previous partial (LocalAgreement).
             let common = self
                 .prev_words
@@ -237,6 +313,7 @@ impl StreamingSession {
     pub fn commit_active(&mut self, final_text: &str) -> String {
         self.committed = join_voice_text(&self.committed, final_text);
         self.active.clear();
+        self.active.shrink_to_fit();
         self.preroll.clear();
         self.prev_words.clear();
         self.in_speech = false;
@@ -326,142 +403,104 @@ impl Recording {
     }
 }
 
-fn ensure_model_downloaded(
+/// Waits for the model, joining a download that is already running.
+fn wait_for_model(
+    id: ModelId,
     stop: &AtomicBool,
     emit: &mut dyn FnMut(VoiceEvent),
-) -> Result<PathBuf, String> {
-    let dir = model_dir();
-    if model_ready(&dir) {
-        return Ok(dir);
-    }
-    let parent = dir
-        .parent()
-        .ok_or_else(|| "Invalid models directory".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("Could not create models directory: {e}"))?;
-
-    let archive = parent.join(format!("{MODEL_DIR_NAME}.tar.bz2.part"));
-    let staging = parent.join(format!("{MODEL_DIR_NAME}.extracting"));
-    let _ = std::fs::remove_file(&archive);
-    let _ = std::fs::remove_dir_all(&staging);
-
-    emit(VoiceEvent::Status(
-        "Downloading speech model (first time only)…".into(),
-    ));
-
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fSL",
-        "--silent",
-        "--show-error",
-        "--retry",
-        "2",
-        "-o",
-        &archive.display().to_string(),
-        MODEL_URL,
-    ]);
-    sc_adapters::process::clean_env(&mut cmd);
-    sc_adapters::process::hide_console(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not download speech model (curl failed): {e}"))?;
-
-    let mut last_pct = u32::MAX;
+) -> Result<(), String> {
+    models::ensure_started(id, is_wanted);
+    let mut shown = ModelState::Ready;
     loop {
+        match models::state(id) {
+            ModelState::Ready => return Ok(()),
+            ModelState::Failed(reason) => return Err(ModelState::Failed(reason).label()),
+            state => {
+                if state == ModelState::NotStarted {
+                    models::ensure_started(id, is_wanted);
+                } else if state != shown {
+                    emit(VoiceEvent::Status(format!(
+                        "{} Recording starts when it is ready.",
+                        state.label()
+                    )));
+                    shown = state;
+                }
+            }
+        }
         if stop.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&archive);
             return Err("Cancelled.".into());
         }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(status)) => {
-                let _ = std::fs::remove_file(&archive);
-                return Err(format!("Speech model download failed ({status})."));
-            }
-            Ok(None) => {
-                if let Ok(meta) = std::fs::metadata(&archive) {
-                    let pct =
-                        ((meta.len().saturating_mul(100)) / EXPECTED_ARCHIVE_BYTES).min(99) as u32;
-                    if pct != last_pct
-                        && (pct >= last_pct.saturating_add(5) || last_pct == u32::MAX)
-                    {
-                        last_pct = pct;
-                        emit(VoiceEvent::Status(format!(
-                            "Downloading speech model ({pct}%)…"
-                        )));
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&archive);
-                return Err(format!("Speech model download error: {e}"));
-            }
+        if !is_wanted(id) {
+            return Err("The voice language changed. Click the microphone again.".into());
         }
+        std::thread::sleep(Duration::from_millis(200));
     }
+}
 
-    if stop.load(Ordering::Acquire) {
-        let _ = std::fs::remove_file(&archive);
-        return Err("Cancelled.".into());
-    }
-
-    emit(VoiceEvent::Status("Extracting speech model…".into()));
-    let file = std::fs::File::open(&archive)
-        .map_err(|e| format!("Could not open downloaded model archive: {e}"))?;
-    let bz = bzip2_rs::DecoderReader::new(std::io::BufReader::new(file));
-    let mut tar_archive = tar::Archive::new(bz);
-    std::fs::create_dir_all(&staging).map_err(|e| format!("Could not create staging dir: {e}"))?;
-    if let Err(e) = tar_archive.unpack(&staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        let _ = std::fs::remove_file(&archive);
-        return Err(format!("Could not extract speech model: {e}"));
-    }
-    let _ = std::fs::remove_file(&archive);
-
-    let extracted = if model_ready(&staging.join(MODEL_DIR_NAME)) {
-        staging.join(MODEL_DIR_NAME)
-    } else if model_ready(&staging) {
-        staging.clone()
-    } else {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err("Downloaded speech model archive is missing expected files.".into());
+fn recognizer_config(id: ModelId, dir: &Path) -> sherpa_onnx::OfflineRecognizerConfig {
+    let path = |name: &str| Some(dir.join(name).display().to_string());
+    let threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 4) as i32)
+        .unwrap_or(2);
+    let mut cfg = sherpa_onnx::OfflineRecognizerConfig::default();
+    cfg.model_config.tokens = path("tokens.txt");
+    cfg.model_config.num_threads = threads;
+    let language = match id {
+        ModelId::Parakeet => {
+            cfg.model_config.transducer = sherpa_onnx::OfflineTransducerModelConfig {
+                encoder: path("encoder.int8.onnx"),
+                decoder: path("decoder.int8.onnx"),
+                joiner: path("joiner.int8.onnx"),
+            };
+            cfg.model_config.model_type = Some("nemo_transducer".into());
+            return cfg;
+        }
+        ModelId::Swedish => "sv",
+        ModelId::English => "en",
     };
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&extracted, &dir)
-        .map_err(|e| format!("Could not install speech model: {e}"))?;
-    let _ = std::fs::remove_dir_all(&staging);
-    Ok(dir)
+    cfg.model_config.whisper = sherpa_onnx::OfflineWhisperModelConfig {
+        encoder: path("encoder.int8.onnx"),
+        decoder: path("decoder.int8.onnx"),
+        language: Some(language.into()),
+        task: Some("transcribe".into()),
+        tail_paddings: -1,
+        // Only the Swedish export has the attention outputs that timestamps need.
+        enable_token_timestamps: id == ModelId::Swedish,
+        enable_segment_timestamps: false,
+    };
+    cfg
+}
+
+fn create_recognizer(id: ModelId, dir: &Path) -> Result<sherpa_onnx::OfflineRecognizer, String> {
+    sherpa_onnx::OfflineRecognizer::create(&recognizer_config(id, dir))
+        .ok_or_else(|| "Could not initialize speech recognizer.".to_string())
 }
 
 fn load_recognizer(
     stop: &AtomicBool,
     emit: &mut dyn FnMut(VoiceEvent),
 ) -> Result<Arc<sherpa_onnx::OfflineRecognizer>, String> {
-    let slot = RECOGNIZER.get_or_init(|| Mutex::new(None));
-    if let Some(existing) = slot.lock().unwrap().as_ref() {
-        return Ok(existing.clone());
-    }
-    let dir = ensure_model_downloaded(stop, emit)?;
-    emit(VoiceEvent::Status("Loading speech model…".into()));
-    let threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 4) as i32)
-        .unwrap_or(2);
-    let mut cfg = sherpa_onnx::OfflineRecognizerConfig::default();
-    cfg.model_config.transducer = sherpa_onnx::OfflineTransducerModelConfig {
-        encoder: Some(dir.join("encoder.int8.onnx").display().to_string()),
-        decoder: Some(dir.join("decoder.int8.onnx").display().to_string()),
-        joiner: Some(dir.join("joiner.int8.onnx").display().to_string()),
+    let id = current_model();
+    let cached = || match RECOGNIZER.lock().unwrap().as_ref() {
+        Some((loaded, rec)) if *loaded == id => Some(rec.clone()),
+        _ => None,
     };
-    cfg.model_config.tokens = Some(dir.join("tokens.txt").display().to_string());
-    cfg.model_config.model_type = Some("nemo_transducer".into());
-    cfg.model_config.num_threads = threads;
-    let recognizer = sherpa_onnx::OfflineRecognizer::create(&cfg)
-        .map(Arc::new)
-        .ok_or_else(|| "Could not initialize speech recognizer.".to_string())?;
-    *slot.lock().unwrap() = Some(recognizer.clone());
+    if let Some(rec) = cached() {
+        return Ok(rec);
+    }
+    wait_for_model(id, stop, emit)?;
+    let _loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = cached() {
+        return Ok(rec);
+    }
+    // Free another language's model before reading this one.
+    RECOGNIZER.lock().unwrap().take();
+    emit(VoiceEvent::Status("Loading speech model…".into()));
+    let recognizer = Arc::new(create_recognizer(id, &id.dir())?);
+    let mut cache = RECOGNIZER.lock().unwrap();
+    if is_wanted(id) {
+        *cache = Some((id, recognizer.clone()));
+    }
     Ok(recognizer)
 }
 
@@ -470,6 +509,8 @@ fn decode_sherpa(rec: &sherpa_onnx::OfflineRecognizer, samples: &[f32]) -> Decod
         return DecodeResult::default();
     }
     let stream = rec.create_stream();
+    // Whisper otherwise stops at 6 tokens per second, which cuts off Swedish. Parakeet ignores it.
+    stream.set_option("max_tokens_per_second", "20");
     stream.accept_waveform(SAMPLE_RATE as i32, samples);
     rec.decode(&stream);
     match stream.get_result() {
@@ -814,22 +855,29 @@ pub fn start_streaming(mut emit: impl FnMut(VoiceEvent) + Send + 'static) -> Rec
                     while let Ok(more) = rx.try_recv() {
                         chunk.extend(more);
                     }
-                    match session.push_samples(&chunk) {
-                        StreamAction::None => {}
-                        StreamAction::DecodePartial => {
-                            let res = decode_fn(&session.active);
-                            let full = session.apply_partial(&res);
-                            if !worker_stop.load(Ordering::Acquire) && !full.is_empty() {
-                                emit(VoiceEvent::Partial(full));
+                    let mut action = session.push_samples(&chunk);
+                    loop {
+                        let full = match action {
+                            StreamAction::None => break,
+                            StreamAction::DecodePartial => {
+                                let started = Instant::now();
+                                let res = decode_fn(&session.active);
+                                session.set_decode_cost(started.elapsed());
+                                session.apply_partial(&res)
                             }
-                        }
-                        StreamAction::CommitUtterance => {
-                            let res = decode_fn(&session.active);
-                            let full = session.commit_active(&res.text);
-                            if !worker_stop.load(Ordering::Acquire) && !full.is_empty() {
-                                emit(VoiceEvent::Partial(full));
+                            StreamAction::CommitUtterance => {
+                                let res = decode_fn(&session.active);
+                                session.commit_active(&res.text)
                             }
+                        };
+                        if !worker_stop.load(Ordering::Acquire) && !full.is_empty() {
+                            emit(VoiceEvent::Partial(full));
                         }
+                        if action != StreamAction::CommitUtterance {
+                            break;
+                        }
+                        // Whatever followed the pause.
+                        action = session.push_samples(&[]);
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -844,8 +892,14 @@ pub fn start_streaming(mut emit: impl FnMut(VoiceEvent) + Send + 'static) -> Rec
             let _ = child.wait();
         }
         let _ = cap_thread.join();
+        let mut rest = Vec::new();
         while let Ok(more) = rx.try_recv() {
-            let _ = session.push_samples(&more);
+            rest.extend(more);
+        }
+        while session.push_samples(&rest) == StreamAction::CommitUtterance {
+            let res = decode_fn(&session.active);
+            session.commit_active(&res.text);
+            rest.clear();
         }
 
         let final_text = if session.in_speech && !session.active.is_empty() {
@@ -866,6 +920,101 @@ pub fn start_streaming(mut emit: impl FnMut(VoiceEvent) + Send + 'static) -> Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 16 kHz mono WAV with 16-bit or float samples.
+    fn read_wav(path: &Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap();
+        let (mut at, mut format) = (12, 0);
+        while at + 8 <= bytes.len() {
+            let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            let body = &bytes[at + 8..(at + 8 + size).min(bytes.len())];
+            match &bytes[at..at + 4] {
+                b"fmt " => format = body[0],
+                b"data" if format == 3 => {
+                    let samples = body.as_chunks::<4>().0.iter();
+                    return samples.map(|b| f32::from_le_bytes(*b)).collect();
+                }
+                b"data" => {
+                    let samples = body.as_chunks::<2>().0.iter();
+                    return samples
+                        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+                        .collect();
+                }
+                _ => {}
+            }
+            at += 8 + size + size % 2;
+        }
+        panic!("no audio in {}", path.display());
+    }
+
+    /// Manual: downloads the models and transcribes WAV files with them. Set
+    /// `SIMPLECODING_DATA_DIR` to a scratch folder, `SC_VOICE_WAVS` to a `;` separated list of
+    /// files and `SC_VOICE_MODELS` to any of `auto,sv,en`.
+    #[test]
+    #[ignore = "downloads hundreds of MB and needs speech recordings"]
+    fn real_models() {
+        assert!(std::env::var_os("SIMPLECODING_DATA_DIR").is_some());
+        let wavs = std::env::var("SC_VOICE_WAVS").unwrap_or_default();
+        let models = std::env::var("SC_VOICE_MODELS").unwrap_or_else(|_| "auto,sv,en".into());
+        for name in models.split(',') {
+            let id = ModelId::for_language(VoiceLanguage::from(name.to_string()));
+            let started = Instant::now();
+            let mut last = String::new();
+            models::install(id.spec(), &models::models_root(), &|| false, &mut |state| {
+                let label = state.label();
+                let step = !label.contains('%') || label.contains("0%") || label.contains("5%");
+                if label != last && step {
+                    println!("{label}");
+                    last = label;
+                }
+            })
+            .unwrap();
+            println!("{name}: model on disk after {:?}", started.elapsed());
+            let started = Instant::now();
+            let rec = create_recognizer(id, &id.dir()).unwrap();
+            println!("{name}: loaded in {:?}", started.elapsed());
+            for wav in wavs.split(';').filter(|w| !w.is_empty()) {
+                let samples = read_wav(Path::new(wav));
+                let seconds = samples.len() as f32 / SAMPLE_RATE as f32;
+                let started = Instant::now();
+                let res = decode_sherpa(&rec, &samples);
+                let whole = started.elapsed().as_secs_f32();
+                let started = Instant::now();
+                decode_sherpa(
+                    &rec,
+                    &samples[..samples.len().min(SAMPLE_RATE as usize * 2)],
+                );
+                let short = started.elapsed().as_secs_f32();
+                println!(
+                    "{name}: {wav}\n  {seconds:.1}s audio, {whole:.2}s decode (first 2 s: {short:.2}s), {} timestamps / {} tokens\n  {}",
+                    res.timestamps.len(),
+                    res.tokens.len(),
+                    res.text
+                );
+                // The same audio through the streaming pipeline, in 100 ms pieces.
+                let mut session = StreamingSession::new();
+                let mut partials = 0;
+                let silence = vec![0.0; SAMPLE_RATE as usize];
+                for chunk in samples.chunks(CHUNK_SAMPLES).chain([&silence[..]]) {
+                    match session.push_samples(chunk) {
+                        StreamAction::None => {}
+                        StreamAction::DecodePartial => {
+                            let started = Instant::now();
+                            let res = decode_sherpa(&rec, &session.active);
+                            session.set_decode_cost(started.elapsed());
+                            session.apply_partial(&res);
+                            partials += 1;
+                        }
+                        StreamAction::CommitUtterance => {
+                            let res = decode_sherpa(&rec, &session.active);
+                            session.commit_active(&res.text);
+                        }
+                    }
+                }
+                println!("  streamed ({partials} partials): {}", session.committed);
+            }
+        }
+    }
 
     #[test]
     fn writes_valid_pcm16_wav_header() {
@@ -935,6 +1084,43 @@ mod tests {
         assert!(s.in_speech);
         let text = s.commit_active("Hur mår du?");
         assert_eq!(text, "Hej på dig. Hur mår du?");
+    }
+
+    #[test]
+    fn speech_after_a_pause_in_the_same_chunk_is_kept() {
+        let mut s = StreamingSession::new();
+        let speech = vec![0.15f32; SAMPLE_RATE as usize];
+        let mut chunk = speech.clone();
+        chunk.extend(vec![0.0f32; SAMPLE_RATE as usize]);
+        chunk.extend(&speech);
+        assert_eq!(s.push_samples(&chunk), StreamAction::CommitUtterance);
+        s.commit_active("First.");
+        assert_eq!(s.push_samples(&[]), StreamAction::DecodePartial);
+        assert!(s.active.len() >= SAMPLE_RATE as usize);
+    }
+
+    #[test]
+    fn a_slow_model_is_asked_less_often() {
+        let mut s = StreamingSession::new();
+        let speech = vec![0.15f32; CHUNK_SAMPLES * 5];
+        assert_eq!(s.push_samples(&speech), StreamAction::DecodePartial);
+        s.set_decode_cost(Duration::from_secs(1));
+        s.apply_partial(&DecodeResult::default());
+        assert_eq!(s.push_samples(&speech), StreamAction::None);
+    }
+
+    #[test]
+    fn untimed_text_is_committed_whole_before_the_model_limit() {
+        let mut s = StreamingSession::new();
+        s.in_speech = true;
+        s.active = vec![0.1f32; (SAMPLE_RATE as usize) * 26];
+        let res = DecodeResult {
+            text: "one two three".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.apply_partial(&res), "one two three");
+        assert_eq!(s.committed, "one two three");
+        assert!(s.active.is_empty());
     }
 
     #[test]
