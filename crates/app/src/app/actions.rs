@@ -20,8 +20,9 @@ pub(crate) struct ActionsUi {
     pub problem: String,
     /// Begäran som väntar på svar, så att en långsam inte skickas två gånger.
     pub pending: Vec<(Request, Instant)>,
-    /// Jobbet vars logg visas.
+    /// Jobbet vars logg visas, och dess namn.
     pub log_job: Option<(u64, u64)>,
+    pub log_name: String,
     pub log: String,
     pub log_note: String,
 }
@@ -38,6 +39,18 @@ impl ActionsUi {
         self.runs
             .iter()
             .any(|r| sc_core::actions::state(&r.status, &r.conclusion).is_active())
+    }
+
+    /// En fråga om listan som aldrig fick svar, t.ex. när en VM tappade anslutningen.
+    fn give_up(&mut self) {
+        if self
+            .pending
+            .iter()
+            .any(|(r, at)| *r == Request::List && at.elapsed() >= GIVE_UP)
+        {
+            self.loaded = true;
+            self.problem = "No answer yet. Press Refresh to try again.".into();
+        }
     }
 
     fn job_open(&self, job: &Job) -> bool {
@@ -68,8 +81,7 @@ impl ActionsUi {
                 again
             }
             Reply::Jobs { run_id, jobs } => {
-                self.pending
-                    .retain(|(r, _)| *r != Request::Jobs { run_id });
+                self.pending.retain(|(r, _)| *r != Request::Jobs { run_id });
                 self.jobs.insert(run_id, jobs);
                 Vec::new()
             }
@@ -117,17 +129,22 @@ impl ActionsUi {
     }
 
     pub fn rows(&self, now: i64) -> Vec<crate::ActionRow> {
-        use sc_core::actions::{age, duration, state, state_word};
+        use sc_core::actions::{age, duration, is_run_url, state, state_word};
         let mut rows = Vec::new();
         for run in &self.runs {
             let state_of = state(&run.status, &run.conclusion);
             let open = self.open_runs.contains(&run.id);
             let done = run.status == "completed";
-            let took = duration(
-                &run.started_at,
-                done.then_some(run.updated_at.as_str()),
-                now,
-            );
+            // Det som väntar i kön har inte börjat.
+            let took = if state_of == State::Waiting {
+                String::new()
+            } else {
+                duration(
+                    &run.started_at,
+                    done.then_some(run.updated_at.as_str()),
+                    now,
+                )
+            };
             rows.push(crate::ActionRow {
                 kind: "run".into(),
                 run_id: run.id.to_string().into(),
@@ -137,18 +154,24 @@ impl ActionsUi {
                 status: state_word(&run.status, &run.conclusion).into(),
                 time: join(&[&took, &age(&run.created_at, now)]).into(),
                 open,
-                url: run.url.as_str().into(),
+                url: if is_run_url(&run.url) {
+                    run.url.as_str().into()
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             });
             if !open {
                 continue;
             }
             let Some(jobs) = self.jobs.get(&run.id) else {
-                rows.push(note(if self.waiting_for(Request::Jobs { run_id: run.id }) {
-                    "Loading jobs…"
-                } else {
-                    "The jobs could not be read. Press Refresh."
-                }));
+                rows.push(note(
+                    if self.waiting_for(Request::Jobs { run_id: run.id }) {
+                        "Loading jobs…"
+                    } else {
+                        "The jobs could not be read. Press Refresh."
+                    },
+                ));
                 continue;
             };
             if jobs.is_empty() {
@@ -165,9 +188,12 @@ impl ActionsUi {
                     state: job_state.id().into(),
                     title: job.name.as_str().into(),
                     status: state_word(&job.status, &job.conclusion).into(),
-                    time: duration(&job.started_at, end, now).into(),
+                    time: if job_state == State::Waiting {
+                        Default::default()
+                    } else {
+                        duration(&job.started_at, end, now).into()
+                    },
                     open: job_open,
-                    url: job.url.as_str().into(),
                     // GitHub lämnar loggen först när körningen är klar.
                     can_log: job_state == State::Failed && done,
                     ..Default::default()
@@ -254,8 +280,8 @@ impl App {
                 vm,
                 ..Default::default()
             };
-            self.window.set_actions_log_job(Default::default());
         }
+        self.actions.give_up();
         self.request_actions(Request::List);
         self.sync_actions_ui();
     }
@@ -339,14 +365,13 @@ impl App {
         self.actions.log_job = Some((run_id, job_id));
         self.actions.log.clear();
         self.actions.log_note = "Loading the log…".into();
-        let name = self
+        self.actions.log_name = self
             .actions
             .jobs
             .get(&run_id)
             .and_then(|jobs| jobs.iter().find(|j| j.id == job_id))
             .map(|j| j.name.clone())
-            .unwrap_or_default();
-        self.window.set_actions_log_job(name.into());
+            .unwrap_or_else(|| "job".into());
         self.request_actions(Request::Log { run_id, job_id });
         self.sync_actions_ui();
     }
@@ -354,7 +379,6 @@ impl App {
     pub fn close_action_log(&mut self) {
         self.actions.log_job = None;
         self.actions.log.clear();
-        self.window.set_actions_log_job(Default::default());
         self.sync_actions_ui();
     }
 
@@ -370,6 +394,10 @@ impl App {
         w.set_actions_loaded(ui.loaded);
         w.set_actions_active(ui.active());
         w.set_actions_problem(ui.problem.as_str().into());
+        w.set_actions_log_job(match ui.log_job {
+            Some(_) => ui.log_name.as_str().into(),
+            None => Default::default(),
+        });
         w.set_actions_log_note(ui.log_note.as_str().into());
         w.set_actions_log_raw(ui.log.as_str().into());
         let (lines, columns) = log_rows(&ui.log);
@@ -420,7 +448,10 @@ mod tests {
     fn runs_expand_to_jobs_and_failed_jobs_show_their_steps() {
         let mut ui = ActionsUi::default();
         ui.apply(Reply::List {
-            runs: vec![run(1, "completed", "failure"), run(2, "completed", "success")],
+            runs: vec![
+                run(1, "completed", "failure"),
+                run(2, "completed", "success"),
+            ],
         });
         assert_eq!(kinds(&ui), ["run", "run"]);
         assert!(!ui.active() && ui.loaded);
@@ -488,6 +519,29 @@ mod tests {
         assert!(!ui.waiting_for(Request::Jobs { run_id: 1 }));
         ui.apply(Reply::List { runs: Vec::new() });
         assert!(!ui.waiting_for(Request::List));
+    }
+
+    #[test]
+    fn an_unanswered_list_is_reported_and_bad_links_are_dropped() {
+        let mut ui = ActionsUi::default();
+        ui.pending.push((Request::List, Instant::now()));
+        ui.give_up();
+        assert!(ui.problem.is_empty() && !ui.loaded);
+        if let Some(long_ago) = Instant::now().checked_sub(GIVE_UP) {
+            ui.pending[0].1 = long_ago;
+            ui.give_up();
+            assert!(ui.loaded && ui.problem.contains("No answer"));
+        }
+
+        let mut bad = run(1, "completed", "success");
+        bad.url = "file:///c:/x.exe".into();
+        let mut good = run(2, "completed", "success");
+        good.url = "https://github.com/o/r/actions/runs/2".into();
+        ui.apply(Reply::List {
+            runs: vec![bad, good],
+        });
+        let urls: Vec<_> = ui.rows(0).iter().map(|r| r.url.to_string()).collect();
+        assert_eq!(urls, ["", "https://github.com/o/r/actions/runs/2"]);
     }
 
     #[test]

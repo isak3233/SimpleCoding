@@ -13,7 +13,9 @@ pub mod usage;
 pub mod usage_api;
 
 pub use project::{agy_customizations, git_root, has_agent_settings, has_claude_settings};
-pub use target_cleanup::{Cleared, clear_shared_targets, shared_target_root};
+pub use target_cleanup::{
+    Cleared, clear_shared_targets, clear_shared_targets_in, shared_target_root, shared_targets_size,
+};
 
 use sc_core::build_rules::{BUILD_ENV, BUILD_RULES};
 use sc_core::protocol::RunSpec;

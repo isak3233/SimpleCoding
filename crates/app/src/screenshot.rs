@@ -823,6 +823,238 @@ fn git_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -
     Ok(())
 }
 
+/// Fliken Actions med påhittade körningar. Inget anrop till `gh` görs.
+fn actions_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    use sc_core::actions::{Job, Problem, Reply, Request, Run, Step};
+    let folder = tempfile::tempdir()?;
+    let workdir = folder.path().display().to_string();
+    let project = Project::new(&workdir, Target::Local);
+    app.store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Fix the release build".into();
+    app.store.upsert_session(&chat)?;
+    app.reload();
+    app.select_chat(chat.id);
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_diff_panel_open(true);
+    w.set_side_tab(1);
+
+    let ago = |secs: i64| {
+        chrono::DateTime::from_timestamp(sc_core::now() - secs, 0)
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_default()
+    };
+    let run =
+        |id: u64, workflow: &str, title: &str, status: &str, conclusion: &str, age: i64| Run {
+            id,
+            workflow: workflow.into(),
+            title: title.into(),
+            branch: "main".into(),
+            event: "push".into(),
+            status: status.into(),
+            conclusion: conclusion.into(),
+            created_at: ago(age),
+            started_at: ago(age),
+            updated_at: ago(age - 260),
+            url: format!("https://github.com/demo/app/actions/runs/{id}"),
+        };
+    let runs = vec![
+        run(
+            5,
+            "CI",
+            "Add a dark mode to the settings page",
+            "in_progress",
+            "",
+            95,
+        ),
+        run(4, "Release", "v0.35.0", "queued", "", 120),
+        run(
+            3,
+            "CI",
+            "Fix the login timeout on slow networks and add a much longer title",
+            "completed",
+            "failure",
+            3_600,
+        ),
+        run(
+            2,
+            "CI",
+            "Update dependencies",
+            "completed",
+            "success",
+            90_000,
+        ),
+        run(
+            1,
+            "Android smoke test",
+            "Nightly",
+            "completed",
+            "cancelled",
+            260_000,
+        ),
+    ];
+    let step = |number, name: &str, status: &str, conclusion: &str| Step {
+        number,
+        name: name.into(),
+        status: status.into(),
+        conclusion: conclusion.into(),
+    };
+    let job = |id, name: &str, status: &str, conclusion: &str, took: i64, steps| Job {
+        id,
+        name: name.into(),
+        status: status.into(),
+        conclusion: conclusion.into(),
+        started_at: ago(took),
+        completed_at: ago(0),
+        url: String::new(),
+        steps,
+    };
+    app.actions = Default::default();
+    app.actions.workdir = workdir.clone();
+    app.apply_actions(None, &workdir, Reply::List { runs: runs.clone() });
+    app.actions.open_runs.extend([5, 3]);
+    app.apply_actions(
+        None,
+        &workdir,
+        Reply::Jobs {
+            run_id: 5,
+            jobs: vec![job(
+                50,
+                "test",
+                "in_progress",
+                "",
+                90,
+                vec![
+                    step(1, "Set up job", "completed", "success"),
+                    step(2, "Run cargo test", "in_progress", ""),
+                    step(3, "Upload logs", "queued", ""),
+                ],
+            )],
+        },
+    );
+    app.apply_actions(
+        None,
+        &workdir,
+        Reply::Jobs {
+            run_id: 3,
+            jobs: vec![
+                job(30, "android", "completed", "success", 410, vec![]),
+                job(
+                    31,
+                    "test",
+                    "completed",
+                    "failure",
+                    75,
+                    vec![
+                        step(1, "Set up job", "completed", "success"),
+                        step(2, "Run cargo fmt --all --check", "completed", "failure"),
+                        step(3, "Run cargo test", "completed", "skipped"),
+                    ],
+                ),
+            ],
+        },
+    );
+    let themes = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            for _ in 0..2 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot()?;
+            }
+            save(&format!("{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    themes("actions-runs")?;
+
+    // Redan väntande, så att inget startas i bakgrunden.
+    let log = Request::Log {
+        run_id: 3,
+        job_id: 31,
+    };
+    app.actions.pending.push((log, std::time::Instant::now()));
+    app.show_action_log("3", "31");
+    let text = "── Run cargo fmt --all --check ──\nRun cargo fmt --all --check\n\
+                Diff in /home/runner/work/app/app/src/lib.rs:12:\n-fn a( ) {}\n+fn a() {}\n\
+                ##[error]Process completed with exit code 1.\n";
+    app.apply_actions(
+        None,
+        &workdir,
+        Reply::Log {
+            run_id: 3,
+            job_id: 31,
+            text: text.into(),
+            truncated: true,
+        },
+    );
+    themes("actions-failed-log")?;
+    w.window().set_size(PhysicalSize::new(960, 640));
+    themes("actions-smallest-window")?;
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    app.close_action_log();
+
+    let failed = |problem| Reply::Failed {
+        request: Request::List,
+        problem,
+    };
+    app.apply_actions(None, &workdir, failed(Problem::Offline));
+    themes("actions-offline")?;
+    app.actions = Default::default();
+    app.actions.workdir = workdir.clone();
+    app.apply_actions(None, &workdir, failed(Problem::NotSignedIn));
+    themes("actions-not-signed-in")?;
+    app.apply_actions(None, &workdir, Reply::List { runs: Vec::new() });
+    themes("actions-empty")?;
+
+    w.set_side_tab(0);
+    w.set_diff_panel_open(false);
+    w.invoke_set_dark(false);
+    app.delete_project(project.id);
+    Ok(())
+}
+
+/// Raden för byggcachen i Settings och frågan före rensningen. Inget rensas.
+fn build_cache_views(
+    app: &mut App,
+    w: &MainWindow,
+    save: &dyn Fn(&str) -> Result<()>,
+) -> Result<()> {
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_settings_open(true);
+    w.set_settings_bottom(true);
+    let themes = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot()?;
+            }
+            save(&format!("{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    app.show_build_cache(Some(7 << 30));
+    themes("build-cache")?;
+    w.set_confirming_cache_clear(true);
+    themes("build-cache-confirm")?;
+    w.set_confirming_cache_clear(false);
+    app.build_cache_cleared(
+        sc_adapters::Cleared {
+            removed: 3,
+            in_use: 1,
+            failed: 0,
+        },
+        Some(400 << 20),
+    );
+    themes("build-cache-cleared")?;
+    app.show_build_cache(None);
+    themes("build-cache-empty")?;
+    w.set_settings_bottom(false);
+    w.set_settings_open(false);
+    w.invoke_set_dark(false);
+    Ok(())
+}
+
 pub fn run(dir: &Path) -> Result<()> {
     let data = tempfile::tempdir()?;
     // SAFETY: Anropas direkt från main innan några andra trådar startats.
@@ -2079,7 +2311,9 @@ pub fn run(dir: &Path) -> Result<()> {
 
     sender_views(&mut app, &w, &save)?;
     git_views(&mut app, &w, &save)?;
+    actions_views(&mut app, &w, &save)?;
     app.select_chat(id);
+    build_cache_views(&mut app, &w, &save)?;
 
     w.invoke_set_dark(false);
     w.set_search_text("missing".into());

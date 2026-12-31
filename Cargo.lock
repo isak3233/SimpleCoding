@@ -5848,6 +5848,7 @@ dependencies = [
  "arboard",
  "axum",
  "bzip2-rs",
+ "chrono",
  "fontdb",
  "getrandom 0.4.4",
  "global-hotkey",

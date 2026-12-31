@@ -182,6 +182,25 @@ pub fn sort_runs(runs: &mut [Run]) {
     });
 }
 
+/// Bara GitHubs egna adresser till en körning öppnas i webbläsaren; svaret kan komma
+/// från en VM.
+pub fn is_run_url(url: &str) -> bool {
+    let Some((host, path)) = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    let enterprise = host.strip_suffix(".ghe.com").is_some_and(|name| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    (host == "github.com" || enterprise)
+        && path.contains("/actions/runs/")
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\'))
+}
+
 /// Unix-sekunder. gh skriver år 1 för något som inte har hänt än.
 fn seconds(time: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(time)
@@ -311,6 +330,31 @@ mod tests {
     }
 
     #[test]
+    fn only_github_run_addresses_are_opened() {
+        for url in [
+            "https://github.com/o/r/actions/runs/1",
+            "https://github.com/o/r/actions/runs/1/job/2",
+            "https://acme.ghe.com/o/r/actions/runs/1",
+        ] {
+            assert!(is_run_url(url), "{url}");
+        }
+        for url in [
+            "",
+            "http://github.com/o/r/actions/runs/1",
+            "file:///c:/x.exe",
+            "https://github.com",
+            "https://github.com/o/r",
+            "https://github.com.evil.example/o/r/actions/runs/1",
+            "https://github.com@evil.example/o/r/actions/runs/1",
+            "https://evil.example/github.com/o/r/actions/runs/1",
+            "https://.ghe.com/o/r/actions/runs/1",
+            "https://github.com/o/r/actions/runs/1 --flag",
+        ] {
+            assert!(!is_run_url(url), "{url}");
+        }
+    }
+
+    #[test]
     fn states_and_words() {
         for (status, conclusion, expected, word) in [
             ("in_progress", "", State::Running, "Running"),
@@ -367,5 +411,12 @@ mod tests {
         let text = serde_json::to_string(&reply).unwrap();
         assert_eq!(serde_json::from_str::<Reply>(&text).unwrap(), reply);
         assert!(Problem::NotInstalled.message(true).contains("on the VM"));
+        // En äldre daemon känns igen på att den inte kan det här namnet.
+        let ask = crate::protocol::ClientMsg::GitHubActions {
+            workdir: "/repo".into(),
+            request: Request::List,
+        };
+        let text = serde_json::to_string(&ask).unwrap();
+        assert!(text.contains(r#""type":"github_actions""#), "{text}");
     }
 }

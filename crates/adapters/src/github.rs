@@ -43,12 +43,13 @@ fn list(gh: &Program, workdir: &Path) -> Result<Reply, Problem> {
         ],
     )?;
     let mut runs = parse_runs(&out);
-    if runs.is_empty() {
-        // Tomt kan betyda att det inte finns några arbetsflöden alls.
-        let workflows = json(gh, workdir, &["workflow", "list", "--json", "name"])?;
-        if workflows.as_array().is_some_and(Vec::is_empty) {
-            return Err(Problem::NoWorkflows);
-        }
+    // Tomt kan betyda att det inte finns några arbetsflöden alls. Kan frågan inte ställas
+    // (en äldre gh) visas bara att det inte finns några körningar.
+    if runs.is_empty()
+        && let Ok(workflows) = json(gh, workdir, &["workflow", "list", "--json", "name"])
+        && workflows.as_array().is_some_and(Vec::is_empty)
+    {
+        return Err(Problem::NoWorkflows);
     }
     sc_core::actions::sort_runs(&mut runs);
     Ok(Reply::List { runs })
@@ -241,7 +242,7 @@ fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
 
-fn items<'a>(value: &'a Value) -> impl Iterator<Item = &'a Value> {
+fn items(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
@@ -323,7 +324,10 @@ mod tests {
             assert_eq!(classify(Some(code), stderr), expected, "{stderr}");
         }
         assert_eq!(
-            classify(Some(1), "\nrun 5 is still in progress; logs will be available\nmore"),
+            classify(
+                Some(1),
+                "\nrun 5 is still in progress; logs will be available\nmore"
+            ),
             Problem::Other {
                 message: "gh: run 5 is still in progress; logs will be available".into()
             }

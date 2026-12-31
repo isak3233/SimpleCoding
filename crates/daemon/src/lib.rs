@@ -1594,6 +1594,8 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
     let mut model_jobs = tokio::task::JoinSet::new();
     let mut push_jobs = tokio::task::JoinSet::new();
     let mut github_jobs = tokio::task::JoinSet::new();
+    // Högst fyra gh åt gången; resten väntar på sin tur.
+    let github_slots = Arc::new(tokio::sync::Semaphore::new(4));
     let mut rx = daemon.tx.subscribe();
     // Sessioner som klienten följer, med senast skickade seq.
     let mut following: HashMap<Uuid, u64> = HashMap::new();
@@ -1623,7 +1625,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                 if let Ok(reply) = reply && !send(&mut socket, &reply).await { break; }
             }
             Some(reply) = github_jobs.join_next(), if !github_jobs.is_empty() => {
-                if let Ok(reply) = reply && !send(&mut socket, &reply).await { break; }
+                if let Ok(Ok(reply)) = reply && !send(&mut socket, &reply).await { break; }
             }
             incoming = socket.recv() => {
                 let Some(Ok(frame)) = incoming else { break };
@@ -2125,13 +2127,16 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     }
                     ClientMsg::GitHubActions { workdir, request } => {
                         // Vid sidan om, så att ett långsamt nät inte stoppar chatten.
-                        if github_jobs.len() < 4 {
-                            github_jobs.spawn_blocking(move || {
+                        let slots = github_slots.clone();
+                        github_jobs.spawn(async move {
+                            let _slot = slots.acquire_owned().await;
+                            tokio::task::spawn_blocking(move || {
                                 let reply =
                                     sc_adapters::github::handle(Path::new(&workdir), request);
                                 ServerMsg::GitHubActions { workdir, reply }
-                            });
-                        }
+                            })
+                            .await
+                        });
                     }
                     ClientMsg::GitFileDiff {
                         workdir,

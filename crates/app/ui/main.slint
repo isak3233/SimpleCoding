@@ -719,7 +719,7 @@ component DiffView inherits Rectangle {
                     x: 2 * root.gutter + 6px;
                     width: 12px;
                     height: parent.height;
-                    text: line.kind == "add" ? "+" : line.kind == "del" ? "−" : "";
+                    text: root.gutter == 0px ? "" : line.kind == "add" ? "+" : line.kind == "del" ? "−" : "";
                     font-family: Mono.family;
                     font-size: Type.caption;
                     font-weight: 700;
@@ -772,7 +772,8 @@ component ActionLine inherits Rectangle {
     }
     HorizontalLayout {
         padding-left: Ui.xs + root.indent;
-        padding-right: Ui.xs;
+        // Plats för listans rullningslist.
+        padding-right: Ui.md;
         spacing: 6px;
         if root.entry.kind == "run" || root.entry.kind == "job": Glyph {
             source: root.entry.open ? @image-url("icons/chevron-down.svg") : @image-url("icons/chevron-right.svg");
@@ -783,12 +784,12 @@ component ActionLine inherits Rectangle {
         }
         if root.entry.kind != "note": Text {
             width: 12px;
-            text: root.entry.state == "failed" ? "✕"
+            text: root.entry.state == "failed" ? "×"
                 : root.entry.state == "success" ? "✓"
                 : root.entry.state == "skipped" || root.entry.state == "cancelled" ? "–"
                 : "●";
             color: root.ink;
-            font-size: Type.help;
+            font-size: root.failed ? Type.section : Type.help;
             font-weight: 700;
             vertical-alignment: center;
             horizontal-alignment: center;
@@ -836,7 +837,7 @@ component ActionLine inherits Rectangle {
                 horizontal-alignment: right;
             }
         }
-        if root.is-run: Button {
+        if root.is-run && root.entry.url != "": Button {
             text: "Open";
             accessible-label: "Open in the browser";
             ghost: true;
@@ -1746,7 +1747,7 @@ export component MainWindow inherits Window {
     public function set-theme(theme: int) { Palette.color-scheme = theme == 1 ? ColorScheme.light : theme == 2 ? ColorScheme.dark : ColorScheme.unknown; }
     icon: @image-url("app-256.png");
     // A conditional control can disappear before receiving a pointer exit.
-    changed settings-open => { root.recording = false; Tip.message = ""; }
+    changed settings-open => { root.recording = false; root.confirming-cache-clear = false; Tip.message = ""; }
     changed adding-project => {
         Tip.message = "";
         root.add-project-error = "";
@@ -1900,6 +1901,13 @@ export component MainWindow inherits Window {
     callback show-action-log(string, string);
     callback open-action-url(string);
     callback close-action-log();
+    // Settings → Rust build cache.
+    in property <string> build-cache-text;
+    in property <string> build-cache-result;
+    in property <bool> build-cache-can-clear;
+    in property <bool> build-cache-busy;
+    in-out property <bool> confirming-cache-clear;
+    callback clear-build-cache();
     callback set-git-whole(bool);
     callback open-git-file();
     callback toggle-diff-panel();
@@ -2571,6 +2579,13 @@ export component MainWindow inherits Window {
                 if event.text == Key.DownArrow || event.text == Key.UpArrow {
                     root.active = clamp(root.active + (event.text == Key.DownArrow ? 1 : -1), 0, max(0, root.switcher-rows.length - 1));
                     results.content-y = clamp(results.content-y, -(root.active * 44px), min(0px, results.visible-height - (root.active + 1) * 44px));
+                    return accept;
+                }
+                return reject;
+            }
+            if root.confirming-cache-clear {
+                if event.text == Key.Escape {
+                    root.confirming-cache-clear = false;
                     return accept;
                 }
                 return reject;
@@ -4196,9 +4211,9 @@ export component MainWindow inherits Window {
                             enabled: root.git-open-note == "";
                             clicked => { root.open-git-file(); }
                         }
-                        if root.git-diff-raw != "": CopyButton {
-                            content: root.git-diff-raw;
-                            hint: "Copy diff";
+                        if root.git-diff-raw != "": VerticalLayout {
+                            alignment: center;
+                            CopyButton { content: root.git-diff-raw; hint: "Copy diff"; }
                         }
                     }
                     if root.git-selected-file != "" && root.git-open-note != "": Text {
@@ -4280,9 +4295,9 @@ export component MainWindow inherits Window {
                             vertical-alignment: center;
                             overflow: elide;
                         }
-                        if root.actions-log-raw != "": CopyButton {
-                            content: root.actions-log-raw;
-                            hint: "Copy log";
+                        if root.actions-log-raw != "": VerticalLayout {
+                            alignment: center;
+                            CopyButton { content: root.actions-log-raw; hint: "Copy log"; }
                         }
                         Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close log"; height: 28px; clicked => { root.close-action-log(); } }
                     }
@@ -4799,6 +4814,20 @@ export component MainWindow inherits Window {
                                 }
                             }
 
+                            Section { title: "Rust build cache"; }
+                            HorizontalLayout {
+                                spacing: Ui.sm;
+                                Text { text: root.build-cache-text; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; vertical-alignment: center; }
+                                Button {
+                                    text: "Clear…";
+                                    accessible-label: "Clear Rust build cache";
+                                    enabled: root.build-cache-can-clear && !root.build-cache-busy;
+                                    clicked => { root.confirming-cache-clear = true; }
+                                }
+                            }
+                            Help { text: "Build folders that the worktrees of a repository share. It is only cleared when you press Clear."; }
+                            if root.build-cache-result != "": Help { text: root.build-cache-result; }
+
                             Section { title: "Updates"; }
                             CheckBox { text: "Update automatically"; checked <=> root.update-automatically; }
                             HorizontalLayout {
@@ -4839,6 +4868,25 @@ export component MainWindow inherits Window {
                         Button { width: 88px; text: "Cancel"; clicked => { root.settings-open = false; } }
                         Button { width: 88px; text: "Save"; primary: true; clicked => { root.save-settings(); } }
 
+                    }
+                }
+            }
+        }
+    }
+
+    if root.confirming-cache-clear: Rectangle {
+        background: Ui.veil; TouchArea {}
+        Panel {
+            height: cache-form.preferred-height;
+            cache-form := VerticalLayout {
+                padding: Ui.xl; spacing: Ui.md;
+                Text { text: "Clear the Rust build cache?"; font-size: Type.title; font-weight: 600; wrap: word-wrap; }
+                Text { text: "The next builds take longer, because everything has to be compiled again. Folders where a build is running are skipped."; wrap: word-wrap; }
+                Rule {}
+                HorizontalLayout { alignment: end; spacing: Ui.sm;
+                    Button { text: "Cancel"; clicked => { root.confirming-cache-clear = false; } }
+                    Button { primary: true; danger: true; text: "Clear cache";
+                        clicked => { root.confirming-cache-clear = false; root.clear-build-cache(); }
                     }
                 }
             }

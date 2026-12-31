@@ -16,22 +16,23 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uuid::Uuid;
 
+mod actions;
 mod background;
 #[cfg(all(test, unix))]
 mod background_tests;
+mod build_cache;
 #[cfg(test)]
 mod create_chat_tests;
 mod features;
-mod actions;
 mod git;
 #[cfg(test)]
 mod helper_report_tests;
 pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
-pub(crate) mod rules;
 #[cfg(test)]
 mod providers_tests;
+pub(crate) mod rules;
 #[cfg(test)]
 mod sidebar_tests;
 pub(crate) mod view;
@@ -201,6 +202,7 @@ pub struct App {
     /// Git branch and changed-files diff panel state.
     pub(crate) git: git::GitUi,
     pub(crate) actions: actions::ActionsUi,
+    pub(crate) build_cache: build_cache::BuildCacheUi,
     /// Rows currently displayed in Settings → Agents.
     pub(crate) cli_slots: Vec<(Provider, Option<String>)>,
     /// VM-namnet som `cli_slots` och raderna i Settings gäller (`None` = den här datorn).
@@ -355,6 +357,7 @@ impl App {
             home_project: None,
             git: Default::default(),
             actions: Default::default(),
+            build_cache: Default::default(),
             cli_slots: Vec::new(),
             cli_target: None,
             account_slots: initial_slots,
@@ -2579,6 +2582,7 @@ impl App {
         crate::settings::refresh(self);
         self.window.set_settings_message("".into());
         self.window.set_settings_open(true);
+        self.measure_build_cache();
         crate::agents::settings_opened(self);
         self.refresh_provider_lists();
     }

@@ -27,10 +27,34 @@ pub struct Cleared {
 /// Tar bort de delade target-mapparna. Får bara anropas när användaren har bett om det.
 /// Kan ta lång tid, så kör den inte i UI-tråden.
 pub fn clear_shared_targets() -> Cleared {
-    shared_target_root().map_or_else(Cleared::default, |root| clear(&root))
+    shared_target_root().map_or_else(Cleared::default, |root| clear_shared_targets_in(&root))
 }
 
-fn clear(root: &Path) -> Cleared {
+/// Hur stora target-mapparna i `root` är i byte; `None` när det inte finns någon att ta
+/// bort. Går igenom alla filer, så kör den inte i UI-tråden. Länkar följs inte.
+pub fn shared_targets_size(root: &Path) -> Option<u64> {
+    let dirs = subdirs(root);
+    if dirs.is_empty() {
+        return None;
+    }
+    let mut left = dirs;
+    let mut bytes = 0u64;
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => left.push(entry.path()),
+                Ok(t) if t.is_file() => {
+                    bytes = bytes.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(bytes)
+}
+
+/// Som [`clear_shared_targets`], för en given mapp.
+pub fn clear_shared_targets_in(root: &Path) -> Cleared {
     let mut result = Cleared::default();
     for dir in subdirs(root) {
         if building(&dir, 2) {
@@ -80,6 +104,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_size_counts_only_what_can_be_removed() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(shared_targets_size(&root.path().join("missing")), None);
+        std::fs::write(root.path().join("loose"), "abc").unwrap();
+        assert_eq!(shared_targets_size(root.path()), None);
+        let deep = root.path().join("repo/debug/deps");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(shared_targets_size(root.path()), Some(0));
+        std::fs::write(deep.join("a.rlib"), [0u8; 1000]).unwrap();
+        std::fs::write(root.path().join("repo/b"), [0u8; 24]).unwrap();
+        assert_eq!(shared_targets_size(root.path()), Some(1024));
+    }
+
+    #[test]
     fn clears_everything_except_running_builds() {
         let root = tempfile::tempdir().unwrap();
         for name in ["busy", "idle", "half.deleting"] {
@@ -91,7 +129,7 @@ mod tests {
         let lock = std::fs::File::open(busy.join("debug/.cargo-lock")).unwrap();
         lock.lock().unwrap();
 
-        let result = clear(root.path());
+        let result = clear_shared_targets_in(root.path());
         assert_eq!((result.removed, result.in_use, result.failed), (2, 1, 0));
         assert_eq!(subdirs(root.path()), [busy]);
     }

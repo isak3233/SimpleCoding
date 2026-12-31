@@ -109,7 +109,9 @@ fn main() -> anyhow::Result<()> {
     window.set_custom_frame(cfg!(windows));
     window.invoke_set_theme(app::theme_index(&config));
     wire(&window);
-    let app = App::new(window.clone_strong(), store, config);
+    let mut app = App::new(window.clone_strong(), store, config);
+    // Bara den riktiga appen får mäta och rensa den delade byggcachen.
+    app.build_cache.root = sc_adapters::shared_target_root();
     if let Some(e) = config_error {
         app.status(format!("Configuration error: {e}"));
     }
@@ -594,10 +596,13 @@ fn wire(w: &MainWindow) {
         with_app(|a| a.show_action_log(&run, &job));
     });
     w.on_open_action_url(|url| {
-        // Aldrig en fil eller ett annat schema, även om en VM skickar något annat.
-        if url.starts_with("https://") {
+        // Aldrig en fil eller en annan sida, även om en VM skickar något annat.
+        if sc_core::actions::is_run_url(&url) {
             with_app(|a| a.open_link(&url));
         }
+    });
+    w.on_clear_build_cache(|| {
+        with_app(App::clear_build_cache);
     });
     w.on_close_action_log(|| {
         with_app(App::close_action_log);
