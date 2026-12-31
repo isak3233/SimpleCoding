@@ -2,6 +2,7 @@
 //! Route IDs identify authenticated sockets, never a VM run or a stored chat.
 use super::Daemon;
 use sc_core::protocol::{ClientMsg as C, ComputerInfo, ServerMsg as S, SessionInfo};
+use sc_core::rules::RuleReply;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -263,6 +264,37 @@ impl Hub {
             } => {
                 if peer.opened.remove(&(computer_id, session_id)) {
                     self.stop_if_idle(computer_id, session_id);
+                }
+            }
+            C::ComputerRules {
+                computer_id,
+                id: tag,
+                op,
+            } => {
+                let refuse = |message: &str| S::Rules {
+                    id: tag,
+                    computer_id: Some(computer_id),
+                    reply: RuleReply::error(message),
+                };
+                match self.computers.get(&computer_id).filter(|c| c.info.online) {
+                    None => self.send(id, refuse("Computer offline")),
+                    // En äldre dator kan inte tolka begäran och skulle aldrig svara.
+                    Some(c) if !c.info.capabilities.rules => {
+                        self.send(id, refuse(sc_core::rules::UPDATE_COMPUTER))
+                    }
+                    Some(c) => {
+                        if let Some(owner) = c.owner {
+                            let request_id = id;
+                            self.send(
+                                owner,
+                                S::ComputerRules {
+                                    request_id,
+                                    id: tag,
+                                    op,
+                                },
+                            );
+                        }
+                    }
                 }
             }
             C::ComputerSessionsRequest { computer_id }
@@ -533,6 +565,21 @@ impl Hub {
                         );
                         return;
                     }
+                    C::ComputerRulesReply {
+                        request_id,
+                        id,
+                        reply,
+                    } => {
+                        self.send(
+                            request_id,
+                            S::Rules {
+                                id,
+                                computer_id: Some(computer_id),
+                                reply,
+                            },
+                        );
+                        return;
+                    }
                     C::ComputerWorkflowText {
                         request_id,
                         id,
@@ -710,5 +757,91 @@ mod tests {
             phone_rx.try_recv().unwrap(),
             S::ProjectNotesSaved { error: None, .. }
         ));
+    }
+
+    #[test]
+    fn rule_requests_reach_only_computers_that_understand_them() {
+        use sc_core::protocol::ComputerCapabilities;
+        use sc_core::rules::RuleOp;
+        let mut hub = Hub::default();
+        let peer = |hub: &mut Hub| {
+            let (tx, rx) = mpsc::channel(16);
+            let id = Uuid::new_v4();
+            hub.peers.insert(
+                id,
+                Peer {
+                    tx,
+                    watching: false,
+                    opened: Default::default(),
+                },
+            );
+            (id, rx)
+        };
+        let (desktop, mut desktop_rx) = peer(&mut hub);
+        let (phone, mut phone_rx) = peer(&mut hub);
+        let computer_id = Uuid::new_v4();
+        let tag = Uuid::new_v4();
+        let ask = || C::ComputerRules {
+            computer_id,
+            id: tag,
+            op: RuleOp::Globals,
+        };
+        let register = |rules| C::RegisterComputer {
+            computer_id,
+            name: "PC".into(),
+            capabilities: ComputerCapabilities {
+                rules,
+                ..Default::default()
+            },
+        };
+        let refusal = |rx: &mut mpsc::Receiver<S>| match rx.try_recv().unwrap() {
+            S::Rules {
+                id,
+                computer_id: from,
+                reply: RuleReply::Error { message, .. },
+            } => {
+                assert_eq!((id, from), (tag, Some(computer_id)));
+                message
+            }
+            other => panic!("unexpected phone message: {other:?}"),
+        };
+
+        hub.route(phone, ask());
+        assert_eq!(refusal(&mut phone_rx), "Computer offline");
+        hub.route(desktop, register(false));
+        hub.route(phone, ask());
+        assert_eq!(refusal(&mut phone_rx), sc_core::rules::UPDATE_COMPUTER);
+        assert!(desktop_rx.try_recv().is_err());
+
+        hub.route(desktop, register(true));
+        hub.route(phone, ask());
+        assert!(matches!(
+            desktop_rx.try_recv().unwrap(),
+            S::ComputerRules { request_id, id, op: RuleOp::Globals }
+                if request_id == phone && id == tag
+        ));
+        hub.route(
+            desktop,
+            C::ComputerRulesReply {
+                request_id: phone,
+                id: tag,
+                reply: RuleReply::Done,
+            },
+        );
+        assert!(matches!(
+            phone_rx.try_recv().unwrap(),
+            S::Rules { id, computer_id: Some(from), reply: RuleReply::Done }
+                if id == tag && from == computer_id
+        ));
+        // Bara datorn själv får svara.
+        hub.route(
+            phone,
+            C::ComputerRulesReply {
+                request_id: phone,
+                id: tag,
+                reply: RuleReply::Done,
+            },
+        );
+        assert!(phone_rx.try_recv().is_err());
     }
 }

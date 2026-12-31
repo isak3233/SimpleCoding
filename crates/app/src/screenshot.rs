@@ -105,6 +105,128 @@ fn app_store_task(app: &App, chat: Uuid) -> Uuid {
     app.store.tasks(chat).unwrap()[0].id
 }
 
+/// Dialogen "Agent rules", med alla filer i tillfälliga mappar.
+fn rules_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    use crate::app::rules::{Next, Selected};
+    use sc_core::rules::{Roots, RuleFile};
+    let both = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot()?;
+            }
+            save(&format!("rules-{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    let temp = tempfile::tempdir()?;
+    let roots = Roots::under(&temp.path().join("home"));
+    let folder = temp.path().join("website");
+    let write = |path: std::path::PathBuf, text: &str| -> Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
+        std::fs::write(path, text)?;
+        Ok(())
+    };
+    write(
+        folder.join("CLAUDE.md"),
+        "# Website\n\nRules for every agent working on the site.\n\n- Run `npm test` before you finish.\n- Keep UI text short and simple.\n\n## Layout\n\nPages live in `src/pages`, shared parts in `src/components`.\n",
+    )?;
+    write(folder.join("AGENTS.md"), "Follow CLAUDE.md.\n")?;
+    write(
+        roots.claude.join("CLAUDE.md"),
+        "# About me\n\nAnswer in Swedish.\n",
+    )?;
+    write(roots.codex.join("AGENTS.md"), "Prefer small commits.\n")?;
+    std::fs::create_dir_all(roots.accounts.join("claude").join("work"))?;
+    sc_core::rules::keep_copy(
+        &roots,
+        RuleFile::ClaudeGlobal,
+        "dev-vm",
+        "# About me\n\nAnswer in English.\n",
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    let project = Project::new(&folder.to_string_lossy(), Target::Local);
+    app.store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Agent rules demo".into();
+    app.store.upsert_session(&chat)?;
+    app.reload();
+    app.select_chat(chat.id);
+    let targets = app.config.targets.clone();
+    app.config.targets =
+        sc_core::config::targets_from_text("dev-vm dev@example").map_err(anyhow::Error::msg)?;
+    app.config.accounts.push(sc_core::config::AgentAccount {
+        id: "work".into(),
+        provider: Provider::Claude,
+        label: "Work".into(),
+        target: None,
+    });
+    app.rules.roots_override = Some(roots);
+    let rules = w.global::<crate::Rules>();
+
+    app.rules_show();
+    let file = |file: RuleFile| Selected::File(file.into());
+    app.rules_go(Next::Select(file(RuleFile::ClaudeProject)));
+    ensure!(
+        rules.get_open() && rules.get_exists(),
+        "the project file should be shown"
+    );
+    both("read")?;
+
+    app.rules_edit();
+    let draft = format!("{}\n## Git\n\n- One commit per task.\n", app.rules.draft);
+    rules.set_draft(draft.as_str().into());
+    app.rules_draft_edited(&draft);
+    both("edit")?;
+
+    // Filen ändras på disk medan den redigeras.
+    std::fs::write(
+        folder.join("CLAUDE.md"),
+        "# Website\n\nChanged elsewhere.\n",
+    )?;
+    app.rules_save(false);
+    ensure!(rules.get_changed(), "the change on disk should be reported");
+    both("changed")?;
+    app.rules_cancel();
+
+    app.rules_go(Next::Select(file(RuleFile::GeminiProject)));
+    ensure!(!rules.get_exists(), "GEMINI.md should be missing");
+    both("missing")?;
+
+    app.rules_go(Next::Select(file(RuleFile::ClaudeProject)));
+    app.rules_request_delete();
+    both("delete")?;
+    rules.set_confirm_delete(false);
+
+    let copy = app.rules.copies.first().map(|c| c.name.clone());
+    ensure!(copy.is_some(), "the kept copy should be listed");
+    app.rules_go(Next::Select(Selected::Copy(copy.unwrap_or_default())));
+    rules.invoke_toggle_show_all();
+    app.rules_sync_ui();
+    both("copy-all")?;
+    // Knappen går genom `with_app`, som skärmbilderna inte har.
+    rules.set_show_all(false);
+
+    let size = w.window().size();
+    w.window().set_size(PhysicalSize::new(900, 640));
+    app.rules_go(Next::Select(file(RuleFile::ClaudeProject)));
+    app.rules_sync_ui();
+    both("small")?;
+    app.rules_edit();
+    both("small-edit")?;
+    app.rules_cancel();
+    w.window().set_size(size);
+
+    app.rules_go(Next::Close);
+    app.rules.roots_override = None;
+    app.config.targets = targets;
+    app.config.accounts.pop();
+    app.delete_project(project.id);
+    Ok(())
+}
+
 /// Läge, plan, exakta modellnamn, borttagning och textstorlek.
 fn mode_and_plan_views(
     app: &mut App,
@@ -677,6 +799,11 @@ pub fn run(dir: &Path) -> Result<()> {
     );
     app.open_settings();
     save("settings.png")?;
+    // Hela listan på en gång, så att telefonens inställningar också syns.
+    let size = w.window().size();
+    w.window().set_size(PhysicalSize::new(1160, 2000));
+    save("settings-tall.png")?;
+    w.window().set_size(size);
     w.set_settings_bottom(true);
     save("settings-bottom.png")?;
     w.set_settings_bottom(false);
@@ -1510,6 +1637,9 @@ pub fn run(dir: &Path) -> Result<()> {
         app.delete_project(wf_project.id);
         app.select_chat(id);
     }
+
+    rules_views(&mut app, &w, &save)?;
+    app.select_chat(id);
 
     mode_and_plan_views(&mut app, &w, &save)?;
     app.select_chat(id);

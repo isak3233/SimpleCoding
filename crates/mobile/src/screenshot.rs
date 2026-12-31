@@ -14,6 +14,176 @@ impl Platform for Headless {
 }
 
 /// Borttagning, ny chat, inställningsarket, kön och planen, smalt och normalt.
+/// Sidan "Agent rules", med alla filer i tillfälliga mappar under utmatningen.
+fn rules_views(w: &Phone, dir: &Path) -> Result<()> {
+    use sc_core::protocol::{ComputerCapabilities, ComputerInfo, ComputerProject};
+    use sc_core::rules::{self as core_rules, Roots, RuleFile, RuleOp, view::Selected};
+
+    let data = dir.join("state").join("rules");
+    let _ = fs::remove_dir_all(&data);
+    let roots = Roots::under(&data.join("home"));
+    let project = data.join("website");
+    let put = |path: std::path::PathBuf, text: &str| -> Result<()> {
+        fs::create_dir_all(path.parent().expect("inside the demo folder"))?;
+        fs::write(path, text)?;
+        Ok(())
+    };
+    let text = "# Website\n\nRules for every agent working on the site.\n\n\
+        - Run `npm test` before you finish.\n- Keep UI text short and simple.\n\n\
+        ## Layout\n\nPages live in `src/pages`, shared parts in `src/components`.\n";
+    put(project.join("CLAUDE.md"), text)?;
+    put(
+        project.join("AGENTS.md"),
+        "# Agents\n\nAsk before adding a dependency.\n",
+    )?;
+    put(
+        roots.claude.join("CLAUDE.md"),
+        "# About me\n\nAnswer briefly.\n",
+    )?;
+    core_rules::keep_copy(
+        &roots,
+        RuleFile::ClaudeGlobal,
+        "vm",
+        "# About me\n\nAnswer in English.\n",
+    )
+    .map_err(anyhow::Error::msg)?;
+    let project_id = Uuid::new_v4();
+    let workdir = project.display().to_string();
+    let resolve = {
+        let project = project.clone();
+        move |_: &str| Ok(project.clone())
+    };
+    let answer = |a: &mut App, w: &Phone, op: RuleOp| {
+        for id in a.rules_waiting() {
+            a.rules_on_reply(w, id, core_rules::handle(&roots, op.clone(), &resolve));
+        }
+    };
+    let list = || RuleOp::List {
+        project: Some(workdir.clone()),
+    };
+    let read = |file: RuleFile| RuleOp::Read {
+        id: file.into(),
+        project: Some(workdir.clone()),
+    };
+    let save = |name: &str| -> Result<()> {
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        let pixels = w.window().take_snapshot()?;
+        image::save_buffer(
+            dir.join(name),
+            pixels.as_bytes(),
+            pixels.width(),
+            pixels.height(),
+            image::ColorType::Rgba8,
+        )?;
+        Ok(())
+    };
+
+    for (width, height, size) in [(360, 720, "360"), (412, 915, "412")] {
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            w.window().set_size(slint::PhysicalSize::new(width, height));
+            let tag = format!("{size}-{theme}.png");
+            put(project.join("CLAUDE.md"), text)?;
+            let mut a = App::new(
+                Settings::default(),
+                data.join("settings.json"),
+                tokio::runtime::Runtime::new()?,
+            );
+            w.set_online(true);
+            w.set_problem("".into());
+            w.set_toast_text("".into());
+            w.set_vm("Studio VM".into());
+            a.daemon = vec![session(&workdir, 0, "", false)];
+            a.computers.hosts = vec![ComputerInfo {
+                computer_id: Uuid::new_v4(),
+                name: "Studio".into(),
+                online: true,
+                last_seen: 0,
+                capabilities: ComputerCapabilities {
+                    rules: true,
+                    projects: vec![ComputerProject {
+                        project_id,
+                        name: "website".into(),
+                        path: workdir.clone(),
+                        workflows: vec![],
+                        standalone: false,
+                    }],
+                    ..Default::default()
+                },
+            }];
+            w.set_page(4);
+            save(&format!("rules-settings-{tag}"))?;
+            a.rules_open_page(w, 4);
+            answer(&mut a, w, list());
+            save(&format!("rules-list-{tag}"))?;
+            a.rules_select(w, &Selected::File(RuleFile::ClaudeProject.into()).key());
+            answer(&mut a, w, read(RuleFile::ClaudeProject));
+            save(&format!("rules-read-{tag}"))?;
+            a.rules_edit(w);
+            save(&format!("rules-edit-{tag}"))?;
+            put(
+                project.join("CLAUDE.md"),
+                "# Website\n\nChanged elsewhere.\n",
+            )?;
+            w.global::<Rules>()
+                .set_draft(format!("{text}\nMy new line.\n").into());
+            a.rules_draft_edited(w);
+            a.rules_save(w, false);
+            answer(
+                &mut a,
+                w,
+                RuleOp::Save {
+                    id: RuleFile::ClaudeProject.into(),
+                    project: Some(workdir.clone()),
+                    content: "x".into(),
+                    expected: Some("stale".into()),
+                    keep_theirs: false,
+                },
+            );
+            answer(&mut a, w, read(RuleFile::ClaudeProject));
+            anyhow::ensure!(w.global::<Rules>().get_changed(), "no changed banner");
+            save(&format!("rules-changed-{tag}"))?;
+            a.rules_back(w);
+            save(&format!("rules-unsaved-{tag}"))?;
+            a.rules_discard(w, false);
+            answer(&mut a, w, read(RuleFile::ClaudeProject));
+            a.rules_request_delete(w);
+            save(&format!("rules-delete-{tag}"))?;
+            w.global::<Rules>().set_confirm_delete(false);
+            a.rules_back(w);
+            a.rules_select(w, &Selected::File(RuleFile::GeminiProject.into()).key());
+            answer(&mut a, w, read(RuleFile::GeminiProject));
+            save(&format!("rules-missing-{tag}"))?;
+            a.rules_back(w);
+            // En dator som inte tillåter ändringar.
+            a.rules_pick_place(w, 1);
+            answer(
+                &mut a,
+                w,
+                RuleOp::List {
+                    project: Some(project_id.to_string()),
+                },
+            );
+            a.rules_select(w, &Selected::File(RuleFile::ClaudeProject.into()).key());
+            answer(&mut a, w, read(RuleFile::ClaudeProject));
+            save(&format!("rules-readonly-{tag}"))?;
+            a.rules_back(w);
+            a.rules_back(w);
+        }
+    }
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    w.invoke_preview_dark();
+    fs::remove_dir_all(&data)?;
+    Ok(())
+}
+
 fn features(w: &Phone, dir: &Path) -> Result<()> {
     let data = dir.join("state");
     fs::create_dir_all(&data)?;
@@ -842,6 +1012,8 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         allow_yolo: false,
         allow_approvals: true,
         allow_workflows: false,
+        rules: true,
+        allow_rules: false,
         can_delete: true,
         can_configure: true,
         allow_chat_link: false,
@@ -870,6 +1042,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     }
     save(5, "folder-browser-light.png")?;
     features(&w, dir)?;
+    rules_views(&w, dir)?;
 
     // Compact tool rows & scrolled-up down-arrow button screenshots (light and dark).
     {

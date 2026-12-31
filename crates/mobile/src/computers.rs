@@ -168,6 +168,7 @@ impl App {
         self.computers.hosts = hosts;
         self.subscribe_expanded_computers(w);
         self.wf_sync_sources(w);
+        self.rules_computers_changed(w);
         self.render(w);
         self.show_config(w);
         let hosts = self.computers.hosts.clone();

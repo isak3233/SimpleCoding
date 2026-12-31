@@ -93,6 +93,8 @@ pub fn capabilities(
         allow_yolo,
         allow_approvals,
         allow_workflows,
+        rules: true,
+        allow_rules: false,
         can_delete: true,
         can_configure: true,
         allow_chat_link: true,

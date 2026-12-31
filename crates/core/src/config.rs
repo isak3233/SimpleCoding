@@ -14,6 +14,8 @@ pub struct Config {
     pub allow_phone_approvals: bool,
     /// Får telefonen skapa, redigera och ta bort globala workflows på den här datorn?
     pub allow_phone_workflows: bool,
+    /// Får telefonen skapa, redigera och ta bort agenternas regelfiler på den här datorn?
+    pub allow_phone_rules: bool,
     /// Delad hemlighet mellan app, daemon och server.
     pub token: Option<String>,
     /// Manuell synkserver när ingen VM är vald.
@@ -272,6 +274,7 @@ ssh_host = "opc@vm"
         )
         .unwrap();
         assert!(!c.allow_phone_yolo && !c.allow_phone_approvals && !c.allow_phone_workflows);
+        assert!(!c.allow_phone_rules);
         // Notiser är på för en fil som saknar inställningarna.
         assert!(!c.update_automatically && !Config::default().update_automatically);
         assert!(!c.disable_notifications && !c.disable_approval_notifications);

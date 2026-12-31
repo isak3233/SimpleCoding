@@ -706,8 +706,360 @@ component Scrim inherits Rectangle {
 }
 
 import { ApprovalView, ApprovalCard } from "../../core/ui/approval.slint";
+import { Rules, RuleRow } from "../../core/ui/rules.slint";
+export { Rules, RuleRow }
 import { QueueStrip, QueueRow } from "../../core/ui/queue.slint";
 export { QueueRow }
+
+// The "Agent rules" card in Settings.
+component RulesNav inherits Rectangle {
+    height: 70px;
+    border-radius: 15px;
+    background: touch.pressed ? Theme.accent-soft : Theme.card;
+    border-width: 1px;
+    border-color: touch.pressed ? Theme.accent : Theme.border;
+    animate background, border-color { duration: 100ms; }
+    accessible-role: button;
+    accessible-label: "Agent rules";
+    accessible-action-default => { Rules.show(); }
+    HorizontalLayout {
+        padding-left: 16px; padding-right: 14px; spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: "Agent rules"; font-weight: 700; }
+            Hint { text: "CLAUDE.md, AGENTS.md, GEMINI.md"; font-size: 13px; }
+        }
+        Image {
+            width: 18px; height: 18px;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/chevron-right.svg");
+            colorize: Theme.accent;
+        }
+    }
+    touch := TouchArea { clicked => { Rules.show(); } }
+}
+
+component RulesChip inherits Rectangle {
+    in property <string> caption;
+    in property <bool> active;
+    callback tapped();
+    min-width: 72px;
+    height: 42px;
+    border-radius: 13px;
+    background: active ? Theme.accent : touch.pressed ? Theme.accent-soft : Theme.card;
+    border-width: active ? 0px : 1px;
+    border-color: touch.pressed ? Theme.accent : Theme.border;
+    accessible-role: button;
+    accessible-label: caption;
+    accessible-action-default => { root.tapped(); }
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 14px;
+        alignment: center;
+        Label {
+            text: root.caption;
+            font-size: 14px;
+            font-weight: root.active ? 700 : 600;
+            color: root.active ? Theme.bg : Theme.ink;
+        }
+    }
+    touch := TouchArea { clicked => { root.tapped(); } }
+}
+
+component RulesNote inherits Rectangle {
+    in property <string> text;
+    in property <bool> danger;
+    background: danger ? Theme.danger-soft : Theme.surface;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: danger ? Theme.danger : Theme.border;
+    HorizontalLayout {
+        padding: 12px;
+        Hint {
+            text: root.text;
+            wrap: word-wrap;
+            color: root.danger ? Theme.ink : Theme.muted;
+        }
+    }
+}
+
+component RulesRowItem inherits Rectangle {
+    in property <RuleRow> entry;
+    height: entry.kind == "heading" ? 34px : 66px;
+    border-radius: 14px;
+    background: entry.kind == "heading" ? transparent : touch.pressed ? Theme.accent-soft : Theme.card;
+    border-width: entry.kind == "heading" ? 0px : 1px;
+    border-color: touch.pressed ? Theme.accent.with-alpha(0.6) : Theme.border;
+    accessible-role: button;
+    accessible-enabled: entry.kind != "heading";
+    accessible-label: entry.title;
+    accessible-action-default => { if entry.kind != "heading" { Rules.select(entry.key); } }
+    if entry.kind == "heading": Label {
+        x: 4px;
+        width: parent.width - 8px;
+        height: parent.height;
+        text: root.entry.title;
+        font-weight: 700;
+        vertical-alignment: bottom;
+    }
+    if entry.kind != "heading": HorizontalLayout {
+        padding-left: 14px; padding-right: 12px; spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.entry.title; font-weight: 600; color: root.entry.exists ? Theme.ink : Theme.muted; }
+            Hint { text: root.entry.detail; font-size: 13px; }
+        }
+        if root.entry.status != "": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 24px;
+                border-radius: 8px;
+                background: Theme.accent-soft;
+                HorizontalLayout {
+                    padding-left: 8px; padding-right: 8px;
+                    Text {
+                        text: root.entry.status;
+                        color: Theme.accent;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        Image {
+            width: 18px; height: 18px;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/chevron-right.svg");
+            colorize: Theme.muted;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.entry.kind != "heading";
+        clicked => { Rules.select(root.entry.key); }
+    }
+}
+
+component RulesPage inherits VerticalLayout {
+    in property <bool> online;
+    in property <[MdBlock]> blocks;
+    spacing: 10px;
+
+    if Rules.status != "": RulesNote { text: Rules.status; danger: Rules.status-error; }
+    if Rules.edit-note != "": RulesNote { text: Rules.edit-note; }
+
+    // ---- List ----
+    if Rules.kind == "": Flickable {
+        height: 44px;
+        content-height: 44px;
+        content-width: places-row.preferred-width;
+        places-row := HorizontalLayout {
+            height: 44px;
+            spacing: 8px;
+            for place[i] in Rules.places: RulesChip {
+                caption: place;
+                active: Rules.place == i;
+                tapped => { Rules.pick-place(i); }
+            }
+        }
+    }
+    if Rules.kind == "" && Rules.projects.length > 0: HorizontalLayout {
+        spacing: 10px;
+        height: 44px;
+        Label { text: "Project"; font-size: 14px; font-weight: 600; horizontal-stretch: 0; }
+        ComboBox {
+            horizontal-stretch: 1;
+            model: Rules.projects;
+            current-index <=> Rules.project;
+            selected => { Rules.pick-project(self.current-index); }
+        }
+    }
+    if Rules.kind == "" && Rules.projects.length == 0: Hint {
+        text: "No projects here yet, so only global files are shown.";
+        wrap: word-wrap;
+    }
+    if Rules.kind == "": Flickable {
+        vertical-stretch: 1;
+        content-width: self.width;
+        content-height: list.height;
+        list := VerticalLayout {
+            width: parent.width;
+            height: self.preferred-height;
+            spacing: 6px;
+            padding-bottom: 12px;
+            for row in Rules.rows: RulesRowItem { entry: row; }
+            if Rules.rows.length == 0 && Rules.status == "": Hint { text: "Loading…"; }
+        }
+    }
+    if Rules.kind == "": PushSwitch {
+        caption: "Show all file locations";
+        checked: Rules.show-all;
+        toggled => { Rules.toggle-show-all(); }
+    }
+
+    // ---- One file or kept copy ----
+    if Rules.kind != "" && Rules.hint != "": Hint { text: Rules.hint; wrap: word-wrap; }
+    if Rules.kind != "" && Rules.warning != "": RulesNote { text: Rules.warning; danger: true; }
+    if Rules.kind != "" && Rules.changed: VerticalLayout {
+        spacing: 8px;
+        RulesNote {
+            text: "This file changed on disk since you opened it. Nothing was overwritten and your text is still here.";
+            danger: true;
+        }
+        Action {
+            height: 44px;
+            caption: "Save mine, keep theirs as a copy";
+            enabled: root.online && !Rules.busy;
+            tapped => { Rules.overwrite(); }
+        }
+        Action {
+            height: 44px;
+            caption: "Load theirs, keep mine as a copy";
+            enabled: root.online && !Rules.busy;
+            tapped => { Rules.reload(); }
+        }
+    }
+
+    if Rules.kind != "" && !Rules.editing: Rectangle {
+        vertical-stretch: 1;
+        background: Theme.card;
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: Theme.border;
+        Flickable {
+            width: 100%;
+            height: 100%;
+            content-width: self.width;
+            content-height: read-body.height;
+            read-body := VerticalLayout {
+                width: parent.width;
+                height: self.preferred-height;
+                padding: 16px;
+                spacing: 10px;
+                for b in root.blocks: MdBlockView { block: b; }
+                if root.blocks.length == 0: Hint {
+                    text: Rules.problem != "" ? Rules.problem
+                        : !Rules.loaded ? (root.online ? "Loading…" : "Connect to read the file.")
+                        : !Rules.exists ? "This file does not exist yet."
+                        : "This file is empty.";
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+    if Rules.editing: TextEdit {
+        vertical-stretch: 1;
+        text <=> Rules.draft;
+        wrap: word-wrap;
+        placeholder-text: "Write instructions for the agent…";
+        edited(value) => { Rules.draft-edited(value); }
+    }
+    if Rules.editing: HorizontalLayout {
+        height: 18px;
+        Hint { text: Rules.dirty ? "Unsaved" : ""; font-size: 13px; horizontal-stretch: 1; }
+        Hint { text: Rules.size-label; font-size: 13px; horizontal-stretch: 0; }
+    }
+    if Rules.kind != "" && Rules.message != "": Hint {
+        text: Rules.message;
+        color: Rules.message-error ? Theme.danger : Theme.accent;
+        wrap: word-wrap;
+    }
+
+    if Rules.editing: HorizontalLayout {
+        spacing: 10px;
+        Action {
+            width: 104px;
+            caption: "Cancel";
+            enabled: !Rules.busy;
+            tapped => { Rules.cancel(); }
+        }
+        Action {
+            horizontal-stretch: 1;
+            caption: Rules.busy ? "Saving…" : "Save";
+            primary: true;
+            busy: Rules.busy;
+            enabled: root.online && Rules.can-edit && Rules.draft != "" && !Rules.changed;
+            tapped => { Rules.save(); }
+        }
+    }
+    if Rules.kind == "file" && !Rules.editing && Rules.exists: HorizontalLayout {
+        spacing: 10px;
+        Action {
+            width: 104px;
+            caption: "Delete";
+            danger: true;
+            enabled: root.online && Rules.can-edit && !Rules.busy;
+            tapped => { Rules.request-delete(); }
+        }
+        Action {
+            horizontal-stretch: 1;
+            caption: "Edit";
+            primary: true;
+            enabled: root.online && Rules.can-edit && Rules.loaded && Rules.problem == "" && !Rules.busy;
+            tapped => { Rules.edit(); }
+        }
+    }
+    if Rules.kind == "file" && !Rules.editing && !Rules.exists: Action {
+        caption: "Create";
+        primary: true;
+        enabled: root.online && Rules.can-edit && Rules.loaded && Rules.problem == "" && !Rules.busy;
+        tapped => { Rules.edit(); }
+    }
+    if Rules.kind == "copy": Action {
+        caption: "Delete copy";
+        danger: true;
+        enabled: root.online && Rules.can-edit && !Rules.busy;
+        tapped => { Rules.request-delete(); }
+    }
+}
+
+// A question at the bottom of the screen.
+component RulesSheet inherits Rectangle {
+    in property <string> heading;
+    in property <string> message;
+    in property <string> primary;
+    in property <string> secondary;
+    in property <string> cancel: "Cancel";
+    in property <bool> danger;
+    in property <length> bottom-inset;
+    callback accepted();
+    callback other();
+    callback cancelled();
+    background: #0008;
+    TouchArea { clicked => { root.cancelled(); } }
+    Rectangle {
+        x: 12px;
+        width: parent.width - 24px;
+        height: body.preferred-height;
+        y: parent.height - self.height - 12px - root.bottom-inset;
+        background: Theme.surface;
+        border-radius: 22px;
+        border-width: 1px;
+        border-color: Theme.border;
+        TouchArea {}
+        body := VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Label { text: root.heading; font-size: 18px; font-weight: 700; wrap: word-wrap; }
+            Hint { text: root.message; wrap: word-wrap; }
+            Action {
+                caption: root.primary;
+                primary: !root.danger;
+                danger: root.danger;
+                tapped => { root.accepted(); }
+            }
+            if root.secondary != "": Action {
+                caption: root.secondary;
+                danger: true;
+                tapped => { root.other(); }
+            }
+            Action { caption: root.cancel; tapped => { root.cancelled(); } }
+        }
+    }
+}
 export component Phone inherits Window {
     in property <ApprovalView> approval;
     in property <bool> approval-can-allow: true;
@@ -916,6 +1268,8 @@ export component Phone inherits Window {
     in property <string> wf-ai-status;
     in property <string> wf-ai-error;
     in-out property <bool> wf-confirm-delete;
+    // Agent rules (Page 11): the rest is in the Rules global.
+    in property <[MdBlock]> rules-blocks;
     callback open-workflows();
     callback wf-select-source(string);
     callback wf-refresh();
@@ -1024,7 +1378,7 @@ export component Phone inherits Window {
     keys := FocusScope {
         capture-key-pressed(e) => {
             if e.text == Key.Back || e.text == Key.Escape {
-                if root.confirm-delete { root.delete-cancelled(); } else if root.branch-sheet-open { root.branch-sheet-open = false; } else if root.notes-open { root.notes-open = false; } else if root.summary-open { root.summary-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
+                if root.confirm-delete { root.delete-cancelled(); } else if root.branch-sheet-open { root.branch-sheet-open = false; } else if root.notes-open { root.notes-open = false; } else if root.summary-open { root.summary-open = false; } else if root.cfg-open { root.custom-model(); root.cfg-open = false; } else if root.wf-confirm-delete { root.wf-confirm-delete = false; } else if Rules.confirm-delete { Rules.confirm-delete = false; } else if Rules.confirm-discard { Rules.confirm-discard = false; } else if root.sheet-open { root.sheet-open = false; } else if root.scanning { root.scan(false); } else if root.confirming { root.confirming = false; } else { root.back(); }
                 return accept;
             }
             return reject;
@@ -1052,6 +1406,7 @@ export component Phone inherits Window {
                             : root.page == 4 ? "Settings"
                             : root.page == 5 ? "Browse folders"
                             : root.page == 10 ? (root.wf-mode == 0 ? "Workflows" : root.wf-mode == 1 ? root.wf-selected-name : (root.wf-is-new ? "New workflow" : root.wf-selected-name))
+                            : root.page == 11 ? (Rules.kind == "" ? "Agent rules" : Rules.title)
                             : "New chat";
                         font-size: 21px; font-weight: 700;
                     }
@@ -1059,6 +1414,7 @@ export component Phone inherits Window {
                     property <string> subtitle: root.page == 9 ? root.host-name
                         : root.page == 5 ? (root.manual ? "Manual path" : root.loading ? "Loading…" : "")
                         : root.page == 10 ? (root.wf-mode == 0 ? root.wf-source-label + " · Global workflows" : (root.wf-is-new ? root.wf-source-label : root.wf-selected-id + ".md · " + root.wf-source-label))
+                        : root.page == 11 ? (Rules.places.length > Rules.place ? Rules.places[Rules.place] : "") + (Rules.kind == "" ? " · Instruction files" : " · " + Rules.path)
                         : root.page == 3 && root.computer != "" ? root.agent + " · on " + root.computer + (root.chat-archived ? " · Archived" : self.chat-waiting ? " · " + root.waiting-label : "")
                         : !root.online ? "Connecting…"
                         : root.page == 3 && root.draft-open ? (root.cfg-agents.length > root.cfg-agent ? root.cfg-agents[root.cfg-agent] : "")
@@ -1095,6 +1451,12 @@ export component Phone inherits Window {
                     enabled: root.online && !root.wf-loading;
                     width: root.wf-loading ? 116px : 84px;
                     tapped => { root.wf-refresh(); }
+                }
+                if root.page == 11 && Rules.kind == "": Action {
+                    caption: "Refresh";
+                    enabled: root.online;
+                    width: 84px;
+                    tapped => { Rules.refresh(); }
                 }
             }
             if root.page == 3 && !root.draft-open && root.creator-label != "": Rectangle {
@@ -2319,6 +2681,7 @@ export component Phone inherits Window {
                             clicked => { root.open-workflows(); }
                         }
                     }
+                    RulesNav {}
                     Label { text: root.vm-update-label; wrap: word-wrap; }
                     if root.vm-update-supported: Action { caption: root.vm-update-button; enabled: root.online && root.vm-update-enabled; tapped => { root.vm-install(); } }
                     if root.vm-update-supported && root.online: PushSwitch { caption: "Update the VM automatically"; checked <=> root.vm-automatic; toggled => { root.vm-set-automatic(root.vm-automatic); } }
@@ -2650,6 +3013,13 @@ export component Phone inherits Window {
                     }
                 }
                 }
+            }
+
+            // Page 11: the agents' instruction files (list / read / edit)
+            if root.page == 11: RulesPage {
+                vertical-stretch: 1;
+                online: root.online;
+                blocks: root.rules-blocks;
             }
 
             // Page 10: Workflows manager (list / read / edit + AI writer)
@@ -3382,6 +3752,26 @@ export component Phone inherits Window {
                     }
                 }
             }
+        }
+        if Rules.confirm-delete && root.page == 11: RulesSheet {
+            heading: "Delete " + Rules.title + "?";
+            message: Rules.delete-note;
+            primary: "Delete";
+            danger: true;
+            bottom-inset: root.safe-area-insets.bottom;
+            accepted => { Rules.delete(); }
+            cancelled => { Rules.confirm-delete = false; }
+        }
+        if Rules.confirm-discard && root.page == 11: RulesSheet {
+            heading: "Unsaved changes";
+            message: "Save " + Rules.title + " before leaving?";
+            primary: "Save";
+            secondary: "Discard";
+            cancel: "Keep editing";
+            bottom-inset: root.safe-area-insets.bottom;
+            accepted => { Rules.discard(true); }
+            other => { Rules.discard(false); }
+            cancelled => { Rules.keep-editing(); }
         }
         if root.sheet-open && (root.page == 1 || root.page == 3): Rectangle {
             background: #0008;
