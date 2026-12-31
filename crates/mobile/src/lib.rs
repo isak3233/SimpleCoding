@@ -619,6 +619,7 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
         SharedString::new()
     });
     w.set_plan_strip(!running && c.plan_ready());
+    w.set_can_continue(c.can_continue());
     let model = w.get_bubbles();
     let rows = model
         .as_any()
@@ -3073,6 +3074,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 ui.set_draft("".into());
             }
         }
+    });
+    callback!(on_continue_chat, |a, ui| {
+        a.continue_chat(ui)?;
     });
     callback!(on_stop, |a, ui| {
         a.stop_chat(ui);

@@ -4,6 +4,7 @@ pub mod approval;
 pub mod attachments;
 pub mod build_rules;
 pub mod chat_link;
+pub mod composer;
 pub mod config;
 pub mod delete;
 pub use approval::{

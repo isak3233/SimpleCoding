@@ -262,6 +262,153 @@ fn frame_views(w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> 
     Ok(())
 }
 
+/// Leverantörerna i Settings (första starten, flera under en uppdatering) och Continue.
+/// `agent_busy` är satt medan listan byggs, så att inga riktiga CLI:er körs.
+fn provider_and_continue_views(
+    app: &mut App,
+    w: &MainWindow,
+    chat: Uuid,
+    save: &dyn Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let themes = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot()?;
+            }
+            save(&format!("{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    let config = app.config.clone();
+
+    app.config.awaiting_first_provider = true;
+    app.refresh_provider_lists();
+    app.open_settings();
+    ensure!(w.get_first_provider() && w.get_cli_rows().row_count() == 0);
+    themes("settings-first-start")?;
+    w.set_new_account_provider(1);
+    w.set_new_account_name("Work".into());
+    save("settings-first-start-typed.png")?;
+    w.set_new_account_provider(0);
+    w.set_new_account_name("".into());
+    w.set_settings_open(false);
+
+    app.config.awaiting_first_provider = false;
+    app.config
+        .default_names
+        .insert("claude".into(), "Private".into());
+    for (provider, name) in [(Provider::Claude, "Work"), (Provider::Codex, "Team")] {
+        app.config.accounts.push(sc_core::config::AgentAccount {
+            id: name.to_lowercase(),
+            provider,
+            label: name.into(),
+            target: None,
+        });
+    }
+    app.refresh_provider_lists();
+    w.set_agent_busy(true);
+    app.open_settings();
+    let rows = w.get_cli_rows();
+    ensure!(rows.row_count() == 5, "{} rows", rows.row_count());
+    for i in 0..rows.row_count() {
+        let mut row = rows.row_data(i).unwrap();
+        row.busy = false;
+        row.ok = i < 4 && i != 2;
+        row.logout = row.ok;
+        row.login = !row.ok;
+        row.detail = if row.ok {
+            "Installed v2.1.0"
+        } else {
+            "Not logged in"
+        }
+        .into();
+        rows.set_row_data(i, row);
+    }
+    crate::agents::sync_list(app, Some(Provider::Codex));
+    w.set_agent_message("Getting the latest Codex…".into());
+    ensure!(
+        w.get_cli_rows().row_count() == 5,
+        "the list shrank during the update"
+    );
+    themes("settings-updating")?;
+    w.window().set_size(PhysicalSize::new(960, 640));
+    themes("settings-updating-small")?;
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_settings_open(false);
+    w.set_agent_busy(false);
+    w.set_agent_message("".into());
+    w.set_cli_rows(Default::default());
+    app.cli_slots.clear();
+    app.config = config;
+    app.refresh_provider_lists();
+
+    // Continue: bara när fältet är tomt och chatten är ledig.
+    app.select_chat(chat);
+    ensure!(w.get_can_continue(), "an idle chat should offer Continue");
+    themes("continue")?;
+    w.window().set_size(PhysicalSize::new(960, 640));
+    themes("continue-narrow")?;
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.invoke_set_dark(false);
+    let (continued, sent) = (
+        Rc::new(std::cell::Cell::new(0)),
+        Rc::new(std::cell::Cell::new(0)),
+    );
+    let seen = continued.clone();
+    w.on_continue_chat(move || seen.set(seen.get() + 1));
+    let seen = sent.clone();
+    w.on_send(move |_| seen.set(seen.get() + 1));
+    w.invoke_focus_input();
+    save("continue-focused.png")?;
+    let enter: slint::SharedString = slint::platform::Key::Return.into();
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: enter.clone(),
+        });
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: enter });
+    ensure!(
+        continued.get() == 0 && sent.get() == 0,
+        "Enter in an empty field must do nothing"
+    );
+    let click = || {
+        let position = slint::LogicalPosition::new(CONTINUE_AT.0, CONTINUE_AT.1);
+        let button = slint::platform::PointerEventButton::Left;
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerExited);
+    };
+    click();
+    ensure!(
+        continued.get() == 1 && sent.get() == 0,
+        "Continue did not continue: {} {}",
+        continued.get(),
+        sent.get()
+    );
+    w.invoke_set_input_text("One more thing".into());
+    save("continue-typed.png")?;
+    click();
+    ensure!(
+        continued.get() == 1 && sent.get() == 1,
+        "typing should turn the button back into Send"
+    );
+    w.invoke_set_input_text("".into());
+    w.set_voice_recording(true);
+    save("continue-recording.png")?;
+    click();
+    ensure!(continued.get() == 1, "no Continue while recording");
+    w.set_voice_recording(false);
+    Ok(())
+}
+
+/// Mitten på knappen längst ner till höger i fönstret 1160 × 900.
+const CONTINUE_AT: (f32, f32) = (1090., 800.);
+
 /// Projekt på en VM med långt namn, och hjälpagenter under en chat.
 fn sidebar_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     let vm = |path: &str| {
@@ -355,6 +502,8 @@ pub fn run(dir: &Path) -> Result<()> {
     w.invoke_set_dark(true);
     save("dark.png")?;
     frame_views(&w, &save)?;
+    provider_and_continue_views(&mut app, &w, id, &save)?;
+    app.select_chat(id);
     // Exercise the long list at the minimum desktop window size.
     use slint::platform::{Key, PointerEventButton, WindowEvent};
     app.select_chat(other_id);
@@ -662,6 +811,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.toggle_archived();
     app.select_chat(id);
     // Fyll listan i förväg så open_settings inte startar CLI-kontroller.
+    app.cli_slots = Provider::ALL.map(|p| (p, None)).to_vec();
     w.set_cli_rows(
         Provider::ALL
             .map(|p| CliRow {

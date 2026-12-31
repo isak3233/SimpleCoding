@@ -1,5 +1,6 @@
 use sc_core::{
     AgentEvent as E, Role, RunMode, RunStatus,
+    composer::ContinueState,
     protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo},
     summary::Activity,
     workflows::format_instructions,
@@ -115,6 +116,25 @@ impl Chat {
             && self.info.mode == RunMode::Plan
             && !self.plan_dismissed
             && last.is_some_and(|i| i.role == Role::Assistant)
+    }
+
+    /// Får Send bli Continue? Fältet, nätverket och det som visas på skärmen kontrollerar UI:t.
+    pub fn can_continue(&self) -> bool {
+        ContinueState {
+            has_history: self
+                .items
+                .iter()
+                .any(|i| i.tool.is_none() && matches!(i.role, Role::User | Role::Assistant)),
+            working: self.info.running
+                || self.seq < self.info.last_seq
+                || match self.helper {
+                    Some(h) => h.status == RunStatus::Running,
+                    None => !self.info.archived && self.info.helper_running > 0,
+                },
+            awaiting_answer: self.approvals.card().is_some() || self.plan_ready(),
+            blocked: false,
+        }
+        .offers_continue()
     }
 
     pub fn toggle_run(&mut self, start: usize) {
@@ -539,6 +559,30 @@ fn computer_history_can_resume_a_partial_reply() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continue_needs_history_and_nothing_to_wait_for() {
+        let mut chat = Chat::new(crate::session("/repo", 0, "", false), None, None);
+        assert!(!chat.can_continue(), "new chat");
+        chat.push(Role::User, "You", "Fix it".into(), false, 0);
+        assert!(chat.can_continue());
+        chat.info.running = true;
+        assert!(!chat.can_continue());
+        chat.info.running = false;
+        chat.info.helper_running = 1;
+        assert!(!chat.can_continue(), "waiting for a helper");
+        chat.info.helper_running = 0;
+        chat.approvals.apply(&E::ApprovalRequested {
+            request: sc_core::ApprovalRequest {
+                id: "a".into(),
+                session_id: chat.info.session_id,
+                tool: "Bash".into(),
+                summary: "ls".into(),
+                input_json: "{}".into(),
+                created_at: 0,
+            },
+        });
+        assert!(!chat.can_continue(), "an approval is waiting");
+    }
     #[test]
     fn a_plan_chat_starts_with_start_plan_until_the_plan_is_approved() {
         let mut chat = Chat::new(crate::session("/repo", 0, "", false), None, None);

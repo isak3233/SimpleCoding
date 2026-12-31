@@ -240,6 +240,9 @@ fn features(w: &Phone, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Mitten på knappen till höger om textfältet i fönstret 412 × 915.
+const CONTINUE_AT: (f32, f32) = (351., 860.);
+
 pub fn screenshots(dir: &Path) -> Result<()> {
     slint::platform::set_platform(Box::new(Headless))?;
     fs::create_dir_all(dir)?;
@@ -548,6 +551,73 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     show_rights(&w, &Computers::default());
     w.invoke_preview_dark();
     c.approvals = Default::default();
+    // Continue: en stoppad tur och tomt textfält. Skriver man något blir knappen Send igen.
+    {
+        let mut stopped = Chat::new(sessions[0].clone(), None, None);
+        stopped.info.running = false;
+        let id = stopped.info.session_id;
+        stopped.apply(ServerMsg::Event {
+            at: sc_core::now() - 120,
+            session_id: id,
+            seq: 1,
+            event: E::User {
+                during_work: false,
+                text: "Review the search panel.".into(),
+            },
+        });
+        stopped.apply(ServerMsg::Done {
+            at: sc_core::now() - 60,
+            session_id: id,
+            seq: 2,
+            status: sc_core::RunStatus::Cancelled,
+        });
+        w.set_bubbles(ModelRc::new(VecModel::default()));
+        show_chat(&w, &mut stopped);
+        save(3, "continue-dark.png")?;
+        w.invoke_preview_light();
+        save(3, "continue-light.png")?;
+        w.invoke_preview_dark();
+        let (continued, sent) = (
+            std::rc::Rc::new(std::cell::Cell::new(0)),
+            std::rc::Rc::new(std::cell::Cell::new(0)),
+        );
+        let seen = continued.clone();
+        w.on_continue_chat(move || seen.set(seen.get() + 1));
+        let seen = sent.clone();
+        w.on_send(move || seen.set(seen.get() + 1));
+        let click = || {
+            let position = slint::LogicalPosition::new(CONTINUE_AT.0, CONTINUE_AT.1);
+            let button = slint::platform::PointerEventButton::Left;
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerExited);
+        };
+        click();
+        anyhow::ensure!(
+            continued.get() == 1 && sent.get() == 0,
+            "Continue did not continue"
+        );
+        w.set_draft("One more thing".into());
+        save(3, "continue-typed.png")?;
+        click();
+        anyhow::ensure!(
+            continued.get() == 1 && sent.get() == 1,
+            "typing should turn the button back into Send"
+        );
+        w.set_draft("".into());
+        w.set_online(false);
+        save(3, "continue-offline.png")?;
+        click();
+        anyhow::ensure!(continued.get() == 1, "no Continue while offline");
+        w.set_online(true);
+        w.on_continue_chat(|| {});
+        w.on_send(|| {});
+        w.set_bubbles(ModelRc::new(VecModel::default()));
+        c.dirty_from = 0;
+    }
     show_chat(&w, &mut c);
     let mut queue = sc_core::queue::Queue::default();
     queue.add("Test empty searches".into(), sc_core::queue::Source::User);

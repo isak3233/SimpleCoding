@@ -138,6 +138,11 @@ impl Remotes {
         self.connections.contains_key(name)
     }
 
+    /// Anslutningen har brutits eller misslyckats och har inte kommit tillbaka.
+    pub fn is_unreachable(&self, name: &str) -> bool {
+        !self.is_connected(name) && self.reconnect.contains_key(name)
+    }
+
     /// Känner VM:ens agenttjänst till "Continue when usage resets"? Före första svaret
     /// antas det.
     pub fn supports_continue(&self, name: &str, id: Uuid) -> bool {

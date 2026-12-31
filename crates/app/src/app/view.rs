@@ -313,6 +313,7 @@ impl App {
         if let Some(id) = self.current {
             self.plan_done.remove(&id);
             self.window.set_plan_strip(false);
+            self.show_continue();
             if self.session(id).is_some_and(|s| s.target == Target::Local) {
                 crate::remote::push_computer_resolved(self, id, None);
             }

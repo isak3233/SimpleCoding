@@ -973,6 +973,9 @@ export component Phone inherits Window {
     callback toggle-tool-run(int);
     callback show-earlier();
     callback send();
+    // Chattens läge tillåter att Send blir Continue när fältet är tomt.
+    in property <bool> can-continue;
+    callback continue-chat();
     callback stop();
     callback forget();
     callback back();
@@ -2273,13 +2276,21 @@ export component Phone inherits Window {
                     property <bool> busy-send: root.sending || root.starting;
                     property <bool> can-stop: root.running || root.waiting-helpers > 0;
                     property <bool> has-content: root.draft != "" || root.pending-images.length > 0;
-                    width: self.busy-send ? 118px : 82px; height: 76px;
-                    caption: self.busy-send ? "Sending…" : (self.can-stop && !self.has-content) ? "Stop" : root.running ? "Queue" : "Send";
+                    // Tomt fält och inget att vänta på eller svara på: fortsätt där agenten var.
+                    property <bool> continuing: root.can-continue && root.online && !self.has-content && !self.can-stop && !self.busy-send
+                        && !root.draft-open && !root.voice-recording && !root.plan-strip && root.approval.key == "";
+                    // Samma bredd för Send och Continue, så att textfältet inte hoppar.
+                    width: self.busy-send ? 118px : 98px; height: 76px;
+                    caption: self.busy-send ? "Sending…" : (self.can-stop && !self.has-content) ? "Stop" : root.running ? "Queue" : self.continuing ? "Continue" : "Send";
                     primary: self.busy-send || !self.can-stop || self.has-content;
                     danger: !self.busy-send && self.can-stop && !self.has-content;
                     busy: self.busy-send;
-                    enabled: !self.busy-send && root.online && (self.can-stop || self.has-content);
-                    tapped => { if self.can-stop && !self.has-content { root.stop(); } else { root.send(); } }
+                    enabled: !self.busy-send && root.online && (self.can-stop || self.has-content || self.continuing);
+                    tapped => {
+                        if self.can-stop && !self.has-content { root.stop(); }
+                        else if self.continuing { root.continue-chat(); }
+                        else { root.send(); }
+                    }
                 }
             }
 
