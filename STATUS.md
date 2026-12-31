@@ -1,4 +1,4 @@
-# Unreleased (branch `next/ui-cleanup`): cleaner chat, Settings tabs, agent quota, voice languages, selection across the chat
+# SimpleCoding v0.36.0: cleaner chat, Settings tabs, agent quota, voice languages, selection across the chat
 
 Last updated 2027-01-01.
 - **Chat view (desktop):** the pickers are under the message field; rarely used choices are in the **⋯** menu; the branch picker is in the panel now called **GitHub**; one attach button and Ctrl+V for images; two quota bars. Summarize is removed on desktop and phone.
@@ -8,7 +8,7 @@ Last updated 2027-01-01.
 - **Selection (desktop):** drag and copy across blocks, tables and messages. Uses Slint's internal API, so `i-slint-core` is pinned to Slint's version and must be bumped with it.
 - **Detected helpers:** processes started by SimpleCoding's own MCP server are no longer shown as helpers.
 
-Verified on Windows: workspace tests (only the 5 known Windows failures), screenshots. Not verified: a real window, microphone, clipboard image or phone, and builds for Linux, macOS and Android.
+Verified: workspace tests on Windows (only the 5 known Windows failures) and Linux, the Android build, screenshots, a separate code review. Not verified: a real window, microphone, clipboard image or phone, and the macOS build. Known: on a VM, "Continue when usage resets" reads the default login's quota for chats on an extra account.
 
 ---
 

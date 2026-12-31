@@ -169,16 +169,15 @@ The app's interface is in English. The controls below are given by their real na
 Only icon buttons and risky choices have a tooltip. The app follows the system's
 dark/light theme.
 
-### New in v0.35.0
+### New in v0.36.0
 
-- **Continue:** when there is nothing to send and the chat is idle, **Send** becomes **Continue**.
-- **Providers:** **Settings → Agents** adds a provider with a select and **Add +**.
-- **Agent rules:** view and edit the agents' `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`, on desktop and phone, see [docs/RULES.md](docs/RULES.md).
-- **Sender:** messages caused by an agent or by SimpleCoding show who sent them.
-- **GitHub Actions:** a new tab in the right panel on desktop.
-- **Git diff:** the improved tab in the right panel on desktop can show the whole file and has **Open file**.
-- **Rust build cache:** **Clear…** under **Settings → System** clears it by hand; it is never cleared automatically.
-- **Cheaper builds:** all agents get the same rules for cheap verification, see [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
+- **Chat view:** agent, model, effort, mode and workflow are under the message field; rarely used choices are in the **⋯** menu; the **5 h** and **Week** bars show the quota left. **Summarize** is removed.
+- **GitHub:** the panel with changes and Actions has a new name and holds the branch picker.
+- **Projects:** a card grid with each agent's quota and the most used agents.
+- **Settings:** split into tabs.
+- **Voice:** choose Swedish, English or Automatic; the speech model is downloaded in the background.
+- **Selection:** drag, copy or press Ctrl+A across the whole chat, including tables and code.
+- **Images:** paste with Ctrl+V, or Ctrl+Shift+V when the clipboard also holds text.
 
 ### Features
 
