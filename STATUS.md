@@ -1,3 +1,17 @@
+# Unreleased (branch `next/ui-cleanup`): cleaner chat, Settings tabs, agent quota, voice languages, selection across the chat
+
+Last updated 2027-01-01.
+- **Chat view (desktop):** the pickers are under the message field; rarely used choices are in the **⋯** menu; the branch picker is in the panel now called **GitHub**; one attach button and Ctrl+V for images; two quota bars. Summarize is removed on desktop and phone.
+- **Projects page (desktop):** a card grid, quota per agent and account, most used agents (turns and helper runs) and a centred Roadmap/Fixes column. Extra accounts have their own saved quota.
+- **Settings (desktop):** eight tabs, one Save/Cancel for all, and long texts wrap instead of pushing buttons out of view.
+- **Voice:** the model is downloaded in the background. Automatic uses Parakeet v3 (cannot be locked to a language), Swedish KB-Whisper small and English Whisper small.en. The phone passes its language choice to Android.
+- **Selection (desktop):** drag and copy across blocks, tables and messages. Uses Slint's internal API, so `i-slint-core` is pinned to Slint's version and must be bumped with it.
+- **Detected helpers:** processes started by SimpleCoding's own MCP server are no longer shown as helpers.
+
+Verified on Windows: workspace tests (only the 5 known Windows failures), screenshots. Not verified: a real window, microphone, clipboard image or phone, and builds for Linux, macOS and Android.
+
+---
+
 # SimpleCoding v0.35.0: Continue button, agent rules, GitHub Actions, better diff and message senders
 
 Last updated 2026-12-31.
