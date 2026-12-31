@@ -97,14 +97,59 @@ pub fn start_background_downloads() {
     });
 }
 
-/// How far the model for the chosen language has come. Cheap enough to poll every second.
-#[allow(dead_code)] // For the voice section in Settings.
-pub fn model_state() -> ModelState {
-    models::state(current_model())
+/// How far the model for `language` has come. Cheap enough to poll every second.
+pub fn model_state(language: VoiceLanguage) -> ModelState {
+    models::state(ModelId::for_language(language))
+}
+
+/// Fetches the model for the saved language again after a failed download.
+pub fn retry_model_download() {
+    models::ensure_started(current_model(), is_wanted);
+}
+
+/// What Settings → Voice shows about the speech model.
+#[derive(Debug, PartialEq)]
+pub struct ModelView {
+    pub size: String,
+    pub state: String,
+    pub note: &'static str,
+    /// Share of the download, 0 to 1; negative when nothing is being fetched.
+    pub progress: f32,
+    pub failed: bool,
+    pub can_retry: bool,
+}
+
+/// `selected` is the language picked in Settings, which may not be saved yet. Only the saved
+/// one can be retried, so that nothing large is fetched for a choice that is thrown away.
+pub fn model_view(state: ModelState, selected: VoiceLanguage, saved: VoiceLanguage) -> ModelView {
+    let unsaved = ModelId::for_language(selected) != ModelId::for_language(saved);
+    let failed = matches!(state, ModelState::Failed(_));
+    let note = match state {
+        ModelState::Failed(_) if unsaved => "Press Save to try again.",
+        ModelState::NotStarted if unsaved => "It is downloaded after you press Save.",
+        ModelState::NotStarted => {
+            "It is downloaded in the background, or when you first use the microphone."
+        }
+        _ => "",
+    };
+    ModelView {
+        size: format!(
+            "Download size: {} MB",
+            (model_download_bytes(selected) + 500_000) / 1_000_000
+        ),
+        progress: match state {
+            ModelState::Downloading(percent) => f32::from(percent.min(100)) / 100.0,
+            ModelState::Unpacking => 1.0,
+            _ => -1.0,
+        },
+        state: state.label(),
+        note,
+        failed,
+        can_retry: failed && !unsaved,
+    }
 }
 
 /// Download size of the model for `language`, in bytes.
-#[allow(dead_code)] // For the voice section in Settings.
 pub fn model_download_bytes(language: VoiceLanguage) -> u64 {
     ModelId::for_language(language).spec().download_bytes()
 }
@@ -919,6 +964,28 @@ pub fn start_streaming(mut emit: impl FnMut(VoiceEvent) + Send + 'static) -> Rec
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_view_follows_the_state_and_the_unsaved_choice() {
+        use super::{ModelState, VoiceLanguage, model_view};
+        let saved = VoiceLanguage::Auto;
+        let view = model_view(ModelState::Downloading(40), saved, saved);
+        assert!((view.progress - 0.4).abs() < 1e-6 && !view.failed && view.note.is_empty());
+        assert!(view.size.starts_with("Download size: ") && view.size.ends_with(" MB"));
+        let view = model_view(ModelState::Failed("offline".into()), saved, saved);
+        assert!(view.failed && view.can_retry && view.state.contains("offline"));
+        assert!(view.progress < 0.0);
+        // A choice that is not saved is never fetched from here.
+        let view = model_view(
+            ModelState::Failed("offline".into()),
+            VoiceLanguage::Swedish,
+            saved,
+        );
+        assert!(view.failed && !view.can_retry);
+        let view = model_view(ModelState::NotStarted, VoiceLanguage::English, saved);
+        assert_eq!(view.note, "It is downloaded after you press Save.");
+        assert!(model_view(ModelState::Ready, saved, saved).note.is_empty());
+    }
+
     use super::*;
 
     /// 16 kHz mono WAV with 16-bit or float samples.

@@ -640,7 +640,28 @@ fn provider_and_continue_views(
     themes("settings-updating")?;
     w.window().set_size(PhysicalSize::new(960, 640));
     themes("settings-updating-small")?;
+    // Long names, errors without spaces and long machine names must wrap, not push the buttons out.
+    let rows = w.get_cli_rows();
+    for i in 0..rows.row_count() {
+        let mut row = rows.row_data(i).unwrap();
+        row.name = "Claude Code · Consulting subscription for the whole team at Contoso".into();
+        row.detail = r"Could not run C:\Users\someone\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude-code-command-line-interface-for-windows.exe".into();
+        row.busy = false;
+        row.ok = false;
+        row.logout = false;
+        row.login = true;
+        rows.set_row_data(i, row);
+    }
+    w.set_vm_list(crate::settings::model([
+        "Build machine in the basement rack  ·  developer@build-machine-01.internal.example.com"
+            .to_string(),
+    ]));
+    themes("settings-long-small")?;
+    w.set_settings_tab(5);
+    themes("settings-long-vms-small")?;
+    w.set_settings_tab(0);
     w.window().set_size(PhysicalSize::new(1160, 900));
+    themes("settings-long")?;
     w.set_settings_open(false);
     w.set_agent_busy(false);
     w.set_agent_message("".into());
@@ -1339,6 +1360,72 @@ fn actions_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()
     Ok(())
 }
 
+/// Every category of Settings, in the normal and the smallest window, and the states of the
+/// speech model.
+fn settings_tab_views(
+    app: &mut App,
+    w: &MainWindow,
+    save: &dyn Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let themes = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot()?;
+            }
+            save(&format!("{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    let tabs = [
+        "agents",
+        "appearance",
+        "voice",
+        "notifications",
+        "phone",
+        "sync",
+        "shortcuts",
+        "system",
+    ];
+    for (size, suffix) in [((1160, 900), ""), ((960, 640), "-small")] {
+        w.window().set_size(PhysicalSize::new(size.0, size.1));
+        for (i, name) in tabs.into_iter().enumerate() {
+            w.set_settings_tab(i as i32);
+            if name == "voice" {
+                app.poll_voice();
+            }
+            themes(&format!("settings-{name}{suffix}"))?;
+        }
+    }
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_settings_tab(2);
+    for (name, state) in [
+        ("downloading", crate::voice::ModelState::Downloading(42)),
+        (
+            "failed",
+            crate::voice::ModelState::Failed("could not reach github.com".into()),
+        ),
+        ("ready", crate::voice::ModelState::Ready),
+    ] {
+        let language = sc_core::config::VoiceLanguage::Auto;
+        let view = crate::voice::model_view(state, language, language);
+        w.set_voice_state(view.state.into());
+        w.set_voice_note(view.note.into());
+        w.set_voice_progress(view.progress);
+        w.set_voice_failed(view.failed);
+        w.set_voice_can_retry(view.can_retry);
+        themes(&format!("settings-voice-{name}"))?;
+    }
+    w.set_settings_tab(3);
+    w.set_notify_enabled(false);
+    w.invoke_set_dark(false);
+    save("settings-notifications-off.png")?;
+    w.set_notify_enabled(true);
+    w.set_settings_tab(0);
+    Ok(())
+}
+
 /// Raden för byggcachen i Settings och frågan före rensningen. Inget rensas.
 fn build_cache_views(
     app: &mut App,
@@ -1347,7 +1434,7 @@ fn build_cache_views(
 ) -> Result<()> {
     w.window().set_size(PhysicalSize::new(1160, 900));
     w.set_settings_open(true);
-    w.set_settings_bottom(true);
+    w.set_settings_tab(7);
     let themes = |name: &str| -> Result<()> {
         for theme in ["light", "dark"] {
             w.invoke_set_dark(theme == "dark");
@@ -1375,9 +1462,77 @@ fn build_cache_views(
     themes("build-cache-cleared")?;
     app.show_build_cache(None);
     themes("build-cache-empty")?;
-    w.set_settings_bottom(false);
+    w.set_settings_tab(0);
     w.set_settings_open(false);
     w.invoke_set_dark(false);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn settings_tabs_keep_unsaved_choices_until_save() -> Result<()> {
+    use sc_core::config::VoiceLanguage;
+    if std::env::var_os("SC_SETTINGS_TEST").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "screenshot::settings_tabs_keep_unsaved_choices_until_save",
+            ])
+            .env("SC_SETTINGS_TEST", "1")
+            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+            .env("SIMPLECODING_DATA_DIR", dir.path())
+            .current_dir(dir.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    slint::platform::set_platform(Box::new(Headless))?;
+    let w = MainWindow::new()?;
+    w.show()?;
+    w.window().set_size(PhysicalSize::new(960, 640));
+    let mut app = App::new(w.clone_strong(), Store::in_memory()?, Default::default());
+    // Filled in advance, so that opening Settings does not check any real CLI.
+    w.set_agent_busy(true);
+    app.open_settings();
+    assert_eq!(w.get_settings_tab(), 0);
+    assert_eq!(w.get_voice_language_index(), 2);
+    w.set_notify_plan(false);
+    w.set_phone_yolo(true);
+    w.set_server_url("http://127.0.0.1:7000".into());
+    w.set_theme_index(2);
+    app.theme_changed(2);
+    w.set_voice_language_index(0);
+    app.poll_voice();
+    assert_eq!(w.get_voice_note(), "It is downloaded after you press Save.");
+    // Each category is built and drawn; none of them may reset a choice.
+    for tab in (0..8).chain(0..8) {
+        w.set_settings_tab(tab);
+        slint::platform::update_timers_and_animations();
+        w.window().take_snapshot()?;
+    }
+    assert!(!w.get_notify_plan() && w.get_phone_yolo());
+    assert_eq!(w.get_server_url(), "http://127.0.0.1:7000");
+    assert_eq!(w.get_theme_index(), 2);
+    assert_eq!(w.get_voice_language_index(), 0);
+    // Nothing is stored before Save, also not the previewed theme or the language.
+    assert_eq!(app.config.theme, None);
+    assert_eq!(app.config.voice_language, VoiceLanguage::Auto);
+    w.set_settings_open(false);
+    app.settings_closed();
+    app.open_settings();
+    assert!(w.get_notify_plan() && !w.get_phone_yolo());
+    assert_eq!(w.get_theme_index(), 0);
+    assert_eq!(w.get_voice_language_index(), 2);
+
+    w.set_theme_index(2);
+    w.set_voice_language_index(0);
+    w.set_notify_plan(false);
+    app.save_settings();
+    let saved = sc_core::config::load()?;
+    assert_eq!(saved.theme.as_deref(), Some("dark"));
+    assert_eq!(saved.voice_language, VoiceLanguage::Swedish);
+    assert!(saved.disable_plan_notifications);
     Ok(())
 }
 
@@ -1736,23 +1891,8 @@ pub fn run(dir: &Path) -> Result<()> {
     );
     app.open_settings();
     save("settings.png")?;
-    // Hela listan på en gång, så att telefonens inställningar också syns.
-    let size = w.window().size();
-    w.window().set_size(PhysicalSize::new(1160, 2000));
-    save("settings-tall.png")?;
-    w.window().set_size(size);
-    w.set_settings_bottom(true);
-    save("settings-bottom.png")?;
-    w.set_settings_bottom(false);
-    w.set_settings_notifications(true);
-    for theme in ["light", "dark"] {
-        w.invoke_set_dark(theme == "dark");
-        save(&format!("settings-notifications-{theme}.png"))?;
-    }
-    w.set_notify_enabled(false);
-    save("settings-notifications-off.png")?;
-    w.set_notify_enabled(true);
-    w.set_settings_notifications(false);
+    settings_tab_views(&mut app, &w, &save)?;
+    w.invoke_set_dark(false);
     w.set_targets(crate::settings::model([
         "Local".into(),
         "Build machine".into(),

@@ -62,7 +62,7 @@ folder.
   (keeping yours as a copy).
 - Writes are atomic and keep CRLF/LF and a BOM. Read-only files are refused.
 - Changing a computer's files from the phone needs **Allow editing agent rules from the
-  phone** in the computer's Settings (`allow_phone_rules`, off by default, separate from the
+  phone** in the computer's **Settings → Phone** (`allow_phone_rules`, off by default, separate from the
   workflow setting). Reading is always allowed for paired phones.
 - On the VM the phone writes as it does with workflows: the paired phone already runs agents
   there.

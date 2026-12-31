@@ -428,6 +428,15 @@ fn wire(w: &MainWindow) {
     w.on_save_settings(|| {
         with_app(App::save_settings);
     });
+    w.on_settings_closed(|| {
+        with_app(App::settings_closed);
+    });
+    w.on_poll_voice(|| {
+        with_app(App::poll_voice);
+    });
+    w.on_retry_voice_download(|| {
+        with_app(App::retry_voice_download);
+    });
     w.on_refresh_cli(|| {
         with_app(|a| a.refresh_cli());
     });
