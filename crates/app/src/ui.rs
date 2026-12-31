@@ -118,7 +118,8 @@ fn is_nowrap(b: &markdown::Block) -> bool {
     b.kind == Kind::Code && markdown::has_box_drawing(&b.text)
 }
 
-/// One element per markdown block, for plans, summaries and tool rows.
+/// One element per markdown block.
+#[cfg(test)]
 pub fn blocks(text: &str) -> Vec<MdBlock> {
     markdown::parse(text).into_iter().map(md_block).collect()
 }

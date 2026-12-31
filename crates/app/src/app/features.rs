@@ -1027,7 +1027,7 @@ impl App {
         let Some(s) = self.current_session() else {
             w.set_context_label("".into());
             w.set_context_percent(0.0);
-            w.set_limits_label("".into());
+            w.set_quota_meters(Default::default());
             w.set_continue_on_reset(false);
             w.set_continue_note("".into());
             return;
@@ -1042,12 +1042,9 @@ impl App {
         } else {
             0.0
         });
-        w.set_limits_label(
-            usage::limits(self, s.leader, &s.target, s.account.as_deref())
-                .map(|l| usage::short_limits(&l.windows))
-                .unwrap_or_default()
-                .into(),
-        );
+        let saved = usage::limits(self, s.leader, &s.target, s.account.as_deref());
+        let meters = usage::meters(saved.as_ref(), sc_core::now_millis());
+        w.set_quota_meters(slint::ModelRc::new(slint::VecModel::from(meters)));
     }
 
     pub fn set_presence(&mut self, id: Uuid, text: String) {

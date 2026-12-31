@@ -115,6 +115,8 @@ export struct ProjectOverviewRow {
 export struct QuotaWindow { name: string, left: float, label: string }
 // state: ok, low, out, unknown
 export struct AgentQuotaRow { name: string, state: string, status: string, windows: [QuotaWindow] }
+// A quota bar by the message field. left: share left (0..1), negative when unknown.
+export struct QuotaMeter { name: string, left: float, label: string, hint: string }
 export struct AgentRankRow { name: string, share: float, value: string }
 export struct GitFileRow { path: string, name: string, folder: string, status: string, additions: int, deletions: int, selected: bool }
 // kind: ctx, add, del, hunk, note, removed. old och new är radnummer eller tomma.
@@ -323,44 +325,6 @@ component Toggle inherits Rectangle {
             }
         }
         Text { text: root.label; vertical-alignment: center; }
-    }
-    focus := FocusScope {
-        enabled: root.enabled;
-        key-pressed(e) => {
-            if e.text == " " || e.text == Key.Return { root.toggle(); return accept; }
-            reject
-        }
-        TouchArea { enabled: root.enabled; clicked => { root.toggle(); } }
-    }
-}
-
-/// En liten Toggle för sidfoten.
-component FootSwitch inherits Rectangle {
-    in property <bool> checked;
-    in property <bool> enabled: true;
-    in property <string> label;
-    callback toggle();
-    accessible-role: switch;
-    accessible-label: label;
-    accessible-checkable: true;
-    accessible-checked: checked;
-    accessible-enabled: enabled;
-    accessible-action-default => { if enabled { toggle(); } }
-    height: max(18px, row.preferred-height);
-    width: row.preferred-width;
-    opacity: enabled ? 1 : 0.5;
-    row := HorizontalLayout {
-        spacing: Ui.xs;
-        Rectangle {
-            width: 26px; height: 14px; y: (parent.height - self.height) / 2; border-radius: 7px;
-            background: root.checked ? Ui.accent : Ui.edge;
-            border-color: Ui.info; border-width: focus.has-focus ? 2px : 0px;
-            Rectangle {
-                width: 10px; height: 10px; border-radius: 5px; background: white;
-                x: root.checked ? 14px : 2px;
-            }
-        }
-        Text { text: root.label; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
     }
     focus := FocusScope {
         enabled: root.enabled;
@@ -1192,18 +1156,210 @@ component Bubble inherits Rectangle {
     }
 }
 
-component LockedChoice inherits Rectangle {
-    in property <string> value;
-    height: Ui.control;
-    border-radius: Ui.radius;
-    background: Ui.field;
+// The card behind a menu.
+component MenuFrame inherits Rectangle {
+    background: Ui.card;
+    border-radius: Ui.round;
     border-width: 1px;
-    border-color: Ui.edge;
+    border-color: Ui.line;
+    drop-shadow-blur: Ui.lg;
+    drop-shadow-color: Ui.veil;
+    @children
+}
+
+// One choice or action in a menu.
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <string> detail;
+    // A switch at the end of the row, for settings that are on or off.
+    in property <bool> switchable;
+    in property <bool> checked;
+    // Marked with a check: the chosen value of a list.
+    in property <bool> selected;
+    // Highlighted by the arrow keys.
+    in property <bool> current;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: text;
+    accessible-checkable: switchable;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { clicked(); } }
+    min-height: 30px;
+    border-radius: Ui.radius;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Ui.info;
+    background: (root.enabled && touch.has-hover) || root.current ? Ui.hover : transparent;
+    opacity: enabled ? 1 : 0.55;
     HorizontalLayout {
-        padding-left: Ui.md;
+        padding-left: Ui.sm;
         padding-right: Ui.sm;
-        Text { text: root.value; color: Ui.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
-        Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/chevron-down.svg"); colorize: Ui.muted; }
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: Ui.sm;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text { text: root.text; color: root.danger ? Ui.danger : Palette.foreground; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; font-size: Type.caption; color: Ui.muted; wrap: word-wrap; }
+        }
+        if root.selected: Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/check.svg"); colorize: Ui.info; }
+        if root.switchable: Rectangle {
+            width: 30px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            background: root.checked ? (root.danger ? Ui.alert : Ui.accent) : Ui.edge;
+            Rectangle { width: 12px; height: 12px; border-radius: 6px; background: white; x: root.checked ? 16px : 2px; }
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+            reject
+        }
+        touch := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// A compact choice: shows the chosen value and opens a list of the others.
+component Picker inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> index;
+    in property <string> label;
+    in property <image> icon;
+    // Only the icon, when the row is too narrow for the value.
+    in property <bool> compact;
+    in property <bool> enabled: true;
+    // The list opens upwards; at the top of a panel it opens downwards.
+    in property <bool> opens-down;
+    // Which edge of the list lines up with the button.
+    in property <bool> align-right: true;
+    callback picked(int);
+    property <string> value: root.model[root.index];
+    property <int> cursor;
+    property <int> visible-rows: min(8, root.model.length);
+    property <length> row-height: 30px;
+    accessible-role: combobox;
+    accessible-label: label;
+    accessible-value: value;
+    accessible-enabled: enabled;
+    accessible-expandable: true;
+    accessible-action-expand => { root.open(); }
+    accessible-action-default => { root.open(); }
+    height: Ui.control;
+    horizontal-stretch: 0;
+    min-width: compact ? Ui.control : 56px;
+    preferred-width: compact ? Ui.control : measure.preferred-width + (root.icon.width > 0 ? 50px : 30px);
+    border-radius: Ui.radius;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Ui.info;
+    background: root.enabled && touch.has-hover ? Ui.hover : transparent;
+
+    function open() {
+        if !root.enabled || root.model.length == 0 { return; }
+        root.cursor = root.index;
+        popup.show();
+    }
+    function choose(i: int) {
+        if !root.enabled || i < 0 || i >= root.model.length { return; }
+        root.index = i;
+        root.picked(i);
+    }
+
+    measure := Text { visible: false; text: root.value; }
+    HorizontalLayout {
+        alignment: center;
+        padding-left: root.compact ? 0px : Ui.sm;
+        padding-right: root.compact ? 0px : 6px;
+        spacing: 4px;
+        if root.icon.width > 0: Image {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            colorize: root.enabled ? Palette.foreground : Ui.muted;
+        }
+        if !root.compact: Text {
+            text: root.value;
+            color: root.enabled ? Palette.foreground : Ui.muted;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        if !root.compact: Image {
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("icons/chevron-down.svg");
+            colorize: Ui.muted;
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.open(); return accept; }
+            if e.text == Key.UpArrow { root.choose(root.index - 1); return accept; }
+            if e.text == Key.DownArrow { root.choose(root.index + 1); return accept; }
+            reject
+        }
+        touch := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.open(); }
+        }
+    }
+    popup := PopupWindow {
+        x: root.align-right ? root.width - self.width : 0px;
+        y: root.opens-down ? root.height + 4px : -self.height - 4px;
+        width: max(root.width, 240px);
+        height: root.visible-rows * root.row-height + 2 * Ui.xs;
+        close-policy: close-on-click-outside;
+        forward-focus: list-keys;
+        list-keys := FocusScope {
+            key-pressed(e) => {
+                if e.text == Key.UpArrow || e.text == Key.DownArrow {
+                    root.cursor = clamp(root.cursor + (e.text == Key.DownArrow ? 1 : -1), 0, root.model.length - 1);
+                    list.content-y = clamp(list.content-y, -root.cursor * root.row-height,
+                        min(0px, root.visible-rows * root.row-height - (root.cursor + 1) * root.row-height));
+                    return accept;
+                }
+                if e.text == Key.Return || e.text == " " { popup.close(); root.choose(root.cursor); return accept; }
+                if e.text == Key.Escape { popup.close(); return accept; }
+                reject
+            }
+            MenuFrame {
+                list := ScrollView {
+                    x: Ui.xs;
+                    y: Ui.xs;
+                    width: parent.width - 2 * Ui.xs;
+                    height: parent.height - 2 * Ui.xs;
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.visible-width;
+                    content-height: root.model.length * root.row-height;
+                    content-y: -max(0, root.index - root.visible-rows + 1) * root.row-height;
+                    VerticalLayout {
+                        alignment: start;
+                        for name[i] in root.model: MenuRow {
+                            height: root.row-height;
+                            text: name;
+                            selected: i == root.index;
+                            current: i == root.cursor;
+                            clicked => { popup.close(); root.choose(i); }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1823,12 +1979,6 @@ export component MainWindow inherits Window {
     // Sätts i efterhand: fönsterhöjden direkt i layouten ger en bindningsslinga.
     private property <length> plan-max-height: 320px;
     // I ett lågt fönster ska textfältet under planen ändå få plats.
-    // Får raden med val inte plats visas "Agent rules" bara som ikon, och valen får bli smalare.
-    // Sätts i efterhand av samma skäl som ovan. 282px är sidopanelen och marginalerna.
-    private property <bool> compact-options;
-    private property <length> options-space: self.width - 282px
-        - (self.diff-panel-open ? 380px : 0px) - (self.git-is-repo ? 140px : 0px);
-    changed options-space => { self.compact-options = self.options-space < 730px; }
     changed height => { self.plan-max-height = clamp(self.height - (self.custom-frame ? 500px : 480px), 120px, self.height * 0.45); }
     callback keep-planning(string);
     in property <bool> plan-strip;
@@ -1839,6 +1989,13 @@ export component MainWindow inherits Window {
     callback pick-mode(int);
     // Modellen och nivån chatten kör på.
     in property <string> model-label;
+    // The open chat, for archive and delete in its menu.
+    in property <string> chat-id;
+    in property <bool> chat-archived;
+    // The width beside the side panels, and the centred column the message field uses.
+    property <length> chat-width: max(0px, root.width - 250px - 2 * Ui.lg
+        - (root.side-panel-shown && !root.side-panel-covers ? root.side-panel-size : 0px));
+    property <length> composer-width: min(860px, root.chat-width);
     in-out property <string> deleting-chat;
     in property <string> deleting-chat-title;
     in property <bool> deleting-chat-running;
@@ -1881,7 +2038,6 @@ export component MainWindow inherits Window {
     changed waiting-helpers => { Tip.message = ""; }
     changed switcher-open => { Tip.message = ""; }
     changed usage-open => { Tip.message = ""; }
-    changed summary-open => { Tip.message = ""; }
     changed notes-open => { Tip.message = ""; }
     changed deleting-project => { Tip.message = ""; }
     changed deleting-chat => {
@@ -1931,11 +2087,6 @@ export component MainWindow inherits Window {
     // Titeln på chatten som startade hjälpagenten; tom i vanliga chattar.
     in property <string> helper-parent;
     callback back-to-parent();
-    in-out property <bool> summary-open;
-    in property <bool> summary-busy;
-    in property <[MdBlock]> summary-blocks;
-    in property <string> summary-time;
-    callback summarize();
     in-out property <bool> notes-open;
     in-out property <int> notes-tab;
     in-out property <bool> notes-show-all;
@@ -2055,7 +2206,8 @@ export component MainWindow inherits Window {
     in property <bool> voice-recording;
     callback new-standalone-chat();
     callback pick-image();
-    callback paste-image();
+    // Ctrl+V: attaches the clipboard's image, if it holds one and no text.
+    callback paste-clipboard() -> bool;
     callback remove-image(int);
     callback toggle-voice();
     // Uppdatering: "", "available", "downloading", "ready"
@@ -2076,7 +2228,7 @@ export component MainWindow inherits Window {
     in-out property <image> lightbox-image;
     in-out property <string> lightbox-path;
     callback open-link(string);
-    out property <bool> update-dialog: confirming || trusting-folder-id != "" || adding-project || settings-open || usage-open || deleting-project != "" || deleting-chat != "" || summary-open || notes-open || wf-open || Rules.open || wf-new-open || phones-open || editing || picking || switcher-open || pair-code != "" || confirming-token || lightbox-open;
+    out property <bool> update-dialog: confirming || trusting-folder-id != "" || adding-project || settings-open || usage-open || deleting-project != "" || deleting-chat != "" || notes-open || wf-open || Rules.open || wf-new-open || phones-open || editing || picking || switcher-open || pair-code != "" || confirming-token || lightbox-open;
     out property <bool> update-input: input.text != "" || input.preedit-text != "" || side-input.text != "" || side-input.preedit-text != "" || search-text != "" || question-answer != "";
     callback check-update();
     callback download-update();
@@ -2113,7 +2265,7 @@ export component MainWindow inherits Window {
     callback input-edited(string);
     in property <string> context-label;
     in property <float> context-percent;
-    in property <string> limits-label;
+    in property <[QuotaMeter]> quota-meters;
     in property <bool> continue-on-reset;
     in property <bool> continue-supported: true;
     in property <string> continue-note;
@@ -2726,9 +2878,8 @@ export component MainWindow inherits Window {
                 }
                 return reject;
             }
-            if root.confirming || root.trusting-folder-id != "" || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.summary-open || root.notes-open {
+            if root.confirming || root.trusting-folder-id != "" || root.adding-project || root.settings-open || root.usage-open || root.deleting-project != "" || root.notes-open {
                 if event.text == Key.Escape {
-                    root.summary-open = false;
                     root.notes-open = false;
                     root.confirming = false;
                     root.trusting-folder-id = "";
@@ -2925,160 +3076,126 @@ export component MainWindow inherits Window {
                             if root.model-label != "": Text { text: " · " + root.model-label; color: Ui.muted; font-size: Type.help; }
                         }
                     }
-                    if root.helper-parent == "" && root.show-notes-buttons: Tooltip {
-                        hint: "Open items in ROADMAP.md";
-                        Button {
-                            text: root.roadmap-open-count > 0 ? "Roadmap (" + root.roadmap-open-count + ")" : "Roadmap";
-                            clicked => { root.open-notes-tab(0); }
+                    if root.helper-parent == "" && root.git-is-repo: VerticalLayout {
+                        alignment: start;
+                        Tooltip {
+                            hint: "Changed files, the diff against " + (root.git-base-ref != "" ? root.git-base-ref : "main") + ", the branch and GitHub Actions";
+                            Button {
+                                icon: @image-url("icons/file-diff.svg");
+                                text: root.git-changed-count > 0 ? "GitHub (" + root.git-changed-count + ")" : "GitHub";
+                                primary: root.diff-panel-open;
+                                clicked => { root.toggle-diff-panel(); }
+                            }
                         }
                     }
-                    if root.helper-parent == "" && root.show-notes-buttons: Tooltip {
-                        hint: "Open items in FIXES.md";
-                        Button {
-                            text: root.fixes-open-count > 0 ? "Fixes (" + root.fixes-open-count + ")" : "Fixes";
-                            clicked => { root.open-notes-tab(1); }
-                        }
-                    }
-                    if root.helper-parent == "" && root.git-is-repo: Tooltip {
-                        hint: "Show changed files and diff against " + (root.git-base-ref != "" ? root.git-base-ref : "main");
-                        Button {
-                            icon: @image-url("icons/file-diff.svg");
-                            text: root.git-changed-count > 0 ? "Changes (" + root.git-changed-count + ")" : "Changes";
-                            primary: root.diff-panel-open;
-                            clicked => { root.toggle-diff-panel(); }
-                        }
-                    }
-                    if root.helper-parent == "": Button { text: "Summarize"; icon: @image-url("icons/message-circle.svg"); clicked => { root.summarize(); } }
-                    Tooltip {
-                        width: 192px;
-                        hint: root.running ? root.locked : "Allow commands, file deletion and pushes without approval. Trust this folder first. In-app approvals work only with Claude.";
-                        Toggle {
-                            label: "Full access (YOLO)";
-                            checked: root.yolo;
-                            danger: true;
-                            enabled: !root.running;
-                            toggle => {
-                                if root.yolo || root.trusted { root.access(!root.yolo); }
-                                else { root.confirming = true; }
+                    VerticalLayout {
+                        alignment: start;
+                        more-button := Rectangle {
+                            width: Ui.control;
+                            height: Ui.control;
+                            Tooltip {
+                                width: parent.width;
+                                height: parent.height;
+                                hint: "More options for this chat";
+                                Button {
+                                    ghost: true;
+                                    icon: @image-url("icons/ellipsis.svg");
+                                    accessible-label: "More options";
+                                    clicked => { more-menu.show(); }
+                                }
+                            }
+                            more-menu := PopupWindow {
+                                x: parent.width - self.width;
+                                y: parent.height + 4px;
+                                width: 320px;
+                                height: more-body.preferred-height;
+                                close-policy: close-on-click-outside;
+                                forward-focus: more-keys;
+                                more-keys := FocusScope {
+                                    key-pressed(e) => {
+                                        if e.text == Key.Escape { more-menu.close(); return accept; }
+                                        reject
+                                    }
+                                    MenuFrame {
+                                        more-body := VerticalLayout {
+                                            padding: Ui.xs;
+                                            if root.helper-parent == "" && root.show-notes-buttons: MenuRow {
+                                                text: root.roadmap-open-count > 0 ? "Roadmap (" + root.roadmap-open-count + ")" : "Roadmap";
+                                                detail: "Open items in ROADMAP.md";
+                                                clicked => { more-menu.close(); root.open-notes-tab(0); }
+                                            }
+                                            if root.helper-parent == "" && root.show-notes-buttons: MenuRow {
+                                                text: root.fixes-open-count > 0 ? "Fixes (" + root.fixes-open-count + ")" : "Fixes";
+                                                detail: "Open items in FIXES.md";
+                                                clicked => { more-menu.close(); root.open-notes-tab(1); }
+                                            }
+                                            if root.helper-parent == "": MenuRow {
+                                                text: "Agent rules…";
+                                                detail: "Edit CLAUDE.md, AGENTS.md and GEMINI.md";
+                                                clicked => { more-menu.close(); Rules.show(); }
+                                            }
+                                            if root.helper-parent == "": Rule {}
+                                            MenuRow {
+                                                text: "Full access (YOLO)";
+                                                detail: root.running ? root.locked : "Run commands, delete files and push without approval. Trust this folder first.";
+                                                switchable: true;
+                                                checked: root.yolo;
+                                                danger: true;
+                                                enabled: !root.running;
+                                                clicked => {
+                                                    more-menu.close();
+                                                    if root.yolo || root.trusted { root.access(!root.yolo); }
+                                                    else { root.confirming = true; }
+                                                }
+                                            }
+                                            if root.helper-parent == "": MenuRow {
+                                                text: "Allow remote access";
+                                                detail: root.running ? root.locked : "Lets other devices drive this chat.";
+                                                switchable: true;
+                                                checked: root.remote-control;
+                                                enabled: !root.running;
+                                                clicked => { more-menu.close(); root.remote-control-toggled(!root.remote-control); }
+                                            }
+                                            if root.helper-parent == "": MenuRow {
+                                                text: "Continue when usage resets";
+                                                detail: !root.continue-supported ? root.continue-note : "If usage runs out, the chat continues by itself when it resets.";
+                                                switchable: true;
+                                                checked: root.continue-on-reset;
+                                                enabled: root.continue-supported;
+                                                clicked => { more-menu.close(); root.continue-toggled(!root.continue-on-reset); }
+                                            }
+                                            if root.allowed-tools != "": MenuRow {
+                                                text: "Reset always allowed tools";
+                                                detail: "Always allowed: " + root.allowed-tools;
+                                                clicked => { more-menu.close(); root.reset-allowed-tools(); }
+                                            }
+                                            if root.folder-trusted-settings: MenuRow {
+                                                text: "Stop trusting this folder";
+                                                clicked => { more-menu.close(); root.untrust-folder(); }
+                                            }
+                                            if root.helper-parent == "": Rule {}
+                                            if root.helper-parent == "": MenuRow {
+                                                text: root.chat-archived ? "Unarchive chat" : "Archive chat";
+                                                clicked => { more-menu.close(); root.archive-chat(root.chat-id, !root.chat-archived); }
+                                            }
+                                            if root.helper-parent == "": MenuRow {
+                                                text: "Delete chat…";
+                                                danger: true;
+                                                clicked => { more-menu.close(); root.delete-chat(root.chat-id); }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                if root.has-chat: HorizontalLayout {
-                    spacing: Ui.sm;
-                    height: Ui.control;
-                    Tooltip {
-                        min-width: 110px; preferred-width: 140px; horizontal-stretch: 0; hint: root.running ? root.locked : "";
-                        if root.running || root.helper-parent != "": LockedChoice { value: root.providers[root.leader-index]; }
-                        if !root.running && root.helper-parent == "": ComboBox {
-                            min-width: 0px;
-                            model: root.providers;
-                            current-index <=> root.leader-index;
-                            selected => { root.leader-changed(self.current-index); }
-                        }
-                    }
-                    Tooltip {
-                        // Fluent ComboBox scrolls after six rows and uses the control width for the popup.
-                        min-width: root.compact-options ? 124px : 140px; preferred-width: 220px; horizontal-stretch: 0;
-                        hint: root.running ? root.locked : "";
-                        if root.running: LockedChoice { value: root.model-names[root.model-index]; }
-                        if !root.running: ComboBox {
-                            min-width: 0px;
-                            model: root.model-names;
-                            current-index <=> root.model-index;
-                            selected => { root.pick-model(self.current-index); }
-                        }
-                    }
-                    Tooltip {
-                        min-width: root.compact-options ? 116px : 140px; preferred-width: 190px; horizontal-stretch: 0;
-                        hint: root.running ? root.locked : "";
-                        if root.running: LockedChoice { value: root.effort-names[root.effort-index]; }
-                        if !root.running: ComboBox {
-                            min-width: 0px;
-                            enabled: root.effort-names.length > 1;
-                            model: root.effort-names;
-                            current-index <=> root.effort-index;
-                            selected => { root.pick-effort(self.current-index); }
-                        }
-                    }
-                    VerticalLayout {
-                        min-width: 90px; preferred-width: 105px; horizontal-stretch: 0;
-                        ComboBox {
-                            min-width: 0px;
-                            model: root.mode-names;
-                            current-index <=> root.mode-index;
-                            selected => { root.pick-mode(self.current-index); }
-                        }
-                    }
-                    if root.helper-parent == "": VerticalLayout {
-                        min-width: root.compact-options ? 96px : 110px; preferred-width: 190px; horizontal-stretch: 0;
-                        ComboBox {
-                            min-width: 0px;
-                            model: root.workflow-names;
-                            current-index <=> root.workflow-index;
-                            selected => { root.pick-workflow(self.current-index); }
-                        }
-                    }
-                    if root.helper-parent == "": Tooltip {
-                        horizontal-stretch: 0;
-                        hint: "Agent rules: edit CLAUDE.md, AGENTS.md and GEMINI.md";
-                        if !root.compact-options: Button { text: "Agent rules"; min-width: self.preferred-width; clicked => { Rules.show(); } }
-                        if root.compact-options: Button {
-                            icon: @image-url("icons/file-text.svg");
-                            accessible-label: "Agent rules";
-                            clicked => { Rules.show(); }
-                        }
-                    }
-                    if root.helper-parent == "" && root.git-is-repo: HorizontalLayout {
-                        spacing: 4px;
-                        horizontal-stretch: 0;
-                        Glyph {
-                            source: @image-url("icons/git-branch.svg");
-                            colorize: Ui.muted;
-                            width: 14px;
-                            height: 14px;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        ComboBox {
-                            min-width: 110px;
-                            preferred-width: 160px;
-                            enabled: !root.git-loading && !root.running;
-                            model: root.git-branches;
-                            current-index <=> root.git-branch-index;
-                            selected(val) => { root.switch-git-branch(val); }
-                        }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-                if root.has-chat && root.custom-model: LineEdit {
-                    enabled: !root.running; placeholder-text: "Custom model ID";
-                    text <=> root.model-text;
-                    edited(t) => { root.model-edited(t); }
-                }
-                if root.has-chat && (root.allowed-tools != "" || root.folder-trusted-settings): HorizontalLayout {
-                    spacing: Ui.sm;
-                    height: Ui.control;
-                    if root.allowed-tools != "": HorizontalLayout {
-                        spacing: Ui.sm;
-                        Text {
-                            text: "Always allowed: " + root.allowed-tools;
-                            font-size: Type.help;
-                            color: Ui.muted;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        Button { text: "Reset"; clicked => { root.reset-allowed-tools(); } }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    if root.folder-trusted-settings: Button { text: "Stop trusting this folder"; clicked => { root.untrust-folder(); } }
-                }
-
                 if root.has-chat: Rectangle { height: 2px; background: root.running ? Ui.info : root.waiting-helpers > 0 ? Ui.waiting : Ui.line; }
-                if root.has-chat: Rectangle {
+                if root.has-chat && root.yolo: Rectangle {
                     height: Ui.control;
-                    background: root.yolo ? Ui.alert : transparent;
+                    background: Ui.alert;
                     border-radius: Ui.radius;
-                    if root.yolo: HorizontalLayout {
+                    HorizontalLayout {
                         padding-left: Ui.sm;
                         spacing: Ui.sm;
                         Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/triangle-alert.svg"); colorize: white; }
@@ -3380,6 +3497,7 @@ export component MainWindow inherits Window {
                 }
                 Rectangle {
                     visible: root.has-chat && root.messages.length > 0;
+                    min-height: 0px;
                     max-height: self.visible ? 100000px : 0px;
                     vertical-stretch: 1;
                     chat-list := ScrollView {
@@ -3564,605 +3682,719 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.running || root.waiting-helpers > 0 || root.status-text != "": HorizontalLayout {
-                    height: 24px; spacing: Ui.sm;
-                    if root.running: StatusDot { status: "running"; y: 8px; }
-                    if root.running: Text { text: root.agent + " is working…"; color: Ui.info; vertical-alignment: center; }
-                    if !root.running && root.waiting-helpers > 0: StatusDot { status: "waiting"; y: 8px; }
-                    if !root.running && root.waiting-helpers > 0: Text {
-                        text: root.waiting-helpers == 1 ? "Waiting for 1 helper" : "Waiting for " + root.waiting-helpers + " helpers";
-                        color: Ui.waiting;
-                        vertical-alignment: center;
-                    }
-                    if root.queued-count > 0: Pill { label: root.queued-count + " queued"; status: "running"; y: 1px; }
-                    Tooltip { horizontal-stretch: 1; hint: status-line.preferred-width > self.width ? root.status-text : "";
-                        status-line := Text { text: root.status-text; font-size: Type.help; color: Ui.muted; vertical-alignment: center; overflow: elide; }
-                    }
-                }
-                if root.has-chat && root.presence-warning != "": Rectangle {
-                    background: Ui.warning.with-alpha(0.12);
-                    border-radius: Ui.radius;
-                    border-width: 1px;
-                    border-color: Ui.warning.with-alpha(0.5);
-                    HorizontalLayout {
-                        padding: Ui.sm; spacing: Ui.sm;
-                        Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/triangle-alert.svg"); colorize: Ui.warning; }
-                        Text { text: root.presence-warning; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; font-size: Type.help; }
-                        Button { text: "Check again"; clicked => { root.recheck-presence(); } }
-                    }
-                }
-                if root.has-chat && root.question.active: Rectangle {
-                    background: Ui.card;
-                    border-radius: Ui.dialog;
-                    border-width: 1px;
-                    border-color: Ui.info.with-alpha(0.6);
-                    VerticalLayout {
-                        padding: Ui.md; spacing: Ui.sm;
-                        Rectangle {
-                            if root.question-collapsed: TouchArea { mouse-cursor: pointer; clicked => { root.question-collapsed = false; } }
-                            HorizontalLayout {
-                                spacing: Ui.sm;
-                                Text { text: root.question.header != "" ? root.question.header : "Question"; font-weight: 600; color: Ui.info; vertical-alignment: center; }
-                                Text { text: (root.question.index + 1) + " of " + root.question.total; color: Ui.muted; font-size: Type.help; vertical-alignment: center; }
-                                Text { text: root.question-collapsed ? root.question.text : ""; overflow: elide; min-width: 0px; preferred-width: 0px; vertical-alignment: center; horizontal-stretch: 1; }
-                                if !root.question-collapsed: Button { text: "Use recommended"; clicked => { root.question-recommended(); input.focus(); } }
-                                Tooltip { hint: root.question-collapsed ? "Expand" : "Collapse";
-                                    Button { ghost: true;
-                                        icon: root.question-collapsed ? @image-url("icons/chevron-right.svg") : @image-url("icons/chevron-down.svg");
-                                        accessible-label: root.question-collapsed ? "Expand questions" : "Collapse questions";
-                                        clicked => { Tip.message = ""; root.question-collapsed = !root.question-collapsed; input.focus(); }
-                                    }
-                                }
-                                Tooltip { hint: "Close";
-                                    Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close questions"; clicked => { root.question-dismiss(); input.focus(); } }
-                                }
-                            }
-                        }
-                        if !root.question-collapsed: Text { text: root.question.text; wrap: word-wrap; font-size: Type.section; }
-                        if !root.question-collapsed && root.question.multi: Help { text: "Choose one or more, then Next."; }
-                        for option[i] in root.question-collapsed ? [] : root.question.options: opt := TouchArea {
-                            clicked => { root.question-pick(i); }
-                            Rectangle {
-                                min-height: 36px;
-                                border-radius: Ui.radius;
-                                border-width: 1px;
-                                border-color: option.picked ? Ui.info : Ui.line;
-                                background: option.picked ? Ui.info.with-alpha(0.14) : opt.has-hover ? Ui.hover : transparent;
-                                HorizontalLayout {
-                                    padding: Ui.sm; spacing: Ui.sm;
-                                    Rectangle {
-                                        width: 22px; height: 22px; y: (parent.height - self.height) / 2;
-                                        border-radius: 11px; background: Ui.hover;
-                                        Text { text: i + 1; font-size: Type.help; horizontal-alignment: center; vertical-alignment: center; }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center; horizontal-stretch: 1;
-                                        HorizontalLayout {
-                                            spacing: Ui.sm;
-                                            Text { text: option.label; font-weight: 600; wrap: word-wrap; }
-                                            if option.recommended: Pill { label: "Recommended"; status: "done"; }
-                                            Rectangle { horizontal-stretch: 1; }
-                                        }
-                                        if option.description != "": Text { text: option.description; color: Ui.muted; font-size: Type.help; wrap: word-wrap; }
-                                    }
-                                    if option.picked: Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/check.svg"); colorize: Ui.info; }
-                                }
-                            }
-                        }
-                        if !root.question-collapsed: HorizontalLayout {
-                            spacing: Ui.sm;
-                            if root.question.index > 0: Button { text: "Back"; clicked => { root.question-back(); } }
-                            VerticalLayout { horizontal-stretch: 1;
-                                LineEdit {
-                                    text <=> root.question-answer;
-                                    placeholder-text: "Other answer…";
-                                    accepted => { root.question-next(root.question-answer); root.question-answer = ""; }
-                                }
-                            }
-                            Button { text: root.question.index + 1 == root.question.total ? "Send answers" : "Next"; primary: root.question-answer != "" || root.question.multi;
-                                clicked => { root.question-next(root.question-answer); root.question-answer = ""; }
-                            }
-                        }
-                    }
-                }
-                if root.has-chat && root.command-hints.length > 0: Rectangle {
-                    background: Ui.card;
-                    border-radius: Ui.radius;
-                    border-width: 1px;
-                    border-color: Ui.line;
-                    height: min(6, root.command-hints.length) * 28px + 2 * Ui.xs;
-                    ListView {
-                        y: Ui.xs; height: parent.height - 2 * Ui.xs;
-                        for hint in root.command-hints: hint-row := TouchArea {
-                            height: 28px;
-                            mouse-cursor: pointer;
-                            clicked => {
-                                input.text = hint.args == "" ? hint.name : hint.name + " ";
-                                root.input-edited(input.text);
-                                input.focus();
-                                input.set-selection-offsets(input.text.character-count, input.text.character-count);
-                            }
-                            Rectangle {
-                                background: hint-row.has-hover ? Ui.hover : transparent;
-                                HorizontalLayout {
-                                    padding-left: Ui.md; padding-right: Ui.md; spacing: Ui.sm;
-                                    Text { text: hint.name; font-weight: 600; font-family: Mono.family; vertical-alignment: center; }
-                                    Text { text: hint.args; color: Ui.muted; font-family: Mono.family; font-size: Type.help; vertical-alignment: center; }
-                                    Text { text: hint.description; color: Ui.muted; font-size: Type.help; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; overflow: elide; }
-                                }
-                            }
-                        }
-                    }
-                }
-                if root.has-chat && root.approval.key != "" && root.approval.tool == "ExitPlanMode": Rectangle {
-                    border-radius: Ui.dialog;
-                    border-width: 1px;
-                    border-color: Ui.info.with-alpha(0.55);
-                    background: Ui.info.with-alpha(0.07);
-                    VerticalLayout {
-                        padding: Ui.md; spacing: Ui.sm;
-                        Text { text: "Plan ready"; color: Ui.info; font-weight: 600; font-size: Type.section * Zoom.factor; }
-                        plan-scroll := ScrollView {
-                            height: min(root.plan-max-height, plan-body.preferred-height);
-                            content-width: self.visible-width;
-                            content-height: plan-body.preferred-height;
-                            // En ny plan börjar på första raden.
-                            property <string> shown-id: root.approval.key;
-                            changed shown-id => { self.content-y = 0; }
-                            plan-body := VerticalLayout {
-                                width: plan-scroll.visible-width;
-                                alignment: start;
-                                padding-right: Ui.md;
-                                spacing: Ui.xs;
-                                for b in root.plan-blocks: Block { block: b; zoom: Zoom.factor; }
-                            }
-                        }
-                        HorizontalLayout {
-                            alignment: end; spacing: Ui.sm;
-                            Button { text: "Keep planning"; clicked => { root.keep-planning(root.approval.key); input.focus(); } }
-                            Button { text: "Approve plan"; primary: true; clicked => { root.answer-approval(root.approval.key, true, false); input.focus(); } }
-                        }
-                    }
-                }
-                if root.has-chat && root.plan-strip: Rectangle {
-                    background: Ui.info.with-alpha(0.07);
-                    border-radius: Ui.radius;
-                    border-width: 1px;
-                    border-color: Ui.info.with-alpha(0.55);
-                    HorizontalLayout {
-                        padding: Ui.xs; padding-left: Ui.md; spacing: Ui.sm;
-                        Text { text: "Plan ready"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                        Button { text: "Carry out plan"; primary: true; clicked => { root.carry-out-plan(); input.focus(); } }
-                        Tooltip { hint: "Dismiss";
-                            Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Dismiss"; clicked => { Tip.message = ""; root.dismiss-plan(); } }
-                        }
-                    }
-                }
-                if root.has-chat && root.approval.key != "" && root.approval.tool != "ExitPlanMode": ApprovalCard {
-                data: root.approval;
-                ink: Palette.foreground; accent: Ui.info; danger: Ui.danger;
-                answer(key, allow, always) => { root.answer-approval(key,allow,always); }
-            }
-            if root.has-chat && root.queue-rows.length > 0: QueueStrip {
+                HorizontalLayout {
+                    alignment: center;
                     vertical-stretch: 0;
-                    rows: root.queue-rows;
-                    ink: Palette.foreground; accent: Ui.info; muted: Ui.muted;
-                    act(key, now) => { root.queue-action(key, now); }
-                }
-                if root.has-chat && root.folder-untrusted-notice: Rectangle {
-                    background: Ui.card;
-                    border-radius: Ui.radius;
-                    border-width: 1px;
-                    border-color: Ui.line;
-                    HorizontalLayout {
-                        padding-left: Ui.md; padding-right: Ui.xs; padding-top: Ui.xs; padding-bottom: Ui.xs;
+                    VerticalLayout {
+                        width: root.composer-width;
                         spacing: Ui.sm;
-                        Text {
-                            text: "This folder has its own agent settings. They are skipped because they can run programs.";
-                            font-size: Type.help;
-                            color: Ui.muted;
-                            wrap: word-wrap;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        Tooltip {
-                            hint: "Allow agents to run hooks and MCP servers from this folder";
-                            Button { text: "Trust this folder"; clicked => { root.request-trust-folder(); } }
-                        }
-                    }
-                }
-                if root.has-chat && (root.pending-images.length > 0): HorizontalLayout {
-                    spacing: Ui.sm;
-                    alignment: start;
-                    for img[i] in root.pending-images: Rectangle {
-                        width: 60px;
-                        height: 60px;
-                        border-radius: 8px;
-                        background: Ui.info.with-alpha(0.14);
-                        border-width: 1px;
-                        border-color: Ui.info.with-alpha(0.45);
-                        clip: true;
-                        Image {
-                            source: img.preview;
-                            width: 100%;
-                            height: 100%;
-                            image-fit: cover;
-                        }
-                        Rectangle {
-                            x: parent.width - 20px;
-                            y: 2px;
-                            width: 18px;
-                            height: 18px;
-                            border-radius: 9px;
-                            background: #00000099;
-                            Image {
-                                x: 3px;
-                                y: 3px;
-                                width: 12px;
-                                height: 12px;
-                                source: @image-url("icons/x.svg");
-                                colorize: white;
+                        if root.running || root.waiting-helpers > 0 || root.status-text != "": HorizontalLayout {
+                            height: 24px; spacing: Ui.sm;
+                            if root.running: StatusDot { status: "running"; y: 8px; }
+                            if root.running: Text { text: root.agent + " is working…"; color: Ui.info; vertical-alignment: center; }
+                            if !root.running && root.waiting-helpers > 0: StatusDot { status: "waiting"; y: 8px; }
+                            if !root.running && root.waiting-helpers > 0: Text {
+                                text: root.waiting-helpers == 1 ? "Waiting for 1 helper" : "Waiting for " + root.waiting-helpers + " helpers";
+                                color: Ui.waiting;
+                                vertical-alignment: center;
                             }
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.remove-image(i); }
+                            if root.queued-count > 0: Pill { label: root.queued-count + " queued"; status: "running"; y: 1px; }
+                            Tooltip { horizontal-stretch: 1; hint: status-line.preferred-width > self.width ? root.status-text : "";
+                                status-line := Text { text: root.status-text; font-size: Type.help; color: Ui.muted; vertical-alignment: center; overflow: elide; }
                             }
                         }
-                    }
-                }
-                if root.has-chat: HorizontalLayout {
-                    spacing: Ui.xs;
-                    alignment: start;
-                    Tooltip { hint: "Attach image file (png, jpg, webp, gif)";
-                        Button { ghost: true; icon: @image-url("icons/image.svg"); accessible-label: "Attach image"; clicked => { root.pick-image(); } }
-                    }
-                    Tooltip { hint: "Paste image from clipboard";
-                        Button { text: "Paste"; ghost: true; clicked => { root.paste-image(); } }
-                    }
-                    if root.drag-hover: Text {
-                        text: "Drop image to attach";
-                        color: Ui.info;
-                        font-size: Type.help;
-                        vertical-alignment: center;
-                    }
-                }
-                Rectangle {
-                    visible: root.has-chat;
-                    height: root.has-chat ? compose.preferred-height : 0px;
-                    background: root.drag-hover ? Ui.info.with-alpha(0.08) : Ui.field;
-                    border-radius: Ui.dialog;
-                    border-color: root.drag-hover ? Ui.info : (input.has-focus ? Ui.info : Ui.edge);
-                    border-width: (root.drag-hover || input.has-focus) ? 2px : 1px;
-                    // Klick i marginalen runt texten fokuserar fältet.
-                    TouchArea {
-                        enabled: root.has-chat;
-                        clicked => { input.focus(); }
-                    }
-                    compose := HorizontalLayout {
-                        padding: Ui.md;
-                        spacing: Ui.sm;
-                        input-box := Rectangle {
-                            property <length> line-h: max(16px, input-line.preferred-height);
-                            property <length> cursor-y;
-                            // Annars gör ett långt ord i `measure` rutan bredare än fönstret.
-                            min-width: 0px;
-                            preferred-width: 0px;
-                            height: clamp(measure.preferred-height + 20px, 32px, 200px);
-                            input-line := Text {
-                                visible: false;
-                                text: "Ag";
-                                font-size: Type.body * Zoom.factor;
+                        if root.has-chat && root.presence-warning != "": Rectangle {
+                            background: Ui.warning.with-alpha(0.12);
+                            border-radius: Ui.radius;
+                            border-width: 1px;
+                            border-color: Ui.warning.with-alpha(0.5);
+                            HorizontalLayout {
+                                padding: Ui.sm; spacing: Ui.sm;
+                                Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/triangle-alert.svg"); colorize: Ui.warning; }
+                                Text { text: root.presence-warning; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; font-size: Type.help; }
+                                Button { text: "Check again"; clicked => { root.recheck-presence(); } }
                             }
-                            measure := Text {
-                                visible: false;
-                                font-size: Type.body * Zoom.factor;
-                                width: parent.width - 30px;
-                                text: input.text + "\u{200b}";
-                                wrap: word-wrap;
-                            }
-                            horizontal-stretch: 1;
-                            FocusScope {
-                                width: parent.width;
-                                height: parent.height;
-                                capture-key-pressed(event) => {
-                                    if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
-                                        // Flera förslag: välj genom att skriva vidare eller klicka.
-                                        if root.command-hints.length > 1 { return accept; }
-                                        // Enter på ett påbörjat kommando med ett enda förslag väljer det.
-                                        if root.command-hints.length == 1 && root.command-hints[0].name != input.text {
-                                            if root.command-hints[0].args != "" {
-                                                input.text = root.command-hints[0].name + " ";
-                                                root.input-edited(input.text);
-                                                input.set-selection-offsets(input.text.character-count, input.text.character-count);
-                                            } else {
-                                                root.send(root.command-hints[0].name);
-                                                input.text = "";
-                                                root.input-edited("");
-                                            }
-                                            return accept;
-                                        }
-                                        if (input.text != "" || root.pending-images.length > 0) && root.has-chat && !root.settings-open && !root.wf-open && !Rules.open && !root.adding-project && !root.confirming && root.trusting-folder-id == "" {
-                                            root.send(input.text);
-                                            input.text = "";
-                                            root.input-edited("");
-                                        }
-                                        return accept;
-                                    }
-                                    reject
-                                }
-
+                        }
+                        if root.has-chat && root.question.active: Rectangle {
+                            background: Ui.card;
+                            border-radius: Ui.dialog;
+                            border-width: 1px;
+                            border-color: Ui.info.with-alpha(0.6);
+                            VerticalLayout {
+                                padding: Ui.md; spacing: Ui.sm;
                                 Rectangle {
+                                    if root.question-collapsed: TouchArea { mouse-cursor: pointer; clicked => { root.question-collapsed = false; } }
+                                    HorizontalLayout {
+                                        spacing: Ui.sm;
+                                        Text { text: root.question.header != "" ? root.question.header : "Question"; font-weight: 600; color: Ui.info; vertical-alignment: center; }
+                                        Text { text: (root.question.index + 1) + " of " + root.question.total; color: Ui.muted; font-size: Type.help; vertical-alignment: center; }
+                                        Text { text: root.question-collapsed ? root.question.text : ""; overflow: elide; min-width: 0px; preferred-width: 0px; vertical-alignment: center; horizontal-stretch: 1; }
+                                        if !root.question-collapsed: Button { text: "Use recommended"; clicked => { root.question-recommended(); input.focus(); } }
+                                        Tooltip { hint: root.question-collapsed ? "Expand" : "Collapse";
+                                            Button { ghost: true;
+                                                icon: root.question-collapsed ? @image-url("icons/chevron-right.svg") : @image-url("icons/chevron-down.svg");
+                                                accessible-label: root.question-collapsed ? "Expand questions" : "Collapse questions";
+                                                clicked => { Tip.message = ""; root.question-collapsed = !root.question-collapsed; input.focus(); }
+                                            }
+                                        }
+                                        Tooltip { hint: "Close";
+                                            Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close questions"; clicked => { root.question-dismiss(); input.focus(); } }
+                                        }
+                                    }
+                                }
+                                if !root.question-collapsed: Text { text: root.question.text; wrap: word-wrap; font-size: Type.section; }
+                                if !root.question-collapsed && root.question.multi: Help { text: "Choose one or more, then Next."; }
+                                for option[i] in root.question-collapsed ? [] : root.question.options: opt := TouchArea {
+                                    clicked => { root.question-pick(i); }
                                     Rectangle {
-                                        compose-scroll := ScrollView {
-                                            x: 0px;
-                                            y: 10px;
-                                            width: parent.width;
-                                            height: max(0px, parent.height - 20px);
-                                            horizontal-scrollbar-policy: always-off;
-                                            vertical-scrollbar-policy: as-needed;
-                                            content-width: self.visible-width;
-                                            content-height: input.height;
-                                            changed content-height => {
-                                                self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                        min-height: 36px;
+                                        border-radius: Ui.radius;
+                                        border-width: 1px;
+                                        border-color: option.picked ? Ui.info : Ui.line;
+                                        background: option.picked ? Ui.info.with-alpha(0.14) : opt.has-hover ? Ui.hover : transparent;
+                                        HorizontalLayout {
+                                            padding: Ui.sm; spacing: Ui.sm;
+                                            Rectangle {
+                                                width: 22px; height: 22px; y: (parent.height - self.height) / 2;
+                                                border-radius: 11px; background: Ui.hover;
+                                                Text { text: i + 1; font-size: Type.help; horizontal-alignment: center; vertical-alignment: center; }
                                             }
-                                            changed visible-height => {
-                                                self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
-                                            }
-                                            input := TextInput {
-                                                x: 0px;
-                                                y: 0px;
-                                                width: max(1px, compose-scroll.visible-width - 2px);
-                                                height: max(compose-scroll.visible-height, self.preferred-height);
-                                                single-line: false;
-                                                wrap: word-wrap;
-                                                font-size: Type.body * Zoom.factor;
-                                                vertical-alignment: center;
-                                                color: Palette.foreground;
-                                                page-height: compose-scroll.visible-height;
-                                                accessible-label: "Task";
-                                                edited => { root.input-edited(self.text); }
-                                                changed text => {
-                                                    if (self.text == "") { compose-scroll.content-y = 0px; }
+                                            VerticalLayout {
+                                                alignment: center; horizontal-stretch: 1;
+                                                HorizontalLayout {
+                                                    spacing: Ui.sm;
+                                                    Text { text: option.label; font-weight: 600; wrap: word-wrap; }
+                                                    if option.recommended: Pill { label: "Recommended"; status: "done"; }
+                                                    Rectangle { horizontal-stretch: 1; }
                                                 }
-                                                cursor-position-changed(cpos) => {
-                                                    input-box.cursor-y = cpos.y;
-                                                    if (cpos.y + compose-scroll.content-y < 0px) {
-                                                        compose-scroll.content-y = min(
-                                                            0px,
-                                                            compose-scroll.visible-height - cpos.y - input-box.line-h,
-                                                            max(compose-scroll.visible-height - self.height, -cpos.y),
-                                                        );
-                                                    } else if (cpos.y + compose-scroll.content-y > compose-scroll.visible-height - input-box.line-h) {
-                                                        compose-scroll.content-y = min(
-                                                            0px,
-                                                            max(compose-scroll.visible-height - self.height, compose-scroll.visible-height - cpos.y - input-box.line-h),
-                                                        );
+                                                if option.description != "": Text { text: option.description; color: Ui.muted; font-size: Type.help; wrap: word-wrap; }
+                                            }
+                                            if option.picked: Glyph { y: (parent.height - self.height) / 2; source: @image-url("icons/check.svg"); colorize: Ui.info; }
+                                        }
+                                    }
+                                }
+                                if !root.question-collapsed: HorizontalLayout {
+                                    spacing: Ui.sm;
+                                    if root.question.index > 0: Button { text: "Back"; clicked => { root.question-back(); } }
+                                    VerticalLayout { horizontal-stretch: 1;
+                                        LineEdit {
+                                            text <=> root.question-answer;
+                                            placeholder-text: "Other answer…";
+                                            accepted => { root.question-next(root.question-answer); root.question-answer = ""; }
+                                        }
+                                    }
+                                    Button { text: root.question.index + 1 == root.question.total ? "Send answers" : "Next"; primary: root.question-answer != "" || root.question.multi;
+                                        clicked => { root.question-next(root.question-answer); root.question-answer = ""; }
+                                    }
+                                }
+                            }
+                        }
+                        if root.has-chat && root.command-hints.length > 0: Rectangle {
+                            background: Ui.card;
+                            border-radius: Ui.radius;
+                            border-width: 1px;
+                            border-color: Ui.line;
+                            height: min(6, root.command-hints.length) * 28px + 2 * Ui.xs;
+                            ListView {
+                                y: Ui.xs; height: parent.height - 2 * Ui.xs;
+                                for hint in root.command-hints: hint-row := TouchArea {
+                                    height: 28px;
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        input.text = hint.args == "" ? hint.name : hint.name + " ";
+                                        root.input-edited(input.text);
+                                        input.focus();
+                                        input.set-selection-offsets(input.text.character-count, input.text.character-count);
+                                    }
+                                    Rectangle {
+                                        background: hint-row.has-hover ? Ui.hover : transparent;
+                                        HorizontalLayout {
+                                            padding-left: Ui.md; padding-right: Ui.md; spacing: Ui.sm;
+                                            Text { text: hint.name; font-weight: 600; font-family: Mono.family; vertical-alignment: center; }
+                                            Text { text: hint.args; color: Ui.muted; font-family: Mono.family; font-size: Type.help; vertical-alignment: center; }
+                                            Text { text: hint.description; color: Ui.muted; font-size: Type.help; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; overflow: elide; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.has-chat && root.approval.key != "" && root.approval.tool == "ExitPlanMode": Rectangle {
+                            border-radius: Ui.dialog;
+                            border-width: 1px;
+                            border-color: Ui.info.with-alpha(0.55);
+                            background: Ui.info.with-alpha(0.07);
+                            VerticalLayout {
+                                padding: Ui.md; spacing: Ui.sm;
+                                Text { text: "Plan ready"; color: Ui.info; font-weight: 600; font-size: Type.section * Zoom.factor; }
+                                plan-scroll := ScrollView {
+                                    height: min(root.plan-max-height, plan-body.preferred-height);
+                                    content-width: self.visible-width;
+                                    content-height: plan-body.preferred-height;
+                                    // En ny plan börjar på första raden.
+                                    property <string> shown-id: root.approval.key;
+                                    changed shown-id => { self.content-y = 0; }
+                                    plan-body := VerticalLayout {
+                                        width: plan-scroll.visible-width;
+                                        alignment: start;
+                                        padding-right: Ui.md;
+                                        spacing: Ui.xs;
+                                        for b in root.plan-blocks: Block { block: b; zoom: Zoom.factor; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    alignment: end; spacing: Ui.sm;
+                                    Button { text: "Keep planning"; clicked => { root.keep-planning(root.approval.key); input.focus(); } }
+                                    Button { text: "Approve plan"; primary: true; clicked => { root.answer-approval(root.approval.key, true, false); input.focus(); } }
+                                }
+                            }
+                        }
+                        if root.has-chat && root.plan-strip: Rectangle {
+                            background: Ui.info.with-alpha(0.07);
+                            border-radius: Ui.radius;
+                            border-width: 1px;
+                            border-color: Ui.info.with-alpha(0.55);
+                            HorizontalLayout {
+                                padding: Ui.xs; padding-left: Ui.md; spacing: Ui.sm;
+                                Text { text: "Plan ready"; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button { text: "Carry out plan"; primary: true; clicked => { root.carry-out-plan(); input.focus(); } }
+                                Tooltip { hint: "Dismiss";
+                                    Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Dismiss"; clicked => { Tip.message = ""; root.dismiss-plan(); } }
+                                }
+                            }
+                        }
+                        if root.has-chat && root.approval.key != "" && root.approval.tool != "ExitPlanMode": ApprovalCard {
+                        data: root.approval;
+                        ink: Palette.foreground; accent: Ui.info; danger: Ui.danger;
+                        answer(key, allow, always) => { root.answer-approval(key,allow,always); }
+                    }
+                    if root.has-chat && root.queue-rows.length > 0: QueueStrip {
+                            vertical-stretch: 0;
+                            rows: root.queue-rows;
+                            ink: Palette.foreground; accent: Ui.info; muted: Ui.muted;
+                            act(key, now) => { root.queue-action(key, now); }
+                        }
+                        if root.has-chat && root.folder-untrusted-notice: Rectangle {
+                            background: Ui.card;
+                            border-radius: Ui.radius;
+                            border-width: 1px;
+                            border-color: Ui.line;
+                            HorizontalLayout {
+                                padding-left: Ui.md; padding-right: Ui.xs; padding-top: Ui.xs; padding-bottom: Ui.xs;
+                                spacing: Ui.sm;
+                                Text {
+                                    text: "This folder has its own agent settings. They are skipped because they can run programs.";
+                                    font-size: Type.help;
+                                    color: Ui.muted;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Tooltip {
+                                    hint: "Allow agents to run hooks and MCP servers from this folder";
+                                    Button { text: "Trust this folder"; clicked => { root.request-trust-folder(); } }
+                                }
+                            }
+                        }
+                        if root.has-chat && root.custom-model: LineEdit {
+                            enabled: !root.running; placeholder-text: "Custom model ID";
+                            text <=> root.model-text;
+                            edited(t) => { root.model-edited(t); }
+                        }
+                        // One box for the whole input: images, the task, the choices and the side agent.
+                        Rectangle {
+                            visible: root.has-chat;
+                            height: root.has-chat ? composer.preferred-height : 0px;
+                            background: root.drag-hover ? Ui.info.with-alpha(0.08) : Ui.field;
+                            border-radius: Ui.dialog;
+                            border-color: root.drag-hover ? Ui.info : (input.has-focus ? Ui.info : Ui.edge);
+                            border-width: (root.drag-hover || input.has-focus) ? 2px : 1px;
+                            // Klick i marginalen runt texten fokuserar fältet.
+                            TouchArea {
+                                enabled: root.has-chat;
+                                clicked => { input.focus(); }
+                            }
+                            composer := VerticalLayout {
+                                if root.has-chat && (root.pending-images.length > 0): HorizontalLayout {
+                                    padding: Ui.md;
+                                    padding-bottom: 0px;
+                                    spacing: Ui.sm;
+                                    alignment: start;
+                                    for img[i] in root.pending-images: Rectangle {
+                                        width: 60px;
+                                        height: 60px;
+                                        border-radius: 8px;
+                                        background: Ui.info.with-alpha(0.14);
+                                        border-width: 1px;
+                                        border-color: Ui.info.with-alpha(0.45);
+                                        clip: true;
+                                        Image {
+                                            source: img.preview;
+                                            width: 100%;
+                                            height: 100%;
+                                            image-fit: cover;
+                                        }
+                                        Rectangle {
+                                            x: parent.width - 20px;
+                                            y: 2px;
+                                            width: 18px;
+                                            height: 18px;
+                                            border-radius: 9px;
+                                            background: #00000099;
+                                            Image {
+                                                x: 3px;
+                                                y: 3px;
+                                                width: 12px;
+                                                height: 12px;
+                                                source: @image-url("icons/x.svg");
+                                                colorize: white;
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.remove-image(i); }
+                                            }
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding: Ui.md;
+                                    padding-bottom: 0px;
+                                    input-box := Rectangle {
+                                        property <length> line-h: max(16px, input-line.preferred-height);
+                                        property <length> cursor-y;
+                                        // Annars gör ett långt ord i `measure` rutan bredare än fönstret.
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        height: clamp(measure.preferred-height + 20px, 32px, 200px);
+                                        input-line := Text {
+                                            visible: false;
+                                            text: "Ag";
+                                            font-size: Type.body * Zoom.factor;
+                                        }
+                                        measure := Text {
+                                            visible: false;
+                                            font-size: Type.body * Zoom.factor;
+                                            width: parent.width - 30px;
+                                            text: input.text + "\u{200b}";
+                                            wrap: word-wrap;
+                                        }
+                                        horizontal-stretch: 1;
+                                        FocusScope {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            capture-key-pressed(event) => {
+                                                if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt
+                                                    && (event.text == "v" || event.text == "V") && root.has-chat {
+                                                    // Without an image the text field pastes text as usual.
+                                                    return root.paste-clipboard() ? accept : reject;
+                                                }
+                                                if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
+                                                    // Flera förslag: välj genom att skriva vidare eller klicka.
+                                                    if root.command-hints.length > 1 { return accept; }
+                                                    // Enter på ett påbörjat kommando med ett enda förslag väljer det.
+                                                    if root.command-hints.length == 1 && root.command-hints[0].name != input.text {
+                                                        if root.command-hints[0].args != "" {
+                                                            input.text = root.command-hints[0].name + " ";
+                                                            root.input-edited(input.text);
+                                                            input.set-selection-offsets(input.text.character-count, input.text.character-count);
+                                                        } else {
+                                                            root.send(root.command-hints[0].name);
+                                                            input.text = "";
+                                                            root.input-edited("");
+                                                        }
+                                                        return accept;
+                                                    }
+                                                    if (input.text != "" || root.pending-images.length > 0) && root.has-chat && !root.settings-open && !root.wf-open && !Rules.open && !root.adding-project && !root.confirming && root.trusting-folder-id == "" {
+                                                        root.send(input.text);
+                                                        input.text = "";
+                                                        root.input-edited("");
+                                                    }
+                                                    return accept;
+                                                }
+                                                reject
+                                            }
+
+                                            Rectangle {
+                                                Rectangle {
+                                                    compose-scroll := ScrollView {
+                                                        x: 0px;
+                                                        y: 10px;
+                                                        width: parent.width;
+                                                        height: max(0px, parent.height - 20px);
+                                                        horizontal-scrollbar-policy: always-off;
+                                                        vertical-scrollbar-policy: as-needed;
+                                                        content-width: self.visible-width;
+                                                        content-height: input.height;
+                                                        changed content-height => {
+                                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                                        }
+                                                        changed visible-height => {
+                                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                                        }
+                                                        input := TextInput {
+                                                            x: 0px;
+                                                            y: 0px;
+                                                            width: max(1px, compose-scroll.visible-width - 2px);
+                                                            height: max(compose-scroll.visible-height, self.preferred-height);
+                                                            single-line: false;
+                                                            wrap: word-wrap;
+                                                            font-size: Type.body * Zoom.factor;
+                                                            vertical-alignment: center;
+                                                            color: Palette.foreground;
+                                                            page-height: compose-scroll.visible-height;
+                                                            accessible-label: "Task";
+                                                            edited => { root.input-edited(self.text); }
+                                                            changed text => {
+                                                                if (self.text == "") { compose-scroll.content-y = 0px; }
+                                                            }
+                                                            cursor-position-changed(cpos) => {
+                                                                input-box.cursor-y = cpos.y;
+                                                                if (cpos.y + compose-scroll.content-y < 0px) {
+                                                                    compose-scroll.content-y = min(
+                                                                        0px,
+                                                                        compose-scroll.visible-height - cpos.y - input-box.line-h,
+                                                                        max(compose-scroll.visible-height - self.height, -cpos.y),
+                                                                    );
+                                                                } else if (cpos.y + compose-scroll.content-y > compose-scroll.visible-height - input-box.line-h) {
+                                                                    compose-scroll.content-y = min(
+                                                                        0px,
+                                                                        max(compose-scroll.visible-height - self.height, compose-scroll.visible-height - cpos.y - input-box.line-h),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
+                                            if input.text == "": Text { font-size: Type.body * Zoom.factor; overflow: elide; text: root.running ? "Message " + root.agent + "…" : "Describe a task for " + root.agent + "… (/ for commands)"; horizontal-alignment: left; width: parent.width; color: Ui.muted; vertical-alignment: center; }
+
                                         }
                                     }
                                 }
-                                if input.text == "": Text { font-size: Type.body * Zoom.factor; overflow: elide; text: root.running ? "Message " + root.agent + "…" : "Describe a task for " + root.agent + "… (/ for commands)"; horizontal-alignment: left; width: parent.width; color: Ui.muted; vertical-alignment: center; }
-
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: end;
-                            Tooltip { hint: root.voice-recording ? "Stop recording and transcribe" : "Voice input";
-                                Button {
-                                    icon: root.voice-recording ? @image-url("icons/square.svg") : @image-url("icons/mic.svg");
-                                    accessible-label: root.voice-recording ? "Stop voice input" : "Voice input";
-                                    danger: root.voice-recording;
-                                    ghost: !root.voice-recording;
-                                    clicked => { input.focus(); root.toggle-voice(); }
+                                controls := HorizontalLayout {
+                                    // The full width of each choice, to see which must shrink to an icon.
+                                    property <length> workflow-full: workflow-measure.preferred-width + 30px;
+                                    property <length> mode-full: mode-measure.preferred-width + 30px;
+                                    property <length> agent-full: agent-measure.preferred-width + 30px;
+                                    property <length> model-full: model-measure.preferred-width + 30px;
+                                    property <length> effort-full: effort-measure.preferred-width + 30px;
+                                    property <int> send-buttons: root.running ? (input.text != "" || root.pending-images.length > 0 ? 2 : 1) : (root.waiting-helpers > 0 ? 2 : 1);
+                                    property <length> room: root.composer-width - 2 * Ui.sm - 2px;
+                                    // Attach, voice, the gaps and the send buttons.
+                                    property <length> needed: 2 * Ui.control + 9 * Ui.xs + self.send-buttons * 112px
+                                        + (root.helper-parent == "" ? self.workflow-full : 0px)
+                                        + self.mode-full + self.agent-full + self.model-full + self.effort-full;
+                                    property <bool> small-workflow: self.needed > self.room;
+                                    property <length> needed-2: self.needed - (self.small-workflow && root.helper-parent == "" ? self.workflow-full - Ui.control : 0px);
+                                    property <bool> small-effort: self.needed-2 > self.room;
+                                    property <length> needed-3: self.needed-2 - (self.small-effort ? self.effort-full - Ui.control : 0px);
+                                    property <bool> small-send: self.needed-3 > self.room;
+                                    property <length> needed-4: self.needed-3 - (self.small-send ? self.send-buttons * 72px : 0px);
+                                    property <bool> small-agent: self.needed-4 > self.room;
+                                    padding: Ui.sm;
+                                    padding-top: Ui.xs;
+                                    spacing: Ui.xs;
+                                    workflow-measure := Text { visible: false; width: 0px; text: root.workflow-names[root.workflow-index]; }
+                                    mode-measure := Text { visible: false; width: 0px; text: root.mode-names[root.mode-index]; }
+                                    agent-measure := Text { visible: false; width: 0px; text: root.providers[root.leader-index]; }
+                                    model-measure := Text { visible: false; width: 0px; text: root.model-names[root.model-index]; }
+                                    effort-measure := Text { visible: false; width: 0px; text: root.effort-names[root.effort-index]; }
+                                    Tooltip {
+                                        horizontal-stretch: 0;
+                                        hint: "Attach images (png, jpg, webp, gif). You can also paste or drop them.";
+                                        Button { ghost: true; icon: @image-url("icons/paperclip.svg"); accessible-label: "Attach image"; clicked => { root.pick-image(); } }
+                                    }
+                                    Tooltip {
+                                        horizontal-stretch: 0;
+                                        hint: root.voice-recording ? "Stop recording and transcribe" : "Voice input";
+                                        Button {
+                                            icon: root.voice-recording ? @image-url("icons/square.svg") : @image-url("icons/mic.svg");
+                                            accessible-label: root.voice-recording ? "Stop voice input" : "Voice input";
+                                            danger: root.voice-recording;
+                                            ghost: !root.voice-recording;
+                                            clicked => { input.focus(); root.toggle-voice(); }
+                                        }
+                                    }
+                                    if root.helper-parent == "": Tooltip {
+                                        horizontal-stretch: 0;
+                                        hint: controls.small-workflow ? "Workflow: " + root.workflow-names[root.workflow-index] : "";
+                                        Picker {
+                                            label: "Workflow";
+                                            icon: controls.small-workflow ? @image-url("icons/file-text.svg") : @image-url("");
+                                            compact: controls.small-workflow;
+                                            align-right: false;
+                                            model: root.workflow-names;
+                                            index <=> root.workflow-index;
+                                            picked(i) => { root.pick-workflow(i); }
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        if root.drag-hover: Text {
+                                            width: parent.width;
+                                            text: "Drop image to attach";
+                                            color: Ui.info;
+                                            font-size: Type.help;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    Picker {
+                                        label: "Mode";
+                                        model: root.mode-names;
+                                        index <=> root.mode-index;
+                                        picked(i) => { root.pick-mode(i); }
+                                    }
+                                    Tooltip {
+                                        horizontal-stretch: 0;
+                                        hint: root.running ? root.locked : controls.small-agent ? "Agent: " + root.providers[root.leader-index] : "";
+                                        Picker {
+                                            label: "Agent";
+                                            icon: controls.small-agent ? @image-url("icons/message-circle.svg") : @image-url("");
+                                            compact: controls.small-agent;
+                                            enabled: !root.running && root.helper-parent == "";
+                                            model: root.providers;
+                                            index <=> root.leader-index;
+                                            picked(i) => { root.leader-changed(i); }
+                                        }
+                                    }
+                                    Tooltip {
+                                        horizontal-stretch: 0;
+                                        hint: root.running ? root.locked : "";
+                                        Picker {
+                                            label: "Model";
+                                            enabled: !root.running;
+                                            model: root.model-names;
+                                            index <=> root.model-index;
+                                            picked(i) => { root.pick-model(i); }
+                                        }
+                                    }
+                                    Tooltip {
+                                        horizontal-stretch: 0;
+                                        hint: root.running ? root.locked : controls.small-effort ? root.effort-names[root.effort-index] : "";
+                                        Picker {
+                                            label: "Effort";
+                                            icon: controls.small-effort ? @image-url("icons/gauge.svg") : @image-url("");
+                                            compact: controls.small-effort;
+                                            enabled: !root.running && root.effort-names.length > 1;
+                                            model: root.effort-names;
+                                            index <=> root.effort-index;
+                                            picked(i) => { root.pick-effort(i); }
+                                        }
+                                    }
+                                    if !root.running: Button {
+                                        width: controls.small-send ? Ui.control + Ui.sm : 112px;
+                                        // Tomt fält och inget att vänta på: fortsätt där agenten var.
+                                        property <bool> continuing: root.can-continue && input.text == "" && root.pending-images.length == 0
+                                            && !root.voice-recording && root.waiting-helpers == 0;
+                                        text: controls.small-send ? "" : self.continuing ? "Continue" : "Send";
+                                        accessible-label: self.continuing ? "Continue" : "Send";
+                                        icon: self.continuing ? @image-url("icons/chevron-right.svg") : @image-url("icons/up.svg");
+                                        primary: true;
+                                        enabled: self.continuing || input.text != "" || root.pending-images.length > 0;
+                                        clicked => {
+                                            if self.continuing { root.continue-chat(); }
+                                            else { root.send(input.text); input.text = ""; root.input-edited(""); }
+                                            input.focus();
+                                        }
+                                    }
+                                    if root.running && (input.text != "" || root.pending-images.length > 0): Button {
+                                        width: controls.small-send ? Ui.control + Ui.sm : 112px;
+                                        text: controls.small-send ? "" : "Queue";
+                                        accessible-label: "Queue";
+                                        icon: @image-url("icons/plus.svg");
+                                        primary: true;
+                                        clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
+                                    }
+                                    if root.running || root.waiting-helpers > 0: Button {
+                                        width: controls.small-send ? Ui.control + Ui.sm : 112px;
+                                        text: controls.small-send ? "" : "Stop";
+                                        accessible-label: "Stop";
+                                        danger: true;
+                                        icon: @image-url("icons/square.svg");
+                                        ghost: true;
+                                        clicked => { root.stop(); }
+                                    }
                                 }
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: end;
-                            spacing: Ui.xs;
-                            if !root.running: Button { width: 104px;
-                                // Tomt fält och inget att vänta på: fortsätt där agenten var.
-                                property <bool> continuing: root.can-continue && input.text == "" && root.pending-images.length == 0
-                                    && !root.voice-recording && root.waiting-helpers == 0;
-                                text: self.continuing ? "Continue" : "Send";
-                                icon: self.continuing ? @image-url("icons/chevron-right.svg") : @image-url("icons/up.svg");
-                                primary: true;
-                                enabled: self.continuing || input.text != "" || root.pending-images.length > 0;
-                                clicked => {
-                                    if self.continuing { root.continue-chat(); }
-                                    else { root.send(input.text); input.text = ""; root.input-edited(""); }
-                                    input.focus();
-                                }
-                            }
-                            if root.running && (input.text != "" || root.pending-images.length > 0): Button { width: 104px;
-                                text: "Queue"; icon: @image-url("icons/plus.svg");
-                                primary: true;
-                                clicked => { root.send(input.text); input.text = ""; root.input-edited(""); input.focus(); }
-                            }
-                            if root.running || root.waiting-helpers > 0: Button { width: 104px;
-                                text: "Stop"; danger: true;
-                                icon: @image-url("icons/square.svg");
-                                ghost: true;
-                                clicked => { root.stop(); }
-                            }
-                        }
-
-                    }
-                }
-                Rectangle {
-                    visible: root.has-chat && root.helper-parent == "";
-                    height: root.has-chat && root.helper-parent == "" ? side-row.preferred-height : 0px;
-                    side-row := HorizontalLayout {
-                        spacing: Ui.sm;
-                        Rectangle {
-                            width: 16px;
-                            Glyph {
-                                y: (Ui.control - self.height) / 2;
-                                source: @image-url("icons/message-circle.svg");
-                                colorize: Ui.muted;
-                            }
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            side-box := Rectangle {
-                                property <length> line-h: max(16px, side-line.preferred-height);
-                                property <length> pad-y: max(4px, (Ui.control - self.line-h) / 2);
-                                property <length> max-h: Ui.control + 4 * self.line-h;
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                preferred-width: 0px;
-                                height: clamp(side-measure.preferred-height + 2 * self.pad-y, Ui.control, self.max-h);
-                                border-radius: Ui.radius;
-                                background: Ui.field;
-                                side-line := Text {
-                                    visible: false;
-                                    text: "Ag";
-                                }
-                                side-measure := Text {
-                                    visible: false;
-                                    width: max(1px, parent.width - 2 * Ui.md);
-                                    text: side-input.text + "\u{200b}";
-                                    wrap: word-wrap;
-                                }
-                                TouchArea {
-                                    enabled: root.has-chat;
-                                    clicked => { side-input.focus(); }
-                                }
-                                FocusScope {
-                                    enabled: root.has-chat;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    capture-key-pressed(event) => {
-                                        if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
-                                            if side-input.text.replace-all(" ", "").replace-all("\n", "").replace-all("\u{d}", "").replace-all("\u{9}", "") != ""
-                                                && root.has-chat && !root.settings-open && !root.wf-open && !Rules.open && !root.adding-project && !root.confirming && root.trusting-folder-id == ""
-                                            {
-                                                root.send-side(side-input.text);
-                                                side-input.text = "";
-                                                side-scroll.content-y = 0px;
+                                if root.helper-parent == "": Rule {}
+                                Rectangle {
+                                    visible: root.has-chat && root.helper-parent == "";
+                                    height: root.has-chat && root.helper-parent == "" ? side-row.preferred-height : 0px;
+                                    side-row := HorizontalLayout {
+                                        padding: Ui.xs;
+                                        padding-left: Ui.md;
+                                        spacing: Ui.xs;
+                                        Rectangle {
+                                            width: 16px;
+                                            Glyph {
+                                                y: (Ui.control - self.height) / 2;
+                                                source: @image-url("icons/message-circle.svg");
+                                                colorize: Ui.muted;
                                             }
-                                            return accept;
                                         }
-                                        reject
-                                    }
-                                    side-scroll := ScrollView {
-                                        x: 2px;
-                                        y: side-box.pad-y;
-                                        width: max(0px, parent.width - 4px);
-                                        height: max(0px, parent.height - 2 * side-box.pad-y);
-                                        horizontal-scrollbar-policy: always-off;
-                                        vertical-scrollbar-policy: as-needed;
-                                        content-width: self.visible-width;
-                                        content-height: side-input.height;
-                                        changed content-height => {
-                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            side-box := Rectangle {
+                                                property <length> line-h: max(16px, side-line.preferred-height);
+                                                property <length> pad-y: max(4px, (Ui.control - self.line-h) / 2);
+                                                property <length> max-h: Ui.control + 4 * self.line-h;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                preferred-width: 0px;
+                                                height: clamp(side-measure.preferred-height + 2 * self.pad-y, Ui.control, self.max-h);
+                                                border-radius: Ui.radius;
+                                                side-line := Text {
+                                                    visible: false;
+                                                    text: "Ag";
+                                                }
+                                                side-measure := Text {
+                                                    visible: false;
+                                                    width: max(1px, parent.width - 2 * Ui.md);
+                                                    text: side-input.text + "\u{200b}";
+                                                    wrap: word-wrap;
+                                                }
+                                                TouchArea {
+                                                    enabled: root.has-chat;
+                                                    clicked => { side-input.focus(); }
+                                                }
+                                                FocusScope {
+                                                    enabled: root.has-chat;
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    capture-key-pressed(event) => {
+                                                        if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
+                                                            if side-input.text.replace-all(" ", "").replace-all("\n", "").replace-all("\u{d}", "").replace-all("\u{9}", "") != ""
+                                                                && root.has-chat && !root.settings-open && !root.wf-open && !Rules.open && !root.adding-project && !root.confirming && root.trusting-folder-id == ""
+                                                            {
+                                                                root.send-side(side-input.text);
+                                                                side-input.text = "";
+                                                                side-scroll.content-y = 0px;
+                                                            }
+                                                            return accept;
+                                                        }
+                                                        reject
+                                                    }
+                                                    side-scroll := ScrollView {
+                                                        x: 2px;
+                                                        y: side-box.pad-y;
+                                                        width: max(0px, parent.width - 4px);
+                                                        height: max(0px, parent.height - 2 * side-box.pad-y);
+                                                        horizontal-scrollbar-policy: always-off;
+                                                        vertical-scrollbar-policy: as-needed;
+                                                        content-width: self.visible-width;
+                                                        content-height: side-input.height;
+                                                        changed content-height => {
+                                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                                        }
+                                                        changed visible-height => {
+                                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                                                        }
+                                                        side-input := TextInput {
+                                                            x: Ui.md - 2px;
+                                                            y: 0px;
+                                                            width: max(1px, side-scroll.visible-width - 2 * (Ui.md - 2px));
+                                                            height: max(side-scroll.visible-height, self.preferred-height);
+                                                            enabled: root.has-chat;
+                                                            single-line: false;
+                                                            wrap: word-wrap;
+                                                            color: Palette.foreground;
+                                                            page-height: side-scroll.visible-height;
+                                                            accessible-label: "Ask the side agent, or note a bug or an idea… (Enter)";
+                                                            cursor-position-changed(cpos) => {
+                                                                if (cpos.y + side-scroll.content-y < 0px) {
+                                                                    side-scroll.content-y = min(
+                                                                        0px,
+                                                                        side-scroll.visible-height - cpos.y - side-box.line-h,
+                                                                        max(side-scroll.visible-height - self.height, -cpos.y),
+                                                                    );
+                                                                } else if (cpos.y + side-scroll.content-y > side-scroll.visible-height - side-box.line-h) {
+                                                                    side-scroll.content-y = min(
+                                                                        0px,
+                                                                        max(side-scroll.visible-height - self.height, side-scroll.visible-height - cpos.y - side-box.line-h),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if side-input.text == "" && side-input.preedit-text == "": Text {
+                                                    x: Ui.md;
+                                                    y: 0px;
+                                                    width: parent.width - 2 * Ui.md;
+                                                    height: Ui.control;
+                                                    text: "Ask the side agent, or note a bug or an idea… (Enter)";
+                                                    overflow: elide;
+                                                    color: Palette.foreground.with-alpha(Ui.dark ? 0.48 : 0.62);
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle {
+                                                    border-radius: Ui.radius;
+                                                    border-width: side-input.has-focus ? 2px : 0px;
+                                                    border-color: Ui.info;
+                                                }
+                                            }
                                         }
-                                        changed visible-height => {
-                                            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
-                                        }
-                                        side-input := TextInput {
-                                            x: Ui.md - 2px;
-                                            y: 0px;
-                                            width: max(1px, side-scroll.visible-width - 2 * (Ui.md - 2px));
-                                            height: max(side-scroll.visible-height, self.preferred-height);
-                                            enabled: root.has-chat;
-                                            single-line: false;
-                                            wrap: word-wrap;
-                                            color: Palette.foreground;
-                                            page-height: side-scroll.visible-height;
-                                            accessible-label: "Ask the side agent, or note a bug or an idea… (Enter)";
-                                            cursor-position-changed(cpos) => {
-                                                if (cpos.y + side-scroll.content-y < 0px) {
-                                                    side-scroll.content-y = min(
-                                                        0px,
-                                                        side-scroll.visible-height - cpos.y - side-box.line-h,
-                                                        max(side-scroll.visible-height - self.height, -cpos.y),
-                                                    );
-                                                } else if (cpos.y + side-scroll.content-y > side-scroll.visible-height - side-box.line-h) {
-                                                    side-scroll.content-y = min(
-                                                        0px,
-                                                        max(side-scroll.visible-height - self.height, side-scroll.visible-height - cpos.y - side-box.line-h),
-                                                    );
+                                        if root.side-running: Rectangle {
+                                            width: side-status-row.preferred-width;
+                                            side-status-row := HorizontalLayout {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                height: Ui.control;
+                                                spacing: Ui.sm;
+                                                StatusDot { status: "running"; y: (Ui.control - self.height) / 2; }
+                                                Text {
+                                                    text: root.side-waiting > 0 ? "Side agent working · " + root.side-waiting + " waiting" : "Side agent working…";
+                                                    color: Ui.info;
+                                                    font-size: Type.help;
+                                                    vertical-alignment: center;
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                if side-input.text == "" && side-input.preedit-text == "": Text {
-                                    x: Ui.md;
-                                    y: 0px;
-                                    width: parent.width - 2 * Ui.md;
-                                    height: Ui.control;
-                                    text: "Ask the side agent, or note a bug or an idea… (Enter)";
-                                    overflow: elide;
-                                    color: Palette.foreground.with-alpha(Ui.dark ? 0.48 : 0.62);
-                                    vertical-alignment: center;
+                            }
+                        }
+                        if root.has-chat: HorizontalLayout {
+                            spacing: Ui.md;
+                            height: 24px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                text: root.helper-parent != "" ? "" : root.continue-on-reset && root.continue-note == "" ? "Continues by itself when usage resets"
+                                    : root.continue-supported ? root.continue-note : "";
+                                overflow: elide;
+                                font-size: Type.caption;
+                                color: Ui.info;
+                                vertical-alignment: center;
+                            }
+                            if root.context-label != "": HorizontalLayout {
+                                spacing: Ui.xs;
+                                if root.context-percent > 0: Rectangle {
+                                    width: 48px; height: 6px; y: (parent.height - self.height) / 2;
+                                    border-radius: 3px; background: Ui.hover;
+                                    Rectangle { x: 0; width: parent.width * root.context-percent; border-radius: 3px;
+                                        background: root.context-percent > 0.8 ? Ui.danger : root.context-percent > 0.6 ? Ui.warning : Ui.info; }
                                 }
-                                Rectangle {
-                                    border-radius: Ui.radius;
-                                    border-width: side-input.has-focus ? 2px : 1px;
-                                    border-color: side-input.has-focus ? Ui.info : Ui.edge;
+                                Text { text: root.context-label; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
+                            }
+                            for meter in root.quota-meters: Tooltip {
+                                width: 108px;
+                                horizontal-stretch: 0;
+                                hint: meter.hint;
+                                mouse-cursor: pointer;
+                                clicked => { root.open-usage(); }
+                                accessible-role: button;
+                                accessible-label: meter.hint;
+                                accessible-action-default => { root.open-usage(); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    QuotaBar { name: meter.name; left: meter.left; label: meter.label; }
                                 }
                             }
                         }
-                        if root.side-running: Rectangle {
-                            width: side-status-row.preferred-width;
-                            side-status-row := HorizontalLayout {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: Ui.control;
-                                spacing: Ui.sm;
-                                StatusDot { status: "running"; y: (Ui.control - self.height) / 2; }
-                                Text {
-                                    text: root.side-waiting > 0 ? "Side agent working · " + root.side-waiting + " waiting" : "Side agent working…";
-                                    color: Ui.info;
-                                    font-size: Type.help;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                }
-                if root.has-chat: HorizontalLayout {
-                    spacing: Ui.sm;
-                    if root.helper-parent == "": Tooltip {
-                        horizontal-stretch: 0;
-                        hint: root.continue-supported
-                            ? "If usage runs out, the chat continues by itself when it resets."
-                            : root.continue-note;
-                        FootSwitch {
-                            label: "Continue when usage resets";
-                            checked: root.continue-on-reset;
-                            enabled: root.continue-supported;
-                            toggle => { root.continue-toggled(!root.continue-on-reset); }
-                        }
-                    }
-                    Text {
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        preferred-width: 0px;
-                        text: root.helper-parent == "" ? root.continue-note : "";
-                        overflow: elide;
-                        font-size: Type.caption;
-                        color: root.continue-supported ? Ui.info : Ui.muted;
-                        vertical-alignment: center;
-                    }
-                    if root.context-label != "": HorizontalLayout {
-                        spacing: Ui.xs;
-                        if root.context-percent > 0: Rectangle {
-                            width: 48px; height: 6px; y: (parent.height - self.height) / 2;
-                            border-radius: 3px; background: Ui.hover;
-                            Rectangle { x: 0; width: parent.width * root.context-percent; border-radius: 3px;
-                                background: root.context-percent > 0.8 ? Ui.danger : root.context-percent > 0.6 ? Ui.warning : Ui.info; }
-                        }
-                        Text { text: root.context-label; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
-                    }
-                    if root.limits-label != "": TouchArea {
-                        clicked => { root.open-usage(); }
-                        Text { text: root.limits-label; font-size: Type.caption; color: Ui.muted; vertical-alignment: center; }
                     }
                 }
             }
@@ -4188,15 +4420,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: Ui.xs;
                     height: Ui.control;
-                    Segments {
-                        y: (parent.height - self.height) / 2;
-                        labels: ["Changes", "Actions"];
-                        current: root.side-tab;
-                        picked(i) => {
-                            root.side-tab = i;
-                            if i == 0 { root.refresh-git(); } else { root.refresh-actions(); }
-                        }
-                    }
+                    Text { text: "GitHub"; font-size: Type.section; font-weight: 600; vertical-alignment: center; }
                     Rectangle {}
                     if root.side-panel-fits: Button {
                         text: root.side-panel-wide ? "Shrink" : "Expand";
@@ -4212,6 +4436,33 @@ export component MainWindow inherits Window {
                         }
                     }
                     Tooltip { hint: "Close panel"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.diff-panel-open = false; } } }
+                }
+                HorizontalLayout {
+                    spacing: Ui.sm;
+                    height: Ui.control;
+                    Segments {
+                        y: (parent.height - self.height) / 2;
+                        labels: ["Changes", "Actions"];
+                        current: root.side-tab;
+                        picked(i) => {
+                            root.side-tab = i;
+                            if i == 0 { root.refresh-git(); } else { root.refresh-actions(); }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                    if root.helper-parent == "" && root.git-is-repo: Tooltip {
+                        horizontal-stretch: 0;
+                        hint: root.running ? root.locked : "Branch";
+                        Picker {
+                            label: "Branch";
+                            icon: @image-url("icons/git-branch.svg");
+                            opens-down: true;
+                            enabled: !root.git-loading && !root.running;
+                            model: root.git-branches;
+                            index <=> root.git-branch-index;
+                            picked(i) => { root.switch-git-branch(root.git-branches[i]); }
+                        }
+                    }
                 }
                 if root.side-tab == 0: VerticalLayout {
                     vertical-stretch: 1;
@@ -4530,36 +4781,6 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                    }
-                }
-            }
-        }
-        if root.summary-open: Rectangle {
-            background: Ui.veil; TouchArea { clicked => { root.summary-open = false; } }
-            Panel {
-                width: 640px;
-                height: min(root.height - root.dialog-margin, summary-body.preferred-height + 140px);
-                VerticalLayout {
-                    padding: Ui.lg; spacing: Ui.sm;
-                    HorizontalLayout {
-                        spacing: Ui.sm;
-                        Text { text: "Summary"; font-size: Type.title; font-weight: 600; vertical-alignment: center; }
-                        Text { text: root.chat-title; color: Ui.muted; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
-                        Tooltip { hint: "Close"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.summary-open = false; } } }
-                    }
-                    ScrollView {
-                        summary-body := VerticalLayout {
-                            padding-right: Ui.lg; spacing: Ui.xs; alignment: start;
-                            if root.summary-busy && root.summary-blocks.length == 0: Help { text: "Summarizing…"; }
-                            for b in root.summary-blocks: Block { block: b; }
-                        }
-                    }
-                    Rule {}
-                    HorizontalLayout {
-                        spacing: Ui.sm; height: Ui.control;
-                        if root.summary-busy: StatusDot { status: "running"; y: (parent.height - self.height) / 2; }
-                        Text { text: root.summary-busy ? "Summarizing with a fast model…" : root.summary-time; color: Ui.muted; vertical-alignment: center; horizontal-stretch: 1; }
-                        Button { text: "Refresh"; primary: true; enabled: !root.summary-busy; clicked => { root.summarize(); } }
                     }
                 }
             }
@@ -4902,16 +5123,6 @@ export component MainWindow inherits Window {
                                 Button { text: "Agent rules…"; clicked => { Rules.show(); } }
                             }
 
-                            if root.has-chat && root.helper-parent == "": Tooltip {
-                                hint: root.running ? root.locked : "";
-                                Toggle {
-                                    label: "Allow remote access";
-                                    enabled: !root.running;
-                                    checked: root.remote-control;
-                                    toggle => { root.remote-control-toggled(!root.remote-control); }
-                                }
-                            }
-                            if root.has-chat && root.helper-parent == "": Help { text: "Lets other devices drive this chat."; }
                             Section { title: "Sync"; }
                             if root.sync-vm != "": Text { text: "Syncing through " + root.sync-vm; font-weight: 600; overflow: elide; }
                             if root.sync-status != "": Help { text: root.sync-status; }

@@ -40,7 +40,7 @@ pub enum State {
 }
 
 /// Modellspecifika fönster, t.ex. "Week (Opus)", stoppar inte agenten.
-fn general(w: &LimitWindow) -> bool {
+pub(crate) fn general(w: &LimitWindow) -> bool {
     !w.name.contains('(')
 }
 

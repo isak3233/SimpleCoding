@@ -553,9 +553,6 @@ fn wire(w: &MainWindow) {
     w.on_back_to_parent(|| {
         with_app(App::back_to_parent);
     });
-    w.on_summarize(|| {
-        with_app(App::summarize);
-    });
     w.on_open_home(|| {
         with_app(|a| {
             a.open_home();
@@ -648,8 +645,10 @@ fn wire(w: &MainWindow) {
     w.on_pick_image(|| {
         with_app(App::pick_image);
     });
-    w.on_paste_image(|| {
-        with_app(App::paste_image);
+    w.on_paste_clipboard(|| {
+        let mut attached = false;
+        with_app(|app| attached = app.paste_clipboard());
+        attached
     });
     w.on_remove_image(|i| {
         with_app(|a| a.remove_pending_image(i.max(0) as usize));

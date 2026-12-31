@@ -191,8 +191,6 @@ pub struct App {
     /// Hjälpagenter på en VM med en för gammal agenttjänst.
     pub(crate) read_only_helpers: HashSet<Uuid>,
     /// Senaste sammanfattning per chat: (text, tid) och pågående sammanfattningar.
-    summaries: HashMap<Uuid, (String, String)>,
-    summary_runs: HashMap<Uuid, SideRun>,
     /// Visade projektanteckningar (ROADMAP.md / FIXES.md).
     notes: helpers::ProjectNotes,
     /// Cached `ROADMAP.md` and `FIXES.md` per project for the overview start page.
@@ -350,8 +348,6 @@ impl App {
             helper_turns: HashMap::new(),
             user_turns: HashSet::new(),
             read_only_helpers: HashSet::new(),
-            summaries: HashMap::new(),
-            summary_runs: HashMap::new(),
             notes: Default::default(),
             project_notes: HashMap::new(),
             home_project: None,
@@ -791,9 +787,6 @@ impl App {
         if let Some(run) = self.side_runs.remove(&id) {
             run.ctl.cancel();
         }
-        if let Some(run) = self.summary_runs.remove(&id) {
-            run.ctl.cancel();
-        }
         self.restart.remove(&id);
         self.side_notes.remove(&id);
         self.turn_limits.remove(&id);
@@ -872,7 +865,6 @@ impl App {
             && self.window.invoke_side_input_text().trim().is_empty()
             && !self.runs.contains_key(&id)
             && !self.side_runs.contains_key(&id)
-            && !self.summary_runs.contains_key(&id)
             && self.queued.get(&id).is_none_or(|q| q.is_empty())
             && !self.restart.contains_key(&id)
             && !self.flows.contains_key(&id)
@@ -916,7 +908,6 @@ impl App {
         self.window.set_hidden_messages(0);
         self.refresh_workflows();
         self.detect_questions(id);
-        self.show_summary();
         self.pending_images.clear();
         self.pending_thumbs.clear();
         self.sync_pending_images();
@@ -937,6 +928,8 @@ impl App {
         let w = &self.window;
         match self.current_session() {
             Some(s) => {
+                let s_id = s.id;
+                let s_archived = s.archived;
                 let s_leader = s.leader;
                 let s_account = s.account.clone();
                 let s_model = s.model.clone();
@@ -965,6 +958,8 @@ impl App {
                 self.show_workflow(s_wf.as_deref());
                 self.show_mode(&s_mode_snap);
                 w.set_model_label(s_model_label.into());
+                w.set_chat_id(s_id.to_string().into());
+                w.set_chat_archived(s_archived);
                 w.set_yolo(s_yolo);
                 w.set_remote_control(s_rc);
                 let parent = s_parent.and_then(|p| self.session(p));
@@ -998,6 +993,8 @@ impl App {
                 crate::agents::toolbar(self, def, "");
                 self.show_effort(def, None, None);
                 w.set_model_label("".into());
+                w.set_chat_id("".into());
+                w.set_chat_archived(false);
                 w.set_yolo(false);
                 w.set_remote_control(false);
                 w.set_helper_parent("".into());
@@ -1576,26 +1573,34 @@ impl App {
         });
     }
 
-    pub fn paste_image(&mut self) {
-        let result = arboard::Clipboard::new()
-            .map_err(|e| format!("Clipboard unavailable: {e}"))
-            .and_then(|mut cb| {
-                cb.get_image()
-                    .map_err(|_| "No image in clipboard.".to_string())
-            })
-            .and_then(|img| {
-                let mut png = Vec::new();
-                let encoder = image::codecs::png::PngEncoder::new(&mut png);
-                image::ImageEncoder::write_image(
-                    encoder,
-                    &img.bytes,
-                    img.width as u32,
-                    img.height as u32,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|e| format!("Could not encode clipboard image: {e}"))?;
-                sc_core::attachments::encode_png_attachment("clipboard.png", &png)
-            });
+    /// Ctrl+V in the message field. Attaches the clipboard's image and returns true;
+    /// returns false when there is text (or nothing), which the field pastes itself.
+    pub fn paste_clipboard(&mut self) -> bool {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            return false;
+        };
+        if clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
+            return false;
+        }
+        let Ok(image) = clipboard.get_image() else {
+            return false;
+        };
+        self.attach_clipboard_image(image);
+        true
+    }
+
+    fn attach_clipboard_image(&mut self, img: arboard::ImageData) {
+        let mut png = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut png);
+        let result = image::ImageEncoder::write_image(
+            encoder,
+            &img.bytes,
+            img.width as u32,
+            img.height as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("Could not encode clipboard image: {e}"))
+        .and_then(|()| sc_core::attachments::encode_png_attachment("clipboard.png", &png));
         match result {
             Ok(att) => {
                 self.add_pending_image(att);
@@ -2184,11 +2189,6 @@ impl App {
             self.on_side_output(main, out);
             return;
         }
-        let main = helpers::summary_id(id);
-        if self.summary_runs.contains_key(&main) && !self.runs.contains_key(&id) {
-            self.on_summary_output(main, out);
-            return;
-        }
         // Det sista från en körning i en chat som just tagits bort.
         if self.session(id).is_none() && self.store.session_deleted(id).unwrap_or(false) {
             return;
@@ -2558,7 +2558,6 @@ impl App {
             .values()
             .map(|r| &r.ctl)
             .chain(self.side_runs.values().map(|r| &r.ctl))
-            .chain(self.summary_runs.values().map(|r| &r.ctl))
             .chain(ai.iter().map(|r| &r.ctl))
         {
             if let RunCtl::Local(handle) = ctl {
@@ -2704,7 +2703,6 @@ impl App {
     pub fn has_run(&self, id: Uuid) -> bool {
         self.runs.contains_key(&id)
             || self.side_runs.contains_key(&crate::side::side_id(id))
-            || self.summary_runs.contains_key(&helpers::summary_id(id))
             || self.wf.ai_run.as_ref().is_some_and(|r| r.id == id)
     }
 
@@ -2713,13 +2711,10 @@ impl App {
         self.runs.get(&id).is_some_and(|r| r.yolo)
     }
 
-    /// Chatten som en sidoagents eller sammanfattnings körning `id` hör till.
+    /// Chatten som en sidoagents körning `id` hör till.
     pub fn helper_run_owner(&self, id: Uuid) -> Option<Uuid> {
-        let (side, summary) = (crate::side::side_id(id), helpers::summary_id(id));
-        if self.side_runs.contains_key(&side) {
-            return Some(side);
-        }
-        self.summary_runs.contains_key(&summary).then_some(summary)
+        let side = crate::side::side_id(id);
+        self.side_runs.contains_key(&side).then_some(side)
     }
 
     pub fn attach_remote(&mut self, id: Uuid, run: crate::remote::RemoteRun) {
@@ -2763,7 +2758,6 @@ impl App {
             .values()
             .map(|r| &r.ctl)
             .chain(self.side_runs.values().map(|r| &r.ctl))
-            .chain(self.summary_runs.values().map(|r| &r.ctl))
             .chain(self.wf.ai_run.iter().map(|r| &r.ctl))
             .any(|c| matches!(c, RunCtl::Local(_)))
     }

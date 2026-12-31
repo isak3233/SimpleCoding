@@ -63,7 +63,6 @@ The binaries are not signed:
   the key: do not share it.
 - The VM's SSH port must be reachable from the phone (the same one as when you run `ssh` from the computer). No
   new ports are opened.
-- **Summarize** in a VM chat on the phone shows what the agent and its helper agents have done and what remains.
 - **Usage** (the gauge in the chat list) shows the agents' quotas, when they reset and how many
   tokens have been used on the VM in the last seven days. The quotas are fetched directly from the provider
   without using up quota.
@@ -196,6 +195,13 @@ dark/light theme.
   selected project.
 - **Keyboard shortcuts:** Ctrl/Cmd+N *New chat*, Ctrl/Cmd+K *Switch chats*, Ctrl/Cmd+, *Settings*,
   Enter sends, Shift+Enter new line. **Stop** kills the leader and all helper agents.
+- **The chat view:** the choices for a chat are in one row under the message field: attach
+  images (paperclip; you can also paste with Ctrl/Cmd+V or drop image files on the window),
+  voice input and the workflow on the left; mode, agent (with account), model and effort on the
+  right, next to **Send**. In a narrow window some of them show only an icon. The top of the chat
+  has the **GitHub** button (changed files, diff, branch and GitHub Actions) and a **⋯** menu with
+  Roadmap, Fixes, Agent rules, *Full access*, *Allow remote access*, *Continue when usage resets*,
+  archive and delete.
 - **Agent and model** per chat: the **Agent** list changes leader (the new leader gets the history
   as text). The row shows exactly which model and effort the chat runs with. For Claude you can follow the latest
   version, e.g. **Opus (latest)**, or choose a specific version, e.g. **Opus 5.5**.
@@ -206,7 +212,7 @@ dark/light theme.
   shortly after startup and then every six hours, but only when no agent is running. **Settings → Agents → Update** does it right away.
   Turn it off with the environment variable `SIMPLECODING_NO_CLI_UPDATE=1`.
 - **Full access (YOLO)** is turned on per chat. The agent may run commands, delete files and
-  push without approval. First a confirmation is shown (*Enable full access?*, with
+  push without approval. It is in the chat's **⋯** menu. First a confirmation is shown (*Enable full access?*, with
   *Don’t ask again this session*) and a red banner is shown when it is on. **Turn off**
   in the banner turns it off.
 - **Delegation:** the leader gets the tools `delegate_to_claude`/`_codex`/`_antigravity`,
@@ -256,7 +262,7 @@ dark/light theme.
   five minutes, after runs and with **Sync now**. When the app is connected it
   also fetches VM chats from the phone or other computers every minute. Manual URL and token
   under **Sync server** are used for sync when no VM is selected.
-- **Allow remote access** (the chat's remote control): Claude starts `claude remote-control` for
+- **Allow remote access** (the chat's remote control, in the chat's **⋯** menu): Claude starts `claude remote-control` for
   the chat's folder (requires that you have once run `claude remote-control` in a terminal and
   answered y). Codex and agy start the machine's remote-control. Note: the app's own chat
   does not show up on the phone. The phone can start and control sessions in the same folder.
@@ -268,7 +274,7 @@ dark/light theme.
   On Windows the app has its own window frame: the title bar is part of the app, with the buttons at the top right.
   The archive button on a chat hides it. **Archived (n)** at the bottom shows archived chats
   (grey, with a button to restore). An archived chat is also restored when you write in it.
-- **Effort** per chat (the *Effort: …* list in the toolbar): Claude and Antigravity `--effort`,
+- **Effort** per chat (the *Effort: …* list under the message field): Claude and Antigravity `--effort`,
   Codex `model_reasoning_effort` (Codex has `minimal … xhigh`, `max` becomes `xhigh`).
 - **Workflows** (the *Workflow: …* list): a short Markdown file that says how the agent should work,
   e.g. which helper agents and models it should use. The default workflow *Leader* has
@@ -302,9 +308,6 @@ dark/light theme.
   receives it during the work, Codex and Antigravity when the current turn is finished.
 - **Questions to the main agent during the work:** Claude reads them between two steps and should answer before
   it continues. A long command has to finish first.
-- **Summarize** (top right in the chat): a fast model (Claude: Haiku) reads the chat's
-  latest posts, tool calls and helper agents and summarizes under *Goal*, *Done*, *Now*,
-  *Helper agents* and *Next / blocked*. Also works while the agent is working. Per chat.
 - **Copy text:** select across several lines, lists and code blocks in a post and press Ctrl/Cmd+C.
   The icon at the top right copies the whole post and *Copy code* copies a code block.
 - **Chats that talk to each other:** ask the agent to read or send to another chat, locally or on
@@ -318,14 +321,15 @@ dark/light theme.
   (Codex, Claude, Antigravity) with status. Chats with working helper agents expand by
   themselves. Click a helper agent to open it as a normal chat: you see the task, the tools
   and the replies live and can write to it.
-- **Context and quota** in the footer: *Context 45k / 1.0M (4%)* for the chat and the quota for the chat's
-  agent (*5h 31% · Week 32%*). **Usage** (the gauge icon at the top left, Ctrl/Cmd+U or
+- **Context and quota** under the message field: *Context 45k / 1.0M (4%)* for the chat, and two bars,
+  **5 h** and **Week**, showing how much is left for the chat's agent. They change colour when
+  it runs low; hover for the exact figure and reset time, click to open Usage. **Usage** (the gauge icon at the top left, Ctrl/Cmd+U or
   `/usage`) shows all agents' quota windows for the selected computer (local or VM) and tokens
   run through the app in the last 7 days. The quotas are read without using up quota: Claude and Codex
   directly from the providers' own (unofficial) APIs with the CLIs' logins on that computer,
   and Antigravity with `agy usage --json` (a couple of seconds). The app never renews tokens. If an
   API does not respond, `claude -p … /usage` and `codex app-server` are used, and last `~/.codex/sessions`.
-- **Continue when usage resets** (toggle in the footer and in the phone's chat settings, or
+- **Continue when usage resets** (in the chat's **⋯** menu and in the phone's chat settings, or
   `/continue`): if the quota runs out, the chat continues by itself when it resets. Off to begin with.
 - **Other agents in the same folder:** when you open a chat the app looks for other `claude`,
   `codex` or `agy` processes whose working directory is the project folder (locally on Linux/macOS, and on
@@ -391,8 +395,8 @@ the computer for local chats.
   (also those started from the computer), since whoever had the token may have started them. The chats
   remain and continue when you send a new message. Other phones and computers have to be connected again.
 - **In the desktop app:** trusted folders are shown above the input field (**Trust this folder**) and can
-  be removed in the chat's toolbar (**Stop trusting this folder**); *Always allow* is reset with
-  **Reset** in the same row; paired phones are managed under **Settings → Edit VM → Paired
+  be removed in the chat's **⋯** menu (**Stop trusting this folder**); *Always allow* is reset with
+  **Reset always allowed tools** in the same menu; paired phones are managed under **Settings → Edit VM → Paired
   phones…** (**Remove** / **Remove and change token**).
   The token can also be changed without removing any phone, with **Change token…** in the same dialog.
 - **Helper agents** stick to the chat's project when *Full access* is off. They are stopped after two
@@ -406,8 +410,6 @@ the computer for local chats.
 ![Helper agents in the sidebar](docs/screenshots/helpers.png)
 
 ![A helper agent](docs/screenshots/agent.png)
-
-![Summarize](docs/screenshots/summary.png)
 
 ![Question flow](docs/screenshots/questions.png)
 

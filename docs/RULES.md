@@ -1,7 +1,7 @@
 # Agent rules
 
 The **Agent rules** view reads, creates, edits and deletes the instruction files the agents
-read. On the desktop it is in the chat toolbar and in Settings; on the phone it is in Settings.
+read. On the desktop it is in the chat's **⋯** menu and in Settings; on the phone it is in Settings.
 
 ## Which files each agent reads
 
