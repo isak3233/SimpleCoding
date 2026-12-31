@@ -699,7 +699,11 @@ pub fn parse_helper_cmdline(args: &[String]) -> Option<(sc_core::Provider, Strin
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-fn descendants(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
+fn descendants(
+    root_pid: u32,
+    edges: &[(u32, u32)],
+    skip_children: impl Fn(u32) -> bool,
+) -> Vec<u32> {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![root_pid];
     let mut out = Vec::new();
@@ -707,11 +711,107 @@ fn descendants(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
         for &(pid, ppid) in edges {
             if ppid == parent && pid != root_pid && seen.insert(pid) {
                 out.push(pid);
-                stack.push(pid);
+                if !skip_children(pid) {
+                    stack.push(pid);
+                }
             }
         }
     }
     out
+}
+
+/// Whether the executable is SimpleCoding itself, e.g. its MCP server. What it starts (to
+/// read quota or login state) is not a helper of the leader.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn is_simplecoding(exe: &str) -> bool {
+    Path::new(exe.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with("simplecoding"))
+}
+
+/// The arguments of a running process, or `None` if Windows does not let us read them.
+#[cfg(windows)]
+fn process_args(pid: u32) -> Option<Vec<String>> {
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> isize;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn LocalFree(mem: *mut *mut u16) -> isize;
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            process: isize,
+            class: u32,
+            info: *mut u64,
+            len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn CommandLineToArgvW(cmd_line: *const u16, num_args: *mut i32) -> *mut *mut u16;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+
+    // The result is a UNICODE_STRING followed by its text, in one buffer.
+    let buf = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process == 0 {
+            return None;
+        }
+        let mut len = 0u32;
+        NtQueryInformationProcess(
+            process,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+        );
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let status = NtQueryInformationProcess(
+            process,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr(),
+            len,
+            &mut len,
+        );
+        CloseHandle(process);
+        if status < 0 || buf.len() * 8 < std::mem::size_of::<UnicodeString>() {
+            return None;
+        }
+        buf
+    };
+    unsafe {
+        let text = &*buf.as_ptr().cast::<UnicodeString>();
+        if text.length == 0 {
+            return None;
+        }
+        let mut line = std::slice::from_raw_parts(text.buffer, text.length as usize / 2).to_vec();
+        line.push(0);
+        let mut count = 0;
+        let argv = CommandLineToArgvW(line.as_ptr(), &mut count);
+        if argv.is_null() {
+            return None;
+        }
+        let args = std::slice::from_raw_parts(argv, count as usize)
+            .iter()
+            .map(|&arg| {
+                let len = (0..).take_while(|&i| *arg.add(i) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(arg, len))
+            })
+            .collect();
+        LocalFree(argv);
+        Some(args)
+    }
 }
 
 /// Lists any `claude`, `codex`, or `agy` processes running as descendants of `root_pid`.
@@ -745,7 +845,11 @@ pub fn child_helpers(root_pid: u32) -> Vec<DetectedHelper> {
             }
         }
         let mut out = Vec::new();
-        for pid in descendants(root_pid, &edges) {
+        let own = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|name| is_simplecoding(&name))
+        };
+        for pid in descendants(root_pid, &edges, own) {
             let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
                 continue;
             };
@@ -790,7 +894,21 @@ pub fn child_helpers(root_pid: u32) -> Vec<DetectedHelper> {
             edges.push((pid, ppid));
             cmdlines.insert(pid, args);
         }
-        descendants(root_pid, &edges)
+        // `args` is split on spaces, which paths may contain; `comm` alone is the whole path.
+        let own: HashSet<u32> = Command::new("ps")
+            .args(["-eo", "pid=,comm="])
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|line| {
+                        let (pid, exe) = line.trim_start().split_once(' ')?;
+                        is_simplecoding(exe).then(|| pid.parse().ok())?
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        descendants(root_pid, &edges, |pid| own.contains(&pid))
             .into_iter()
             .filter_map(|pid| {
                 let args = cmdlines.get(&pid)?;
@@ -853,11 +971,20 @@ pub fn child_helpers(root_pid: u32) -> Vec<DetectedHelper> {
             }
             CloseHandle(snap);
         }
-        descendants(root_pid, &edges)
+        let own = |pid| names.get(&pid).is_some_and(|exe| is_simplecoding(exe));
+        descendants(root_pid, &edges, own)
             .into_iter()
             .filter_map(|pid| {
                 let exe = names.get(&pid)?;
-                let (provider, goal) = parse_helper_cmdline(std::slice::from_ref(exe))?;
+                // The exe name alone tells whether it is worth reading the arguments.
+                let by_name = parse_helper_cmdline(std::slice::from_ref(exe))?;
+                let (provider, goal) = match process_args(pid) {
+                    Some(mut args) if !args.is_empty() => {
+                        args[0].clone_from(exe);
+                        parse_helper_cmdline(&args)?
+                    }
+                    _ => by_name,
+                };
                 Some(DetectedHelper {
                     pid,
                     provider,
@@ -896,9 +1023,44 @@ mod helper_detect_tests {
         let mcp = vec!["claude".into(), "mcp".into(), "list".into()];
         assert_eq!(parse_helper_cmdline(&mcp), None);
         let edges = vec![(10, 1), (20, 10), (30, 20), (40, 2)];
-        let mut d = descendants(10, &edges);
+        let mut d = descendants(10, &edges, |_| false);
         d.sort_unstable();
         assert_eq!(d, vec![20, 30]);
+    }
+
+    #[test]
+    fn does_not_walk_below_simplecoding() {
+        // 1: leader, 2: its MCP server, 3: quota probe, 4: shell, 5: helper.
+        let edges = [(2, 1), (3, 2), (4, 1), (5, 4)];
+        let names = ["claude", "simplecoding-mcp", "agy", "bash", "codex"];
+        let walk = |root| {
+            let mut d = descendants(root, &edges, |pid| is_simplecoding(names[pid as usize - 1]));
+            d.sort_unstable();
+            d
+        };
+        assert_eq!(walk(1), [2, 4, 5]);
+        // The root is walked even when it is SimpleCoding.
+        assert_eq!(walk(2), [3]);
+        assert!(is_simplecoding("/opt/Simple Coding/SimpleCoding"));
+        assert!(is_simplecoding("simplecoding.exe"));
+        assert!(!is_simplecoding("/home/me/simplecoding/bin/claude"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_the_arguments_of_a_child_process() {
+        // `pause` waits for stdin, so the child lives until it is killed.
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/d", "/c", "pause", "two words", "åäö"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        hide_console(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let args = process_args(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let args = args.expect("command line");
+        assert_eq!(args[1..], ["/d", "/c", "pause", "two words", "åäö"]);
     }
 }
 
