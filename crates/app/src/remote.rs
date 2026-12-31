@@ -1657,9 +1657,10 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             path,
             diff,
             truncated,
+            whole,
             error,
         } => {
-            app.apply_git_file_diff(&workdir, &path, diff, truncated, error);
+            app.apply_git_file_diff(&workdir, &path, diff, truncated, whole, error);
             Ok(())
         }
         ServerMsg::ComputerGitBranches {

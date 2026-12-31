@@ -12,6 +12,7 @@ mod desktop;
 mod frame;
 mod instance;
 use sc_core::markdown;
+mod open_file;
 mod pair_phone;
 mod permissions;
 mod phones;
@@ -560,6 +561,12 @@ fn wire(w: &MainWindow) {
     });
     w.on_toggle_diff_panel(|| {
         with_app(App::toggle_diff_panel);
+    });
+    w.on_set_git_whole(|whole| {
+        with_app(|a| a.set_git_whole(whole));
+    });
+    w.on_open_git_file(|| {
+        with_app(App::open_git_file);
     });
     w.on_refresh_git(|| {
         with_app(App::refresh_git);

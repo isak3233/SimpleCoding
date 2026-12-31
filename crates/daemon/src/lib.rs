@@ -2114,11 +2114,15 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                             break;
                         }
                     }
-                    ClientMsg::GitFileDiff { workdir, path } => {
+                    ClientMsg::GitFileDiff {
+                        workdir,
+                        path,
+                        whole,
+                    } => {
                         let wd = workdir.clone();
                         let p = path.clone();
                         let info = tokio::task::spawn_blocking(move || {
-                            sc_adapters::git::file_diff(Path::new(&wd), &p)
+                            sc_adapters::git::file_diff(Path::new(&wd), &p, whole)
                         })
                         .await
                         .unwrap_or_default();
@@ -2129,6 +2133,7 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                                 path,
                                 diff: info.diff,
                                 truncated: info.truncated,
+                                whole: info.whole,
                                 error: info.error,
                             },
                         )

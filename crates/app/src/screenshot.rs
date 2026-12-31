@@ -342,7 +342,10 @@ fn sender_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>
         (Sender::helpers([Provider::Codex]), "", report),
         (Sender::App, "", resume.as_str()),
         (
-            Sender::chat(Provider::Claude, "A chat with a very long title that has to be cut off"),
+            Sender::chat(
+                Provider::Claude,
+                "A chat with a very long title that has to be cut off",
+            ),
             sc_core::queue::DURING_WORK,
             "Also mention the new settings page.",
         ),
@@ -365,6 +368,189 @@ fn sender_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>
         w.invoke_scroll_to_bottom();
         save(&format!("senders-{theme}.png"))?;
     }
+    Ok(())
+}
+
+/// Git-panelen mot ett riktigt, tillfälligt repo med ändrade, nya, borttagna och
+/// omdöpta filer.
+fn git_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let dir = repo.path();
+    let git = |args: &[&str]| -> Result<()> {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()?;
+        ensure!(done.status.success(), "git {args:?} failed");
+        Ok(())
+    };
+    let source: String = (1..=60)
+        .map(|i| match i {
+            1 => "//! Sends the sign-in request.".to_string(),
+            20 => "pub fn login(user: &str) -> Result<Token> {".to_string(),
+            21 => "\tlet timeout = Duration::from_secs(5);".to_string(),
+            22 => "\tclient().post(URL).timeout(timeout).send(user)".to_string(),
+            23 => "}".to_string(),
+            _ => format!("const STEP_{i}: u32 = {i};"),
+        })
+        .map(|line| line + "\r\n")
+        .collect();
+    std::fs::create_dir_all(dir.join("src/auth"))?;
+    std::fs::write(dir.join("src/auth/login.rs"), &source)?;
+    std::fs::write(dir.join("src/old_name.rs"), "fn keep() {}\nfn me() {}\n")?;
+    std::fs::write(dir.join("notes.txt"), "old notes\n")?;
+    git(&["init", "-q", "-b", "main"])?;
+    git(&["config", "user.email", "demo@example.com"])?;
+    git(&["config", "user.name", "Demo"])?;
+    git(&["config", "core.autocrlf", "false"])?;
+    git(&["add", "."])?;
+    git(&["commit", "-q", "-m", "init"])?;
+    git(&["mv", "src/old_name.rs", "src/new_name.rs"])?;
+    git(&["rm", "-q", "notes.txt"])?;
+    std::fs::write(
+        dir.join("src/auth/login.rs"),
+        source
+            .replace(
+                "from_secs(5);",
+                "from_secs(30); // the old limit was too short for slow networks, \
+                 so sign-in failed on trains and in basements",
+            )
+            .replace("const STEP_40: u32 = 40;\r\n", "")
+            .replace("STEP_41: u32 = 41;", "STEP_41: u32 = 410;"),
+    )?;
+    std::fs::write(
+        dir.join("CHANGELOG.md"),
+        "# Changes\n\n- Longer sign-in timeout.\n",
+    )?;
+    std::fs::write(dir.join("logo.bin"), [0u8, 1, 2, 3])?;
+
+    let workdir = dir.display().to_string();
+    let project = Project::new(&workdir, Target::Local);
+    app.store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Login timeout".into();
+    app.store.upsert_session(&chat)?;
+    app.reload();
+    app.select_chat(chat.id);
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_diff_panel_open(true);
+
+    // Utan händelseslinga kommer trådarnas svar inte fram, så de anropas här.
+    let load = |app: &mut App, path: &str, whole: bool| {
+        let info = sc_adapters::git::file_diff(dir, path, whole);
+        app.apply_git_file_diff(
+            &workdir,
+            path,
+            info.diff,
+            info.truncated,
+            info.whole,
+            info.error,
+        );
+    };
+    app.refresh_git();
+    let branches = sc_adapters::git::branch_info(dir);
+    let changes = sc_adapters::git::changed_files(dir);
+    app.apply_git_branches(&workdir, true, branches.current, branches.branches, None);
+    app.apply_git_changes(
+        &workdir,
+        true,
+        changes.branch,
+        changes.base_ref,
+        changes.files,
+        None,
+    );
+    let render = |name: &str| -> Result<()> {
+        for _ in 0..3 {
+            // Vyn hoppar till första ändringen efter en kort stund.
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            slint::platform::update_timers_and_animations();
+            w.window().take_snapshot()?;
+        }
+        save(name)
+    };
+    app.select_diff_file("src/auth/login.rs");
+    load(app, "src/auth/login.rs", false);
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        render(&format!("git-diff-{theme}.png"))?;
+    }
+    w.invoke_set_dark(false);
+    // Långa rader går att rulla i sidled.
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(285., 500.),
+            delta_x: -400.,
+            delta_y: 0.,
+        });
+    render("git-diff-scrolled.png")?;
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerExited);
+    app.set_git_whole(true);
+    load(app, "src/auth/login.rs", true);
+    render("git-whole-file.png")?;
+    app.set_git_whole(false);
+    for (path, name) in [
+        ("logo.bin", "git-binary.png"),
+        ("notes.txt", "git-deleted.png"),
+        ("src/new_name.rs", "git-renamed.png"),
+    ] {
+        app.select_diff_file(path);
+        load(app, path, false);
+        render(name)?;
+    }
+    // Samma ändringar för en chatt på en VM med en äldre SimpleCoding: det går inte att
+    // öppna filen, och hela filen kommer inte.
+    let remote = Project::new(
+        &workdir,
+        Target::Remote {
+            name: "dev-vm".into(),
+        },
+    );
+    app.store.upsert_project(&remote)?;
+    let vm_chat = Session::new(&remote, Provider::Claude);
+    app.store.upsert_session(&vm_chat)?;
+    app.reload();
+    app.select_chat(vm_chat.id);
+    w.set_diff_panel_open(true);
+    app.set_git_whole(true);
+    let changes = sc_adapters::git::changed_files(dir);
+    app.apply_git_changes(
+        &workdir,
+        true,
+        changes.branch,
+        changes.base_ref,
+        changes.files,
+        None,
+    );
+    app.select_diff_file("src/auth/login.rs");
+    load(app, "src/auth/login.rs", false);
+    render("git-vm.png")?;
+    app.set_git_whole(false);
+    app.delete_project(remote.id);
+    app.select_chat(chat.id);
+    w.set_diff_panel_open(true);
+    app.apply_git_changes(
+        &workdir,
+        true,
+        "main".into(),
+        "main".into(),
+        sc_adapters::git::changed_files(dir).files,
+        None,
+    );
+    app.select_diff_file("src/auth/login.rs");
+    load(app, "src/auth/login.rs", false);
+    w.window().set_size(PhysicalSize::new(960, 640));
+    render("git-diff-smallest-window.png")?;
+    w.window().set_size(PhysicalSize::new(1600, 900));
+    render("git-diff-wide.png")?;
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_side_panel_wide(true);
+    render("git-diff-expanded.png")?;
+    w.set_side_panel_wide(false);
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_diff_panel_open(false);
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    app.delete_project(project.id);
     Ok(())
 }
 
@@ -1612,6 +1798,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.select_chat(id);
 
     sender_views(&mut app, &w, &save)?;
+    git_views(&mut app, &w, &save)?;
     app.select_chat(id);
 
     w.invoke_set_dark(false);

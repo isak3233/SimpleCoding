@@ -1385,7 +1385,7 @@ impl App {
     /// Safely opens a clicked link from chat text.
     /// - `http://`, `https://`, and `mailto:` open in the OS browser/mail client.
     /// - Local file links (only for Local chats) open with the OS default handler, or are
-    ///   revealed in the file manager if they have an executable extension.
+    ///   revealed in the file manager if opening them would run them.
     pub fn open_link(&mut self, url: &str) {
         let trimmed = url.trim();
         if trimmed.is_empty() {
@@ -1396,7 +1396,7 @@ impl App {
             || lower.starts_with("https://")
             || lower.starts_with("mailto:");
         if is_web {
-            if let Err(e) = spawn_os_open(trimmed, false) {
+            if let Err(e) = crate::open_file::spawn_os_open(trimmed, false) {
                 self.status(format!("Could not open link: {e}"));
             }
             return;
@@ -1418,51 +1418,8 @@ impl App {
             self.status(format!("File not found: {}", path.display()));
             return;
         }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        let executable = matches!(
-            ext.as_str(),
-            "exe" | "bat" | "cmd" | "com" | "ps1" | "vbs" | "msi" | "sh" | "appimage"
-        );
-        if let Err(e) = spawn_os_open(&path.display().to_string(), executable) {
+        if let Err(e) = crate::open_file::open_local(&path) {
             self.status(format!("Could not open file: {e}"));
         }
     }
-}
-
-fn spawn_os_open(target: &str, reveal_only: bool) -> std::io::Result<()> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("explorer");
-        if reveal_only {
-            c.arg(format!("/select,{target}"));
-        } else {
-            c.arg(target);
-        }
-        c
-    } else if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        if reveal_only {
-            c.arg("-R");
-        }
-        c.arg(target);
-        c
-    } else {
-        let mut c = std::process::Command::new("xdg-open");
-        let open_target = if reveal_only {
-            std::path::Path::new(target)
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| target.to_string())
-        } else {
-            target.to_string()
-        };
-        c.arg(open_target);
-        c
-    };
-    sc_adapters::process::clean_env(&mut cmd);
-    sc_adapters::process::hide_console(&mut cmd);
-    cmd.spawn().map(|_| ())
 }

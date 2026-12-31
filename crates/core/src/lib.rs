@@ -6,6 +6,7 @@ pub mod build_rules;
 pub mod chat_link;
 pub mod config;
 pub mod delete;
+pub mod diff;
 pub use approval::{
     ApprovalAnswer, ApprovalEntry, ApprovalKind, ApprovalRequest, ApprovalText, Approvals,
 };

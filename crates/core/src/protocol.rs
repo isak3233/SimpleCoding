@@ -658,6 +658,9 @@ pub enum ClientMsg {
     GitFileDiff {
         workdir: String,
         path: String,
+        /// Med hela filen som sammanhang. En äldre daemon bortser från det.
+        #[serde(default)]
+        whole: bool,
     },
     /// Phone requests git branch info for a local chat on a connected computer.
     ComputerGitBranches {
@@ -686,6 +689,9 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitChangedFile {
     pub path: String,
+    /// Sökvägen före ett namnbyte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
     pub status: String,
     #[serde(default)]
     pub additions: u32,
@@ -1048,6 +1054,9 @@ pub enum ServerMsg {
         diff: String,
         #[serde(default)]
         truncated: bool,
+        /// Diffen har hela filen som sammanhang.
+        #[serde(default)]
+        whole: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },

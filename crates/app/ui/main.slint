@@ -107,8 +107,9 @@ export struct ProjectOverviewRow {
     status: string,
     chat-count: int,
 }
-export struct GitFileRow { path: string, name: string, status: string, additions: int, deletions: int, selected: bool }
-export struct DiffLine { kind: string, text: string }
+export struct GitFileRow { path: string, name: string, folder: string, status: string, additions: int, deletions: int, selected: bool }
+// kind: ctx, add, del, hunk, note, removed. old och new är radnummer eller tomma.
+export struct DiffLine { kind: string, old: string, new: string, text: string }
 export struct PhoneRow { created: string, short: string, fingerprint: string, comment: string }
 export struct WorkflowRow {
     id: string,
@@ -570,6 +571,155 @@ component CopyButton inherits Tooltip {
             font-size: Type.help * Zoom.factor;
             color: root.has-hover ? Palette.foreground : Ui.muted;
             vertical-alignment: center;
+        }
+    }
+}
+
+// Två eller flera val bredvid varandra, där ett är valt.
+component Segments inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    callback picked(int);
+    horizontal-stretch: 0;
+    height: 28px;
+    border-radius: Ui.radius;
+    background: Ui.hover;
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for label[i] in root.labels: Rectangle {
+            border-radius: Ui.radius - 1px;
+            background: i == root.current ? Ui.card : touch.has-hover ? Ui.hover : transparent;
+            border-width: focus.has-focus ? 2px : i == root.current ? 1px : 0px;
+            border-color: focus.has-focus ? Ui.info : Ui.line;
+            accessible-role: tab;
+            accessible-label: label;
+            accessible-action-default => { root.picked(i); }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Text {
+                    text: label;
+                    font-size: Type.help;
+                    font-weight: i == root.current ? 600 : 400;
+                    color: i == root.current ? Palette.foreground : Ui.muted;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
+            focus := FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.Return || e.text == " " { root.picked(i); return accept; }
+                    reject
+                }
+                touch := TouchArea { mouse-cursor: pointer; clicked => { root.picked(i); } }
+            }
+        }
+    }
+}
+
+// Diffen för en fil: radnummer före och efter, sedan raden. Rullas även i sidled.
+component DiffView inherits Rectangle {
+    in property <[DiffLine]> lines;
+    in property <int> columns;
+    in property <int> first-change;
+    // Ändras när en annan fil eller ett annat läge visas.
+    in property <int> serial;
+    private property <length> row-height: 18px;
+    private property <length> gutter: 38px;
+    private property <length> code-x: 2 * gutter + 20px;
+    measure := Text { visible: false; text: "0000000000"; font-family: Mono.family; font-size: Type.caption; }
+    private property <length> content: code-x + root.columns * measure.preferred-width / 10 + Ui.lg;
+    // Hoppet till första ändringen väntar tills listan har mätt de nya raderna.
+    property <bool> jump: true;
+    changed serial => { root.jump = true; }
+    Timer {
+        interval: 30ms;
+        running: root.jump;
+        triggered => {
+            list.content-x = 0px;
+            list.content-y = -max(0, root.first-change - 3) * root.row-height;
+            root.jump = false;
+        }
+    }
+    background: Ui.card;
+    border-radius: Ui.radius;
+    border-width: 1px;
+    border-color: Ui.line;
+    clip: true;
+    list := ListView {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        // Raderna har listans synliga bredd, så bredden att rulla i sätts här och
+        // varje rad ritar ut till den.
+        content-width: max(self.visible-width, root.content);
+        for line in root.lines: row := Rectangle {
+            height: root.row-height;
+            property <length> full: list.content-width;
+            property <bool> band: line.kind == "hunk" || line.kind == "note" || line.kind == "removed";
+            property <color> tint: line.kind == "add" ? Ui.success
+                : line.kind == "del" || line.kind == "removed" ? Ui.danger
+                : Ui.info;
+            Rectangle {
+                x: 0px;
+                width: row.full;
+                background: line.kind == "add" || line.kind == "del" ? row.tint.with-alpha(0.16)
+                    : line.kind == "hunk" || line.kind == "removed" ? row.tint.with-alpha(0.10)
+                    : transparent;
+            }
+            if line.kind == "hunk": Rectangle { x: 0px; y: 0px; width: row.full; height: 1px; background: Ui.info.with-alpha(0.35); }
+            if row.band: Text {
+                x: line.kind == "removed" ? root.code-x : Ui.sm;
+                width: row.full - self.x;
+                height: parent.height;
+                text: line.kind == "removed" ? "− " + line.text : line.text;
+                font-size: Type.caption;
+                font-weight: line.kind == "hunk" ? 600 : 400;
+                font-italic: line.kind == "note";
+                color: line.kind == "hunk" ? Ui.info : line.kind == "removed" ? Ui.danger : Ui.muted;
+                vertical-alignment: center;
+            }
+            if !row.band: Rectangle {
+                x: 0px;
+                width: row.full;
+                for number[i] in [line.old, line.new]: Text {
+                    x: i * root.gutter;
+                    width: root.gutter - 4px;
+                    height: parent.height;
+                    text: number;
+                    font-family: Mono.family;
+                    font-size: Type.caption;
+                    color: Palette.foreground.with-alpha(0.5);
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                Rectangle { x: 2 * root.gutter; width: 1px; background: Ui.line; }
+                Text {
+                    x: 2 * root.gutter + 6px;
+                    width: 12px;
+                    height: parent.height;
+                    text: line.kind == "add" ? "+" : line.kind == "del" ? "−" : "";
+                    font-family: Mono.family;
+                    font-size: Type.caption;
+                    font-weight: 700;
+                    color: row.tint;
+                    vertical-alignment: center;
+                }
+                TextInput {
+                    x: root.code-x;
+                    width: row.full - self.x;
+                    height: parent.height;
+                    text: line.text;
+                    read-only: true;
+                    single-line: true;
+                    vertical-alignment: center;
+                    font-family: Mono.family;
+                    font-size: Type.caption;
+                    color: Palette.foreground;
+                }
+            }
         }
     }
 }
@@ -1213,6 +1363,34 @@ export component MainWindow inherits Window {
     in property <[DiffLine]> git-diff-lines;
     in property <string> git-diff-raw;
     in property <bool> git-diff-truncated;
+    in property <int> git-added;
+    in property <int> git-removed;
+    in property <bool> git-whole;
+    in property <string> git-diff-note;
+    in property <string> git-selected-status;
+    // Varför filen inte kan öppnas; tom när den kan det.
+    in property <string> git-open-note;
+    // Längsta raden i tecken, så att vyn går att rulla i sidled.
+    in property <int> git-diff-columns;
+    in property <int> git-first-change;
+    // Räknas upp när en annan fil eller ett annat läge visas.
+    in property <int> git-view-serial;
+    // 0 = automatisk bredd, annars den bredd användaren dragit till.
+    in-out property <length> side-panel-width: 0px;
+    // Panelen täcker hela chatten, även i ett brett fönster.
+    in-out property <bool> side-panel-wide;
+    // Bredden som chatten och panelen delar på, bredvid sidopanelen.
+    property <length> side-room: root.width - 250px;
+    property <bool> side-panel-shown: root.has-chat && root.diff-panel-open;
+    // Panelen står bredvid chatten bara när chattens sidhuvud får plats (800px),
+    // annars läggs den över chatten.
+    property <bool> side-panel-fits: root.side-room >= 1190px;
+    property <bool> side-panel-covers: root.side-panel-wide || !root.side-panel-fits;
+    property <length> side-panel-size: root.side-panel-covers ? root.side-room
+        : root.side-panel-width > 0px ? min(root.side-room - 800px, max(390px, root.side-panel-width))
+        : min(660px, root.side-room - 800px);
+    callback set-git-whole(bool);
+    callback open-git-file();
     callback toggle-diff-panel();
     callback refresh-git();
     callback switch-git-branch(string);
@@ -1911,6 +2089,9 @@ export component MainWindow inherits Window {
         }
 
         HorizontalLayout {
+            // Fönstrets storlek styr, inte innehållet: panelens bredd räknas från den.
+            x: 0px;
+            y: 0px;
             // ---- Sidopanel ----
             Rectangle {
                 width: 250px;
@@ -3293,140 +3474,218 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            // ---- Git diff right panel (desktop only) ----
-            if root.has-chat && root.diff-panel-open: Rectangle {
-                width: 380px;
-                background: Ui.side;
-                Rectangle { x: 0px; width: 1px; height: parent.height; background: Ui.line; }
-                VerticalLayout {
-                    padding: Ui.md;
-                    padding-top: root.custom-frame ? 36px : Ui.md;
-                    spacing: Ui.sm;
-                    HorizontalLayout {
-                        spacing: Ui.xs;
-                        height: Ui.control;
-                        Glyph {
-                            source: @image-url("icons/git-branch.svg");
-                            colorize: Ui.info;
-                            width: 15px;
-                            height: 15px;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        Text {
-                            text: "Changes vs " + (root.git-base-ref != "" ? root.git-base-ref : "main");
-                            font-size: Type.body;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                        Button { text: "Refresh"; ghost: true; enabled: !root.git-loading; clicked => { root.refresh-git(); } }
-                        Tooltip { hint: "Close panel"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.diff-panel-open = false; } } }
-                    }
-                    if root.git-error != "": Text {
-                        text: root.git-error;
-                        color: Ui.danger;
-                        font-size: Type.help;
-                        wrap: word-wrap;
+            // Platsen för sidopanelen, som ritas efter layouten.
+            if root.side-panel-shown && !root.side-panel-covers: Rectangle {
+                width: root.side-panel-size;
+            }
+        }
+        // ---- Git diff right panel (desktop only) ----
+        if root.side-panel-shown: side-panel := Rectangle {
+            x: parent.width - self.width;
+            y: 0px;
+            width: root.side-panel-size;
+            height: parent.height;
+            // Klick får inte gå igenom till chatten när panelen ligger över den.
+            TouchArea {}
+            background: Ui.side;
+            Rectangle { x: 0px; width: 1px; height: parent.height; background: Ui.line; }
+            VerticalLayout {
+                padding: Ui.md;
+                padding-top: root.custom-frame ? 36px : Ui.md;
+                spacing: Ui.sm;
+                HorizontalLayout {
+                    spacing: Ui.xs;
+                    height: Ui.control;
+                    Glyph {
+                        source: @image-url("icons/git-branch.svg");
+                        colorize: Ui.info;
+                        width: 15px;
+                        height: 15px;
+                        y: (parent.height - self.height) / 2;
                     }
                     Text {
+                        text: "Changes vs " + (root.git-base-ref != "" ? root.git-base-ref : "main");
+                        font-size: Type.body;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    if root.side-panel-fits: Button {
+                        text: root.side-panel-wide ? "Shrink" : "Expand";
+                        ghost: true;
+                        clicked => { root.side-panel-wide = !root.side-panel-wide; }
+                    }
+                    Button { text: "Refresh"; ghost: true; enabled: !root.git-loading; clicked => { root.refresh-git(); } }
+                    Tooltip { hint: "Close panel"; Button { ghost: true; icon: @image-url("icons/x.svg"); accessible-label: "Close"; clicked => { root.diff-panel-open = false; } } }
+                }
+                if root.git-error != "": Text {
+                    text: root.git-error;
+                    color: Ui.danger;
+                    font-size: Type.help;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Ui.sm;
+                    Text {
+                        horizontal-stretch: 1;
                         text: root.git-files.length == 0
-                            ? "Working tree matches " + (root.git-base-ref != "" ? root.git-base-ref : "main") + "."
-                            : root.git-files.length + " changed file(s)";
+                            ? (root.git-loading ? "Reading changes…" : "No changes: the folder matches " + (root.git-base-ref != "" ? root.git-base-ref : "main") + ".")
+                            : root.git-files.length == 1 ? "1 file changed" : root.git-files.length + " files changed";
                         color: Ui.muted;
                         font-size: Type.help;
+                        overflow: elide;
                     }
-                    if root.git-files.length > 0: ListView {
-                        height: min(200px, max(44px, root.git-files.length * 30px));
-                        for f in root.git-files: Rectangle {
-                            height: 28px;
-                            border-radius: Ui.radius;
-                            background: f.selected ? Ui.info.with-alpha(0.16) : (ft.has-hover ? Ui.hover : transparent);
-                            HorizontalLayout {
-                                padding-left: Ui.xs;
-                                padding-right: Ui.xs;
-                                spacing: 6px;
+                    if root.git-added > 0: Text { text: "+" + root.git-added; font-family: Mono.family; font-size: Type.help; color: Ui.success; }
+                    if root.git-removed > 0: Text { text: "−" + root.git-removed; font-family: Mono.family; font-size: Type.help; color: Ui.danger; }
+                }
+                if root.git-files.length > 0: ListView {
+                    height: min(max(90px, root.height * 0.24), root.git-files.length * 30px);
+                    for f in root.git-files: file-row := Rectangle {
+                        property <color> ink: f.status == "D" || f.status == "U" ? Ui.danger : f.status == "A" ? Ui.success : f.status == "R" ? Ui.waiting : Ui.info;
+                        height: 30px;
+                        border-radius: Ui.radius;
+                        background: f.selected ? Ui.info.with-alpha(0.16) : (ft.has-hover ? Ui.hover : transparent);
+                        accessible-role: list-item;
+                        accessible-label: f.status + " " + f.path;
+                        accessible-action-default => { root.select-diff-file(f.path); }
+                        HorizontalLayout {
+                            padding-left: Ui.xs;
+                            padding-right: Ui.sm;
+                            spacing: 6px;
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: file-row.ink.with-alpha(0.16);
                                 Text {
-                                    width: 16px;
                                     text: f.status;
                                     font-family: Mono.family;
                                     font-size: Type.caption;
                                     font-weight: 700;
-                                    color: f.status == "D" ? Ui.danger : (f.status == "A" || f.status == "?") ? Ui.success : Ui.info;
-                                    vertical-alignment: center;
-                                }
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: f.path;
-                                    font-size: Type.help;
-                                    overflow: elide;
-                                    vertical-alignment: center;
-                                }
-                                if f.additions > 0: Text {
-                                    text: "+" + f.additions;
-                                    font-family: Mono.family;
-                                    font-size: Type.caption;
-                                    color: Ui.success;
-                                    vertical-alignment: center;
-                                }
-                                if f.deletions > 0: Text {
-                                    text: "-" + f.deletions;
-                                    font-family: Mono.family;
-                                    font-size: Type.caption;
-                                    color: Ui.danger;
+                                    color: file-row.ink;
+                                    horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }
                             }
-                            ft := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.select-diff-file(f.path); }
+                            Text {
+                                text: f.name;
+                                font-size: Type.help;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
-                        }
-                    }
-                    Rule {}
-                    if root.git-selected-file != "": HorizontalLayout {
-                        spacing: Ui.xs;
-                        Text {
-                            text: root.git-selected-file;
-                            font-family: Mono.family;
-                            font-size: Type.caption;
-                            color: Ui.muted;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                        }
-                        if root.git-diff-raw != "": CopyButton {
-                            content: root.git-diff-raw;
-                            hint: "Copy diff";
-                        }
-                    }
-                    if root.git-diff-truncated: Text {
-                        text: "Diff truncated for display.";
-                        font-size: Type.caption;
-                        color: Ui.warning;
-                    }
-                    ListView {
-                        vertical-stretch: 1;
-                        for dl in root.git-diff-lines: Rectangle {
-                            background: dl.kind == "add" ? Ui.success.with-alpha(0.14)
-                                : dl.kind == "del" ? Ui.danger.with-alpha(0.14)
-                                : dl.kind == "hunk" ? Ui.info.with-alpha(0.12)
-                                : transparent;
-                            TextInput {
-                                width: parent.width;
-                                text: dl.text;
-                                read-only: true;
-                                single-line: true;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: f.folder;
+                                font-size: Type.caption;
+                                color: Ui.muted;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            if f.additions > 0: Text {
+                                text: "+" + f.additions;
                                 font-family: Mono.family;
                                 font-size: Type.caption;
-                                color: dl.kind == "add" ? Ui.success
-                                    : dl.kind == "del" ? Ui.danger
-                                    : dl.kind == "hunk" ? Ui.info
-                                    : dl.kind == "meta" ? Ui.muted
-                                    : Palette.foreground;
+                                color: Ui.success;
+                                vertical-alignment: center;
+                            }
+                            if f.deletions > 0: Text {
+                                text: "−" + f.deletions;
+                                font-family: Mono.family;
+                                font-size: Type.caption;
+                                color: Ui.danger;
+                                vertical-alignment: center;
                             }
                         }
+                        ft := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-diff-file(f.path); }
+                        }
                     }
+                }
+                if root.git-selected-file != "": Rule {}
+                if root.git-selected-file != "": VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: root.git-selected-file;
+                        font-family: Mono.family;
+                        font-size: Type.help;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.git-selected-status;
+                        font-size: Type.caption;
+                        color: Ui.muted;
+                        overflow: elide;
+                    }
+                }
+                if root.git-selected-file != "": HorizontalLayout {
+                    spacing: Ui.sm;
+                    Segments {
+                        y: (parent.height - self.height) / 2;
+                        labels: ["Changes", "Whole file"];
+                        current: root.git-whole ? 1 : 0;
+                        picked(i) => { root.set-git-whole(i == 1); }
+                    }
+                    Rectangle {}
+                    Button {
+                        text: "Open file";
+                        enabled: root.git-open-note == "";
+                        clicked => { root.open-git-file(); }
+                    }
+                    if root.git-diff-raw != "": CopyButton {
+                        content: root.git-diff-raw;
+                        hint: "Copy diff";
+                    }
+                }
+                if root.git-selected-file != "" && root.git-open-note != "": Text {
+                    text: root.git-open-note;
+                    font-size: Type.caption;
+                    color: Ui.muted;
+                    wrap: word-wrap;
+                    horizontal-alignment: right;
+                }
+                if root.git-diff-note != "": Text {
+                    text: root.git-diff-note;
+                    font-size: Type.caption;
+                    color: Ui.warning;
+                    wrap: word-wrap;
+                }
+                if root.git-diff-truncated: Text {
+                    text: "This file is very large: only the first part is shown.";
+                    font-size: Type.caption;
+                    color: Ui.warning;
+                    wrap: word-wrap;
+                }
+                if root.git-selected-file != "" && root.git-diff-lines.length > 0: DiffView {
+                    vertical-stretch: 1;
+                    lines: root.git-diff-lines;
+                    columns: root.git-diff-columns;
+                    first-change: root.git-first-change;
+                    serial: root.git-view-serial;
+                }
+                if root.git-selected-file == "" || root.git-diff-lines.length == 0: Text {
+                    vertical-stretch: 1;
+                    text: root.git-selected-file == "" ? "" : root.git-loading ? "Loading…" : "No changes in this file.";
+                    font-size: Type.help;
+                    color: Ui.muted;
+                }
+            }
+            // Dra i vänsterkanten för att ändra bredden.
+            if !root.side-panel-covers: TouchArea {
+                x: 0px;
+                width: 7px;
+                height: parent.height;
+                mouse-cursor: ew-resize;
+                moved => {
+                    root.side-panel-width = min(root.side-room - 800px, max(390px, side-panel.width - (self.mouse-x - self.pressed-x)));
+                }
+                Rectangle {
+                    x: 0px;
+                    width: 2px;
+                    background: parent.has-hover || parent.pressed ? Ui.info : transparent;
                 }
             }
         }

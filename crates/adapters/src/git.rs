@@ -3,11 +3,16 @@
 use crate::process::{clean_env, hide_console};
 use sc_core::protocol::GitChangedFile;
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MAX_DIFF_BYTES: usize = 200_000;
 const MAX_DIFF_LINES: usize = 3_000;
+const MAX_WHOLE_BYTES: usize = 1_500_000;
+const MAX_WHOLE_LINES: usize = 20_000;
+/// A larger new file only gets the line count of its first part.
+const MAX_COUNTED_BYTES: usize = 2_000_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitBranchInfo {
@@ -31,6 +36,7 @@ pub struct GitFileDiffInfo {
     pub path: String,
     pub diff: String,
     pub truncated: bool,
+    pub whole: bool,
     pub error: Option<String>,
 }
 
@@ -84,11 +90,12 @@ fn valid_rel_path(path: &str) -> bool {
     if path.is_empty() || path.contains('\0') {
         return false;
     }
-    let p = Path::new(path);
-    !p.is_absolute()
-        && !p
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+    Path::new(path).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
 }
 
 /// Returns whether `dir` is a git repo, its current branch, and local branches.
@@ -176,73 +183,168 @@ pub fn resolve_base_ref(dir: &Path) -> (String, String) {
     ("HEAD".into(), String::new())
 }
 
+/// The top folder of the work tree. Git reports paths relative to it, also when the chat's
+/// folder is a subfolder.
+fn toplevel(dir: &Path) -> Option<PathBuf> {
+    let out = run_git(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top = out.trim_end_matches(['\r', '\n']);
+    (!top.is_empty()).then(|| PathBuf::from(top))
+}
+
+/// The commit (or, before the first commit, the empty tree) that changes are compared with.
+fn diff_base(dir: &Path) -> (String, String) {
+    let (label, commit) = resolve_base_ref(dir);
+    if commit.is_empty() {
+        (label, "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into())
+    } else {
+        (label, commit)
+    }
+}
+
+/// `git diff` without anything from the repo's config that could run a program.
+const DIFF: [&str; 6] = [
+    "--literal-pathspecs",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "-M",
+];
+
+fn run_diff(dir: &Path, extra: &[&str], base: &str, paths: &[&str]) -> Result<String, String> {
+    let mut args = DIFF.to_vec();
+    args.extend_from_slice(extra);
+    args.extend([base, "--"]);
+    args.extend_from_slice(paths);
+    run_git(dir, &args)
+}
+
+/// Tracked files that differ from `base`, including staged and unstaged changes.
+fn tracked_changes(dir: &Path, base: &str) -> Vec<GitChangedFile> {
+    let mut files = Vec::new();
+    let names = run_diff(dir, &["--name-status", "-z"], base, &[]).unwrap_or_default();
+    let mut parts = names.split('\0');
+    while let (Some(code), Some(first)) = (parts.next(), parts.next()) {
+        let status: String = code.chars().take(1).collect();
+        // A rename or copy lists the old path first.
+        let (old_path, path) = if status == "R" || status == "C" {
+            match parts.next() {
+                Some(new) => (Some(first.to_string()), new),
+                None => break,
+            }
+        } else {
+            (None, first)
+        };
+        files.push(GitChangedFile {
+            path: path.to_string(),
+            old_path,
+            status,
+            additions: 0,
+            deletions: 0,
+        });
+    }
+    let stats = run_diff(dir, &["--numstat", "-z"], base, &[]).unwrap_or_default();
+    let mut counts: HashMap<&str, (u32, u32)> = HashMap::new();
+    let mut parts = stats.split('\0');
+    while let Some(entry) = parts.next() {
+        let mut fields = entry.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        // An empty path means a rename: the old and the new path follow.
+        let path = if path.is_empty() {
+            let (_, Some(new)) = (parts.next(), parts.next()) else {
+                break;
+            };
+            new
+        } else {
+            path
+        };
+        // Binary files have "-".
+        counts.insert(path, (add.parse().unwrap_or(0), del.parse().unwrap_or(0)));
+    }
+    for f in &mut files {
+        (f.additions, f.deletions) = counts.get(f.path.as_str()).copied().unwrap_or((0, 0));
+    }
+    files
+}
+
+fn untracked_files(dir: &Path, paths: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--",
+    ];
+    args.extend_from_slice(paths);
+    run_git(dir, &args)
+        .map(|out| {
+            out.split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+enum Content {
+    Text(String, bool),
+    Binary,
+    Link(String),
+}
+
+/// A file in the work tree, at most `max` bytes. A symbolic link is never followed.
+fn read_work_file(path: &Path, max: usize) -> std::io::Result<Content> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)?;
+        return Ok(Content::Link(target.display().to_string()));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::other("Not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let cut = bytes.len() > max;
+    bytes.truncate(max);
+    if bytes.contains(&0) {
+        return Ok(Content::Binary);
+    }
+    Ok(Content::Text(
+        String::from_utf8_lossy(&bytes).into_owned(),
+        cut,
+    ))
+}
+
 /// Lists files changed on the current branch relative to `main` (or fallback base) plus untracked files.
 pub fn changed_files(dir: &Path) -> GitChangesInfo {
     if !is_repo(dir) {
         return GitChangesInfo::default();
     }
     let info = branch_info(dir);
-    let (base_label, base_commit) = resolve_base_ref(dir);
-    let mut files: Vec<GitChangedFile> = Vec::new();
-    let mut stats: HashMap<String, (u32, u32)> = HashMap::new();
-
-    if !base_commit.is_empty() {
-        if let Ok(numstat) = run_git(dir, &["diff", "--numstat", &base_commit]) {
-            for line in numstat.lines() {
-                let mut parts = line.splitn(3, '\t');
-                let (Some(add_s), Some(del_s), Some(path)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let add = add_s.parse::<u32>().unwrap_or(0);
-                let del = del_s.parse::<u32>().unwrap_or(0);
-                stats.insert(path.trim().to_string(), (add, del));
-            }
+    let top = toplevel(dir).unwrap_or_else(|| dir.to_path_buf());
+    let (base_label, base_commit) = diff_base(&top);
+    let mut files = tracked_changes(&top, &base_commit);
+    for path in untracked_files(&top, &[]) {
+        if files.iter().any(|f| f.path == path) {
+            continue;
         }
-        if let Ok(names) = run_git(dir, &["diff", "--name-status", &base_commit]) {
-            for line in names.lines() {
-                let mut parts = line.split('\t');
-                let Some(code_raw) = parts.next() else {
-                    continue;
-                };
-                let code = code_raw
-                    .chars()
-                    .next()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "M".into());
-                let Some(path) = parts.next_back().map(str::trim).filter(|p| !p.is_empty()) else {
-                    continue;
-                };
-                let (additions, deletions) = stats.get(path).copied().unwrap_or((0, 0));
-                files.push(GitChangedFile {
-                    path: path.to_string(),
-                    status: code,
-                    additions,
-                    deletions,
-                });
-            }
-        }
-    }
-
-    if let Ok(untracked) = run_git(dir, &["ls-files", "--others", "--exclude-standard"]) {
-        for line in untracked.lines() {
-            let path = line.trim();
-            if path.is_empty() || files.iter().any(|f| f.path == path) {
-                continue;
-            }
-            let additions = std::fs::read(dir.join(path))
-                .ok()
-                .filter(|b| !b.contains(&0))
-                .map(|b| String::from_utf8_lossy(&b).lines().count() as u32)
-                .unwrap_or(0);
-            files.push(GitChangedFile {
-                path: path.to_string(),
-                status: "?".into(),
-                additions,
-                deletions: 0,
-            });
-        }
+        let additions = match read_work_file(&top.join(&path), MAX_COUNTED_BYTES) {
+            Ok(Content::Text(text, _)) => text.lines().count() as u32,
+            _ => 0,
+        };
+        files.push(GitChangedFile {
+            path,
+            old_path: None,
+            status: "?".into(),
+            additions,
+            deletions: 0,
+        });
     }
 
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -255,11 +357,11 @@ pub fn changed_files(dir: &Path) -> GitChangesInfo {
     }
 }
 
-fn cap_diff(raw: String) -> (String, bool) {
+fn cap_diff(raw: String, max_lines: usize, max_bytes: usize) -> (String, bool) {
     let mut out = String::new();
     let mut truncated = false;
-    for (idx, line) in raw.lines().enumerate() {
-        if idx >= MAX_DIFF_LINES || out.len() + line.len() + 1 > MAX_DIFF_BYTES {
+    for (idx, line) in raw.split_terminator('\n').enumerate() {
+        if idx >= max_lines || out.len() + line.len() + 1 > max_bytes {
             truncated = true;
             break;
         }
@@ -271,88 +373,133 @@ fn cap_diff(raw: String) -> (String, bool) {
     (out, truncated)
 }
 
-/// Returns the unified diff for `path` against `main` (or fallback base).
-/// Untracked files are formatted as added lines safely in Rust without spawning `--no-index`.
-pub fn file_diff(dir: &Path, path: &str) -> GitFileDiffInfo {
-    let path = path.trim();
-    if !is_repo(dir) {
-        return GitFileDiffInfo {
-            path: path.to_string(),
-            error: Some("Not a git repository.".into()),
-            ..Default::default()
-        };
+/// The whole text as a hunk: added lines for a new file, context for an unchanged one.
+fn as_hunk(text: &str, added: bool) -> String {
+    let count = text.lines().count();
+    if count == 0 {
+        return String::new();
     }
-    if !valid_rel_path(path) {
-        return GitFileDiffInfo {
-            path: path.to_string(),
-            error: Some("Invalid file path.".into()),
-            ..Default::default()
-        };
-    }
-    let (_, base_commit) = resolve_base_ref(dir);
-    let tracked = !base_commit.is_empty()
-        && run_git(dir, &["ls-files", "--error-unmatch", "--", path]).is_ok();
-    let raw = if tracked {
-        match run_git(
-            dir,
-            &[
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                &base_commit,
-                "--",
-                path,
-            ],
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                return GitFileDiffInfo {
-                    path: path.to_string(),
-                    error: Some(e),
-                    ..Default::default()
-                };
-            }
-        }
+    let (sign, old) = if added {
+        ('+', "0,0".to_string())
     } else {
-        let full = dir.join(path);
-        match std::fs::read(&full) {
-            Ok(bytes) if bytes.contains(&0) => {
-                return GitFileDiffInfo {
-                    path: path.to_string(),
-                    diff: "Binary file (preview unavailable)".into(),
-                    truncated: false,
-                    error: None,
-                };
-            }
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                let mut d = format!(
-                    "--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
-                    text.lines().count()
-                );
-                for line in text.lines() {
-                    d.push('+');
-                    d.push_str(line);
-                    d.push('\n');
-                }
-                d
-            }
-            Err(e) => {
-                return GitFileDiffInfo {
-                    path: path.to_string(),
-                    error: Some(format!("Could not read file: {e}")),
-                    ..Default::default()
-                };
+        (' ', format!("1,{count}"))
+    };
+    let mut out = format!("@@ -{old} +1,{count} @@\n");
+    for line in text.lines() {
+        out.push(sign);
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn diff_of(
+    top: &Path,
+    path: &str,
+    whole: bool,
+    max_bytes: usize,
+) -> Result<(String, bool), String> {
+    let (_, base) = diff_base(top);
+    let change = tracked_changes(top, &base)
+        .into_iter()
+        .find(|f| f.path == path);
+    let file = top.join(path);
+    let read = |added: bool| -> Result<(String, bool), String> {
+        Ok(match read_work_file(&file, max_bytes) {
+            Ok(Content::Text(text, cut)) => (as_hunk(&text, added), cut),
+            Ok(Content::Binary) => ("Binary files differ".into(), false),
+            Ok(Content::Link(target)) => (format!("Symbolic link to {target}"), false),
+            Err(e) => return Err(format!("Could not read file: {e}")),
+        })
+    };
+    let Some(change) = change else {
+        // Not among the changes: a new file that git does not track, or one without changes.
+        let new = untracked_files(top, &[path]).iter().any(|p| p == path);
+        return if new || whole {
+            read(new)
+        } else {
+            Ok((String::new(), false))
+        };
+    };
+    let mut paths = vec![path];
+    paths.extend(change.old_path.as_deref());
+    let context = if whole { "-U1000000" } else { "-U3" };
+    let mut diff = run_diff(top, &[context], &base, &paths)?;
+    // A rename or mode change alone has no hunk, but the whole file should still show.
+    let mut cut = false;
+    if whole && change.status != "D" && !diff.contains("\n@@ ") && !diff.contains("\nBinary ") {
+        let (text, truncated) = read(false)?;
+        diff.push_str(&text);
+        cut = truncated;
+    }
+    Ok((diff, cut))
+}
+
+/// Returns the unified diff for `path` against `main` (or fallback base), with the whole file
+/// as context when `whole`. Untracked files are formatted as added lines in Rust without
+/// spawning `--no-index`.
+pub fn file_diff(dir: &Path, path: &str, whole: bool) -> GitFileDiffInfo {
+    let info = GitFileDiffInfo {
+        path: path.to_string(),
+        whole,
+        ..Default::default()
+    };
+    let fail = |error: String| GitFileDiffInfo {
+        error: Some(error),
+        ..info.clone()
+    };
+    let Some(top) = toplevel(dir).filter(|_| is_repo(dir)) else {
+        return fail("Not a git repository.".into());
+    };
+    if !valid_rel_path(path) || escapes(&top, path) {
+        return fail("Invalid file path.".into());
+    }
+    let (max_lines, max_bytes) = if whole {
+        (MAX_WHOLE_LINES, MAX_WHOLE_BYTES)
+    } else {
+        (MAX_DIFF_LINES, MAX_DIFF_BYTES)
+    };
+    match diff_of(&top, path, whole, max_bytes) {
+        Ok((raw, cut)) => {
+            let (diff, truncated) = cap_diff(raw, max_lines, max_bytes);
+            GitFileDiffInfo {
+                diff,
+                truncated: truncated || cut,
+                ..info
             }
         }
-    };
-    let (diff, truncated) = cap_diff(raw);
-    GitFileDiffInfo {
-        path: path.to_string(),
-        diff,
-        truncated,
-        error: None,
+        Err(e) => fail(e),
     }
+}
+
+/// Whether an existing folder on the way to `path` leads out of the repo through a link.
+fn escapes(top: &Path, path: &str) -> bool {
+    let full = top.join(path);
+    let Some(parent) = full.ancestors().skip(1).find(|p| p.exists()) else {
+        return false;
+    };
+    match (parent.canonicalize(), top.canonicalize()) {
+        (Ok(parent), Ok(top)) => !parent.starts_with(top),
+        _ => true,
+    }
+}
+
+/// The existing file a repo-relative `path` names, links resolved. It must be inside the repo.
+pub fn repo_file(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    let top = toplevel(dir).ok_or("Not a git repository.")?;
+    if !valid_rel_path(path) {
+        return Err("Invalid file path.".into());
+    }
+    let gone = || "The file does not exist any more.".to_string();
+    let file = top.join(path).canonicalize().map_err(|_| gone())?;
+    let top = top.canonicalize().map_err(|_| gone())?;
+    if !file.starts_with(&top) {
+        return Err("The file points outside the repository.".into());
+    }
+    if !file.is_file() {
+        return Err("Not a file.".into());
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -389,7 +536,7 @@ mod tests {
 
         // Invalid branch and traversal rejected.
         assert!(switch_branch(&dir, "-bad").error.is_some());
-        assert!(file_diff(&dir, "../secret").error.is_some());
+        assert!(file_diff(&dir, "../secret", false).error.is_some());
 
         let status = Command::new("git")
             .args(["checkout", "-b", "feat"])
@@ -417,11 +564,11 @@ mod tests {
                 .any(|f| f.path == "new.txt" && f.status == "?")
         );
 
-        let d = file_diff(&dir, "a.txt");
+        let d = file_diff(&dir, "a.txt", false);
         assert!(d.error.is_none());
         assert!(d.diff.contains("-two") && d.diff.contains("+TWO"));
 
-        let u = file_diff(&dir, "new.txt");
+        let u = file_diff(&dir, "new.txt", false);
         assert!(u.error.is_none());
         assert!(u.diff.contains("+hello"));
 
@@ -429,6 +576,119 @@ mod tests {
         assert!(switched.error.is_none());
         assert_eq!(switched.current, "main");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn of<'a>(changes: &'a GitChangesInfo, path: &str) -> &'a GitChangedFile {
+        changes
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("{path} not listed: {:?}", changes.files))
+    }
+
+    #[test]
+    fn renames_deletions_binaries_crlf_and_the_whole_file() {
+        let dir = init_repo();
+        let long: String = (1..=40).map(|i| format!("line {i}\r\n")).collect();
+        std::fs::write(dir.join("långt namn.txt"), &long).unwrap();
+        std::fs::write(dir.join("gone.txt"), "bye\n").unwrap();
+        git(&dir, &["config", "core.autocrlf", "false"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-m", "more"]);
+
+        git(&dir, &["mv", "a.txt", "b.txt"]);
+        git(&dir, &["rm", "-q", "gone.txt"]);
+        std::fs::write(
+            dir.join("långt namn.txt"),
+            long.replace("line 20\r\n", "line twenty\r\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("data.bin"), [1u8, 0, 2]).unwrap();
+        std::fs::write(dir.join("latin1.txt"), [b'c', b'a', b'f', 0xE9, b'\n']).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/new.rs"), "fn a() {}\n").unwrap();
+
+        // Also from a subfolder, paths are relative to the top.
+        let changes = changed_files(&dir.join("sub"));
+        assert_eq!(of(&changes, "b.txt").status, "R");
+        assert_eq!(of(&changes, "b.txt").old_path.as_deref(), Some("a.txt"));
+        assert_eq!(of(&changes, "gone.txt").status, "D");
+        assert_eq!(of(&changes, "gone.txt").deletions, 1);
+        let edited = of(&changes, "långt namn.txt");
+        assert_eq!((edited.additions, edited.deletions), (1, 1));
+        assert_eq!(of(&changes, "sub/new.rs").additions, 1);
+        assert_eq!(of(&changes, "data.bin").additions, 0);
+
+        let part = file_diff(&dir, "långt namn.txt", false);
+        assert!(part.diff.contains("+line twenty"), "{}", part.diff);
+        assert!(!part.diff.contains(" line 1\r\n") && !part.whole);
+        let whole = file_diff(&dir.join("sub"), "långt namn.txt", true);
+        assert!(whole.whole && !whole.truncated);
+        assert!(whole.diff.contains(" line 1\r") && whole.diff.contains(" line 40"));
+
+        // A pure rename has no hunk; the whole file is still shown.
+        assert!(
+            file_diff(&dir, "b.txt", false)
+                .diff
+                .contains("rename from a.txt")
+        );
+        assert!(file_diff(&dir, "b.txt", true).diff.contains(" two"));
+        assert!(file_diff(&dir, "gone.txt", false).diff.contains("-bye"));
+        assert!(file_diff(&dir, "gone.txt", true).error.is_none());
+        assert!(file_diff(&dir, "data.bin", false).diff.contains("Binary"));
+        assert!(
+            file_diff(&dir, "latin1.txt", false)
+                .diff
+                .contains("+caf\u{FFFD}")
+        );
+
+        // Only files inside the repo, and never a pathspec pattern.
+        for bad in ["../secret", "/etc/passwd", "C:secret", ""] {
+            assert!(file_diff(&dir, bad, false).error.is_some(), "{bad}");
+            assert!(repo_file(&dir, bad).is_err(), "{bad}");
+        }
+        assert!(file_diff(&dir, ":(glob)**", false).diff.is_empty());
+        assert!(repo_file(&dir, "gone.txt").is_err());
+        assert!(repo_file(&dir, "sub").is_err());
+        assert!(repo_file(&dir.join("sub"), "b.txt").unwrap().is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_very_large_file_is_cut() {
+        let dir = init_repo();
+        let many: String = (0..MAX_WHOLE_LINES + 10)
+            .map(|i| format!("{i}\n"))
+            .collect();
+        std::fs::write(dir.join("big.txt"), many).unwrap();
+        let part = file_diff(&dir, "big.txt", false);
+        assert!(part.truncated);
+        assert_eq!(part.diff.lines().count(), MAX_DIFF_LINES);
+        assert!(file_diff(&dir, "big.txt", true).truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_repo_without_commits_lists_staged_files() {
+        let dir = std::env::temp_dir().join(format!("sc-git-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("first.txt"), "one\n").unwrap();
+        git(&dir, &["add", "first.txt"]);
+        let changes = changed_files(&dir);
+        assert_eq!(of(&changes, "first.txt").status, "A");
+        assert!(file_diff(&dir, "first.txt", false).diff.contains("+one"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
