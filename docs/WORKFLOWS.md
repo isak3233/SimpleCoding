@@ -1,39 +1,39 @@
-# Workflows och ledarflödet
+# Workflows and the leader flow
 
 ## Workflows
 
-Ett workflow är en kort Markdown-fil som säger hur agenten ska arbeta. Du väljer det per chat i
-listan *Workflow: …* (eller `/workflow <namn>`), och det gäller från nästa meddelande.
+A workflow is a short Markdown file that says how the agent should work. You choose it per chat in
+the *Workflow: …* list (or `/workflow <name>`), and it applies from the next message.
 
-Filerna finns här:
+The files are here:
 
 - `~/.config/simplecoding/workflows/*.md` (Windows: `%USERPROFILE%\.config\simplecoding\workflows`),
-  delas av alla projekt.
-- `<projekt>/.simplecoding/workflows/*.md`, bara för lokala projekt. En projektfil med samma namn
-  ersätter den globala.
+  shared by all projects.
+- `<project>/.simplecoding/workflows/*.md`, only for local projects. A project file with the same name
+  replaces the global one.
 
-De globala filerna synkas mellan datorn och varje VM: när appen ansluter, efter varje ändring och
-när workflow-dialogen öppnas. Det gäller även borttagningar; en ändrad fil vinner över en
-borttagen. Har samma workflow ändrats på båda sidor behålls datorns text under namnet, och VM:ens
-sparas som *Namn (VM-namn)*. Projektens filer synkas inte.
+The global files are synced between the computer and each VM: when the app connects, after every change and
+when the workflow dialog is opened. This also applies to deletions; a changed file wins over a
+deleted one. If the same workflow has been changed on both sides, the computer's text is kept under the name, and the VM's
+is saved as *Name (VM name)*. The projects' files are not synced.
 
-Du skapar, läser, redigerar, tar bort och återställer workflows direkt i desktopappen via
-*Edit workflows…* i chattens workflow-lista eller via *Settings → Workflows → Manage workflows…*
-(knappen *Open folder* i dialogen öppnar mappen på datorn). I redigeringsläget kan du även låta
-standardledaren skriva eller förbättra texten åt dig (*Write with AI* / *Improve with AI*); svaret
-läggs in som ett osparat utkast så att du kan granska innan du sparar. Inbyggda standardfiler
-(`leader.md`, `solo.md`, `second-opinion.md`) kan redigeras och återställas med *Reset to default*.
-Sparade ändringar gäller från nästa meddelande.
+You create, read, edit, delete and reset workflows directly in the desktop app via
+*Edit workflows…* in the chat's workflow list or via *Settings → Workflows → Manage workflows…*
+(the *Open folder* button in the dialog opens the folder on the computer). In edit mode you can also have
+the default leader write or improve the text for you (*Write with AI* / *Improve with AI*); the reply
+is inserted as an unsaved draft so that you can review it before you save. Built-in default files
+(`leader.md`, `solo.md`, `second-opinion.md`) can be edited and reset with *Reset to default*.
+Saved changes apply from the next message.
 
-I mobilappen når du workflows via *Settings → Workflows* (eller via workflow-väljaren i en öppen
-VM-chatt). Där kan du växla mellan VM:en och anslutna datorer för att läsa, skapa, redigera, ta bort
-och AI-skriva globala workflows (AI-generering körs alltid på VM:en). För datorer är redigering
-avstängd som standard och slås på under *Settings → Allow editing workflows from the phone* på
-respektive dator. I ny och öppen VM-chatt väljer du vilket workflow som ska användas, och ändringen
-gäller från nästa meddelande.
+In the mobile app you reach workflows via *Settings → Workflows* (or via the workflow picker in an open
+VM chat). There you can switch between the VM and connected computers to read, create, edit, delete
+and AI-write global workflows (AI generation always runs on the VM). For computers, editing is
+off by default and is turned on under *Settings → Allow editing workflows from the phone* on
+the respective computer. In a new and an open VM chat you choose which workflow to use, and the change
+applies from the next message.
 
-Första raden `# Namn` blir namnet i listan, annars filnamnet. Resten är fri text (max 64 KB).
-Exempel som skapas första gången appen startar: `leader.md`, `solo.md` och `second-opinion.md`.
+The first line `# Name` becomes the name in the list, otherwise the file name. The rest is free text (max 64 KB).
+Examples created the first time the app starts: `leader.md`, `solo.md` and `second-opinion.md`.
 
 ```markdown
 # Leader
@@ -57,73 +57,73 @@ Fixes of a few lines are fine to do yourself. Everything bigger is delegated, ev
 - Keep a short plan in your replies so the user can follow along.
 ```
 
-Ledaren ska alltså i första hand låta andra agenter koda (Codex, sedan Antigravity, sedan
-Claude Sonnet) och bara koda själv när ingen av dem går att använda. En `leader.md` som inte
-ändrats sedan v0.4.x byts automatiskt mot den nya texten när appen startar. Har du ändrat
-filen lämnas den orörd.
+So the leader should primarily have other agents code (Codex, then Antigravity, then
+Claude Sonnet) and only code itself when none of them can be used. A `leader.md` that has not
+been changed since v0.4.x is automatically replaced with the new text when the app starts. If you have changed
+the file, it is left untouched.
 
-Så skickas texten:
+This is how the text is sent:
 
-| Agent | Hur |
+| Agent | How |
 |---|---|
-| Claude Code | `--append-system-prompt` (varje tur, hamnar inte i historiken) |
-| Codex | `-c developer_instructions=…` (varje tur) |
-| Antigravity | före prompten i ett `<instructions>`-block (agy saknar flagga för systemprompt) |
+| Claude Code | `--append-system-prompt` (every turn, does not end up in the history) |
+| Codex | `-c developer_instructions=…` (every turn) |
+| Antigravity | before the prompt in an `<instructions>` block (agy has no flag for a system prompt) |
 
-Appen skickar alltid också en kort instruktion om frågeformatet (se `QUESTION_PROTOCOL` i
-`crates/app/src/workflow.rs`), så att frågor visas som frågeflöde.
+The app also always sends a short instruction about the question format (see `QUESTION_PROTOCOL` in
+`crates/app/src/workflow.rs`), so that questions are shown as a question flow.
 
-## Snabbare byggen i alla projekt
+## Faster builds in all projects
 
-Utan att något ställs in per projekt får alla agenter, även hjälpagenterna:
+Without anything being set up per project, all agents get, helper agents too:
 
-- Regler för billig verifiering (`crates/core/src/build_rules.rs`): `cargo check` under arbetet,
-  tester en gång för ändrade crates, `--release` bara vid behov och `cargo clean` bara när du
-  ber om det. Instruktioner från dig eller projektet går före.
-- `CARGO_PROFILE_DEV_DEBUG=0`, alltså mindre debuginfo. Sätter du variabeln själv gäller ditt
-  värde. Den går före `[profile.dev] debug` i projektets `Cargo.toml`.
-- Delad target-mapp för hjälpagenternas worktrees, en per repo:
-  `~/.cargo/worktree-target/<repo>-<nyckel>`. SimpleCoding skriver
-  `worktrees/<nyckel>/.cargo/config.toml` i sin datamapp och rör inte en befintlig fil.
-  Parallella byggen i samma repo väntar på varandra.
-- Byggcachen rensas aldrig automatiskt, varken av SimpleCoding eller av agenterna. Det gör du
-  själv när du vill.
+- Rules for cheap verification (`crates/core/src/build_rules.rs`): `cargo check` while working,
+  tests once for changed crates, `--release` only when needed and `cargo clean` only when you
+  ask for it. Instructions from you or the project take precedence.
+- `CARGO_PROFILE_DEV_DEBUG=0`, that is, less debuginfo. If you set the variable yourself, your
+  value applies. It takes precedence over `[profile.dev] debug` in the project's `Cargo.toml`.
+- A shared target folder for the helper agents' worktrees, one per repo:
+  `~/.cargo/worktree-target/<repo>-<key>`. SimpleCoding writes
+  `worktrees/<key>/.cargo/config.toml` in its data folder and does not touch an existing file.
+  Parallel builds in the same repo wait for each other.
+- The build cache is never cleared automatically, neither by SimpleCoding nor by the agents. You do that
+  yourself when you want.
 
-Hjälpagenternas modell och effort väljs av ledaren: `delegate_to_*` tar `model` och `effort`.
-Ett workflow kan därför säga t.ex. "låt Codex med effort high skriva koden".
+The helper agents' model and effort are chosen by the leader: `delegate_to_*` takes `model` and `effort`.
+A workflow can therefore say e.g. "have Codex with effort high write the code".
 
-## Hur ledarflödet fungerar i dag (v0.4.1)
+## How the leader flow works today (v0.4.1)
 
-Appen byggdes för att en ledare (t.ex. Claude Opus) ska planera och låta andra agenter göra delar
-av jobbet. Så här går det till i dag:
+The app was built so that a leader (e.g. Claude Opus) plans and has other agents do parts
+of the work. This is how it goes today:
 
-1. **En tur = en process.** När du skickar ett meddelande startar appen ledarens CLI
-   (`claude -p`, `codex exec` eller `agy -p`) i projektmappen, lokalt eller på VM:en via daemonen.
-   Fortsättning sker med leverantörens eget konversations-id (`--resume` och motsvarande).
-2. **Ledaren får delegeringsverktyg.** Appen kopplar sin egen binär som MCP-server
-   (`simplecoding mcp`) till ledaren. Den ger verktygen `delegate_to_claude`,
-   `delegate_to_codex`, `delegate_to_antigravity`, `list_agents` och `get_task_result`.
-3. **Ledaren bestämmer själv när den delegerar.** Utan workflow gör den det bara om du ber om
-   det eller om den själv tycker att det passar. Med workflowet *Leader* uppmanas den att planera,
-   delegera kod till Codex och granska resultatet.
-4. **Hjälpagenten kör som en egen process** med den uppgift ledaren skrev, i projektmappen.
-   Ändrar den filer i ett git-repo får den ett eget worktree på grenen `simplecoding/<id>`,
-   så att flera hjälpagenter inte krockar. Ledaren får sedan slå ihop ändringarna.
-5. **Svar eller task-id.** Verktyget väntar upp till 50 sekunder. Är hjälpagenten inte klar får
-   ledaren ett task-id och kan avsluta sin tur. Hjälpagenten fortsätter, chatten visar
-   *Waiting for helpers* och du kan skriva direkt. När alla är klara, eller så snart en
-   misslyckas, startar en ny tur med resultaten. `get_task_result` hämtar ett resultat tidigare.
-6. **Gränser:** högst 3 hjälpagenter samtidigt, 30 minuter per uppgift, hjälpagenter kan inte
-   delegera vidare, och de får aldrig mer behörighet än chatten (YOLO ärvs, aldrig mer).
-   Stopp dödar ledaren och alla hjälpagenter.
-7. **Du ser allt:** varje delegerad uppgift blir ett kort i chatten, och chatten kan fällas ut i
-   sidopanelen. Klicka på en hjälpagent för att se dess text, verktyg, fel och resultat live.
-   **Summarize** sammanfattar vad ledaren och hjälpagenterna gör.
+1. **One turn = one process.** When you send a message, the app starts the leader's CLI
+   (`claude -p`, `codex exec` or `agy -p`) in the project folder, locally or on the VM through the daemon.
+   Continuation uses the provider's own conversation id (`--resume` and equivalents).
+2. **The leader gets delegation tools.** The app connects its own binary as an MCP server
+   (`simplecoding mcp`) to the leader. It provides the tools `delegate_to_claude`,
+   `delegate_to_codex`, `delegate_to_antigravity`, `list_agents` and `get_task_result`.
+3. **The leader decides for itself when to delegate.** Without a workflow it only does so if you ask
+   for it or if it thinks it is appropriate. With the *Leader* workflow it is told to plan,
+   delegate code to Codex and review the result.
+4. **The helper agent runs as its own process** with the task the leader wrote, in the project folder.
+   If it changes files in a git repo it gets its own worktree on the branch `simplecoding/<id>`,
+   so that several helper agents do not collide. The leader then merges the changes.
+5. **Reply or task id.** The tool waits up to 50 seconds. If the helper agent is not finished,
+   the leader gets a task id and can end its turn. The helper agent continues, the chat shows
+   *Waiting for helpers* and you can write right away. When all are finished, or as soon as one
+   fails, a new turn starts with the results. `get_task_result` fetches a result earlier.
+6. **Limits:** at most 3 helper agents at the same time, 30 minutes per task, helper agents cannot
+   delegate further, and they never get more permission than the chat (YOLO is inherited, never more).
+   Stop kills the leader and all helper agents.
+7. **You see everything:** each delegated task becomes a card in the chat, and the chat can be expanded in
+   the sidebar. Click a helper agent to see its text, tools, errors and result live.
+   **Summarize** summarizes what the leader and the helper agents are doing.
 
-Begränsningar just nu:
+Current limitations:
 
-- Antigravity som *ledare* kan bara delegera efter `agy mcp add simplecoding <sökväg> mcp`.
-- Ledaren väljer hjälpagentens modell; appen har ingen egen regel för det utöver workflowet.
-- Hjälpagentens worktree slås inte ihop automatiskt.
-- Ledaren och hjälpagenterna delar inte kontext. Hjälpagenten vet bara det ledaren skriver i
-  uppgiften.
+- Antigravity as *leader* can only delegate after `agy mcp add simplecoding <path> mcp`.
+- The leader chooses the helper agent's model; the app has no rule of its own for this beyond the workflow.
+- The helper agent's worktree is not merged automatically.
+- The leader and the helper agents do not share context. The helper agent only knows what the leader writes in
+  the task.

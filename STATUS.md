@@ -1,601 +1,601 @@
-# SimpleCoding v0.34.0: borttagbara leverantörer, AI-skärmdumpar, strömmande röst, Auto-default och projektöversikt
+# SimpleCoding v0.34.0: removable providers, AI screenshots, streaming voice, Auto default and project overview
 
-Senast uppdaterad 2026-12-30. (Delegerings-MCP-verktyg saknades i denna session.)
-- **Borttagbara leverantörer (`FIXES.md`):** nytt `disabled_providers` i `sc_core::config::Config`; användare kan ta bort leverantörer de inte använder (t.ex. Codex/Antigravity) i *Settings → Agents* (så att minst en alltid är kvar) och återaktivera dem via `+ Add <Provider>` i samma leverantörsväljare i chattens verktygsrad eller i *Settings*. Avstängda leverantörer hoppas över av `usage`, auto-CLI-uppdatering, `relay::capabilities` och MCP-serverns `list_agents`/`delegate_to_*` (`SIMPLECODING_DISABLED_PROVIDERS`).
-- **AI-skärmdumpar i chatten (`ROADMAP.md`):** `AgentEvent::Image`, `HistoryItem.images`, `BridgeOp::SendImage`, MCP-verktyget `send_image` och automatisk extraktion av lokala Markdown-bildreferenser (`![caption](path)`) på både desktop och daemon (inkl. 16 MB WebSocket-gräns i daemonen). Större klickbara skärmdumpar och fullskärms-lightbox på desktop och mobil, med cachelagrade miniatyrer (`thumb_cache`).
-- **Strömmande röstinmatning (`ROADMAP.md`):** tog bort `Win+H` helt på desktop och byggde in `sherpa-onnx` (`v2.0.4`, statisk länkning utan CMake/Clang) med NVIDIA Parakeet TDT 0.6B v3 INT8 (svenska & engelska, automatisk nedladdning via `curl` + `bzip2-rs`/`tar` första gången). Konstanttids-pipeline (`StreamingSession`) med 100 ms PCM-insamling, adaptiv RMS-VAD, 200 ms pre-roll, 800 ms paus-commit som fortsätter lyssna, 250 ms partial-avkodning och LocalAgreement-fönsterbegränsning vid 10 s. På Android: kontinuerlig `SpeechRecognizer` med `takeVoiceCommitted()` + `takeVoicePartial()` och automatisk omstart efter pauser tills användaren stoppar.
-- **Auto som standardläge (`ROADMAP.md`):** `Session::new` och mobilens `Choice::default()` startar nu nya chattar i `RunMode::Auto`. `RunMode::default()`, okända värden, SQLite-standard och telefon-/godkännandespärrar förblir `Manual`, och hjälpagenter ärver bara `Auto` om föräldern kör i `Auto`.
-- **Startsida med projektöversikt (`ROADMAP.md`):** ny *Projects*-vy (öppnas vid start och via knapp överst i sidopanelen) som listar alla lokala och VM-projekt med öppna/klara punkter och förloppsmätare för `ROADMAP.md` och `FIXES.md`. Klick på ett projekt öppnar dess checklistor direkt med interaktiva checkboxar som sparar och uppdaterar översiktsräknarna omedelbart.
-Testat lokalt på Windows (efter uppdatering av `sc-store::sync::tests::two_computers_end_up_with_the_same_history` för säkerhetsspärren att synkade chattar tvingas till `Manual` och `simplecoding-mobile::compose::tests::a_new_chat_is_local_until_the_first_message_and_remembers_the_choices` för `"Default · Auto"`): `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` (samt omkörd `clippy` för `sc-store` och `simplecoding-mobile`) och workspace-tester: **523 passerade, 8 ignorerade, 5 kända förbefintliga Windows-host-test** (`sc-adapters`: `project::tests::finds_every_file_that_claude_would_load`, `sc-core`: `pairing::tests::qr_size`, `simplecoding-daemon`: `tests::vm_model_catalog`, `simplecoding-mobile`: `folders::tests::hidden_filter_and_git_badge` och `folders::tests::single_child_only`).
-Ej verifierat från CLI: fysisk mikrofon, riktig Android-telefon, riktig VM/SSH-daemon, manuell sida-vid-sida-jämförelse mot Claude-appen för röstinmatning samt riktig nedladdning av 665 MB-modellen över nätet i appen.
-
----
-
-# SimpleCoding v0.33.0: fixes, checkboxar, miniatyrer, live-röst, git-vy, länkar och flera AI-konton
-
-Senast uppdaterad 2026-12-29.
-- **Roadmap & Fixes (desktop & mobil):** rättade `ComputerNotesRead`/`ComputerNotesWrite` i daemonens relay så att datorchattar inte längre fastnar på *Loading…*, lade till offline-/timeout-hantering (10 s) och återanslutning på mobil, samt interaktiva checkboxar (`- [ ]` / `- [x]`) som sparar och synkar direkt.
-- **Kopiering & hjälpagenter:** slog ihop löpande punktlistor med enkel radbrytning i desktop-chatten (`document()`), lade till *Copy list*-knapp i Roadmap/Fixes och kopieringsknapp på mobilbubblor; lade till upptäckt av terminalstartade `claude`/`codex`/`agy`-processer under ledaren (lokalt och i daemonen) samt tydligare `LEADER`-workflow.
-- **Ikoner, drag-and-drop & miniatyrbilder:** flyttade mikrofonknappen in i textfältet med mikrofonikon och bytte bildknappen till ikon (desktop & mobil), lade till drag-and-drop av bildfiler (desktop) samt miniatyrbilder i både inmatningen och skickade meddelanden (desktop & Android).
-- **Live-röstinmatning:** inbyggd `SpeechRecognizer` med `EXTRA_PARTIAL_RESULTS` på Android (`RECORD_AUDIO` + `<queries>`), realtids-PCM-inspelning (`waveIn*`/pipe) med löpande deltranskribering för lokal Whisper/STT på desktop och fördröjd `Win+H`-fokusfix på Windows.
-- **Git-branch & diff-panel:** delad `sc_adapters::git`-modul, branch-väljare i chatten (desktop & mobil) med stöd för lokala, VM- och datorreläade chattar samt hopfällbar högerpanel för ändrade filer och diff mot `main`/`master`/`HEAD` på desktop.
-- **Klickbara länkar & filbadges:** automatisk länkning av webbadresser och klickbara `http`/`https`/`mailto`- och lokala `file://`-länkar på alla `StyledText`-ytor (desktop & mobil); icke-öppningsbara filreferenser visas som fetstilad monospace-badge i stället för döda blå länkar.
-- **Flera AI-prenumerationer & utloggning:** stöd för extra konton per leverantör och target i `Settings → Agents` (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolerad `HOME`/XDG för `agy` med varning för delad OS-nyckelring), *Log out* (`claude auth logout`/`codex logout`/`agy logout`), *Remove* samt dynamisk kontoväljare i chattens verktygsrad.
-Testat med `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` och workspace-tester (samma 5 kända Windows-host-test som i tidigare versioner). Ej verifierat på fysisk Android-telefon, riktig VM eller delad Windows-nyckelring med två Google-konton. På VM:en rekommenderas daemon v0.33.0 för notes-skrivning, git-branch/diff och kontoväxling.
+Last updated 2026-12-30. (Delegation MCP tools were missing in this session.)
+- **Removable providers (`FIXES.md`):** new `disabled_providers` in `sc_core::config::Config`; users can remove providers they do not use (e.g. Codex/Antigravity) in *Settings → Agents* (so that at least one always remains) and re-enable them via `+ Add <Provider>` in the same provider picker in the chat toolbar or in *Settings*. Disabled providers are skipped by `usage`, automatic CLI updating, `relay::capabilities` and the MCP server's `list_agents`/`delegate_to_*` (`SIMPLECODING_DISABLED_PROVIDERS`).
+- **AI screenshots in the chat (`ROADMAP.md`):** `AgentEvent::Image`, `HistoryItem.images`, `BridgeOp::SendImage`, the MCP tool `send_image` and automatic extraction of local Markdown image references (`![caption](path)`) on both desktop and daemon (incl. a 16 MB WebSocket limit in the daemon). Larger clickable screenshots and a full-screen lightbox on desktop and mobile, with cached thumbnails (`thumb_cache`).
+- **Streaming voice input (`ROADMAP.md`):** removed `Win+H` completely on desktop and built in `sherpa-onnx` (`v2.0.4`, static linking without CMake/Clang) with NVIDIA Parakeet TDT 0.6B v3 INT8 (Swedish & English, automatic download via `curl` + `bzip2-rs`/`tar` the first time). Constant-time pipeline (`StreamingSession`) with 100 ms PCM capture, adaptive RMS VAD, 200 ms pre-roll, 800 ms pause commit that keeps listening, 250 ms partial decoding and LocalAgreement window limiting at 10 s. On Android: continuous `SpeechRecognizer` with `takeVoiceCommitted()` + `takeVoicePartial()` and automatic restart after pauses until the user stops.
+- **Auto as default mode (`ROADMAP.md`):** `Session::new` and the mobile `Choice::default()` now start new chats in `RunMode::Auto`. `RunMode::default()`, unknown values, the SQLite default and the phone/approval blocks remain `Manual`, and helper agents only inherit `Auto` if the parent runs in `Auto`.
+- **Start page with project overview (`ROADMAP.md`):** new *Projects* view (opens at startup and via a button at the top of the sidebar) that lists all local and VM projects with open/done items and progress bars for `ROADMAP.md` and `FIXES.md`. Clicking a project opens its checklists directly with interactive checkboxes that save and update the overview counters immediately.
+Tested locally on Windows (after updating `sc-store::sync::tests::two_computers_end_up_with_the_same_history` for the safeguard that synced chats are forced to `Manual` and `simplecoding-mobile::compose::tests::a_new_chat_is_local_until_the_first_message_and_remembers_the_choices` for `"Default · Auto"`): `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` (and a rerun `clippy` for `sc-store` and `simplecoding-mobile`) and workspace tests: **523 passed, 8 ignored, 5 known pre-existing Windows host tests** (`sc-adapters`: `project::tests::finds_every_file_that_claude_would_load`, `sc-core`: `pairing::tests::qr_size`, `simplecoding-daemon`: `tests::vm_model_catalog`, `simplecoding-mobile`: `folders::tests::hidden_filter_and_git_badge` and `folders::tests::single_child_only`).
+Not verified from the CLI: physical microphone, real Android phone, real VM/SSH daemon, manual side-by-side comparison with the Claude app for voice input, and a real download of the 665 MB model over the network in the app.
 
 ---
 
-# SimpleCoding v0.32.1: Android-UUID-feature och Linux-testrättningar
+# SimpleCoding v0.33.0: fixes, checkboxes, thumbnails, live voice, git view, links and multiple AI accounts
 
-Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
-- **Android-bygge:** lade till feature `v5` för `uuid` i `Cargo.toml` så att `sc-core::standalone_project_id` (`Uuid::new_v5`) kompilerar på `aarch64-linux-android` utan hjälp av andra crates feature-unifiering.
-- **Linux/Unix-tester:** kompletterade `images`/`attachments` i `#[cfg(unix)]`-testliteraler i `sc-adapters`, `simplecoding-daemon` och `simplecoding`.
-Testat mot GitHub Actions `CI` och `Release` för alla plattformar inkl. Android APK.
-
----
-
-# SimpleCoding v0.32.0: bilder, röstinmatning, fristående chattar och synkad Roadmap/Fixes
-
-Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
-- **Bilduppladdning (dator & mobil):** välj bilder (`Image`/`Img`) eller klistra in från urklipp (`Paste` på datorn) och skicka upp till 4 bilder per meddelande (även bild-only och i kö) till Claude, Codex (`--image=`) och Antigravity (`--add-dir=`).
-- **Röst-till-text:** `Mic`/`Stop mic`-knapp på datorn (lokal `whisper-cli`/`whisper` eller `SIMPLECODING_STT_CMD`, med Windows `Win+H`-fallback) och `Mic`-knapp i Android-appen via `MediaActivity.java` (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`).
-- **Fristående chattar utanför projekt:** *New chat* bredvid *Add project* på datorn och *General chat (no project)* i mobilen öppnar chattar under *General* (`standalone`) utan projektmapp.
-- **Auto-skapad & auto-synkad `ROADMAP.md`/`FIXES.md`:** skapas automatiskt i vanliga projekt (utan att skriva över befintliga filer) och trevägssynkas mellan dator och VM för matchande projektnamn utan GitHub.
-- **Direktknappar för öppna punkter (dator & mobil):** separata `Roadmap (N)`- och `Fixes (M)`-knappar som som standard visar endast oavslutade (`- [ ]`) punkter, med *Show completed*-växel och *Refresh*.
-Testat med enhetstester, `fmt` och `clippy` (508 tester passerade; 5 kända Windows-host-test). På VM:en rekommenderas daemon v0.32.0 för bildbilagor, `standalone`-mapp och notes-synk.
+Last updated 2026-12-29.
+- **Roadmap & Fixes (desktop & mobile):** fixed `ComputerNotesRead`/`ComputerNotesWrite` in the daemon's relay so that computer chats no longer get stuck on *Loading…*, added offline/timeout handling (10 s) and reconnection on mobile, and interactive checkboxes (`- [ ]` / `- [x]`) that save and sync directly.
+- **Copying & helper agents:** merged continuous bullet lists with single line breaks in the desktop chat (`document()`), added a *Copy list* button in Roadmap/Fixes and a copy button on mobile bubbles; added detection of terminal-started `claude`/`codex`/`agy` processes under the leader (locally and in the daemon) and a clearer `LEADER` workflow.
+- **Icons, drag-and-drop & thumbnails:** moved the microphone button into the text field with a microphone icon and changed the image button to an icon (desktop & mobile), added drag-and-drop of image files (desktop) and thumbnails both in the input and in sent messages (desktop & Android).
+- **Live voice input:** built-in `SpeechRecognizer` with `EXTRA_PARTIAL_RESULTS` on Android (`RECORD_AUDIO` + `<queries>`), real-time PCM recording (`waveIn*`/pipe) with continuous partial transcription for local Whisper/STT on desktop and a delayed `Win+H` focus fix on Windows.
+- **Git branch & diff panel:** shared `sc_adapters::git` module, branch picker in the chat (desktop & mobile) with support for local, VM and computer-relayed chats, and a collapsible right panel for changed files and diff against `main`/`master`/`HEAD` on desktop.
+- **Clickable links & file badges:** automatic linking of web addresses and clickable `http`/`https`/`mailto` and local `file://` links on all `StyledText` surfaces (desktop & mobile); file references that cannot be opened are shown as a bold monospace badge instead of dead blue links.
+- **Multiple AI subscriptions & logout:** support for extra accounts per provider and target in `Settings → Agents` (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolated `HOME`/XDG for `agy` with a warning about the shared OS keyring), *Log out* (`claude auth logout`/`codex logout`/`agy logout`), *Remove* and a dynamic account picker in the chat toolbar.
+Tested with `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and workspace tests (the same 5 known Windows host tests as in earlier versions). Not verified on a physical Android phone, a real VM or a shared Windows keyring with two Google accounts. On the VM, daemon v0.33.0 is recommended for notes writing, git branch/diff and account switching.
 
 ---
 
-# SimpleCoding v0.31.2: Roadmap & Fixes-vy samt normaliserad Antigravity-effort
+# SimpleCoding v0.32.1: Android UUID feature and Linux test fixes
 
-Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
-- **Roadmap & Fixes i datorappen:** ny *Roadmap & Fixes*-knapp bredvid *Summarize* som visar projektets `ROADMAP.md` och `FIXES.md` i flikar (lokalt och över SSH på VM).
-- **Delad modell- och effort-väljare även mot äldre daemon/SQLite:** `Catalog::normalize_antigravity` och `split_agy_choice` delar upp råa `gemini-4-neon-high`-poster (även från äldre VM-daemon `<= v0.30.1` eller sparade i SQLite) i basmodell + separat effort, så `(High)`/`(Medium)` inte längre dyker upp dubbelt eller i modellnamnet.
-- **Polish och skydd:** Effort-väljaren på desktop inaktiveras när vald modell saknar effort-stöd, `apply_phone_settings` rensar inkompatibel effort, `dismiss_plan` rensar väntande datorpush och Antigravity får tydligare instruktioner om att skriva ett kort meddelande före första verktygsanropet och mellan större steg.
-Testat med enhetstester, `fmt` och `clippy`. På VM:en rekommenderas daemon v0.31.2.
-
----
-
-# SimpleCoding v0.31.1: rättad kontextmätare för Antigravity
-
-Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
-- **Antigravity-kontext:** kontextmätaren läser nu det senaste enskilda `agent_response`-stegets `usage` i stället för den ackumulerade summan över hela turen i `result.usage` (som kunde visa t.ex. `23.1M` efter långa körningar).
-- **CI-test för Codex Plan mode:** uppdaterade daemon-testet `create_agent_chat_validates_inputs_and_announces_capability` för att acceptera `Codex` + `RunMode::Plan`.
-Testat med enhetstester. På VM:en krävs daemon v0.31.1 för kontextfixen i VM-chattar.
+Last updated 2026-12-28. Code and review: Antigravity (Orchestrator Neon).
+- **Android build:** added the `v5` feature for `uuid` in `Cargo.toml` so that `sc-core::standalone_project_id` (`Uuid::new_v5`) compiles on `aarch64-linux-android` without help from other crates' feature unification.
+- **Linux/Unix tests:** added `images`/`attachments` in `#[cfg(unix)]` test literals in `sc-adapters`, `simplecoding-daemon` and `simplecoding`.
+Tested against GitHub Actions `CI` and `Release` for all platforms incl. the Android APK.
 
 ---
 
-# SimpleCoding v0.31.0: pushnotiser från datorn, Antigravity-effort och Plan mode överallt
+# SimpleCoding v0.32.0: images, voice input, standalone chats and synced Roadmap/Fixes
 
-Senast uppdaterad 2026-12-28. Kod och granskning: Antigravity (Orchestrator Neon).
-- **Pushnotiser för datorchattar:** datorappen meddelar daemonen när en lokal chatt ber om godkännande, har en plan klar, blir färdig eller misslyckas. Femminutersregeln gäller som för VM-chattar, besvarade frågor skickar ingen notis och ett tryck öppnar datorns chatt i telefonen.
-- **Antigravity modell och effort uppdelade:** `agy models` delas upp i basmodell och effort per modell (t.ex. inget `--effort` för Orchestrator-modeller och `xhigh`/`max` klampas per modell). Inkompatibel effort rensas automatiskt vid modellbyte på dator och mobil.
-- **Plan, Manual och Auto på alla agenter:** Codex stödjer nu också Plan mode (read-only sandbox utan MCP-delegering), precis som Claude och Antigravity.
-- **Antigravity Orchestrator i chatten:** `exit_plan_mode` visas som vanligt chattmeddelande i stället för ett verktygsblock, `update_steps` visas som korta steguppdateringar (`→`, `✓`, `✗`) och huvudchattar ber Antigravity om korta lägesuppdateringar under flerstegsarbete.
-Testat med enhetstester och låtsasagenter. Ej verifierat: riktig VM och riktig Firebase-leverans. På VM:en krävs daemon v0.31.0 för datorpush och den nya modellkatalogen.
-
----
-
-# SimpleCoding v0.30.1: rättningar för hjälpare som överlever ledarens tur
-
-Senast uppdaterad 2026-12-27. Kod: Antigravity. Granskning: Codex, Antigravity och Opus.
-- En hjälpares resultat går inte längre förlorat när användaren skriver i hjälparens chat före rapporten.
-- Att byta ledare, `/clear` och `/compact` på en VM stoppar inte längre hjälparna (`cancel` med `wakeup_only`).
-- En pausad kö i datorappen förblir pausad när en hjälparrapport kommer.
-- Tas en VM-chatt bort från en annan dator stoppas även dess hjälpare.
-- Ingen hjälparrapport startar när automatisk fortsättning gett upp på grund av kvoten.
-- Ledaren visas bara som väntande för hjälpare som faktiskt ska rapportera.
-- VM:en väntar med rapporten även vid frågor och planer från Antigravity.
-Känt men inte rättat: en VM-chatt som arkiveras medan hjälpare kör kan förbli arkiverad i datorappen.
-Ej verifierat: en riktig VM. På VM:en krävs daemon v0.30.1 för rättningarna där.
+Last updated 2026-12-28. Code and review: Antigravity (Orchestrator Neon).
+- **Image upload (computer & mobile):** choose images (`Image`/`Img`) or paste from the clipboard (`Paste` on the computer) and send up to 4 images per message (also image-only and queued) to Claude, Codex (`--image=`) and Antigravity (`--add-dir=`).
+- **Speech-to-text:** `Mic`/`Stop mic` button on the computer (local `whisper-cli`/`whisper` or `SIMPLECODING_STT_CMD`, with Windows `Win+H` fallback) and a `Mic` button in the Android app via `MediaActivity.java` (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`).
+- **Standalone chats outside projects:** *New chat* next to *Add project* on the computer and *General chat (no project)* on mobile open chats under *General* (`standalone`) without a project folder.
+- **Auto-created & auto-synced `ROADMAP.md`/`FIXES.md`:** created automatically in ordinary projects (without overwriting existing files) and three-way synced between computer and VM for matching project names without GitHub.
+- **Direct buttons for open items (computer & mobile):** separate `Roadmap (N)` and `Fixes (M)` buttons that by default show only unfinished (`- [ ]`) items, with a *Show completed* toggle and *Refresh*.
+Tested with unit tests, `fmt` and `clippy` (508 tests passed; 5 known Windows host tests). On the VM, daemon v0.32.0 is recommended for image attachments, the `standalone` folder and notes sync.
 
 ---
 
-# SimpleCoding v0.30.0: hjälpare som överlever ledarens tur och agenter som skapar chattar
+# SimpleCoding v0.31.2: Roadmap & Fixes view and normalized Antigravity effort
 
-Senast uppdaterad 2026-12-27. Kod: Codex och Antigravity. Planering, granskning och sammanslagning: Opus.
-- **Hjälpare fortsätter när ledarens tur är slut.** Chatten visas som väntande (violett) och du kan skriva till ledaren
-  under tiden. Resultaten kommer i en ny automatisk tur när alla är klara, eller när en hjälpare misslyckas. Stop på en
-  väntande chatt stoppar hjälparna. Stängs appen avbryts lokala hjälpare, och ledaren får veta det efteråt.
-- **Agenter kan skapa chattar i andra projekt** (`list_projects`, `create_chat`), även på en ansluten VM. En skapad chatt
-  får aldrig Full access eller friare körläge än den som skapade den, högst tre per tur, och kan inte skapa fler.
-  Chatten visar *Created by ...* under titeln.
-- På en VM stoppas chattens hjälpare också när man avbryter enbart en väckning.
-Testat med låtsasagenter. Ej verifierat: riktiga agenter och en riktig VM. Ingen oberoende granskning av hela ändringen
-är gjord. På VM:en krävs daemon v0.30.0.
+Last updated 2026-12-28. Code and review: Antigravity (Orchestrator Neon).
+- **Roadmap & Fixes in the desktop app:** new *Roadmap & Fixes* button next to *Summarize* that shows the project's `ROADMAP.md` and `FIXES.md` in tabs (locally and over SSH on a VM).
+- **Shared model and effort picker also against an older daemon/SQLite:** `Catalog::normalize_antigravity` and `split_agy_choice` split raw `gemini-4-neon-high` entries (also from an older VM daemon `<= v0.30.1` or saved in SQLite) into base model + separate effort, so `(High)`/`(Medium)` no longer show up twice or in the model name.
+- **Polish and safeguards:** the effort picker on desktop is disabled when the selected model has no effort support, `apply_phone_settings` clears incompatible effort, `dismiss_plan` clears pending computer push and Antigravity gets clearer instructions to write a short message before the first tool call and between major steps.
+Tested with unit tests, `fmt` and `clippy`. On the VM, daemon v0.31.2 is recommended.
 
 ---
 
-# SimpleCoding v0.29.0: skarpare text, egen fönsterram och hopfällbara projekt
+# SimpleCoding v0.31.1: fixed context gauge for Antigravity
 
-Senast uppdaterad 2026-12-27. Kod: Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
-- **Skarpare text på Windows:** samma sorts kantutjämning som ClearType, efter Windows egna inställningar. Ligger i en ändrad
-  kopia av Slints renderare, se [vendor/README.md](vendor/README.md). Slint måste ligga kvar på 1.19.1 tills kopian uppdateras.
-  Windowsappen ritar därför med processorn i stället för grafikkortet (`SLINT_BACKEND=winit-femtovg` ger det gamla sättet).
-- Datorappen minns hopfällda projekt och tar bort egna oanvända nya chattar när de lämnas.
-- **Egen fönsterram på Windows** (Linux och macOS behåller systemets). Maximera, återställ och minimera är provade i ett riktigt
-  fönster. Dragning och storleksändring med musen är inte provade än.
+Last updated 2026-12-28. Code and review: Antigravity (Orchestrator Neon).
+- **Antigravity context:** the context gauge now reads the `usage` of the latest single `agent_response` step instead of the accumulated sum over the whole turn in `result.usage` (which could show e.g. `23.1M` after long runs).
+- **CI test for Codex Plan mode:** updated the daemon test `create_agent_chat_validates_inputs_and_announces_capability` to accept `Codex` + `RunMode::Plan`.
+Tested with unit tests. On the VM, daemon v0.31.1 is required for the context fix in VM chats.
 
 ---
 
-# SimpleCoding v0.28.0: fortsätt när kvoten är tillbaka och automatiska uppdateringar
+# SimpleCoding v0.31.0: push notifications from the computer, Antigravity effort and Plan mode everywhere
 
-Senast uppdaterad 2026-12-26. Kod: Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
-- **Continue when usage resets:** val per chatt (under inmatningsfältet, `/continue` och i telefonen). Stoppas chatten av
-  kvoten skickas "continue" en minut efter återställningen. Av från början; nya chattar tar över det senaste valet.
-  Claudes text "You've hit your 5-hour limit" känns nu igen. Det var därför chattarna aldrig fortsatte.
-- **Uppdatera VM:en från telefonen** eller från *Edit VM*. VM:en väntar tills chattarna är klara, kontrollerar SHA-256
-  och går tillbaka till den gamla versionen om den nya inte håller sig igång.
-- **Automatiska uppdateringar** av VM:en och datorappen, var för sig. Båda är av från början.
-Testat med låtsastjänster. Ej verifierat: en riktig uppdatering av en VM eller av datorappen, och en fortsättning efter
-ett riktigt kvotstopp. VM:en måste uppdateras en gång från datorn till daemon v0.28.0. Android kräver fortfarande
-att du godkänner installationen av appen.
+Last updated 2026-12-28. Code and review: Antigravity (Orchestrator Neon).
+- **Push notifications for computer chats:** the desktop app notifies the daemon when a local chat asks for approval, has a plan ready, finishes or fails. The five-minute rule applies as for VM chats, answered questions send no notification and a tap opens the computer's chat on the phone.
+- **Antigravity model and effort split:** `agy models` is split into base model and effort per model (e.g. no `--effort` for Orchestrator models and `xhigh`/`max` are clamped per model). Incompatible effort is cleared automatically on model change on computer and mobile.
+- **Plan, Manual and Auto on all agents:** Codex now also supports Plan mode (read-only sandbox without MCP delegation), just like Claude and Antigravity.
+- **Antigravity Orchestrator in the chat:** `exit_plan_mode` is shown as an ordinary chat message instead of a tool block, `update_steps` is shown as short step updates (`→`, `✓`, `✗`) and main chats ask Antigravity for short progress updates during multi-step work.
+Tested with unit tests and fake agents. Not verified: real VM and real Firebase delivery. On the VM, daemon v0.31.0 is required for computer push and the new model catalog.
 
 ---
 
-# SimpleCoding v0.27.0: chattar pratar med varandra, snabbare Usage och riktig kopiering
+# SimpleCoding v0.30.1: fixes for helpers that outlive the leader's turn
 
-Senast uppdaterad 2026-12-26. Kod: Antigravity, Codex och Claude Sonnet. Planering, granskning och sammanslagning: Opus.
-- **Chatt till chatt:** `list_chats`, `read_chat` och `send_to_chat` mellan lokala chattar och VM-chattar. En chatt utan
-  Full access når aldrig en chatt med Full access, inte heller via kön.
-- **Usage:** Claude och Codex läses från leverantörernas API:er (0,3–0,5 s på datorn, cirka 1 s på VM:en). CLI:erna är
-  reservväg. Antigravity går via `agy usage`, eftersom Google nekar andra klienter.
-- **Projektlistan** har rubriken *Local* och en per VM i stället för VM-namn på varje projekt.
-- **Kopiering** över radbrytningar, listor och kod, och kopieringsikoner. Markeringen stannar vid tabeller.
-- **Kontextmätaren** nollställs när chatten byter CLI. Fönstret ritas inte om hela tiden medan en chatt kör.
-Usage är provat mot riktiga konton på Windows och en riktig VM. Ej verifierat: chatt till chatt med riktiga agenter och
-en riktig VM. På VM:en krävs daemon v0.27.0.
-
----
-
-# SimpleCoding v0.26.0: krysset stoppar inte lokala agenter
-
-Senast uppdaterad 2026-12-25. Kod: Antigravity. Granskning: Claude Sonnet och Opus.
-- **Krysset** gömmer fönstret medan lokala agenter arbetar. Appen avslutas själv cirka 5 sekunder efter att allt är
-  klart. Köade meddelanden och väntande `resume_later` räknas som arbete, men inte VM-körningar eller Remote Control.
-- **En instans per datamapp:** en ny start visar det gömda fönstret i stället för att öppna en andra app.
-Provat med riktigt fönster på Windows och Linux (låtsasagent). Ej verifierat: notisen, tray-menyn och macOS, där
-ett klick i Dock inte visar ett gömt fönster.
+Last updated 2026-12-27. Code: Antigravity. Review: Codex, Antigravity and Opus.
+- A helper's result is no longer lost when the user writes in the helper's chat before the report.
+- Changing leader, `/clear` and `/compact` on a VM no longer stop the helpers (`cancel` with `wakeup_only`).
+- A paused queue in the desktop app stays paused when a helper report arrives.
+- If a VM chat is deleted from another computer, its helpers are stopped too.
+- No helper report starts when automatic continuation has given up because of the quota.
+- The leader is only shown as waiting for helpers that are actually going to report.
+- The VM also holds back the report for questions and plans from Antigravity.
+Known but not fixed: a VM chat that is archived while helpers are running can stay archived in the desktop app.
+Not verified: a real VM. On the VM, daemon v0.30.1 is required for the fixes there.
 
 ---
 
-# SimpleCoding v0.25.0: ledaren ser kvoten och fortsätter efter återställningen
+# SimpleCoding v0.30.0: helpers that outlive the leader's turn and agents that create chats
 
-Senast uppdaterad 2026-12-25. Kod: Antigravity. Granskning: Claude Sonnet och Opus.
-- **Kvot:** `list_agents` visar använd kvot, återställningstid och inloggning, och vilken rad som är ledaren.
-- **`resume_later`:** ledaren sparar tid och överlämning, och daemonen eller appen startar en ny tur i chatten då.
-  Meddelande, Stop, `/clear` och ledarbyte avbokar. En tur från telefonen får inte fler rättigheter när den väcks.
-- **Skyddsnät:** tar kvoten slut fortsätter chatten en minut efter återställningen, högst tre gånger i rad.
-- **Leader-texten** använder verktygen. En egen ändrad `leader.md` skrivs aldrig över.
-`list_agents` är provad mot riktiga konton. Ej verifierat: en riktig väntan över flera timmar. På VM:en krävs
-daemon v0.25.0. En lokal chatt väcks bara när appen är igång.
-
----
-
-# SimpleCoding v0.24.0: svar under arbetet och en sidoagent som svarar själv
-
-Senast uppdaterad 2026-12-25. Kod, granskning och sammanslagning: Opus.
-- **Frågor under arbetet:** Claude svarar kort direkt och ger detaljerna i slutrapporten. Längre text mellan två
-  verktygsanrop visas nu i chatten; förut försvann den.
-- **Sidoagenten** ser den senaste delen av konversationen, läser kod och git-historik och svarar själv. Bara det
-  användaren vill ha gjort skickas till huvudagenten.
-Provat mot riktiga Claude utanför appen. Ej verifierat: i appen och på telefon. På VM:en krävs daemon v0.24.0.
+Last updated 2026-12-27. Code: Codex and Antigravity. Planning, review and merging: Opus.
+- **Helpers continue when the leader's turn is over.** The chat is shown as waiting (violet) and you can write to the leader
+  in the meantime. The results arrive in a new automatic turn when all are finished, or when a helper fails. Stop on a
+  waiting chat stops the helpers. If the app is closed, local helpers are cancelled, and the leader is told afterwards.
+- **Agents can create chats in other projects** (`list_projects`, `create_chat`), also on a connected VM. A created chat
+  never gets Full access or a freer run mode than the one that created it, at most three per turn, and cannot create more.
+  The chat shows *Created by ...* under the title.
+- On a VM the chat's helpers are also stopped when you cancel only a wake-up.
+Tested with fake agents. Not verified: real agents and a real VM. No independent review of the whole change
+has been done. On the VM, daemon v0.30.0 is required.
 
 ---
 
-# SimpleCoding v0.23.0: CLI:erna uppdateras själva och tydligare sidolist
+# SimpleCoding v0.29.0: sharper text, own window frame and collapsible projects
 
-Senast uppdaterad 2026-12-25. Kod, granskning och sammanslagning: Opus.
-- **CLI:er:** appen och daemonen uppdaterar Claude, Codex och Antigravity strax efter start och var sjätte timme, när
-  ingen agent kör. **Settings → Agents → Update** gör det direkt.
-- **Sidolisten:** chattar är indragna under sitt projekt, och projektnamnet går före VM-namnet när det är trångt.
-- **Frågerutan** kan fällas ihop och upp.
-Ej verifierat: uppdatering med riktiga CLI:er och på Windows. På VM:en krävs daemon v0.23.0.
-
----
-
-# SimpleCoding v0.22.0: pushnotiser på mobilen och datorns chattar per projekt
-
-Senast uppdaterad 2026-12-25. Kod: Claude Sonnet. Planering, granskning och sammanslagning: Opus.
-- **Pushnotiser** på Android via Firebase, även när appen är stängd. Kräver ett eget Firebase-projekt, se `docs/PUSH.md`.
-- **Används datorn** hålls mobilens notiser inne. Efter 5 minuter utan aktivitet skickas de, även det som hände under tiden.
-- **Mobilen:** en dators chattar grupperas per projekt under datorns namn.
-- **Android** byggs med Gradle i stället för cargo-apk.
-Ej verifierat: riktig leverans via Firebase, riktig telefon och inaktivitet på macOS. Pushnotiser kräver daemon v0.22.0.
+Last updated 2026-12-27. Code: Codex and Claude Sonnet. Planning, review and merging: Opus.
+- **Sharper text on Windows:** the same kind of antialiasing as ClearType, following Windows' own settings. It is in a modified
+  copy of Slint's renderer, see [vendor/README.md](vendor/README.md). Slint must stay at 1.19.1 until the copy is updated.
+  The Windows app therefore draws with the processor instead of the graphics card (`SLINT_BACKEND=winit-femtovg` gives the old way).
+- The desktop app remembers collapsed projects and removes its own unused new chats when they are left.
+- **Own window frame on Windows** (Linux and macOS keep the system's). Maximize, restore and minimize have been tried in a real
+  window. Dragging and resizing with the mouse have not been tried yet.
 
 ---
 
-# SimpleCoding v0.21.0: Usage visas direkt och workflows synkas med VM:en
+# SimpleCoding v0.28.0: continue when the quota is back and automatic updates
 
-Senast uppdaterad 2026-12-24. Kod: Claude Sonnet. Planering, granskning och sammanslagning: Opus.
-- **Usage** visar sparade värden direkt på datorn och mobilen, och varje agent uppdateras när den är klar. Agenter som
-  lästs den senaste minuten hoppas över; *Refresh* kontrollerar alltid alla.
-- **Workflows:** datorns globala workflows synkas åt båda hållen med varje VM, även borttagningar. Vid konflikt behålls båda.
-Ej verifierat: riktig telefon och riktig VM. Snabbare Usage på mobilen kräver daemon v0.21.0, workflow-synken v0.18.0.
-
----
-
-# SimpleCoding v0.20.0: körlägen, notiser, kö mellan stegen och hjälpagenter som chattar
-
-Senast uppdaterad 2026-12-24. Kod: Claude Sonnet och Antigravity. Planering, granskning och sammanslagning: Opus.
-- **Skrivfältet** på datorn får rullist när texten blir lång. Chattexten kan zoomas (Ctrl/Cmd och +, -, 0 eller scrollhjul).
-- **Lägen:** Manual, Plan och Auto per chat. En klar plan visas som ett kort och godkänns där. Codex saknar Plan.
-- **Notiser** när agenten ber om lov, när en plan är klar och när en körning är klar. Varje sort kan stängas av.
-- **Modell och effort** visas exakt i stället för "Default".
-- **Kön** sparas på VM:en och Claude får meddelandena mellan två arbetssteg. Byten av modell eller Full access gäller även kön.
-- **Hjälpagenter** öppnas som vanliga chattar på datorn och mobilen. En hjälpare får aldrig fler rättigheter än sin huvudchatt
-  när telefonen styr en dator.
-- **Radera** på datorn och mobilen, med fråga först men inte igen inom fem sekunder. Raderade chattar kommer inte tillbaka.
-- **Mobilen:** *New chat* öppnar en tom chatt direkt, och inställningarna ändras i chatten. Mindre infotext överallt.
-- **CI:** grenar `ci/**` testas på GitHub Actions (ca 5 minuter).
-Ej verifierat: riktig telefon och riktiga notiser på Windows/macOS. Kräver daemon v0.20.0.
+Last updated 2026-12-26. Code: Codex and Claude Sonnet. Planning, review and merging: Opus.
+- **Continue when usage resets:** a per-chat option (below the input field, `/continue` and on the phone). If the chat is stopped by
+  the quota, "continue" is sent one minute after the reset. Off to begin with; new chats take over the latest choice.
+  Claude's text "You've hit your 5-hour limit" is now recognized again. That was why the chats never continued.
+- **Update the VM from the phone** or from *Edit VM*. The VM waits until the chats are finished, checks SHA-256
+  and goes back to the old version if the new one does not stay running.
+- **Automatic updates** of the VM and the desktop app, each separately. Both are off to begin with.
+Tested with fake services. Not verified: a real update of a VM or of the desktop app, and a continuation after
+a real quota stop. The VM has to be updated once from the computer to daemon v0.28.0. Android still requires
+you to approve the installation of the app.
 
 ---
 
-# SimpleCoding v0.19.1: hjälpagenter bara i projektlistan, och ingen fastnar som "running"
+# SimpleCoding v0.27.0: chats talk to each other, faster Usage and proper copying
 
-Senast uppdaterad 2026-12-23. Kod: Antigravity och Claude Sonnet. Planering och granskning: Opus.
-- **Fastnade hjälpagenter:** daemonen markerar kvarglömda hjälpare som avbrutna när huvudagenten avslutas och när tjänsten
-  startar. Datorn gör samma sak för lokala chattar vid start. En sen loggrad kan inte väcka en avslutad hjälpare.
-- **Projektlistan:** *In progress* och *Done* är borttagna ur chatten på datorn och mobilen. På mobilen fälls hjälparna ut
-  under sin chatt i listan ("1 running · 2 done"), och knappen *Helpers* är borta.
-- **Mobilen:** kvotraden klipps inte, hjälparnas rubriker visas utan markdown-tecken, och historiken tappas inte om nya
-  händelser kommer före uppspelningen. Loggar för klara hjälpare sparas inte i synkcachen.
-Ej verifierat: riktig telefon. Kräver daemon v0.19.1 för antalet hjälpare i mobilens lista.
-
----
-
-# SimpleCoding v0.19.0: kvot direkt från agenterna, riktiga tabeller och lugnare chattvy
-
-Senast uppdaterad 2026-12-22. Kod: Antigravity. Planering, granskning och sammanslagning: Opus.
-- **Usage direkt:** Refresh frågar alla tre CLI:erna utan att förbruka kvot, på datorn, mot VM:en och på mobilen: Claude med
-  `/usage`, Codex med `app-server` (sessionsfilerna som reserv, med rätt ålder) och agy med `usage --json`. *Check Claude* är
-  borttagen. Fel visas per agent och senast kända värden ligger kvar.
-- **Tabeller:** Markdown-tabeller och ritade tabeller visas som riktiga tabeller, och kod använder systemets typsnitt med
-  fast bredd.
-- **Godkännanden** syns på verktygsraden i stället för som ett kort som ligger kvar.
-- **Hjälpagenter** i chatten är hopfällda från början, och chatten behåller sin plats när de uppdateras.
-- **Tokenbyte:** texten säger tydligt att det stoppar alla agenter på VM:en.
-Ej verifierat: riktig telefon och SSH från en riktig dator. Kräver daemon v0.19.0 för direkt usage på mobilen.
+Last updated 2026-12-26. Code: Antigravity, Codex and Claude Sonnet. Planning, review and merging: Opus.
+- **Chat to chat:** `list_chats`, `read_chat` and `send_to_chat` between local chats and VM chats. A chat without
+  Full access never reaches a chat with Full access, not through the queue either.
+- **Usage:** Claude and Codex are read from the providers' APIs (0.3–0.5 s on the computer, about 1 s on the VM). The CLIs are
+  the fallback. Antigravity goes through `agy usage`, since Google rejects other clients.
+- **The project list** has the heading *Local* and one per VM instead of the VM name on every project.
+- **Copying** across line breaks, lists and code, and copy icons. The selection stops at tables.
+- **The context gauge** is reset when the chat changes CLI. The window is not redrawn all the time while a chat is running.
+Usage has been tried against real accounts on Windows and a real VM. Not verified: chat to chat with real agents and
+a real VM. On the VM, daemon v0.27.0 is required.
 
 ---
 
-# SimpleCoding v0.18.0: arkivera från mobilen, tydliga knappar och workflows i appen
+# SimpleCoding v0.26.0: the close button does not stop local agents
 
-Senast uppdaterad 2026-12-22. Kod: Antigravity (arkivering, knappar, workflows på mobilen och datorn), Claude Sonnet
-(byggfixar). Codex hade slut på kvot. Planering, granskning och sammanslagning: Opus.
-- **Arkivera på mobilen:** daemonen sparar `archived` för VM-chattar (ny begäran `archive`), datorn skickar sina
-  arkiveringar till VM:en och reläet visar datorns arkiverade chattar med flagga. Telefonen döljer arkiverade chattar under
-  *Archived (N)*, arkiverar med en knapp i chatten eller långt tryck i listan, och har Undo. Att skicka i en arkiverad
-  VM-chatt plockar fram den igen. Arkivering och avarkivering synkas åt båda hållen; senaste ändringen vinner (`archived_at`).
-- **Knappar:** tydligt tryckläge på mobilens knappar; Refresh, Send, Summarize, Start chat m.fl. visar spinner tills svaret
-  kommer, och en toast talar om resultatet (*Updated*, *Refresh failed: no reply*).
-- **Workflows i appen:** datorn har en Workflows-dialog (Settings eller *Edit workflows…*): läs, skapa, redigera, ta bort,
-  *Reset to default*, *Write/Improve with AI* (dold engångskörning med standardledaren, resultatet blir ett osparat utkast).
-  Telefonen har samma sak för VM:ens workflows och datorns globala (ändring kräver *Allow editing workflows from the phone*
-  på datorn, av som standard). VM-chattar på telefonen väljer workflow i stället för Leader-reglaget. Gemensam logik i
+Last updated 2026-12-25. Code: Antigravity. Review: Claude Sonnet and Opus.
+- **The close button** hides the window while local agents are working. The app quits by itself about 5 seconds after everything is
+  done. Queued messages and pending `resume_later` count as work, but not VM runs or Remote Control.
+- **One instance per data folder:** a new start shows the hidden window instead of opening a second app.
+Tried with a real window on Windows and Linux (fake agent). Not verified: the notification, the tray menu and macOS, where
+a click in the Dock does not show a hidden window.
+
+---
+
+# SimpleCoding v0.25.0: the leader sees the quota and continues after the reset
+
+Last updated 2026-12-25. Code: Antigravity. Review: Claude Sonnet and Opus.
+- **Quota:** `list_agents` shows used quota, reset time and login, and which row is the leader.
+- **`resume_later`:** the leader saves a time and a handover, and the daemon or the app starts a new turn in the chat then.
+  A message, Stop, `/clear` and a leader change cancel it. A turn from the phone does not get more rights when it is woken.
+- **Safety net:** if the quota runs out, the chat continues one minute after the reset, at most three times in a row.
+- **The Leader text** uses the tools. A `leader.md` you have changed yourself is never overwritten.
+`list_agents` has been tried against real accounts. Not verified: a real wait over several hours. On the VM,
+daemon v0.25.0 is required. A local chat is only woken when the app is running.
+
+---
+
+# SimpleCoding v0.24.0: answers during the work and a side agent that answers itself
+
+Last updated 2026-12-25. Code, review and merging: Opus.
+- **Questions during the work:** Claude answers briefly right away and gives the details in the final report. Longer text between two
+  tool calls is now shown in the chat; before, it disappeared.
+- **The side agent** sees the latest part of the conversation, reads code and git history and answers itself. Only what
+  the user wants done is sent to the main agent.
+Tried against real Claude outside the app. Not verified: in the app and on a phone. On the VM, daemon v0.24.0 is required.
+
+---
+
+# SimpleCoding v0.23.0: the CLIs update themselves and a clearer sidebar
+
+Last updated 2026-12-25. Code, review and merging: Opus.
+- **CLIs:** the app and the daemon update Claude, Codex and Antigravity shortly after startup and every six hours, when
+  no agent is running. **Settings → Agents → Update** does it right away.
+- **The sidebar:** chats are indented under their project, and the project name takes priority over the VM name when space is tight.
+- **The question box** can be collapsed and expanded.
+Not verified: updating with real CLIs and on Windows. On the VM, daemon v0.23.0 is required.
+
+---
+
+# SimpleCoding v0.22.0: push notifications on mobile and the computer's chats per project
+
+Last updated 2026-12-25. Code: Claude Sonnet. Planning, review and merging: Opus.
+- **Push notifications** on Android via Firebase, even when the app is closed. Requires your own Firebase project, see `docs/PUSH.md`.
+- **If the computer is in use**, the mobile notifications are held back. After 5 minutes without activity they are sent, including what happened in the meantime.
+- **Mobile:** a computer's chats are grouped per project under the computer's name.
+- **Android** is built with Gradle instead of cargo-apk.
+Not verified: real delivery via Firebase, a real phone and inactivity on macOS. Push notifications require daemon v0.22.0.
+
+---
+
+# SimpleCoding v0.21.0: Usage shown immediately and workflows synced with the VM
+
+Last updated 2026-12-24. Code: Claude Sonnet. Planning, review and merging: Opus.
+- **Usage** shows saved values immediately on computer and mobile, and each agent is updated when it is done. Agents that
+  were read in the last minute are skipped; *Refresh* always checks all of them.
+- **Workflows:** the computer's global workflows are synced both ways with every VM, deletions too. On conflict both are kept.
+Not verified: real phone and real VM. Faster Usage on mobile requires daemon v0.21.0, workflow sync v0.18.0.
+
+---
+
+# SimpleCoding v0.20.0: run modes, notifications, queue between steps and helper agents as chats
+
+Last updated 2026-12-24. Code: Claude Sonnet and Antigravity. Planning, review and merging: Opus.
+- **The input field** on the computer gets a scrollbar when the text gets long. The chat text can be zoomed (Ctrl/Cmd and +, -, 0 or scroll wheel).
+- **Modes:** Manual, Plan and Auto per chat. A finished plan is shown as a card and approved there. Codex has no Plan.
+- **Notifications** when the agent asks for permission, when a plan is ready and when a run is finished. Each kind can be turned off.
+- **Model and effort** are shown exactly instead of "Default".
+- **The queue** is saved on the VM and Claude gets the messages between two steps. Changes of model or Full access also apply to the queue.
+- **Helper agents** open as ordinary chats on computer and mobile. A helper never gets more rights than its main chat
+  when the phone controls a computer.
+- **Delete** on computer and mobile, with a question first but not again within five seconds. Deleted chats do not come back.
+- **Mobile:** *New chat* opens an empty chat right away, and the settings are changed in the chat. Less info text everywhere.
+- **CI:** `ci/**` branches are tested on GitHub Actions (about 5 minutes).
+Not verified: real phone and real notifications on Windows/macOS. Requires daemon v0.20.0.
+
+---
+
+# SimpleCoding v0.19.1: helper agents only in the project list, and none gets stuck as "running"
+
+Last updated 2026-12-23. Code: Antigravity and Claude Sonnet. Planning and review: Opus.
+- **Stuck helper agents:** the daemon marks left-behind helpers as cancelled when the main agent ends and when the service
+  starts. The computer does the same for local chats at startup. A late log line cannot wake a finished helper.
+- **The project list:** *In progress* and *Done* have been removed from the chat on computer and mobile. On mobile the helpers expand
+  under their chat in the list ("1 running · 2 done"), and the *Helpers* button is gone.
+- **Mobile:** the quota row is not clipped, the helpers' headings are shown without markdown characters, and the history is not lost if new
+  events arrive before the replay. Logs for finished helpers are not saved in the sync cache.
+Not verified: real phone. Requires daemon v0.19.1 for the number of helpers in the mobile list.
+
+---
+
+# SimpleCoding v0.19.0: quota straight from the agents, real tables and a calmer chat view
+
+Last updated 2026-12-22. Code: Antigravity. Planning, review and merging: Opus.
+- **Usage directly:** Refresh asks all three CLIs without using up quota, on the computer, against the VM and on mobile: Claude with
+  `/usage`, Codex with `app-server` (the session files as fallback, with the correct age) and agy with `usage --json`. *Check Claude* has
+  been removed. Errors are shown per agent and the last known values remain.
+- **Tables:** Markdown tables and drawn tables are shown as real tables, and code uses the system's fixed-width
+  font.
+- **Approvals** are shown on the tool row instead of as a card that stays around.
+- **Helper agents** in the chat are collapsed from the start, and the chat keeps its position when they update.
+- **Token change:** the text says clearly that it stops all agents on the VM.
+Not verified: real phone and SSH from a real computer. Requires daemon v0.19.0 for direct usage on mobile.
+
+---
+
+# SimpleCoding v0.18.0: archive from mobile, clear buttons and workflows in the app
+
+Last updated 2026-12-22. Code: Antigravity (archiving, buttons, workflows on mobile and computer), Claude Sonnet
+(build fixes). Codex was out of quota. Planning, review and merging: Opus.
+- **Archive on mobile:** the daemon saves `archived` for VM chats (new request `archive`), the computer sends its
+  archivings to the VM and the relay shows the computer's archived chats with a flag. The phone hides archived chats under
+  *Archived (N)*, archives with a button in the chat or a long press in the list, and has Undo. Sending in an archived
+  VM chat brings it back. Archiving and unarchiving are synced both ways; the latest change wins (`archived_at`).
+- **Buttons:** clear pressed state on the mobile buttons; Refresh, Send, Summarize, Start chat and others show a spinner until the answer
+  arrives, and a toast reports the result (*Updated*, *Refresh failed: no reply*).
+- **Workflows in the app:** the computer has a Workflows dialog (Settings or *Edit workflows…*): read, create, edit, delete,
+  *Reset to default*, *Write/Improve with AI* (hidden one-off run with the default leader, the result becomes an unsaved draft).
+  The phone has the same for the VM's workflows and the computer's global ones (changing requires *Allow editing workflows from the phone*
+  on the computer, off by default). VM chats on the phone choose a workflow instead of the Leader toggle. Shared logic in
   `sc_core::workflows`.
-Verifierat lokalt på Windows: fmt, clippy, workspace-tester (utom 5 tester som bara faller på Windows), skärmdumpar.
-Ej verifierat: riktig telefon, riktig VM, Linux-tester (CI). Kräver daemon v0.18.0 för arkivering och workflows på VM:en.
+Verified locally on Windows: fmt, clippy, workspace tests (except 5 tests that only fail on Windows), screenshots.
+Not verified: real phone, real VM, Linux tests (CI). Requires daemon v0.18.0 for archiving and workflows on the VM.
 
 ---
 
-# SimpleCoding v0.17.0: grupperade hjälpagenter och växande sidoagentfält
+# SimpleCoding v0.17.0: grouped helper agents and a growing side agent field
 
-- Hjälpagenterna under en chatt delas i *In progress* (utfälld) och *Done* (hopfälld, även misslyckade och avbrutna),
-  i datorns sidopanel och chatt samt i mobilens chatt och *Helpers*-lista.
-- Sidoagentens fält radbryter och växer till ungefär fem rader på dator och mobil. Enter skickar, Shift+Enter ger ny rad.
-- Kontrollerat med tester och skärmbilder. Ej verifierat: riktig skärm och riktig telefon.
+- The helper agents under a chat are divided into *In progress* (expanded) and *Done* (collapsed, also failed and cancelled),
+  in the computer's sidebar and chat and in the mobile chat and *Helpers* list.
+- The side agent's field wraps and grows to about five lines on computer and mobile. Enter sends, Shift+Enter gives a new line.
+- Checked with tests and screenshots. Not verified: real screen and real phone.
 
-# SimpleCoding v0.16.0: säkerhet, kompakta verktygsrader och automatisk scroll
+# SimpleCoding v0.16.0: security, compact tool rows and automatic scrolling
 
-Senast uppdaterad 2026-12-22. Kod: Opus 5.6 (säkerhet), Antigravity (chattvy, knappar), Sonnet 5.6 (godkännandekort, ny mapp).
-**Säkerhet:** den som tar över VM:en, synken eller telefonen ska inte kunna köra något på datorn som ägaren inte tillåtit. Synkade
-rader är inte datorns egna (`owned`) förrän användaren använder dem här; synk kan inte styra egna chattar; telefonen får inte
-godkänna verktyg i datorns chattar som standard; mappars egna inställningar hoppas över tills mappen är betrodd; telefoner kan
-listas och tas bort och token bytas; godkännandekortet visar hela kommandot och dolda tecken; telefonens nyckel säkerhetskopieras
-inte av Android; filer är 0600/0700. Se *Säkerhet* i README. Opus gjorde genomgången, Antigravity granskade Opus kod.
-**Chattvy:** verktygsanrop i rad fälls ihop, chatten öppnar och följer längst ner, bara de senaste raderna ritas i långa chattar.
-**Övrigt:** ny mapp i datorns VM-mappväljare, hjälpagenter får två timmar.
-Verifierat: workspace-tester, clippy, emulator-e2e, skärmdumpar. Ej verifierat: riktig Pixel, att ta bort en telefon eller byta
-token mot en riktig VM (bara med attrapper). Kräver daemon v0.16.0 på VM:en och ny app på datorn och telefonen.
-
----
-
-# SimpleCoding v0.15.0: välj version av AI-modellerna
-
-Senast uppdaterad 2026-12-21. Kod: Codex. En gemensam modellista (`sc_core::models`) för desktop, daemon och Android. Claude:
-*Opus/Sonnet/Haiku (latest)* plus varje version (Fable 5–5.2, Opus 4.6–5.6, Sonnet 4.6–5.6, Haiku 4.5–5.5). Codex-listan läses
-ur CLI:ns `models_cache.json` och Antigravitys ur `agy models`, med inbyggd reservlista. Telefonens New chat har samma väljare
-för VM-chattar (ny begäran `model_catalog`, äldre daemon ger reservlistan) och visar namn i stället för id för datorns chattar.
-Granskat av Antigravity. Verifierat: emulator-e2e, alla Claude-id:n mot riktiga claude (Fable kräver usage credits på kontot), workspace-tester, skärmdumpar.
-Ej verifierat: riktig Pixel. VM:ens egen lista på telefonen kräver daemon v0.15.0.
+Last updated 2026-12-22. Code: Opus 5.6 (security), Antigravity (chat view, buttons), Sonnet 5.6 (approval card, new folder).
+**Security:** whoever takes over the VM, the sync or the phone should not be able to run anything on the computer that the owner has not allowed. Synced
+rows are not the computer's own (`owned`) until the user uses them here; sync cannot control own chats; the phone may not
+approve tools in the computer's chats by default; folders' own settings are skipped until the folder is trusted; phones can
+be listed and removed and the token changed; the approval card shows the whole command and hidden characters; the phone's key is not backed up
+by Android; files are 0600/0700. See *Security* in README. Opus did the walkthrough, Antigravity reviewed Opus's code.
+**Chat view:** consecutive tool calls are collapsed, the chat opens at and follows the bottom, only the latest lines are drawn in long chats.
+**Other:** new folder in the computer's VM folder picker, helper agents get two hours.
+Verified: workspace tests, clippy, emulator e2e, screenshots. Not verified: real Pixel, removing a phone or changing
+the token against a real VM (only with stubs). Requires daemon v0.16.0 on the VM and a new app on computer and phone.
 
 ---
 
-# SimpleCoding v0.14.0: godkänn eller neka verktygsanrop från telefonen och datorn
+# SimpleCoding v0.15.0: choose the version of the AI models
 
-Senast uppdaterad 2026-12-21. Kod: Codex. När Full access är av kör Claude med `--permission-prompt-tool stdio`; varje
-verktygsbegäran visas som ett Approve/Deny-kort (med Details) på datorn och i Android-appen, även för VM-chattar och datorns
-chattar via reläet. Första svaret gäller, utan svar nekas anropet efter 15 minuter. *Always allow <verktyg> in this chat*
-sparas per chatt. Svaret kan bara godkänna eller neka Claudes egen begäran, aldrig ändra den. Verifierat: protokollet mot
-riktiga claude (Haiku, allow och deny), workspace-tester, emulator-e2e (allow sedan deny). Ej verifierat: riktig Pixel,
-skrivbordsnotisen. Gäller bara Claude. Kräver daemon v0.14.0.
-
----
-
-# SimpleCoding v0.13.0: meddelandekö och sidoagentens anteckningar under arbetet
-
-Senast uppdaterad 2026-12-21. Kod: Codex. En kö per chatt (sc-core), ägd av maskinen som kör agenten: daemonen för VM-chattar
-(sparad i events.db, levererar utan öppen app), desktop för lokala chattar och datorns chattar på telefonen. Send now: Claude får
-meddelandet mitt i arbetet (`--input-format stream-json`, verifierat mot riktiga claude med Haiku); Codex/Antigravity stoppas och
-fortsätter med meddelandet. Sidoagentens meddelanden till huvudagenten går in i kön och levereras automatiskt.
-Verifierat: 173 tester, emulator-e2e (automatisk leverans, Remove, inskick mitt i körning med falsk claude). Ej verifierat:
-riktiga Codex/Antigravity-körningar, riktig Pixel. Kräver daemon v0.13.0.
+Last updated 2026-12-21. Code: Codex. A shared model list (`sc_core::models`) for desktop, daemon and Android. Claude:
+*Opus/Sonnet/Haiku (latest)* plus every version (Fable 5–5.2, Opus 4.6–5.6, Sonnet 4.6–5.6, Haiku 4.5–5.5). The Codex list is read
+from the CLI's `models_cache.json` and Antigravity's from `agy models`, with a built-in fallback list. The phone's New chat has the same picker
+for VM chats (new request `model_catalog`, an older daemon gives the fallback list) and shows names instead of ids for the computer's chats.
+Reviewed by Antigravity. Verified: emulator e2e, all Claude ids against real claude (Fable requires usage credits on the account), workspace tests, screenshots.
+Not verified: real Pixel. The VM's own list on the phone requires daemon v0.15.0.
 
 ---
 
-# SimpleCoding v0.12.0: starta chattar på datorn från telefonen
+# SimpleCoding v0.14.0: approve or deny tool calls from the phone and the computer
 
-Senast uppdaterad 2026-12-21. Kod: Codex. Telefonen: New chat → välj VM eller en dator som är online. Datorn annonserar sina
-projekt, agenter, modeller och workflows; telefonen väljer bland dem (aldrig en egen sökväg). Full access från telefonen kräver
-*Allow Full access from the phone* på datorn (av som standard). Verifierat: 163 tester, emulator-e2e (ny chatt skapad på
-datorn, svar sparat), avvisad Full access. Ej verifierat: riktig Pixel mot riktig dator.
-
----
-
-# SimpleCoding v0.11.0: hjälpagenter på telefonen
-
-Senast uppdaterad 2026-12-21. Kod: Codex (avbröts av kvoten och fortsatte efter återställning). Telefonen visar hjälpagenterna
-som desktop: kort i chatten (agent, modell, status, tid), Helpers (n) med lista, detaljvy med uppgift, aktivitet, fel och resultat,
-live. Datorns chattar vidarebefordrar uppgifterna via daemonen. Verifierat: tester, emulator-e2e (running → done, detaljvy),
-skärmdumpar. Ej verifierat: riktig delegering på riktig Pixel.
+Last updated 2026-12-21. Code: Codex. When Full access is off, Claude runs with `--permission-prompt-tool stdio`; every
+tool request is shown as an Approve/Deny card (with Details) on the computer and in the Android app, also for VM chats and the computer's
+chats via the relay. The first answer counts, without an answer the call is denied after 15 minutes. *Always allow <tool> in this chat*
+is saved per chat. The answer can only approve or deny Claude's own request, never change it. Verified: the protocol against
+real claude (Haiku, allow and deny), workspace tests, emulator e2e (allow then deny). Not verified: real Pixel,
+the desktop notification. Applies only to Claude. Requires daemon v0.14.0.
 
 ---
 
-# SimpleCoding v0.10.0: chatta i datorns chattar från telefonen
+# SimpleCoding v0.13.0: message queue and the side agent's notes during the work
 
-Senast uppdaterad 2026-12-21. Kod: Codex. Plan: docs/COMPUTER-RELAY-PLAN.md. Datorn anmäler sig hos daemonen på VM:en
-(den som har sync på, annars första VM:en). Daemonen växlar mellan telefon och dator. Telefonen skickar bara chatt-id + text;
-datorn kör turen med chattens egna inställningar och bara för egna lokala chattar. Av/på: Settings på datorn.
-Verifierat: 159 tester, integrationstest (riktig daemon + desktop-relä + falsk agent + falsk telefon), emulator-e2e
-(lista, historik, skicka, svar live, sparat i datorns databas). Ej verifierat: riktig Pixel, riktig dator mot riktig VM.
-Kräver daemon v0.10.0 och desktopapp v0.10.0.
-
----
-
-# SimpleCoding v0.9.0: Summarize och sändtider på telefonen
-
-Senast uppdaterad 2026-12-21. Kod: Codex. Summarize på telefonen (samma prompt och logik som desktop, nu i sc-core).
-Sammanfattningskörningar är dolda (`RunSpec.hidden`) och syns inte längre som chattar i daemonen.
-Sändtid per meddelande på telefon och desktop (desktop saknade det); daemonen sparar och skickar händelsens tid.
-Verifierat: 152 tester, emulator-e2e (Summarize, dold session, tidsstämplar), skärmdumpar. Ej verifierat: riktig Pixel.
-Daemon v0.9.0 krävs för tider på VM-meddelanden (äldre daemon: ingen tid visas).
+Last updated 2026-12-21. Code: Codex. A queue per chat (sc-core), owned by the machine running the agent: the daemon for VM chats
+(saved in events.db, delivers without the app open), desktop for local chats and the computer's chats on the phone. Send now: Claude gets
+the message in the middle of the work (`--input-format stream-json`, verified against real claude with Haiku); Codex/Antigravity are stopped and
+continue with the message. The side agent's messages to the main agent go into the queue and are delivered automatically.
+Verified: 173 tests, emulator e2e (automatic delivery, Remove, submission in the middle of a run with fake claude). Not verified:
+real Codex/Antigravity runs, real Pixel. Requires daemon v0.13.0.
 
 ---
 
-# SimpleCoding v0.8.0: Usage på telefonen
+# SimpleCoding v0.12.0: start chats on the computer from the phone
 
-Senast uppdaterad 2026-12-21. Kod: Codex. Daemonen svarar på `Usage` (kvotfönster per agent, senast kända
-gränser sparas i events.db, tokens senaste 7 dagarna). Telefonen har en Usage-skärm och kvot/kontext i chattens rubrik.
-Verifierat: tester, emulator-e2e (falsk Claude med kvot- och token-händelser), skärmdumpar. Ej verifierat: riktiga
-CLI-avläsningar via daemonen på VM:en, riktig Pixel. Kräver daemon v0.8.0.
+Last updated 2026-12-21. Code: Codex. The phone: New chat → choose a VM or a computer that is online. The computer announces its
+projects, agents, models and workflows; the phone chooses among them (never a path of its own). Full access from the phone requires
+*Allow Full access from the phone* on the computer (off by default). Verified: 163 tests, emulator e2e (new chat created on
+the computer, reply saved), rejected Full access. Not verified: real Pixel against a real computer.
 
 ---
 
-# SimpleCoding v0.7.0: QR i appen, Markdown, sidoagent och mappväljare på telefonen
+# SimpleCoding v0.11.0: helper agents on the phone
 
-Senast uppdaterad 2026-12-20. Plan: docs/MOBILE-V07-PLAN.md. Codex fick slut på kvot mitt i;
-Antigravity (Gemini) tog över Markdown/sidoagent/mappväljare och QR-skannern. Codex gjorde den kompakta
-parkopplingen när kvoten var tillbaka. Opus planerade, löste merge-konflikter och rättade att skannern
-bara godtog `scpair1:`.
+Last updated 2026-12-21. Code: Codex (interrupted by the quota and continued after the reset). The phone shows the helper agents
+like desktop: cards in the chat (agent, model, status, time), Helpers (n) with a list, a detail view with task, activity, errors and result,
+live. The computer's chats forward the tasks through the daemon. Verified: tests, emulator e2e (running → done, detail view),
+screenshots. Not verified: real delegation on a real Pixel.
 
-| Krav | Läge |
+---
+
+# SimpleCoding v0.10.0: chat in the computer's chats from the phone
+
+Last updated 2026-12-21. Code: Codex. Plan: docs/COMPUTER-RELAY-PLAN.md. The computer registers with the daemon on the VM
+(the one with sync on, otherwise the first VM). The daemon relays between phone and computer. The phone only sends chat id + text;
+the computer runs the turn with the chat's own settings and only for its own local chats. Off/on: Settings on the computer.
+Verified: 159 tests, integration test (real daemon + desktop relay + fake agent + fake phone), emulator e2e
+(list, history, send, reply live, saved in the computer's database). Not verified: real Pixel, real computer against a real VM.
+Requires daemon v0.10.0 and desktop app v0.10.0.
+
+---
+
+# SimpleCoding v0.9.0: Summarize and send times on the phone
+
+Last updated 2026-12-21. Code: Codex. Summarize on the phone (same prompt and logic as desktop, now in sc-core).
+Summary runs are hidden (`RunSpec.hidden`) and no longer show up as chats in the daemon.
+Send time per message on phone and desktop (desktop lacked it); the daemon saves and sends the event's time.
+Verified: 152 tests, emulator e2e (Summarize, hidden session, timestamps), screenshots. Not verified: real Pixel.
+Daemon v0.9.0 is required for times on VM messages (older daemon: no time is shown).
+
+---
+
+# SimpleCoding v0.8.0: Usage on the phone
+
+Last updated 2026-12-21. Code: Codex. The daemon answers `Usage` (quota windows per agent, last known
+limits are saved in events.db, tokens for the last 7 days). The phone has a Usage screen and quota/context in the chat header.
+Verified: tests, emulator e2e (fake Claude with quota and token events), screenshots. Not verified: real
+CLI readings through the daemon on the VM, real Pixel. Requires daemon v0.8.0.
+
+---
+
+# SimpleCoding v0.7.0: QR in the app, Markdown, side agent and folder picker on the phone
+
+Last updated 2026-12-20. Plan: docs/MOBILE-V07-PLAN.md. Codex ran out of quota halfway through;
+Antigravity (Gemini) took over Markdown/side agent/folder picker and the QR scanner. Codex did the compact
+pairing when the quota was back. Opus planned, resolved merge conflicts and fixed that the scanner
+only accepted `scpair1:`.
+
+| Requirement | Status |
 |---|---|
-| Skanna QR i appen med kameran | ✅ emulator: riktig QR i virtuell kamerascen → avkodad → ansluten via SSH |
-| Kortare QR (`SCPAIR2:`, Base45) | ✅ 956 → 206 tecken, QR 105×105 → 49×49, felkorrigering M |
-| Markdown på telefonen | ✅ rubriker, fetstil, punkter, numrerade listor, citat, kod; logcat-kontroll i emulator |
-| Sidoagent på telefonen | ✅ emulator: anteckning → edits-only-körning → svarskort |
-| Starta VM-chattar med mappväljare | ✅ emulator: bläddra till mapp med git-märke, starta chatt, kontrollerat i daemonens databas |
+| Scan QR in the app with the camera | ✅ emulator: real QR in a virtual camera scene → decoded → connected via SSH |
+| Shorter QR (`SCPAIR2:`, Base45) | ✅ 956 → 206 characters, QR 105×105 → 49×49, error correction M |
+| Markdown on the phone | ✅ headings, bold, bullets, numbered lists, quotes, code; logcat check in emulator |
+| Side agent on the phone | ✅ emulator: note → edits-only run → reply card |
+| Start VM chats with a folder picker | ✅ emulator: browse to a folder with a git mark, start a chat, checked in the daemon's database |
 
-Ej verifierat: riktig Pixel (kamera i verkligt ljus, nekad kamerabehörighet), New folder/dolda mappar i
-emulatorn (bara enhetstester), daemonen v0.7.0 på den riktiga VM:en.
+Not verified: real Pixel (camera in real light, denied camera permission), New folder/hidden folders in
+the emulator (unit tests only), daemon v0.7.0 on the real VM.
 
 ---
 
-# SimpleCoding v0.6.0: sync via VM:en och automatisk uppdatering på telefonen
+# SimpleCoding v0.6.0: sync through the VM and automatic updating on the phone
 
-Senast uppdaterad 2026-12-20. Ledare Opus; koden skrevs av Codex (desktop-sync, mobil). Plan: docs/SYNC-UPDATE-PLAN.md.
+Last updated 2026-12-20. Leader Opus; the code was written by Codex (desktop sync, mobile). Plan: docs/SYNC-UPDATE-PLAN.md.
 
-| Krav | Läge |
+| Requirement | Status |
 |---|---|
-| Synkserver på VM:en | ✅ `simplecoding-server.service` (systemd --user), 127.0.0.1:7878, samma token som daemonen. Health 200, 401 utan token |
-| Desktop: *Sync chats through this VM*, egen tunnel, Install on VM installerar servern | ✅ tester + integrationstest (riktig daemon och synkserver) |
-| Desktop importerar VM-chattar från daemonen (även från telefonen) | ✅ integrationstest |
-| Telefonen: automatisk uppdatering | ✅ i emulator: banner, nedladdning, Androids dialog, paketet uppdaterat och appen startad igen |
-| Telefonen: sync (datorns chattar, skrivskyddade) | ✅ i emulator, över SSH till synkservern |
+| Sync server on the VM | ✅ `simplecoding-server.service` (systemd --user), 127.0.0.1:7878, same token as the daemon. Health 200, 401 without token |
+| Desktop: *Sync chats through this VM*, own tunnel, Install on VM installs the server | ✅ tests + integration test (real daemon and sync server) |
+| Desktop imports VM chats from the daemon (also from the phone) | ✅ integration test |
+| The phone: automatic updating | ✅ in emulator: banner, download, Android's dialog, the package updated and the app started again |
+| The phone: sync (the computer's chats, read-only) | ✅ in emulator, over SSH to the sync server |
 
-Ej verifierat: riktig Pixel, riktig nedladdning från GitHub (testet använde en lokal låtsasrelease),
-desktop-sync mellan två riktiga datorer, Install or update on VM mot den riktiga VM:en.
+Not verified: real Pixel, real download from GitHub (the test used a local fake release),
+desktop sync between two real computers, Install or update on VM against the real VM.
 
 ---
 
-# SimpleCoding v0.5.0: Android-app
+# SimpleCoding v0.5.0: Android app
 
-Senast uppdaterad 2026-12-20. Ledare Opus; koden skrevs av Codex (daemon, telefonapp, Pair phone,
-emulatortest) och Antigravity (release-signering, röktest, README). Plan: docs/ANDROID-PLAN.md.
+Last updated 2026-12-20. Leader Opus; the code was written by Codex (daemon, phone app, Pair phone,
+emulator test) and Antigravity (release signing, smoke test, README). Plan: docs/ANDROID-PLAN.md.
 
-| Krav | Läge |
+| Requirement | Status |
 |---|---|
-| APK för Pixel 7 Pro (arm64) i GitHub Releases | ✅ `simplecoding-android-arm64.apk`, byggs av release.yml |
-| Självsignerad | ✅ egen RSA 4096-nyckel (PKCS12) i GitHub-secrets, apksigner v2/v3. Kopia i `~/SimpleCoding/.android-signing/` (ignoreras av git) |
-| Telefonen styr agenter på VM:en | ✅ inbyggd SSH (russh) med låst värdnyckel → daemonens WebSocket |
-| Parkoppling | ✅ desktop *Pair phone…* (QR + text), nyckeln begränsad till daemonporten |
-| Chattlista, historik, skicka, strömning, stopp, ny chatt | ✅ |
-| Leader-workflowet tydligt om att andra agenter kodar först | ✅ ny standardtext, oförändrad gammal leader.md uppgraderas |
+| APK for Pixel 7 Pro (arm64) in GitHub Releases | ✅ `simplecoding-android-arm64.apk`, built by release.yml |
+| Self-signed | ✅ own RSA 4096 key (PKCS12) in GitHub secrets, apksigner v2/v3. Copy in `~/SimpleCoding/.android-signing/` (ignored by git) |
+| The phone controls agents on the VM | ✅ built-in SSH (russh) with pinned host key → the daemon's WebSocket |
+| Pairing | ✅ desktop *Pair phone…* (QR + text), the key restricted to the daemon port |
+| Chat list, history, send, streaming, stop, new chat | ✅ |
+| The Leader workflow clear that other agents code first | ✅ new default text, an unchanged old leader.md is upgraded |
 
-Verifierat:
-- fmt, clippy -D warnings, alla tester lokalt; CI grön.
-- Röktest: appen startar i Android 14-emulator (x86_64) utan krasch.
-- End-to-end i emulator med Pixel 7 Pro-profil (`android-e2e.yml`): parkoppling, SSH med publik nyckel,
-  chattlista, historik, meddelande skickat från telefonen och svar från (falsk) agent tillbaka.
+Verified:
+- fmt, clippy -D warnings, all tests locally; CI green.
+- Smoke test: the app starts in an Android 14 emulator (x86_64) without crashing.
+- End-to-end in an emulator with a Pixel 7 Pro profile (`android-e2e.yml`): pairing, SSH with public key,
+  chat list, history, message sent from the phone and a reply from a (fake) agent back.
 
-Ej verifierat:
-- På en riktig Pixel 7 Pro (arm64-bygget är bara installerat i CI, inte kört). Emulatortestet kör x86_64-bygget.
-- QR-skanning med kameran, *Pair phone…* mot en riktig VM (bara med falsk ssh), Windows.
-- Riktig agent via telefonen (testet använder en falsk `claude`).
+Not verified:
+- On a real Pixel 7 Pro (the arm64 build has only been installed in CI, not run). The emulator test runs the x86_64 build.
+- QR scanning with the camera, *Pair phone…* against a real VM (only with fake ssh), Windows.
+- A real agent via the phone (the test uses a fake `claude`).
 
-Viktigt: VM-daemonen på servern är från före v0.4.0 och ignorerar workflows tyst (därför kom Leader-
-workflowet aldrig fram i chatten som byggde detta). Uppdatera: Settings → Edit VM → Install or update on VM.
+Important: the VM daemon on the server is from before v0.4.0 and silently ignores workflows (which is why the Leader
+workflow never arrived in the chat that built this). Update: Settings → Edit VM → Install or update on VM.
 
 ---
 
-# SimpleCoding v0.4.1: Summarize, hjälpagenter i sidopanelen, automatisk uppdatering
+# SimpleCoding v0.4.1: Summarize, helper agents in the sidebar, automatic updating
 
-Senast uppdaterad 2026-12-20.
+Last updated 2026-12-20.
 
-| Krav | Läge |
+| Requirement | Status |
 |---|---|
-| Summarize per chat (vad AI:n gör och har gjort, även medan den kör) | ✅ logik + skärmdump; körvägen är samma som sidoagentens (verifierad mot riktiga CLI:er) |
-| Fäll ut chatten och se hjälpagenterna (Codex/Claude/Antigravity) live | ✅ riktig Claude → Codex-delegering ger loggen som visas; vyn sedd i skärmdump |
-| Installation överst i README, README uppdaterad | ✅ |
-| Automatisk uppdatering av appen | ✅ versionskoll mot GitHub och filbyte testade här (Linux); nedladdning + omstart på Windows/macOS ej verifierad |
-| Uppdatera VM-daemonen från appen | ✅ skriptet syntaxkontrollerat; ej kört mot en riktig VM |
+| Summarize per chat (what the AI is doing and has done, also while it is running) | ✅ logic + screenshot; the run path is the same as the side agent's (verified against real CLIs) |
+| Expand the chat and see the helper agents (Codex/Claude/Antigravity) live | ✅ real Claude → Codex delegation produces the log that is shown; the view seen in a screenshot |
+| Installation at the top of README, README updated | ✅ |
+| Automatic updating of the app | ✅ version check against GitHub and file swap tested here (Linux); download + restart on Windows/macOS not verified |
+| Update the VM daemon from the app | ✅ the script syntax-checked; not run against a real VM |
 
 ---
 
-# SimpleCoding v0.4.0: arbetsflöde, frågor, sidoagent, användning
+# SimpleCoding v0.4.0: workflow, questions, side agent, usage
 
-Senast uppdaterad 2026-12-20. Byggt i en session (Opus) på användarens begäran, utan delegering.
+Last updated 2026-12-20. Built in one session (Opus) at the user's request, without delegation.
 
-| # | Krav | Läge |
+| # | Requirement | Status |
 |---|---|---|
-| 1 | Ta bort projekt (bekräftelse, mappen rörs inte) | ✅ |
-| 2 | Projekten hoppar inte (fast ordning på namn) | ✅ |
-| 3 | Arkivera chat, visa/dölj arkiverade | ✅ |
-| 4 | Workflows (Markdown-filer, väljs per chat) | ✅ verifierat mot riktiga CLI:er (instruktionerna följs) |
-| 5 | Effort per chat | ✅ verifierat mot claude, codex och agy |
-| 6 | Inloggningsstatus via CLI:erna, även på VM | ✅ lokalt här; VM-varianten samma skript via SSH, ej testad mot en utloggad VM |
-| 7 | Sidoagent → FIXES.md/ROADMAP.md, meddelar huvudagenten | ✅ edits-only verifierat (claude, codex skrev FIXES.md); hela flödet i appen ej klickat |
-| 8 | Usage-panel (alla agenter, lokalt/VM) + kvot i sidfoten | ✅ tolkning verifierad mot riktig utdata |
-| 9 | Kommandon (/clear, /compact, /model …) med förslag | ✅ enhetstester |
-| 10 | Kontextanvändning i sidfoten | ✅ claude och codex ger fönster, agy bara tokens |
-| 11 | Varning om annan agent i samma mapp | ✅ enhetstester; Linux/macOS/VM, inte Windows |
-| 12 | Frågeflöde med knappar, "Use recommended" | ✅ Claude följer formatet (testat med Haiku) |
-| 13 | Kö: skriv medan agenten arbetar | ✅ |
+| 1 | Delete a project (confirmation, the folder is not touched) | ✅ |
+| 2 | The projects do not jump around (fixed order by name) | ✅ |
+| 3 | Archive a chat, show/hide archived | ✅ |
+| 4 | Workflows (Markdown files, chosen per chat) | ✅ verified against real CLIs (the instructions are followed) |
+| 5 | Effort per chat | ✅ verified against claude, codex and agy |
+| 6 | Login status via the CLIs, on the VM too | ✅ locally here; the VM variant is the same script via SSH, not tested against a logged-out VM |
+| 7 | Side agent → FIXES.md/ROADMAP.md, notifies the main agent | ✅ edits-only verified (claude, codex wrote FIXES.md); the whole flow in the app not clicked through |
+| 8 | Usage panel (all agents, local/VM) + quota in the footer | ✅ parsing verified against real output |
+| 9 | Commands (/clear, /compact, /model …) with suggestions | ✅ unit tests |
+| 10 | Context usage in the footer | ✅ claude and codex give the window, agy only tokens |
+| 11 | Warning about another agent in the same folder | ✅ unit tests; Linux/macOS/VM, not Windows |
+| 12 | Question flow with buttons, "Use recommended" | ✅ Claude follows the format (tested with Haiku) |
+| 13 | Queue: type while the agent is working | ✅ |
 
-Ej verifierat: utseendet på en riktig skärm (bara headless-skärmdumpar), klickflöden i appen,
-sidoagent och usage mot en VM. VM-daemonen måste uppdateras för effort, workflows och sidoagent
-(en gammal daemon ignorerar dem tyst).
+Not verified: the appearance on a real screen (headless screenshots only), click flows in the app,
+side agent and usage against a VM. The VM daemon has to be updated for effort, workflows and side agent
+(an old daemon silently ignores them).
 
 ---
 
-# SimpleCoding v0.3.0: UX-omtag
+# SimpleCoding v0.3.0: UX overhaul
 
-## Slutrapport v0.3.0
-v0.3.0 är taggad och släppt (https://github.com/isak3233/SimpleCoding/releases/tag/v0.3.0).
-CI och release-bygget (Windows, macOS arm64/x64, Linux, VM x64/arm64) är gröna.
-Alla 9 krav är gjorda (checklistan nedan). Koden skrevs av Codex i fyra faser, UX-granskningen
-och README gjordes av Antigravity, och planering, granskning och release av Opus.
+## Final report v0.3.0
+v0.3.0 is tagged and released (https://github.com/isak3233/SimpleCoding/releases/tag/v0.3.0).
+CI and the release build (Windows, macOS arm64/x64, Linux, VM x64/arm64) are green.
+All 9 requirements are done (checklist below). The code was written by Codex in four phases, the UX review
+and README were done by Antigravity, and planning, review and release by Opus.
 
-Verifierat:
-- fmt, clippy -D warnings och tester (76 st) gröna lokalt och i CI.
-- 22 headless-skärmdumpar (ljust/mörkt, tomt läge, Settings, Add VM med OK/fel, VM-mappväljare,
-  tooltip, YOLO) visar engelsk text, inga tofu-rutor och de nya dialogerna. Ett urval finns i docs/screenshots/.
-- Alla storlekar i app.ico finns inbäddade i den släppta Windows-exe-filen.
-- Install-skriptets release-URL finns och arkivet innehåller simplecoding-daemon (nedladdat, inte installerat).
+Verified:
+- fmt, clippy -D warnings and tests (76 of them) green locally and in CI.
+- 22 headless screenshots (light/dark, empty state, Settings, Add VM with OK/error, VM folder picker,
+  tooltip, YOLO) show English text, no tofu boxes and the new dialogs. A selection is in docs/screenshots/.
+- All sizes in app.ico are embedded in the released Windows exe file.
+- The install script's release URL exists and the archive contains simplecoding-daemon (downloaded, not installed).
 
-Ej verifierat:
-- Fönster-/tray-/aktivitetsfältsikon och native mapp-/fildialoger (rfd) på en riktig skärm (Windows/macOS/Linux).
-- "Install SimpleCoding on VM" mot en riktig VM (testat med falsk ssh, för att inte röra daemonen som kör här).
-- Agents → Install/Log in på riktigt (inget installerades eller loggades in här). Inloggningsstatus
-  bygger på att credential-filer finns, så ett utgånget konto kan visas som inloggat.
-- Codex-modellistan är inbyggd (slugs från codex models-cache 2026-12-19) och kan bli inaktuell.
-- Ingen .icns för macOS (frivilligt).
+Not verified:
+- Window/tray/taskbar icon and native folder/file dialogs (rfd) on a real screen (Windows/macOS/Linux).
+- "Install SimpleCoding on VM" against a real VM (tested with fake ssh, so as not to touch the daemon running here).
+- Agents → Install/Log in for real (nothing was installed or logged in here). Login status
+  is based on credential files existing, so an expired account can be shown as logged in.
+- The Codex model list is built in (slugs from the codex models cache 2026-12-19) and can become outdated.
+- No .icns for macOS (optional).
 
-Plan: `docs/UX-PLAN.md` (uppgiften ordagrant). Senast uppdaterad 2026-12-19.
+Plan: `docs/UX-PLAN.md` (the task verbatim). Last updated 2026-12-19.
 
-## Checklista v0.3.0
-| # | Krav | Fas | Utförare | Läge |
+## Checklist v0.3.0
+| # | Requirement | Phase | Performer | Status |
 |---|---|---|---|---|
-| 1 | All UI-text på engelska (.slint + .rs, notiser, tray) | A | Codex | ✅ 00bd46d |
-| 2 | Tooltip-komponent på alla kontroller + hjälptext i inställningar | A | Codex | ✅ 00bd46d |
-| 4 | Lucide SVG-ikoner (`@image-url`), licens i repot, ingen tofu | A | Codex | ✅ 00bd46d |
-| 5 | App-ikon: Window.icon, tray, Windows-exe (.ico via build.rs) | A | Codex | ✅ 00bd46d (ingen .icns) |
-| 3 | Browse…-knapp (rfd), projektnamn = mappnamn, fjärrmappväljare för VM | B | Codex | ✅ |
-| 6 | Add VM-dialog, ssh-config Hosts, nyckelfil, Test connection, edit/delete, Install on VM, migrering | B | Codex | ✅ |
-| 7 | Agents-sektion: status + Install + login-terminal för claude/codex/agy, lokalt och VM | C | Codex | ✅ d5774f1 |
-| 8 | Modell-combobox per leverantör (Default, kända, Custom…) | C | Codex | ✅ d5774f1 |
-| 9 | Visuell genomgång, tomma lägen, teman, skärmdumpar av nya dialoger, UX-granskning | D | Codex + Antigravity granskar | ✅ 779403f, docs/UX-REVIEW.md |
-| – | README, fmt/clippy/test, push, tagg v0.3.0, release grön | E | Opus + Antigravity (README) | ✅ |
+| 1 | All UI text in English (.slint + .rs, notifications, tray) | A | Codex | ✅ 00bd46d |
+| 2 | Tooltip component on all controls + help text in settings | A | Codex | ✅ 00bd46d |
+| 4 | Lucide SVG icons (`@image-url`), license in the repo, no tofu | A | Codex | ✅ 00bd46d |
+| 5 | App icon: Window.icon, tray, Windows exe (.ico via build.rs) | A | Codex | ✅ 00bd46d (no .icns) |
+| 3 | Browse… button (rfd), project name = folder name, remote folder picker for VM | B | Codex | ✅ |
+| 6 | Add VM dialog, ssh-config Hosts, key file, Test connection, edit/delete, Install on VM, migration | B | Codex | ✅ |
+| 7 | Agents section: status + Install + login terminal for claude/codex/agy, local and VM | C | Codex | ✅ d5774f1 |
+| 8 | Model combobox per provider (Default, known, Custom…) | C | Codex | ✅ d5774f1 |
+| 9 | Visual walkthrough, empty states, themes, screenshots of new dialogs, UX review | D | Codex + Antigravity reviews | ✅ 779403f, docs/UX-REVIEW.md |
+| – | README, fmt/clippy/test, push, tag v0.3.0, release green | E | Opus + Antigravity (README) | ✅ |
 
-## Val
+## Choices
 - Phase B uses the native folder picker locally and SSH with NUL-delimited directory names on VMs. Users can paste a path when SSH is unavailable. Fresh Linux installs use the latest VM release and a user service with a nohup fallback. Installation tests use a fake SSH runner.
-- Faserna körs i följd (samma filer: main.slint, app.rs), en Codex-uppgift per fas.
-- Granskning: Antigravity (Claude/GPT-kvot; Gemini-kvoten är 0 % till 2026-12-20).
+- The phases are run in sequence (same files: main.slint, app.rs), one Codex task per phase.
+- Review: Antigravity (Claude/GPT quota; the Gemini quota is 0 % until 2026-12-20).
 
-## Logg
-- Fas D 779403f: alla P0/P1 i docs/UX-REVIEW.md åtgärdade (retry-knapp på fel hoppades över). YOLO-etiketten återställd till "Full access (YOLO)" av Opus.
-- README uppdaterad av Antigravity; skärmdumpar i docs/screenshots/. fmt/clippy/test gröna lokalt.
-- Fas A 00bd46d, B 148d184, C d5774f1 (Codex). Granskat via skärmdumpar. Codex-modellistan är inbyggd (verkliga slugs ur ~/.codex/models_cache.json), agy-listan läses ur `agy models`.
-- Fas D: UX-granskning av skärmdumpar körs av Antigravity (claude-sonnet-5-5-high), Codex åtgärdar.
+## Log
+- Phase D 779403f: all P0/P1 in docs/UX-REVIEW.md fixed (the retry button on errors was skipped). The YOLO label restored to "Full access (YOLO)" by Opus.
+- README updated by Antigravity; screenshots in docs/screenshots/. fmt/clippy/test green locally.
+- Phase A 00bd46d, B 148d184, C d5774f1 (Codex). Reviewed via screenshots. The Codex model list is built in (real slugs from ~/.codex/models_cache.json), the agy list is read from `agy models`.
+- Phase D: UX review of screenshots is run by Antigravity (claude-sonnet-5-5-high), Codex fixes.
 
 ---
 
 # v0.2.0
 
-## Slutrapport v0.2.0
+## Final report v0.2.0
 
-SimpleCoding v0.2.0 är släppt (https://github.com/isak3233/SimpleCoding/releases/tag/v0.2.0).
-M1–M6 är byggda; CI och release-bygget (Windows, macOS arm64/x64, Linux, VM x64/arm64) är gröna.
-Den släppta ARM-VM-binären startades här: daemon och server svarar, token krävs.
+SimpleCoding v0.2.0 is released (https://github.com/isak3233/SimpleCoding/releases/tag/v0.2.0).
+M1–M6 are built; CI and the release build (Windows, macOS arm64/x64, Linux, VM x64/arm64) are green.
+The released ARM VM binary was started here: daemon and server respond, a token is required.
 
-Det som återstår kan inte verifieras på en headless server utan användarens medverkan; se
-"Ej verifierat" nedan. Viktigast för användaren: kör `claude remote-control` en gång i en
-terminal och svara y för att Remote Control ska fungera, och `agy mcp add simplecoding
-<sökväg till simplecoding> mcp` om Antigravity ska kunna delegera som ledare.
+What remains cannot be verified on a headless server without the user's involvement; see
+"Not verified" below. Most important for the user: run `claude remote-control` once in a
+terminal and answer y for Remote Control to work, and `agy mcp add simplecoding
+<path to simplecoding> mcp` if Antigravity is to be able to delegate as leader.
 
-Läge: v0.2.0 taggad (M1–M6 byggda). Senast uppdaterad 2026-12-18 ~18:00.
+Status: v0.2.0 tagged (M1–M6 built). Last updated 2026-12-18 ~18:00.
 
-## Gjort och verifierat
-- fmt, clippy -D warnings och alla tester gröna lokalt och i CI.
-- Riktiga körningar: Claude→Codex och Codex→Claude delegering via `simplecoding mcp` (ignored-test
-  `real_leader_delegates_to_helper`). agy-tolken mot verklig agy-utdata.
-- UI kontrollerat via headless-skärmdumpar (`SIMPLECODING_SCREENSHOT=<dir>`), inte på riktig skärm.
-- Daemon (start/attach/cancel/token) testad med falsk agent; server-sync över HTTP med två databaser.
+## Done and verified
+- fmt, clippy -D warnings and all tests green locally and in CI.
+- Real runs: Claude→Codex and Codex→Claude delegation via `simplecoding mcp` (ignored test
+  `real_leader_delegates_to_helper`). The agy parser against actual agy output.
+- UI checked via headless screenshots (`SIMPLECODING_SCREENSHOT=<dir>`), not on a real screen.
+- Daemon (start/attach/cancel/token) tested with a fake agent; server sync over HTTP with two databases.
 
-## Ej verifierat
-- Windows/macOS-specifik kod (tray, CREATE_NO_WINDOW, taskkill) förutom att release-bygget kompilerar.
-- Appens SSH-tunnel mot en riktig VM; sync mellan två riktiga datorer.
-- agy som ledare med delegering (kräver `agy mcp add`, ändrar global agy-config; inte gjort här).
-- Remote Control i telefonen: kräver engångsgodkännande i terminal (svarade inte ja åt användaren).
-- Global genväg, notiser och tray på riktig skärm.
+## Not verified
+- Windows/macOS-specific code (tray, CREATE_NO_WINDOW, taskkill) apart from the release build compiling.
+- The app's SSH tunnel against a real VM; sync between two real computers.
+- agy as leader with delegation (requires `agy mcp add`, changes the global agy config; not done here).
+- Remote Control on the phone: requires a one-time approval in a terminal (did not answer yes on the user's behalf).
+- Global shortcut, notifications and tray on a real screen.
 
-## Plan och utförare
+## Plan and performers
 
-Regel från 2026-12-18 (KBK-PASS): all kod skrivs av Codex i första hand, Antigravity som reserv.
-Jag (Opus) planerar, instruerar och granskar. Kod före regeln skrevs av mig.
+Rule from 2026-12-18 (KBK-PASS): all code is written by Codex first, Antigravity as backup.
+I (Opus) plan, instruct and review. Code from before the rule was written by me.
 
-| # | Deluppgift | Utförare | Läge |
+| # | Subtask | Performer | Status |
 |---|---|---|---|
-| 0 | Testa SPEC §8: `--remote-control` + `-p` | Opus | ✅ ignoreras tyst i `-p` |
-| 1a–c | Core, adaptrar, store + sync-logik | Opus (före regeln) | ✅ testat |
-| 1d | App: chattmodell, markdown, Slint-UI, körning | Opus skrev, **Codex** gör det kompilerbart | pågår |
-| 3 | MCP-delegering (`sc_mcp`) + uppgiftskort | Opus skrev, Codex bygger/testar | skrivet |
-| 4 | Daemon (WebSocket) + VM-klient i appen | Opus skrev, Codex bygger/testar | skrivet |
-| 5 | Server-endpoints + sync-klient | Opus skrev, Codex bygger/testar | skrivet |
-| 2 | Codex/agy som ledare: verifiera mot riktiga CLI:er | Opus kör minimala test | |
-| 6 | Remote Control, tray, genväg, notiser | Codex | |
-| – | Granskning före release | Antigravity (Codex skrev) | |
+| 0 | Test SPEC §8: `--remote-control` + `-p` | Opus | ✅ silently ignored in `-p` |
+| 1a–c | Core, adapters, store + sync logic | Opus (before the rule) | ✅ tested |
+| 1d | App: chat model, markdown, Slint UI, running | Opus wrote, **Codex** makes it compile | in progress |
+| 3 | MCP delegation (`sc_mcp`) + task cards | Opus wrote, Codex builds/tests | written |
+| 4 | Daemon (WebSocket) + VM client in the app | Opus wrote, Codex builds/tests | written |
+| 5 | Server endpoints + sync client | Opus wrote, Codex builds/tests | written |
+| 2 | Codex/agy as leader: verify against real CLIs | Opus runs minimal tests | |
+| 6 | Remote Control, tray, shortcut, notifications | Codex | |
+| – | Review before release | Antigravity (Codex wrote) | |
 
-## Val
+## Choices
 - Phase B uses the native folder picker locally and SSH with NUL-delimited directory names on VMs. Users can paste a path when SSH is unavailable. Fresh Linux installs use the latest VM release and a user service with a nohup fallback. Installation tests use a fake SSH runner.
-- Claude `--remote-control` fungerar inte med `-p` (testat, 2.1.329): fjärrstyrning körs som
-  separat `claude remote-control`-process (M6). Appens egen körning är alltid `-p` + stream-json.
-- En process per tur, fortsättning med leverantörens konversations-id (`--resume` m.fl.).
-- Byte av ledare mitt i en chat: ny konversation hos den nya ledaren, historiken skickas som text.
-- Projekt bär target (lokalt/VM); chattar i projektet körs där.
-- MCP-servern är appens egen binär (`simplecoding mcp`), så inget extra program behöver följa med.
+- Claude `--remote-control` does not work with `-p` (tested, 2.1.329): remote control runs as a
+  separate `claude remote-control` process (M6). The app's own run is always `-p` + stream-json.
+- One process per turn, continuation with the provider's conversation id (`--resume` and others).
+- Changing leader in the middle of a chat: a new conversation with the new leader, the history is sent as text.
+- The project carries the target (local/VM); chats in the project run there.
+- The MCP server is the app's own binary (`simplecoding mcp`), so no extra program needs to be shipped.
 
-## Ej verifierat
-- Utseendet (headless server).
+## Not verified
+- The appearance (headless server).

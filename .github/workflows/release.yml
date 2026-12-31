@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  # macOS byggs för sig med macos.yml, så att ett släpp aldrig väntar på Mac-maskiner.
+  # macOS is built separately with macos.yml, so that a release never waits for Mac machines.
   app:
     strategy:
       fail-fast: false

@@ -1,62 +1,62 @@
-# SimpleCoding – specifikation
+# SimpleCoding – specification
 
-## 1. Syfte och icke-mål
+## 1. Purpose and non-goals
 
-Utveckla snabbare under långa pass genom att köra AI-kodagenter från en egen app,
-med valfri modell som projektledare som kan delegera till de andra.
+Develop faster during long sessions by running AI coding agents from an app of your own,
+with any model you like as project leader that can delegate to the others.
 
-**Krav**
-1. Välj var agenterna kör: lokalt eller på en VM, med snabb åtkomst till chatten.
-2. Lätt att slå på "gör vad du vill" så långa pass inte stoppas av frågor.
-3. Välj en ledar-modell (t.ex. Claude Opus) som använder Codex, Antigravity m.fl.
-   med de inloggningar som redan finns.
-4. All data lokalt, plus en egen dedikerad server att hämta den från.
-5. Se chattarna även i leverantörens app (Remote Control).
+**Requirements**
+1. Choose where the agents run: locally or on a VM, with quick access to the chat.
+2. Easy to turn on "do what you want" so that long sessions are not stopped by questions.
+3. Choose a leader model (e.g. Claude Opus) that uses Codex, Antigravity and others
+   with the logins that already exist.
+4. All data local, plus a dedicated server of your own to fetch it from.
+5. See the chats in the provider's app too (Remote Control).
 
-**Icke-mål:** publicering, flera användare, en ren chattklient mot modell-API:er,
-egna API-nycklar.
+**Non-goals:** publishing, multiple users, a pure chat client against model APIs,
+your own API keys.
 
-## 2. Begrepp
+## 2. Terms
 
-| Begrepp | Betydelse |
+| Term | Meaning |
 |---|---|
-| Projekt | En arbetsmapp (oftast ett git-repo) med dess chattar |
-| Session | En chat med en ledare i ett projekt på ett target |
-| Ledare | Agenten du pratar med. Claude, Codex eller Antigravity |
-| Hjälpagent | Agent som ledaren delegerar en deluppgift till |
-| Target | `Local` eller `Remote` (VM med daemon) |
+| Project | A working folder (usually a git repo) with its chats |
+| Session | A chat with one leader in a project on a target |
+| Leader | The agent you talk to. Claude, Codex or Antigravity |
+| Helper agent | Agent that the leader delegates a subtask to |
+| Target | `Local` or `Remote` (VM with daemon) |
 
-## 3. Arkitektur
+## 3. Architecture
 
 ```
- Din dator                                  VM (valfri)
-┌──────────────┐   SSH-tunnel / WebSocket  ┌──────────────────────┐
-│ Slint-app    │──────────────────────────▶│ simplecoding-daemon  │
+ Your computer                              VM (optional)
+┌──────────────┐   SSH tunnel / WebSocket  ┌──────────────────────┐
+│ Slint app    │──────────────────────────▶│ simplecoding-daemon  │
 │  SQLite      │                           │  └ claude/codex/agy  │
-│  └ CLI:er    │   SSH-tunnel / HTTP       ├──────────────────────┤
-│     └ MCP ───┼─▶ hjälpagenter            │ simplecoding-server  │
+│  └ CLIs      │   SSH tunnel / HTTP       ├──────────────────────┤
+│     └ MCP ───┼─▶ helper agents           │ simplecoding-server  │
 └──────────────┘──────────────────────────▶│  SQLite (sync)       │
                                            └──────────────────────┘
 ```
 
-Crates: `core` (typer, config, `AgentAdapter`), `adapters`, `mcp`, `store`,
+Crates: `core` (types, config, `AgentAdapter`), `adapters`, `mcp`, `store`,
 `daemon`, `server`, `app`.
 
-## 4. Användargränssnitt
+## 4. User interface
 
-- **Sidopanel:** projekt och chattar, senaste överst, sök. Ikon för ledare,
-  target och status (kör / väntar / klar / fel).
-- **Chatvy:** strömmande svar med markdown, verktygsanrop hopfällda, diffar,
-  delegerade uppgifter som egna kort med status och logg.
-- **Toppfält:** ledare, modell, target, Remote Control, "Gör vad du vill".
-- **Inmatning:** Enter skickar, Shift+Enter ny rad. Stopp-knapp som avbryter
-  ledaren och alla hjälpagenter.
-- **Snabb åtkomst:** tray-ikon, global genväg (standard `Ctrl/Cmd+Shift+Space`),
-  `Cmd/Ctrl+K` byter chat, `Cmd/Ctrl+N` ny chat. Notis när en lång körning är klar.
-- **Inställningar:** targets, server-URL och token, standardledare, status per CLI
-  (installerad, inloggad, kvot).
+- **Sidebar:** projects and chats, newest at the top, search. Icon for leader,
+  target and status (running / waiting / done / error).
+- **Chat view:** streaming replies with markdown, tool calls collapsed, diffs,
+  delegated tasks as their own cards with status and log.
+- **Top bar:** leader, model, target, Remote Control, "Do what you want".
+- **Input:** Enter sends, Shift+Enter new line. Stop button that cancels
+  the leader and all helper agents.
+- **Quick access:** tray icon, global shortcut (default `Ctrl/Cmd+Shift+Space`),
+  `Cmd/Ctrl+K` switches chat, `Cmd/Ctrl+N` new chat. Notification when a long run is finished.
+- **Settings:** targets, server URL and token, default leader, status per CLI
+  (installed, logged in, quota).
 
-## 5. Agentadaptrar
+## 5. Agent adapters
 
 ```rust
 trait AgentAdapter {
@@ -66,70 +66,70 @@ trait AgentAdapter {
 }
 ```
 
-Flaggor kontrollerade mot Claude Code 2.1.329, codex-cli 0.179.0 och agy 1.6.0.
+Flags checked against Claude Code 2.1.329, codex-cli 0.179.0 and agy 1.6.0.
 
 | | Claude | Codex | Antigravity |
 |---|---|---|---|
-| Körning | `claude -p --output-format stream-json --verbose … -- PROMPT` | `codex exec --json --skip-git-repo-check … -- PROMPT` | `agy --output-format stream-json … -p PROMPT` |
-| Fortsätt | `--resume ID` | `codex exec resume … -- ID PROMPT` | `--conversation ID` |
-| Modell | `--model` | `--model` | `--model` |
-| Fria händer | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
-| Remote Control | `claude remote-control --name NAMN` (separat process) | `codex remote-control start` | `agy remote-control start` |
+| Run | `claude -p --output-format stream-json --verbose … -- PROMPT` | `codex exec --json --skip-git-repo-check … -- PROMPT` | `agy --output-format stream-json … -p PROMPT` |
+| Continue | `--resume ID` | `codex exec resume … -- ID PROMPT` | `--conversation ID` |
+| Model | `--model` | `--model` | `--model` |
+| Free rein | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
+| Remote Control | `claude remote-control --name NAME` (separate process) | `codex remote-control start` | `agy remote-control start` |
 
-Att bygga:
-- Tolka JSON-raderna till gemensamma händelser: text, verktygsanrop,
-  konversations-id, användning, fel.
-- Hitta CLI:erna även när appen startas från Finder/Explorer (PATH saknas ofta).
-  På Windows kan CLI:erna vara `.cmd`-filer och måste lösas upp.
-- Visa kvotfel tydligt (t.ex. `RESOURCE_EXHAUSTED` från agy) och låt ledaren
-  välja en annan agent.
-- Ny leverantör = ny `Provider`-variant och en adapter.
+To build:
+- Parse the JSON lines into common events: text, tool calls,
+  conversation id, usage, errors.
+- Find the CLIs even when the app is started from Finder/Explorer (PATH is often missing).
+  On Windows the CLIs can be `.cmd` files and must be resolved.
+- Show quota errors clearly (e.g. `RESOURCE_EXHAUSTED` from agy) and let the leader
+  choose another agent.
+- New provider = new `Provider` variant and an adapter.
 
-## 6. Delegering via MCP
+## 6. Delegation through MCP
 
-Appen startar `simplecoding-mcp` (stdio) och kopplar den till ledaren.
+The app starts `simplecoding-mcp` (stdio) and connects it to the leader.
 
-| Verktyg | Indata | Utdata |
+| Tool | Input | Output |
 |---|---|---|
-| `delegate_to_claude` / `_codex` / `_antigravity` | `task`, `model?`, `workdir?` | `task_id`, resultat |
-| `list_agents` | – | agenter, status |
-| `get_task_result` | `task_id` | status, resultat |
+| `delegate_to_claude` / `_codex` / `_antigravity` | `task`, `model?`, `workdir?` | `task_id`, result |
+| `list_agents` | – | agents, status |
+| `get_task_result` | `task_id` | status, result |
 
-Koppling per ledare: Claude `--mcp-config`, Codex `-c mcp_servers.…` eller
+Connection per leader: Claude `--mcp-config`, Codex `-c mcp_servers.…` or
 `codex mcp add`, Antigravity `agy mcp add`.
 
-Regler:
-- Långa uppgifter returnerar `task_id` direkt; resultatet hämtas senare.
-- Parallella skrivande hjälpagenter får varsitt git worktree.
-- Hjälpagenter får inte delegera vidare (djup 1). Max antal samtidiga och tidsgräns.
-- Hjälpagenten ärver sessionens YOLO-läge, aldrig mer.
-- Allt loggas i sessionen så att du ser vem som gjorde vad.
+Rules:
+- Long tasks return `task_id` immediately; the result is fetched later.
+- Parallel writing helper agents each get their own git worktree.
+- Helper agents may not delegate further (depth 1). Max number at the same time and a time limit.
+- The helper agent inherits the session's YOLO mode, never more.
+- Everything is logged in the session so that you see who did what.
 
-## 7. "Gör vad du vill" (YOLO)
+## 7. "Do what you want" (YOLO)
 
-Av som standard, väljs per session, röd banderoll när det är på. Ger agenten full
-åtkomst till maskinen utan frågor: den kan radera filer, pusha och läsa hemligheter.
-Rekommendation för långa pass: kör på VM:en, i ett eget git worktree, utan
-produktionsnycklar. Stopp-knappen måste döda hela processträdet.
+Off by default, chosen per session, red banner when it is on. Gives the agent full
+access to the machine without questions: it can delete files, push and read secrets.
+Recommendation for long sessions: run on the VM, in a separate git worktree, without
+production keys. The Stop button must kill the whole process tree.
 
 ## 8. Remote Control
 
-- Mål: sessionen syns och kan styras i leverantörens app (Claude-appen, ChatGPT/Codex,
-  Antigravity). Appens egen historik visar alltid allt oavsett ledare.
-- **Resultat:** testat 2026-12-18 med Claude Code 2.1.329: `--remote-control` ignoreras
-  tyst tillsammans med `-p` (ingen fjärrsession skapas). Vald lösning: separat
-  `claude remote-control`-process per chat i projektmappen. Den kräver
-  engångsgodkännande i terminal och betrodd mapp. Att visa appens egen
-  `-p`-konversation i telefonen (`claude remote-control --session-id`) är inte
-  verifierat (stoppades av godkännandefrågan).
-- Codex fjärrstyrning är en daemon för hela maskinen (`remote-control pair` för
-  parkoppling). YOLO styrs då av Codex egen config.
-- `agy` har även `agy remote-control start|status|stop`.
-- Import av chattar startade från telefonen är inte byggt.
+- Goal: the session is visible and can be controlled in the provider's app (the Claude app, ChatGPT/Codex,
+  Antigravity). The app's own history always shows everything regardless of leader.
+- **Result:** tested 2026-12-18 with Claude Code 2.1.329: `--remote-control` is silently
+  ignored together with `-p` (no remote session is created). Chosen solution: a separate
+  `claude remote-control` process per chat in the project folder. It requires
+  a one-time approval in a terminal and a trusted folder. Showing the app's own
+  `-p` conversation on the phone (`claude remote-control --session-id`) has not been
+  verified (stopped by the approval question).
+- Codex remote control is a daemon for the whole machine (`remote-control pair` for
+  pairing). YOLO is then controlled by Codex's own config.
+- `agy` also has `agy remote-control start|status|stop`.
+- Import of chats started from the phone has not been built.
 
-## 9. Daemon-protokoll
+## 9. Daemon protocol
 
-WebSocket på `127.0.0.1:7879`, JSON, `Authorization: Bearer`.
+WebSocket on `127.0.0.1:7879`, JSON, `Authorization: Bearer`.
 
 ```
 → {"type":"start","run":{…}}
@@ -141,80 +141,80 @@ WebSocket på `127.0.0.1:7879`, JSON, `Authorization: Bearer`.
 ← {"type":"done","session_id":"…","status":"ok|error|cancelled"}
 ```
 
-Daemonen äger processerna och sparar händelser, så att appen kan stängas och
-kopplas på igen med `attach`. Med `after_seq: 0` hämtas hela historiken. Varje
-tur börjar med `{"type":"user","text":"…"}` i fältet `event`.
+The daemon owns the processes and saves events, so that the app can be closed and
+reconnected with `attach`. With `after_seq: 0` the whole history is fetched. Every
+turn begins with `{"type":"user","text":"…"}` in the `event` field.
 
-`sessions` listar chattar med senast uppdaterade först. Varje post innehåller
-`session_id`, `workdir`, `provider`, `model`, `title` (första prompten, högst 80 tecken),
-`updated_at` (Unixsekunder), `running`, `last_seq`, `conversation_id` och `yolo`.
-Sidoagenter listas inte och får inga `user`-händelser.
+`sessions` lists chats with the most recently updated first. Each entry contains
+`session_id`, `workdir`, `provider`, `model`, `title` (the first prompt, at most 80 characters),
+`updated_at` (Unix seconds), `running`, `last_seq`, `conversation_id` and `yolo`.
+Side agents are not listed and get no `user` events.
 
-### Kö
+### Queue
 
 ```
 → {"type":"queue_add","session_id":"…","text":"…","id":"…"}
 ← {"type":"queue","session_id":"…","items":[{…,"sent":true}],"received":["…"]}
 ```
 
-Medan Claude arbetar lämnas varje köat meddelande direkt till turen, som läser det
-mellan två steg (`--replay-user-messages` ekar det då). Det står kvar i kön med
-`sent` tills ekot kommer; först då blir det en `user`-händelse med `during_work`.
-Slutar turen före ekot går det med en senare. Codex och Antigravity får sina efter turen.
+While Claude is working, each queued message is handed directly to the turn, which reads it
+between two steps (`--replay-user-messages` then echoes it). It stays in the queue with
+`sent` until the echo arrives; only then does it become a `user` event with `during_work`.
+If the turn ends before the echo, it goes with a later one. Codex and Antigravity get theirs after the turn.
 
-Klienten väljer `id`, sparar meddelandet i en utkorg tills `received` eller kön visar
-att daemonen har det, och skickar igen efter återanslutning. Samma id läggs bara till en gång.
+The client chooses `id`, keeps the message in an outbox until `received` or the queue shows
+that the daemon has it, and sends it again after reconnecting. The same id is only added once.
 
-### Byta inställningar
+### Changing settings
 
 ```
 → {"type":"set_settings","session_id":"…","settings":{"model":"…","effort":"…","yolo":false}}
 ← {"type":"settings_saved","session_id":"…"}
 ```
 
-Bytet gäller även köade meddelanden. Klienten håller nya meddelanden tills svaret kommit.
-Stängs Full access av under en tur lämnas inget mer från kön till den turen.
+The change also applies to queued messages. The client holds new messages until the answer has arrived.
+If Full access is turned off during a turn, nothing more from the queue is handed to that turn.
 
-### Ta bort chattar
+### Deleting chats
 
-`{"type":"delete_session","session_id":"…"}` stoppar chatten och dess hjälpare, raderar
-historiken och lämnar en gravsten: den listas, startas och återupplivas aldrig igen. Med
-`"keep_history":true` stoppas chatten och dess hjälpare men historiken behålls (både chattens
-och hjälparnas); det används för chattar som raderats i äldre appar. `sessions` har
-`"deleted":[…]` (de 500 senaste), så att alla klienter tar bort den. Telefonen tar bort
-en chat på datorn med `computer_delete`.
+`{"type":"delete_session","session_id":"…"}` stops the chat and its helpers, erases
+the history and leaves a tombstone: it is never listed, started or revived again. With
+`"keep_history":true` the chat and its helpers are stopped but the history is kept (both the chat's
+and the helpers'); this is used for chats that were deleted in older apps. `sessions` has
+`"deleted":[…]` (the 500 most recent), so that all clients remove it. The phone deletes
+a chat on the computer with `computer_delete`.
 
-### Regelfiler
+### Rule files
 
 ```
 → {"type":"rules","id":"…","op":{"op":"read","file":"claude_global"}}
 ← {"type":"rules","id":"…","reply":{"reply":"text","file":"claude_global","text":{…}}}
 ```
 
-Agenternas `CLAUDE.md`, `AGENTS.md` och `GEMINI.md`. Filen anges med en sort ur en fast lista,
-aldrig med en sökväg. Telefonen når en dators filer med `computer_rules`; att ändra dem
-kräver datorns inställning `allow_phone_rules`. Globala filer synkas mellan datorn och
-VM:arna. Se `docs/RULES.md`.
+The agents' `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`. The file is given as a kind from a fixed list,
+never as a path. The phone reaches a computer's files with `computer_rules`; changing them
+requires the computer's setting `allow_phone_rules`. Global files are synced between the computer and
+the VMs. See `docs/RULES.md`.
 
-## 10. Data och sync
+## 10. Data and sync
 
-SQLite lokalt är alltid sanningen offline. Tabeller nu: `sessions`, `messages`
-(se `crates/store`). Tillkommer: `projects`, `tasks`, `targets`, `events`.
+SQLite locally is always the truth offline. Tables now: `sessions`, `messages`
+(see `crates/store`). To be added: `projects`, `tasks`, `targets`, `events`.
 
 Sync:
-- Alla id:n blir UUID innan sync byggs (`messages.id` är lokalt heltal idag).
-- Servern sätter ett stigande `rev` på varje mottagen ändring.
-- `POST /v1/push` skickar lokala ändringar, `GET /v1/changes?since=REV` hämtar.
-- Meddelanden läggs bara till. För övriga rader vinner senaste `updated_at`.
-  Radering markeras (`deleted_at`).
-- Token och CLI-inloggningar synkas aldrig.
+- All ids become UUIDs before sync is built (`messages.id` is a local integer today).
+- The server sets an increasing `rev` on every received change.
+- `POST /v1/push` sends local changes, `GET /v1/changes?since=REV` fetches.
+- Messages are only appended. For other rows the latest `updated_at` wins.
+  Deletion is marked (`deleted_at`).
+- Tokens and CLI logins are never synced.
 
-## 11. Server-API, auth och deploy
+## 11. Server API, auth and deploy
 
-`GET /health` öppen. Allt annat kräver `Authorization: Bearer <token>`.
-Lyssnar på `127.0.0.1` och nås via SSH-tunnel.
+`GET /health` is open. Everything else requires `Authorization: Bearer <token>`.
+Listens on `127.0.0.1` and is reached through an SSH tunnel.
 
-Miljövariabler: `SIMPLECODING_TOKEN`, `SIMPLECODING_LISTEN`, `SIMPLECODING_DB`.
+Environment variables: `SIMPLECODING_TOKEN`, `SIMPLECODING_LISTEN`, `SIMPLECODING_DB`.
 
 `~/.config/systemd/user/simplecoding-server.service`:
 
@@ -235,67 +235,66 @@ WantedBy=default.target
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now simplecoding-server
-sudo loginctl enable-linger $USER   # körs även när du är utloggad
+sudo loginctl enable-linger $USER   # runs even when you are logged out
 ```
 
 ## 12. Distribution
 
-Tagg `v*` → GitHub Actions bygger app (Windows x64, macOS arm64/x64, Linux x64)
-och VM-paket (Linux x64/arm64) → GitHub Release. Ingen signering.
+Tag `v*` → GitHub Actions builds the app (Windows x64, macOS arm64/x64, Linux x64)
+and the VM package (Linux x64/arm64) → GitHub Release. No signing.
 
-## 13. Milstolpar
+## 13. Milestones
 
-| # | Innehåll | Klart när | Läge |
+| # | Content | Done when | Status |
 |---|---|---|---|
-| M0 | Skelett, CI, release | ✅ | ✅ |
-| M1 | Lokal Claude-chat med strömning, projektmapp, sparad historik | Du kan jobba i ett repo en hel dag | ✅ Logik testad, riktig Claude-körning testad. Utseende kontrollerat via headless-skärmdumpar, inte på riktig skärm. |
-| M2 | Codex och Antigravity som ledare, YOLO, stopp-knapp | Alla tre fungerar | ✅ Codex och Claude verifierade som ledare mot riktiga CLI:er. agy-tolken testad mot riktig agy-utdata. Stopp testat (processträd dödas). |
-| M3 | MCP-delegering med uppgiftskort | Opus delegerar till Codex och får svar | ✅ Verifierat: Claude delegerade till Codex och Codex till Claude och fick svar. Ej verifierat: agy som ledare med delegering. |
-| M4 | Daemon och VM över SSH | Stäng appen, öppna, körningen lever | Daemon + attach testat med falsk agent. Appens SSH-tunnel ej verifierad. |
-| M5 | Server-sync | Samma historik på två datorer | Sync testad med två databaser mot riktig server över HTTP. Ej verifierat mellan två riktiga datorer. |
-| M6 | Remote Control, tray, global genväg, notiser | Chatten syns i telefonen | Byggt. Ej verifierat: tray/genväg/notiser på riktig skärm, Windows/macOS-specifik kod, Remote Control i telefonen. |
+| M0 | Skeleton, CI, release | ✅ | ✅ |
+| M1 | Local Claude chat with streaming, project folder, saved history | You can work in a repo for a whole day | ✅ Logic tested, real Claude run tested. Appearance checked through headless screenshots, not on a real screen. |
+| M2 | Codex and Antigravity as leader, YOLO, stop button | All three work | ✅ Codex and Claude verified as leader against real CLIs. The agy parser tested against real agy output. Stop tested (process tree is killed). |
+| M3 | MCP delegation with task cards | Opus delegates to Codex and gets a reply | ✅ Verified: Claude delegated to Codex and Codex to Claude and got replies. Not verified: agy as leader with delegation. |
+| M4 | Daemon and VM over SSH | Close the app, open it, the run is alive | Daemon + attach tested with a fake agent. The app's SSH tunnel not verified. |
+| M5 | Server sync | Same history on two computers | Sync tested with two databases against a real server over HTTP. Not verified between two real computers. |
+| M6 | Remote Control, tray, global shortcut, notifications | The chat is visible on the phone | Built. Not verified: tray/shortcut/notifications on a real screen, Windows/macOS-specific code, Remote Control on the phone. |
 
-## 14. Beslut under bygget
+## 14. Decisions made during the build
 
-- En process per tur, med leverantörens konversations-id.
-- Projekt bär target.
-- MCP-servern är appens egen binär.
-- Codex får `mcp_servers.simplecoding.default_tools_approval_mode="approve"`,
-  eftersom `codex exec` annars avbryter MCP-anrop.
-- Hjälpagenter körs av appen eller daemonen och fortsätter när ledarens tur är slut. Stopp i
-  ledarens chat stoppar dem. När alla är klara, eller så snart en misslyckas, startar en ny tur
-  i ledarens chat med resultaten. Tills dess visar chatten *Waiting for helpers*.
-- MCP-verktyg svarar inom 50 s (Codex tidsgräns är 60 s) och ger annars `task_id`.
-- Högst 3 samtidiga hjälpagenter, 2 timmars tidsgräns (`SIMPLECODING_TASK_TIMEOUT` i sekunder).
-- Sync: servern lagrar rader generiskt (tabell, id, updated_at, data, rev).
-  Meddelanden är append-only, övrigt vinner senaste `updated_at`.
-- v0.4: workflows är Markdown-filer (globala + projektets `.simplecoding/workflows/`) som skickas
-  som extra instruktioner: Claude `--append-system-prompt`, Codex `developer_instructions`,
-  agy före prompten. Frågor till användaren går via ett ```questions-block i svaret (JSON),
-  eftersom `claude -p` saknar AskUserQuestion.
-- v0.4: `/clear` lägger in en markör (Info-meddelande med titeln `clear`); äldre inlägg döljs men
-  finns kvar (meddelanden är append-only för sync). `/compact` sparar sammanfattningen som
-  Info-meddelande `summary` efter markören och skickar den med nästa prompt.
-- v0.4: sidoagenten kör med samma leverantör som chatten (Claude: Sonnet), effort low och
+- One process per turn, with the provider's conversation id.
+- The project carries the target.
+- The MCP server is the app's own binary.
+- Codex gets `mcp_servers.simplecoding.default_tools_approval_mode="approve"`,
+  since `codex exec` otherwise cancels MCP calls.
+- Helper agents are run by the app or the daemon and continue when the leader's turn is over. Stop in
+  the leader's chat stops them. When all are finished, or as soon as one fails, a new turn starts
+  in the leader's chat with the results. Until then the chat shows *Waiting for helpers*.
+- MCP tools answer within 50 s (Codex's time limit is 60 s) and otherwise give a `task_id`.
+- At most 3 helper agents at the same time, 2 hour time limit (`SIMPLECODING_TASK_TIMEOUT` in seconds).
+- Sync: the server stores rows generically (table, id, updated_at, data, rev).
+  Messages are append-only, for everything else the latest `updated_at` wins.
+- v0.4: workflows are Markdown files (global ones + the project's `.simplecoding/workflows/`) that are sent
+  as extra instructions: Claude `--append-system-prompt`, Codex `developer_instructions`,
+  agy before the prompt. Questions to the user go through a ```questions block in the reply (JSON),
+  since `claude -p` lacks AskUserQuestion.
+- v0.4: `/clear` inserts a marker (Info message with the title `clear`); older posts are hidden but
+  remain (messages are append-only for sync). `/compact` saves the summary as
+  Info message `summary` after the marker and sends it with the next prompt.
+- v0.4: the side agent runs with the same provider as the chat (Claude: Sonnet), effort low and
   "edits only" (Claude `acceptEdits`, Codex `--sandbox workspace-write`, agy `--mode
-  accept-edits`). Svarets sista rad `TO_AGENT: …` skickas till huvudagenten (eller köas).
-- v0.4: projekt sorteras på namn (inte senaste chat) så att de inte hoppar.
-- v0.4: kontext och kvot: under körning läses Claude ur `assistant.usage`,
-  `modelUsage.contextWindow` och `rate_limit_event`, Codex ur sessionsfilens `token_count` och
-  agy ur `result.usage`. Vid uppdatering i Usage hämtas kvoten direkt utan kvotförbrukning:
+  accept-edits`). The last line of the reply, `TO_AGENT: …`, is sent to the main agent (or queued).
+- v0.4: projects are sorted by name (not latest chat) so that they do not jump around.
+- v0.4: context and quota: during a run Claude is read from `assistant.usage`,
+  `modelUsage.contextWindow` and `rate_limit_event`, Codex from the session file's `token_count` and
+  agy from `result.usage`. On refresh in Usage the quota is fetched directly without using up quota:
   Claude via `claude -p … /usage` (`usage_report`), Codex via `codex app-server`
-  (`account/rateLimits/read`, reservväg ur `~/.codex/sessions`) och agy via `agy usage --json`.
-  Tokens per tur sparas lokalt i tabellen `usage` (synkas inte).
-- v0.4: `AgentEvent` har en `Unknown`-variant så att app och daemon i olika versioner tål nya
-  händelser. Nya `RunSpec`-fält har `#[serde(default)]`; en gammal daemon ignorerar effort,
-  workflow och sidoagentläget.
-- v0.4.1: hjälpagenternas förlopp sparas i `tasks.log` som poster `Text:`/`Tool:`/`Error:`/`Failed:`
-  (fortsättningsrader indragna två steg, högst 100 kB) och visas i agentvyn. Sidopanelen visar
-  uppgifterna under chatten; chattar med körande hjälpagenter fälls ut av sig själva.
-- v0.4.1: Summarize kör chattens leverantör med snabb modell (Claude: Haiku), effort low, utan
-  verktyg, på en sammanställning av chatten och hjälpagenterna. Resultatet sparas inte.
-- v0.4.1: automatisk uppdatering med `curl`/`tar` (finns i Windows 10+, macOS, Linux) mot GitHub
-  Releases, så att appen inte behöver ett TLS-bibliotek. Windows byter namn på den körande
-  filen till `.old.exe` (tas bort vid nästa start). VM:ens installationsskript uppdaterar en
-  befintlig daemon om filen skiljer sig och startar om den.
-
+  (`account/rateLimits/read`, fallback from `~/.codex/sessions`) and agy via `agy usage --json`.
+  Tokens per turn are saved locally in the `usage` table (not synced).
+- v0.4: `AgentEvent` has an `Unknown` variant so that app and daemon of different versions tolerate new
+  events. New `RunSpec` fields have `#[serde(default)]`; an old daemon ignores effort,
+  workflow and side agent mode.
+- v0.4.1: the helper agents' progress is saved in `tasks.log` as `Text:`/`Tool:`/`Error:`/`Failed:` entries
+  (continuation lines indented two steps, at most 100 kB) and shown in the agent view. The sidebar shows
+  the tasks under the chat; chats with running helper agents expand by themselves.
+- v0.4.1: Summarize runs the chat's provider with a fast model (Claude: Haiku), effort low, without
+  tools, on a compilation of the chat and the helper agents. The result is not saved.
+- v0.4.1: automatic updating with `curl`/`tar` (present in Windows 10+, macOS, Linux) against GitHub
+  Releases, so that the app does not need a TLS library. Windows renames the running
+  file to `.old.exe` (removed at the next start). The VM's installation script updates an
+  existing daemon if the file differs and restarts it.
