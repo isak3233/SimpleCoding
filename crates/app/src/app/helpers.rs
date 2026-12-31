@@ -441,7 +441,8 @@ impl App {
         }
         self.add_helper(session)?;
         if parent.target == Target::Local {
-            for event in summary::replay(&task) {
+            let leader = Some((parent.leader, parent.title.as_str()));
+            for event in summary::replay(&task, leader) {
                 let messages = self.transcript(id).apply(&event);
                 self.persist(&messages);
             }
@@ -698,7 +699,9 @@ impl App {
         let Ok(Some(task)) = self.store.task(id) else {
             return;
         };
-        for event in summary::replay(&task) {
+        let parent = self.store.session(task.session_id).ok().flatten();
+        let leader = parent.as_ref().map(|p| (p.leader, p.title.as_str()));
+        for event in summary::replay(&task, leader) {
             let messages = self.transcript(id).apply(&event);
             self.persist(&messages);
         }

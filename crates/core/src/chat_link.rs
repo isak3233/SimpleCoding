@@ -607,9 +607,7 @@ pub fn extract_transcript_from_events(
 
     for event in events {
         match event {
-            AgentEvent::User {
-                sender: None, text, ..
-            } => {
+            AgentEvent::User { text, .. } => {
                 flush_pending(&mut pending, &mut lines);
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
@@ -1038,7 +1036,7 @@ mod tests {
                 text: "Answer 1".into(),
             },
             AgentEvent::User {
-                sender: None,
+                sender: Some(crate::Sender::App),
                 text: "Second question".into(),
                 during_work: false,
             },

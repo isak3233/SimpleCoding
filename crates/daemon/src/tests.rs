@@ -2301,7 +2301,6 @@ fn a_message_queued_for_plan_mode_does_not_enter_a_running_turn() {
     assert!(!events.iter().any(|(_, e)| matches!(
         e,
         AgentEvent::User {
-            sender: None,
             during_work: true,
             ..
         }

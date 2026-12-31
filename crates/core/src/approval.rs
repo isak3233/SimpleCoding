@@ -221,9 +221,7 @@ impl Approvals {
                 self.pending.retain(|r| r.id != request.id);
             }
             AgentEvent::User {
-                sender: None,
-                during_work: false,
-                ..
+                during_work: false, ..
             } => *self = Self::default(),
             _ => {}
         }
@@ -322,6 +320,25 @@ mod tests {
         .to_string();
         let parsed: Approvals = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.card(), Some(&r));
+    }
+
+    #[test]
+    fn a_new_turn_clears_the_card_whoever_started_it() {
+        let user = |sender, during_work| AgentEvent::User {
+            text: "go".into(),
+            during_work,
+            sender,
+        };
+        for sender in [None, Some(crate::Sender::User), Some(crate::Sender::App)] {
+            let mut approvals = Approvals::default();
+            approvals.apply(&AgentEvent::ApprovalRequested {
+                request: request("ls", "{}"),
+            });
+            approvals.apply(&user(sender.clone(), true));
+            assert!(approvals.card().is_some(), "{sender:?}");
+            approvals.apply(&user(sender.clone(), false));
+            assert!(approvals.card().is_none(), "{sender:?}");
+        }
     }
 
     #[test]

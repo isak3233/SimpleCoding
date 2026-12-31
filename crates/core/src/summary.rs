@@ -1,5 +1,5 @@
 //! Shared chat summaries for desktop and mobile.
-use crate::{AgentEvent, Provider, Role, Task, protocol::RunSpec, side};
+use crate::{AgentEvent, Provider, Role, Sender, Task, protocol::RunSpec, side};
 use std::fmt::Write as _;
 use uuid::Uuid;
 
@@ -30,9 +30,19 @@ pub fn log_entries(log: &str) -> Vec<(String, String)> {
 
 /// En hjälpagent utan sparat förlopp, som händelser ur uppgiftsraden: uppdraget, loggen
 /// och resultatet.
-pub fn replay(task: &Task) -> Vec<AgentEvent> {
+///
+/// Uppdraget skrevs av ledarens agent, aldrig av användaren. `leader`: ledarens agent och
+/// chattitel, om de är kända.
+pub fn replay(task: &Task, leader: Option<(Provider, &str)>) -> Vec<AgentEvent> {
+    let sender = match leader {
+        Some((agent, title)) => Sender::chat(agent, title),
+        None => Sender::Chat {
+            agent: None,
+            title: String::new(),
+        },
+    };
     let mut out = vec![AgentEvent::User {
-        sender: None,
+        sender: Some(sender),
         during_work: false,
         text: task.prompt.clone(),
     }];

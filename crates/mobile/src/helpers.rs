@@ -248,10 +248,11 @@ fn helper_info(task: &Task, leader: Option<&SessionInfo>) -> SessionInfo {
 }
 
 /// Uppdrag, logg och resultat som rader, för en hjälpagent utan chat att skriva i.
-fn fill(c: &mut Chat, task: &Task) {
+fn fill(c: &mut Chat, task: &Task, leader: Option<&SessionInfo>) {
     let session_id = c.info.session_id;
     let mut seq = 0;
-    for event in sc_core::summary::replay(task) {
+    let leader = leader.map(|l| (l.provider, l.title.as_str()));
+    for event in sc_core::summary::replay(task, leader) {
         seq += 1;
         c.apply(ServerMsg::Event {
             session_id,
@@ -351,7 +352,8 @@ impl App {
                 session_id: task.id,
             });
         }
-        fill(&mut c, task);
+        let leader = self.daemon.iter().find(|s| s.session_id == task.session_id);
+        fill(&mut c, task, leader);
         self.sending_state = None;
         w.set_sending(false);
         w.set_readonly(note.into());
@@ -435,7 +437,8 @@ impl App {
             c.items.clear();
             c.seq = 0;
             c.dirty_from = 0;
-            fill(c, &task);
+            let leader = self.daemon.iter().find(|s| s.session_id == task.session_id);
+            fill(c, &task, leader);
             show_chat(w, c);
         }
     }

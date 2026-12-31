@@ -776,6 +776,7 @@ pub(crate) fn start_local_send(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_idle_send(
     app: &mut App,
     caller_id: Uuid,

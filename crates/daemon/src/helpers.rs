@@ -480,7 +480,11 @@ impl Daemon {
                 return;
             }
         }
-        for event in sc_core::summary::replay(&task) {
+        let title = self.session_title(task.session_id);
+        let leader = self
+            .session_provider(task.session_id)
+            .map(|agent| (agent, title.as_str()));
+        for event in sc_core::summary::replay(&task, leader) {
             self.emit(id, task.provider, |seq| ServerMsg::Event {
                 at: task.created_at / 1000,
                 session_id: id,
