@@ -39,6 +39,8 @@ public final class MediaActivity extends Activity {
     private static Context appContext;
     private static boolean voiceActive = false;
     private static volatile boolean userStopped = false;
+    // Set when a dictation starts and kept for its restarts. Empty means automatic.
+    private static volatile String voiceLanguage = "";
     private static String pendingVoicePartial = "";
     private static String pendingVoiceCommitted = "";
     private static String pendingVoiceFinal = "";
@@ -66,10 +68,11 @@ public final class MediaActivity extends Activity {
         }
     }
 
-    public static void startVoice(Context context) {
+    public static void startVoice(Context context, String language) {
         final Context ctx = context.getApplicationContext();
         appContext = ctx;
         userStopped = false;
+        voiceLanguage = language == null ? "" : language;
         synchronized (MediaActivity.class) {
             pendingVoicePartial = "";
             pendingVoiceCommitted = "";
@@ -233,6 +236,11 @@ public final class MediaActivity extends Activity {
             intent.putExtra(
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            String language = voiceLanguage;
+            if (!language.isEmpty()) {
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, language);
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language);
+            }
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.getPackageName());
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L);

@@ -105,11 +105,9 @@ impl App {
         self.tasks.remove(&id);
         self.daemon_task_subs.remove(&id);
         self.computer_task_subs.remove(&id);
-        self.summary_runs.remove(&id);
         self.resend.remove(&id);
         let s = &mut self.settings;
         s.sides.remove(&id);
-        s.summaries.remove(&id);
         s.leaders.remove(&id);
         s.session_workflows.remove(&id);
         s.outbox.remove(&id);

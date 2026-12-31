@@ -883,24 +883,8 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     save(3, "chat.png")?;
 
     w.set_show_note(false);
-    w.set_summary_blocks(ModelRc::from(
-        render::blocks(concat!(
-            "**Goal**\n- Review the new search flow.\n\n",
-            "**Done**\n- Checked empty queries and keyboard navigation in `src/search.rs`.\n\n",
-            "**Now**\n- Testing selection after clearing the search field.\n\n",
-            "**Helper agents**\n- Added a checklist to **FIXES.md**.\n\n",
-            "**Next / blocked**\n- Verify focus when the keyboard opens."
-        ))
-        .as_slice(),
-    ));
-    w.set_summary_time("Updated 2 min ago".into());
-    w.set_summary_open(true);
-    save(3, "summary.png")?;
-
     // Light theme checks
     w.invoke_preview_light();
-    save(3, "summary-light.png")?;
-    w.set_summary_open(false);
     save(3, "chat-light.png")?;
     sender_views(&w, &|p, n| save(p, n), &c)?;
     w.set_bubbles(ModelRc::new(VecModel::default()));
@@ -972,7 +956,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         } else {
             w.invoke_preview_light();
         }
-        // Chat with helpers: no helper groups in chat, no Helpers button, full-size Summarize.
+        // Chat with helpers: no helper groups in chat, no Helpers button.
         w.invoke_stick_to_bottom();
         save(3, &format!("helper-chat{suffix}.png"))?;
         // Chat list collapsed (fold button shows "1 running · 2 done").
@@ -1095,6 +1079,13 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     w.set_show_note(false);
     w.invoke_preview_light();
     save(7, "usage-light.png")?;
+    // The phone's settings, with a chosen voice language.
+    w.set_voice_language(0);
+    save(4, "settings-light.png")?;
+    w.invoke_preview_dark();
+    save(4, "settings-dark.png")?;
+    w.invoke_preview_light();
+    w.set_voice_language(2);
     use sc_core::protocol::{
         ComputerCapabilities, ComputerProject, ComputerProvider, ComputerWorkflow,
     };

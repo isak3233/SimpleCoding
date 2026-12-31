@@ -2,7 +2,6 @@ use sc_core::{
     AgentEvent as E, Role, RunMode, RunStatus,
     composer::ContinueState,
     protocol::{ClientMsg, RunSpec, ServerMsg, SessionInfo},
-    summary::Activity,
     workflows::format_instructions,
 };
 use std::collections::HashSet;
@@ -180,20 +179,6 @@ impl Chat {
             self.stream = stream;
             self.replies += 1;
         }
-    }
-    pub fn activity(&self) -> impl ExactSizeIterator<Item = Activity<'_>> {
-        self.items.iter().map(|i| Activity {
-            role: i.role,
-            title: if sc_core::approval::is_approval(&i.label) {
-                i.label.as_str()
-            } else {
-                i.label
-                    .split_once(" · ")
-                    .map_or(i.label.as_str(), |(name, _)| name)
-            },
-            body: &i.text,
-            open: i.open,
-        })
     }
     pub fn attach(&self) -> ClientMsg {
         ClientMsg::Attach {
