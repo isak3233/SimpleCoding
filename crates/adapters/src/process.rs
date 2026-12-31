@@ -895,7 +895,7 @@ pub fn child_helpers(root_pid: u32) -> Vec<DetectedHelper> {
             cmdlines.insert(pid, args);
         }
         // `args` is split on spaces, which paths may contain; `comm` alone is the whole path.
-        let own: HashSet<u32> = Command::new("ps")
+        let own: std::collections::HashSet<u32> = Command::new("ps")
             .args(["-eo", "pid=,comm="])
             .output()
             .map(|o| {
@@ -919,7 +919,7 @@ pub fn child_helpers(root_pid: u32) -> Vec<DetectedHelper> {
                     goal,
                 })
             })
-            .collect();
+            .collect()
     }
     #[cfg(windows)]
     {
