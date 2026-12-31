@@ -295,7 +295,7 @@ impl UpdateStatus {
     }
 }
 pub const OLD_VM_UPDATE: &str =
-    "Update once from the desktop app: Settings → Edit VM → Install or update on VM.";
+    "Update once from the desktop app: Settings → Sync & VMs → Edit VM → Install or update on VM.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

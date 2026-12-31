@@ -1230,7 +1230,7 @@ impl App {
                 if denied {
                     let hint = match self.session(main).map(|s| s.target.clone()) {
                         Some(Target::Remote { name }) => format!(
-                            "The side agent was not allowed to write {}. The daemon on {name} is probably old: Settings → Edit VM → Install or update on VM (when nothing runs there).",
+                            "The side agent was not allowed to write {}. The daemon on {name} is probably old: Settings → Sync & VMs → Edit VM → Install or update on VM (when nothing runs there).",
                             side::FILES
                         ),
                         _ => format!("The side agent was not allowed to write {}.", side::FILES),
