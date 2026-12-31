@@ -1419,8 +1419,12 @@ impl App {
             self.status(format!("File not found: {}", path.display()));
             return;
         }
-        if let Err(e) = crate::open_file::open_local(&path) {
-            self.status(format!("Could not open file: {e}"));
+        match crate::open_file::open_local(&path) {
+            Ok(crate::open_file::Opened::Revealed) => {
+                self.status("Shown in the file manager, because opening this file would run it.")
+            }
+            Ok(crate::open_file::Opened::Opened) => {}
+            Err(e) => self.status(format!("Could not open file: {e}")),
         }
     }
 }

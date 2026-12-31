@@ -5,6 +5,10 @@ use std::path::Path;
 /// Filtyper vars standardåtgärd är att köra, installera eller montera något.
 const RUNS: &[&str] = &[
     // Windows
+    "accdb",
+    "accde",
+    "ade",
+    "adp",
     "ahk",
     "appinstaller",
     "application",
@@ -13,49 +17,89 @@ const RUNS: &[&str] = &[
     "appxbundle",
     "au3",
     "bat",
+    "cdxml",
     "chm",
     "cmd",
     "com",
     "cpl",
+    "desktopthemepack",
     "diagcab",
+    "diagpkg",
     "exe",
     "gadget",
     "hlp",
     "hta",
     "inf",
+    "iqy",
     "jar",
+    "jnlp",
     "js",
     "jse",
     "library-ms",
     "lnk",
+    "mdb",
+    "mde",
     "msc",
+    "msh",
+    "mshxml",
     "msi",
     "msix",
     "msixbundle",
     "msp",
     "msu",
     "pif",
+    "ppkg",
+    "provxml",
     "ps1",
     "ps1xml",
+    "ps2",
+    "ps2xml",
+    "psc1",
+    "psc2",
+    "psd1",
     "psm1",
+    "rdp",
     "reg",
     "scf",
     "scr",
     "sct",
+    "search-ms",
+    "searchconnector-ms",
     "settingcontent-ms",
+    "shb",
+    "shs",
+    "slk",
+    "theme",
+    "themepack",
     "url",
     "vb",
     "vbe",
     "vbs",
+    "vsix",
     "website",
     "ws",
+    "wsb",
     "wsc",
     "wsf",
     "wsh",
+    "xbap",
     "xll",
+    // Office-filer med makron
+    "docm",
+    "dotm",
+    "potm",
+    "ppam",
+    "ppsm",
+    "pptm",
+    "xlam",
+    "xlsb",
+    "xlsm",
+    "xltm",
     // Linux och macOS
+    "action",
     "app",
     "appimage",
+    "applescript",
     "bash",
     "bin",
     "command",
@@ -63,25 +107,39 @@ const RUNS: &[&str] = &[
     "deb",
     "desktop",
     "dmg",
+    "fileloc",
     "fish",
     "flatpakref",
     "img",
+    "inetloc",
     "iso",
     "ksh",
+    "mpkg",
     "out",
     "pkg",
     "rpm",
     "run",
+    "scpt",
     "sh",
+    "snap",
+    "terminal",
     "tool",
     "vhd",
     "vhdx",
     "webloc",
+    "workflow",
     "zsh",
 ];
 
 /// Tolkas av ett installerat program som Windows oftast startar vid dubbelklick.
-const RUNS_ON_WINDOWS: &[&str] = &["lua", "php", "pl", "py", "pyw", "pyz", "rb", "tcl"];
+const RUNS_ON_WINDOWS: &[&str] = &[
+    "lua", "php", "pl", "py", "pyc", "pyo", "pyw", "pyz", "pyzw", "rb", "tcl",
+];
+
+/// Mappar som macOS kör eller installerar när de öppnas.
+const BUNDLES: &[&str] = &[
+    "action", "app", "mpkg", "pkg", "prefpane", "saver", "scptd", "workflow",
+];
 
 fn extension(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -108,11 +166,34 @@ fn has_run_bit(_path: &Path) -> bool {
     false
 }
 
+/// Windows kan lägga till en ändelse på ett namn som saknar en: att öppna "x" bredvid
+/// "x.exe" kan starta den senare.
+fn shadowed_by_program(path: &Path) -> bool {
+    cfg!(windows)
+        && extension(path).is_empty()
+        && ["exe", "com", "bat", "cmd", "pif", "lnk"]
+            .iter()
+            .any(|ext| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(".");
+                name.push(ext);
+                Path::new(&name).exists()
+            })
+}
+
 /// Om filen ska visas i filhanteraren i stället för att öppnas. Länkar följs: det är
 /// målet som öppnas.
 pub fn runs_when_opened(path: &Path) -> bool {
     let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    has_run_extension(path) || has_run_extension(&target) || has_run_bit(&target)
+    if target.is_dir() {
+        return [path, target.as_path()]
+            .iter()
+            .any(|p| BUNDLES.contains(&extension(p).as_str()));
+    }
+    has_run_extension(path)
+        || has_run_extension(&target)
+        || has_run_bit(&target)
+        || shadowed_by_program(&target)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,7 +205,7 @@ pub enum Opened {
 
 /// Öppnar en fil eller mapp som finns. Filer som skulle köras visas i filhanteraren.
 pub fn open_local(path: &Path) -> std::io::Result<Opened> {
-    let reveal = path.is_file() && runs_when_opened(path);
+    let reveal = runs_when_opened(path);
     spawn_os_open(&path.display().to_string(), reveal)?;
     Ok(if reveal {
         Opened::Revealed
@@ -208,6 +289,12 @@ mod tests {
             "a.reg",
             "a.AppImage",
             "a.command",
+            "a.wsb",
+            "a.ppkg",
+            "a.jnlp",
+            "a.psc1",
+            "a.scpt",
+            "a.xlsm",
             "notes.txt.exe",
             "a.exe.",
             "a.exe ",
@@ -232,6 +319,21 @@ mod tests {
             assert!(!runs_when_opened(Path::new(name)), "{name}");
         }
         assert_eq!(runs_when_opened(Path::new("tool.py")), cfg!(windows));
+    }
+
+    #[test]
+    fn program_folders_and_shadowed_names_are_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        for (folder, runs) in [("Tool.app", true), ("src", false), ("notes.js", false)] {
+            let path = dir.path().join(folder);
+            std::fs::create_dir(&path).unwrap();
+            assert_eq!(runs_when_opened(&path), runs, "{folder}");
+        }
+        let plain = dir.path().join("setup");
+        std::fs::write(&plain, "text").unwrap();
+        assert!(!runs_when_opened(&plain));
+        std::fs::write(dir.path().join("setup.bat"), "@echo off").unwrap();
+        assert_eq!(runs_when_opened(&plain), cfg!(windows));
     }
 
     #[cfg(unix)]
