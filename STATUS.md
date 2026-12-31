@@ -1,3 +1,19 @@
+# SimpleCoding v0.35.0: Continue button, agent rules, GitHub Actions, better diff and message senders
+
+Last updated 2026-12-31.
+- **Providers in Settings:** the "+ Add <provider>" buttons are gone. On the first start ever only the provider select, a name field and **Add +** are shown. The list no longer disappears during **Update** (`agents::refresh` used to empty it before each check).
+- **Continue:** with nothing to send, no running agent and no helpers to wait for, **Send** becomes **Continue** (desktop and mobile).
+- **Agent rules:** `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` can be read, created, edited and deleted on desktop and phone, for the computer and the VM. Global files sync both ways; on a conflict the computer's text is used and the VM's is saved under *Kept copies*. See `docs/RULES.md`.
+- **Senders:** messages caused by an agent, a helper or SimpleCoding itself show who sent them, stored as data in `sc_core::sender`. Helper chats saved before this version can still show "You".
+- **GitHub Actions (desktop):** a tab next to Git diff with runs, jobs, steps and the log of a failed step, read with `gh`.
+- **Git diff (desktop):** uncommitted and untracked files, line numbers, **Whole file** and **Open file**. Files that could run are shown in the file manager instead.
+- **Faster builds for agents:** shared build rules for all agents, less debug info and one shared Rust target folder per repository for helper worktrees. The cache is never cleared automatically; **Settings → Clear Rust build cache** does it by hand.
+- **Repository:** MIT license and English documentation.
+
+Not verified by hand: a real phone, a real VM and clicking through the new views in a real window.
+
+---
+
 # SimpleCoding v0.34.0: removable providers, AI screenshots, streaming voice, Auto default and project overview
 
 Last updated 2026-12-30. (Delegation MCP tools were missing in this session.)
