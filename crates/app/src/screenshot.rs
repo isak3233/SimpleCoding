@@ -4649,8 +4649,11 @@ fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
     // Ctrl+V offers the clipboard's image to the app; without one the field takes the key.
     let asked = Rc::new(std::cell::Cell::new(0));
     let seen = asked.clone();
-    w.on_paste_clipboard(move || {
+    let only_image = Rc::new(std::cell::Cell::new(false));
+    let shift = only_image.clone();
+    w.on_paste_clipboard(move |image_only| {
         seen.set(seen.get() + 1);
+        shift.set(image_only);
         true
     });
     w.window().dispatch_event(WindowEvent::KeyPressed {
@@ -4661,7 +4664,20 @@ fn desktop_composer_scrolls_inside_its_box() -> Result<()> {
         text: Key::Control.into(),
     });
     assert_eq!(asked.get(), 1);
+    assert!(!only_image.get());
     assert_eq!(w.invoke_input_text().as_str(), "");
+    // Ctrl+Shift+V asks for the image whatever else was copied.
+    for key in [Key::Control, Key::Shift] {
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    }
+    press("V".into())?;
+    for key in [Key::Shift, Key::Control] {
+        w.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    }
+    assert_eq!(asked.get(), 2);
+    assert!(only_image.get());
 
     // Saving settings stores the notification choices.
     app.open_settings();
@@ -5193,6 +5209,14 @@ fn chat_selection_spans_blocks_and_messages() -> Result<()> {
     c.click(link)?;
     assert_eq!(*c.opened.borrow(), "https://example.com/docs");
 
+    // A press that is taken away is no click on the link under it.
+    c.opened.borrow_mut().clear();
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    c.press(link);
+    c.event(slint::platform::WindowEvent::PointerExited);
+    c.pump()?;
+    assert_eq!(*c.opened.borrow(), "");
+
     // The copy icon in a message's header still works.
     let t = c.text("Compare the two");
     c.copied.borrow_mut().clear();
@@ -5219,6 +5243,41 @@ fn chat_selection_spans_blocks_and_messages() -> Result<()> {
         all.contains("Done.\n\ncargo test\n\nok one\nok two\n\nSee the docs now."),
         "{all:?}"
     );
+
+    // Typing while the chat has the focus goes on in the message field.
+    let key = |key: slint::SharedString| {
+        c.event(slint::platform::WindowEvent::KeyPressed { text: key.clone() });
+        c.event(slint::platform::WindowEvent::KeyReleased { text: key });
+    };
+    let asked = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = asked.clone();
+    c.w.on_paste_clipboard(move |image_only| {
+        seen.borrow_mut().push(image_only);
+        true
+    });
+    c.click(from)?;
+    // Keys that write nothing leave the focus in the chat.
+    use slint::platform::Key;
+    for other in [Key::DownArrow, Key::PageUp, Key::Escape] {
+        key(other.into());
+    }
+    c.ctrl("a");
+    assert!(c.ctrl("c").starts_with("Compare the two"));
+    key("h".into());
+    key("i".into());
+    assert_eq!(c.w.invoke_input_text().as_str(), "hi");
+    c.click(from)?;
+    c.ctrl("v");
+    assert_eq!(*asked.borrow(), [false]);
+    // The field has the focus now, so Ctrl+A is its own.
+    c.ctrl("a");
+    assert_eq!(c.ctrl("c"), "");
+    // Behind an open panel nothing is typed.
+    c.click(from)?;
+    c.w.set_settings_open(true);
+    key("x".into());
+    c.w.set_settings_open(false);
+    assert_eq!(c.w.invoke_input_text().as_str(), "hi");
 
     // In the message field Ctrl+A and Ctrl+C are the field's own.
     c.w.invoke_set_input_text("typed".into());
@@ -5389,6 +5448,19 @@ fn chat_selection_in_long_chats() -> Result<()> {
     c.pump()?;
     assert!(!c.text("Elsewhere.").selected);
     assert_eq!(c.ctrl("c"), "");
+
+    // Also when it is chosen in the middle of a drag, which then ends.
+    c.app(|a| a.select_chat(id));
+    c.pump()?;
+    let start = c.end("Reply 299.");
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    c.press(start);
+    c.move_to((start.0, top - 20.0));
+    let dragging = || c.w.global::<crate::ChatSelect>().get_dragging();
+    assert!(dragging());
+    c.app(|a| a.select_chat(other.id));
+    assert!(!dragging());
+    c.release((start.0, top - 20.0));
     Ok(())
 }
 

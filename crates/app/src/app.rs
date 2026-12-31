@@ -1602,15 +1602,19 @@ impl App {
 
     /// Ctrl+V in the message field. Attaches the clipboard's image and returns true;
     /// returns false when there is text (or nothing), which the field pastes itself.
-    pub fn paste_clipboard(&mut self) -> bool {
+    /// With `image_only` (Ctrl+Shift+V) the text is left alone and true is always returned.
+    pub fn paste_clipboard(&mut self, image_only: bool) -> bool {
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
             return false;
         };
-        if clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
+        if !image_only && clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
             return false;
         }
         let Ok(image) = clipboard.get_image() else {
-            return false;
+            if image_only {
+                self.status("The clipboard holds no image.");
+            }
+            return image_only;
         };
         self.attach_clipboard_image(image);
         true

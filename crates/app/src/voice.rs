@@ -42,6 +42,9 @@ const MIN_KEEP_WORDS: usize = 3;
 /// Without token timestamps the window cannot be cut between words, so the whole utterance is
 /// committed here, before Whisper's 30 s limit.
 const UNTIMED_CAP_SAMPLES: usize = (SAMPLE_RATE as usize) * 25;
+/// Whisper only decodes the first 30 s of a buffer, so for its models an utterance is committed
+/// here at the latest.
+const WHISPER_CAP_SAMPLES: usize = (SAMPLE_RATE as usize) * 28;
 
 static LANGUAGE: AtomicU8 = AtomicU8::new(0);
 /// Only the running app downloads on its own, never tests or screenshots.
@@ -202,6 +205,10 @@ pub struct StreamingSession {
     pending: Vec<f32>,
     /// New audio needed before the next partial decode.
     decode_step: usize,
+    /// The longest `active` may grow before it is committed.
+    max_active: usize,
+    /// The cap cut through speech, so what follows the commit still belongs to it.
+    cut_in_speech: bool,
 }
 
 impl Default for StreamingSession {
@@ -230,7 +237,18 @@ impl StreamingSession {
             last_decode_samples: 0,
             pending: Vec::new(),
             decode_step: DECODE_STEP_SAMPLES,
+            max_active: usize::MAX,
+            cut_in_speech: false,
         }
+    }
+
+    /// A session for `id`'s model: Whisper needs its utterances capped.
+    fn for_model(id: ModelId) -> Self {
+        let mut session = Self::new();
+        if id != ModelId::Parakeet {
+            session.max_active = WHISPER_CAP_SAMPLES;
+        }
+        session
     }
 
     /// Spaces the partial decodes so that a slow model spends at most about half the time on them.
@@ -287,6 +305,13 @@ impl StreamingSession {
                         break;
                     }
                 }
+            }
+            if self.active.len() >= self.max_active {
+                saw_commit = true;
+                self.cut_in_speech = self.silence_ms == 0;
+                let used = (index * FRAME_SAMPLES + frame.len()).min(input.len());
+                self.pending = input[used..].to_vec();
+                break;
             }
         }
 
@@ -361,7 +386,7 @@ impl StreamingSession {
         self.active.shrink_to_fit();
         self.preroll.clear();
         self.prev_words.clear();
-        self.in_speech = false;
+        self.in_speech = std::mem::take(&mut self.cut_in_speech);
         self.silence_ms = 0;
         self.last_decode_samples = 0;
         self.committed.clone()
@@ -521,13 +546,10 @@ fn create_recognizer(id: ModelId, dir: &Path) -> Result<sherpa_onnx::OfflineReco
         .ok_or_else(|| "Could not initialize speech recognizer.".to_string())
 }
 
-fn load_recognizer(
-    stop: &AtomicBool,
-    emit: &mut dyn FnMut(VoiceEvent),
-) -> Result<Arc<sherpa_onnx::OfflineRecognizer>, String> {
+fn load_recognizer(stop: &AtomicBool, emit: &mut dyn FnMut(VoiceEvent)) -> Result<Loaded, String> {
     let id = current_model();
     let cached = || match RECOGNIZER.lock().unwrap().as_ref() {
-        Some((loaded, rec)) if *loaded == id => Some(rec.clone()),
+        Some((loaded, rec)) if *loaded == id => Some((id, rec.clone())),
         _ => None,
     };
     if let Some(rec) = cached() {
@@ -546,7 +568,7 @@ fn load_recognizer(
     if is_wanted(id) {
         *cache = Some((id, recognizer.clone()));
     }
-    Ok(recognizer)
+    Ok((id, recognizer))
 }
 
 fn decode_sherpa(rec: &sherpa_onnx::OfflineRecognizer, samples: &[f32]) -> DecodeResult {
@@ -878,9 +900,13 @@ pub fn start_streaming(mut emit: impl FnMut(VoiceEvent) + Send + 'static) -> Rec
         ));
 
         let temp_wav = std::env::temp_dir().join(format!("sc-voice-{}.wav", uuid::Uuid::new_v4()));
-        let mut session = StreamingSession::new();
+        // A custom command has no known limit.
+        let mut session = match &recognizer {
+            Some((id, _)) => StreamingSession::for_model(*id),
+            None => StreamingSession::new(),
+        };
         let decode_fn = |samples: &[f32]| -> DecodeResult {
-            if let Some(rec) = &recognizer {
+            if let Some((_, rec)) = &recognizer {
                 decode_sherpa(rec, samples)
             } else if let Some(cmd) = &custom_cmd {
                 DecodeResult {
@@ -1059,7 +1085,7 @@ mod tests {
                     res.text
                 );
                 // The same audio through the streaming pipeline, in 100 ms pieces.
-                let mut session = StreamingSession::new();
+                let mut session = StreamingSession::for_model(id);
                 let mut partials = 0;
                 let silence = vec![0.0; SAMPLE_RATE as usize];
                 for chunk in samples.chunks(CHUNK_SAMPLES).chain([&silence[..]]) {
@@ -1188,6 +1214,31 @@ mod tests {
         assert_eq!(s.apply_partial(&res), "one two three");
         assert_eq!(s.committed, "one two three");
         assert!(s.active.is_empty());
+    }
+
+    #[test]
+    fn a_whisper_utterance_is_cut_before_thirty_seconds_without_losing_audio() {
+        let second = SAMPLE_RATE as usize;
+        // Every sample is its own, so that loss and repetition both show.
+        let audio: Vec<f32> = (0..second * 70).map(|i| 0.1 + i as f32 * 1e-7).collect();
+        for id in [ModelId::Swedish, ModelId::English] {
+            let mut s = StreamingSession::for_model(id);
+            let mut decoded = Vec::new();
+            // One large chunk: the cap holds whatever the spacing of the decodes.
+            let mut action = s.push_samples(&audio);
+            while action == StreamAction::CommitUtterance {
+                assert!(s.active.len() <= WHISPER_CAP_SAMPLES);
+                decoded.extend_from_slice(&s.active);
+                s.commit_active("part");
+                action = s.push_samples(&[]);
+            }
+            decoded.extend_from_slice(&s.active);
+            assert_eq!(s.committed, "part part");
+            assert!(decoded == audio, "{id:?}");
+        }
+        // Parakeet takes longer buffers.
+        let mut s = StreamingSession::for_model(ModelId::Parakeet);
+        assert_eq!(s.push_samples(&audio), StreamAction::DecodePartial);
     }
 
     #[test]

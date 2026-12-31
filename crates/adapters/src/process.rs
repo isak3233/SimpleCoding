@@ -659,6 +659,27 @@ pub struct DetectedHelper {
     pub goal: String,
 }
 
+impl DetectedHelper {
+    /// The task that shows the helper in the chat it runs under. Task times are in milliseconds.
+    pub fn task(&self, id: Uuid, session_id: Uuid, workdir: &str) -> sc_core::Task {
+        let now = sc_core::now_millis();
+        sc_core::Task {
+            id,
+            session_id,
+            provider: self.provider,
+            model: None,
+            prompt: self.goal.clone(),
+            workdir: workdir.into(),
+            worktree: None,
+            status: RunStatus::Running,
+            result: String::new(),
+            log: "Started in terminal (live logs require delegate_to_*).".into(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
 /// Parses a process command line into a detected helper `(provider, goal)`.
 /// Ignores `simplecoding` binaries and MCP/utility subcommands.
 pub fn parse_helper_cmdline(args: &[String]) -> Option<(sc_core::Provider, String)> {
@@ -1077,6 +1098,19 @@ mod tests {
         };
         let spec = CommandSpec::new("sh", vec!["-c".into(), script.into()]);
         command(&program, &spec, Path::new("/"))
+    }
+
+    #[test]
+    fn a_detected_helpers_task_is_timed_in_milliseconds() {
+        let helper = DetectedHelper {
+            pid: 7,
+            provider: sc_core::Provider::Codex,
+            goal: "look around".into(),
+        };
+        let before = sc_core::now_millis();
+        let task = helper.task(Uuid::nil(), Uuid::nil(), "/repo");
+        assert!((before..=sc_core::now_millis()).contains(&task.created_at));
+        assert_eq!(task.updated_at, task.created_at);
     }
 
     #[test]

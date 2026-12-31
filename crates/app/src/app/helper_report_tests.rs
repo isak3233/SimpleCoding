@@ -1104,3 +1104,61 @@ fn follow_up_in_reported_helper_does_not_put_leader_in_waiting_state() {
     });
     app.stop_all();
 }
+
+#[test]
+fn the_quota_of_an_extra_account_is_kept_apart_from_the_default_login() {
+    if !in_child("the_quota_of_an_extra_account_is_kept_apart_from_the_default_login") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::in_memory().unwrap();
+    let proj = Project::new(dir.path().to_str().unwrap(), Target::Local);
+    store.upsert_project(&proj).unwrap();
+    let mut plain = Session::new(&proj, Provider::Claude);
+    plain.continue_on_reset = true;
+    let mut work = plain.clone();
+    work.id = Uuid::new_v4();
+    work.account = Some("work".into());
+    let (plain_id, work_id) = (plain.id, work.id);
+    store.upsert_session(&plain).unwrap();
+    store.upsert_session(&work).unwrap();
+
+    let mut app = App::new(MainWindow::new().unwrap(), store, Default::default());
+    let now = sc_core::now();
+    let full = move |reset| {
+        vec![sc_core::LimitWindow {
+            name: "5 hours".into(),
+            used_percent: 100.0,
+            resets_at: Some(reset),
+        }]
+    };
+    app.quota_probe = Some(std::sync::Arc::new(move |_| Some(full(now + 3600))));
+    let saved = |app: &App, account| {
+        crate::usage::limits(app, Provider::Claude, &Target::Local, account).map(|s| s.windows)
+    };
+
+    // The default login's quota is neither used for the account nor saved by it.
+    let epoch = app.wakeup_gen_of(work_id);
+    app.handle_local_quota_exit(work_id, epoch, Vec::new(), None, false);
+    assert!(app.store.wakeup(work_id).unwrap().is_none());
+    assert!(app.store.pending_quota_safety(work_id).unwrap().is_some());
+    assert_eq!(saved(&app, None), None);
+
+    // What the account's chat reported itself schedules it.
+    app.handle_local_quota_exit(work_id, epoch, full(now + 7200), None, false);
+    assert_eq!(
+        app.store.wakeup(work_id).unwrap().unwrap().wake_at,
+        now + 7200 + sc_core::wakeup::QUOTA_RESUME_BUFFER_SECS
+    );
+    assert_eq!(saved(&app, Some("work")), Some(full(now + 7200)));
+    assert_eq!(saved(&app, None), None);
+
+    let epoch = app.wakeup_gen_of(plain_id);
+    app.handle_local_quota_exit(plain_id, epoch, Vec::new(), None, false);
+    assert_eq!(
+        app.store.wakeup(plain_id).unwrap().unwrap().wake_at,
+        now + 3600 + sc_core::wakeup::QUOTA_RESUME_BUFFER_SECS
+    );
+    assert_eq!(saved(&app, None), Some(full(now + 3600)));
+    assert_eq!(saved(&app, Some("work")), Some(full(now + 7200)));
+}

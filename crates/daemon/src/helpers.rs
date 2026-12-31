@@ -108,7 +108,7 @@ impl Daemon {
                 .collect()
         };
         let mut seen = std::collections::HashSet::new();
-        let now = sc_core::now();
+        let now = sc_core::now_millis();
         for (session_id, pid) in leaders {
             let workdir: String = self
                 .log
@@ -130,20 +130,7 @@ impl Daemon {
                 if active.contains_key(&id) {
                     continue;
                 }
-                let task = Task {
-                    id,
-                    session_id,
-                    provider: h.provider,
-                    model: None,
-                    prompt: h.goal,
-                    workdir: workdir.clone(),
-                    worktree: None,
-                    status: RunStatus::Running,
-                    result: String::new(),
-                    log: "Started in terminal (live logs require delegate_to_*).".into(),
-                    created_at: now,
-                    updated_at: now,
-                };
+                let task = h.task(id, session_id, &workdir);
                 if store.upsert_task(&task).is_ok() {
                     active.insert(id, task);
                 }

@@ -321,7 +321,7 @@ impl App {
                 return;
             }
             *last = Instant::now();
-            let now = sc_core::now();
+            let now = sc_core::now_millis();
             let mut seen = HashSet::new();
             for (session_id, pid, workdir) in leaders {
                 for h in sc_adapters::process::child_helpers(pid) {
@@ -333,20 +333,7 @@ impl App {
                     if active.contains_key(&id) {
                         continue;
                     }
-                    let task = Task {
-                        id,
-                        session_id,
-                        provider: h.provider,
-                        model: None,
-                        prompt: h.goal,
-                        workdir: workdir.clone(),
-                        worktree: None,
-                        status: RunStatus::Running,
-                        result: String::new(),
-                        log: "Started in terminal (live logs require delegate_to_*).".into(),
-                        created_at: now,
-                        updated_at: now,
-                    };
+                    let task = h.task(id, session_id, &workdir);
                     if self.store.upsert_task(&task).is_ok() {
                         active.insert(id, task);
                     }

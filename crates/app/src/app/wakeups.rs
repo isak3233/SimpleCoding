@@ -474,16 +474,22 @@ impl App {
             self.finish_local_quota_safety_net(id, epoch, job, Some(known));
             return;
         }
+        // Ett extra konto har en egen kvot; den vanliga inloggningens säger inget om den.
+        let account = self.session(id).and_then(|s| s.account.clone());
         #[cfg(test)]
         if let Some(probe) = self.quota_probe.clone() {
-            let windows = probe(provider);
+            // Testets läsare står för den vanliga inloggningen; ett konto går inte att läsa.
+            let windows = account.is_none().then(|| probe(provider)).flatten();
             self.finish_local_quota_safety_net(id, epoch, job, windows);
             return;
         }
         // Kör färsk kvotavläsning på en bakgrundstråd så att UI-tråden aldrig blockeras.
         let guard = QuotaProbeGuard::new(&self.quota_probes);
         std::thread::spawn(move || {
-            let reading = sc_adapters::usage::probe_one(provider);
+            let reading = match &account {
+                Some(account) => crate::overview::read_account(provider, account),
+                None => sc_adapters::usage::probe_one(provider),
+            };
             let windows = reading.result.ok().filter(|w| !w.is_empty());
             post(move |app| {
                 app.finish_local_quota_safety_net(id, epoch, job, windows);
@@ -502,9 +508,13 @@ impl App {
         if self.wakeup_gen_of(id) != epoch || self.runs.contains_key(&id) {
             return;
         }
-        let Some(enabled) = self.session(id).map(|s| s.continue_on_reset) else {
+        let Some((enabled, account)) = self
+            .session(id)
+            .map(|s| (s.continue_on_reset, s.account.clone()))
+        else {
             return;
         };
+        let account = account.as_deref();
         // Har användaren gjort något sedan dess är markören borttagen.
         if self.store.pending_quota_safety(id).ok().flatten().is_none() {
             return;
@@ -512,12 +522,12 @@ impl App {
         if let Some(windows) = &probed
             && !windows.is_empty()
         {
-            crate::usage::save_limits(self, job.provider, &Target::Local, None, windows.clone());
+            crate::usage::save_limits(self, job.provider, &Target::Local, account, windows.clone());
         }
         let windows = probed
             .filter(|w| !w.is_empty())
             .or_else(|| {
-                crate::usage::limits(self, job.provider, &Target::Local, None).map(|s| s.windows)
+                crate::usage::limits(self, job.provider, &Target::Local, account).map(|s| s.windows)
             })
             .unwrap_or_default();
         let now = sc_core::now();

@@ -24,6 +24,7 @@ use i_slint_core::lengths::{LogicalPoint, RectLengths, ScaleFactor};
 use i_slint_core::textlayout::sharedparley;
 use i_slint_core::window::WindowInner;
 use sc_core::{Role, Target};
+use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -421,6 +422,8 @@ impl App {
     pub fn clear_chat_selection(&mut self) {
         let had = self.selection.selection.take().is_some();
         self.selection.press = None;
+        // A drag in the chat that is left would scroll the next one.
+        self.window.global::<ChatSelect>().set_dragging(false);
         if had {
             self.read_elements();
             self.paint_selection();
@@ -501,6 +504,11 @@ impl App {
         self.window.global::<ChatSelect>().set_dragging(false);
         let press = self.selection.press.take()?;
         press.link.filter(|_| !press.dragged)
+    }
+
+    /// Ends a press that was taken away, which is no click.
+    pub fn chat_cancel(&mut self) {
+        self.chat_release();
     }
 
     pub fn chat_link_at(&mut self, x: f32, y: f32) -> bool {
@@ -600,6 +608,14 @@ pub(crate) fn shown_texts(window: &MainWindow) -> Vec<Shown> {
         .collect()
 }
 
+/// Whether a key writes something. Keys such as Escape, Tab, the arrows and Page Up
+/// are control characters or in the private use area.
+fn is_text(key: &str) -> bool {
+    key.chars()
+        .next()
+        .is_some_and(|c| !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&c))
+}
+
 /// Connects the window's `ChatSelect` callbacks to the installed app.
 pub fn wire(window: &MainWindow) {
     use super::with_app;
@@ -621,6 +637,23 @@ pub fn wire(window: &MainWindow) {
         if let Some((window, link)) = weak.upgrade().zip(link) {
             window.global::<ChatLinks>().invoke_open(link.into());
         }
+    });
+    select.on_cancel(|| {
+        with_app(App::chat_cancel);
+    });
+    let weak = window.as_weak();
+    select.on_type_in(move |text| {
+        let Some(window) = weak.upgrade().filter(|_| is_text(&text)) else {
+            return false;
+        };
+        // The same key again, now with the field focused, so that it does there
+        // all that it would have done. The app is not borrowed here: the field
+        // may ask it to paste an image.
+        window.invoke_focus_input();
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text });
+        true
     });
     select.on_link_at(|x, y| with_app(|a| a.chat_link_at(x, y)).unwrap_or(false));
     select.on_refresh(|| {

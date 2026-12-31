@@ -481,6 +481,10 @@ export global ChatSelect {
     callback press(length, length, bool);
     callback drag(length, length);
     callback release();
+    // The press was taken away: it ends without opening a link.
+    callback cancel();
+    // A key that writes or pastes, pressed while the chat has the focus. True if it is one.
+    callback type-in(string) -> bool;
     callback link-at(length, length) -> bool;
     callback refresh();
     callback select-all();
@@ -496,7 +500,9 @@ export global ChatSelect {
             self.x = x;
             self.y = y;
             self.press(x, y, e.modifiers.shift);
-        } else if e.kind == PointerEventKind.cancel || (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+        } else if e.kind == PointerEventKind.cancel {
+            self.cancel();
+        } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
             self.release();
         }
     }
@@ -2322,8 +2328,9 @@ export component MainWindow inherits Window {
     in property <bool> voice-recording;
     callback new-standalone-chat();
     callback pick-image();
-    // Ctrl+V: attaches the clipboard's image, if it holds one and no text.
-    callback paste-clipboard() -> bool;
+    // Ctrl+V: attaches the clipboard's image, if it holds one and no text. With
+    // `image-only` (Ctrl+Shift+V) the image is attached whatever text there is.
+    callback paste-clipboard(bool) -> bool;
     callback remove-image(int);
     callback toggle-voice();
     // Uppdatering: "", "available", "downloading", "ready"
@@ -2740,6 +2747,18 @@ export component MainWindow inherits Window {
 
     public function focus-chat() {
         chat-keys.focus();
+    }
+
+    // Typing and pasting with the chat focused go on in the message field.
+    function type-from-chat(text: string) -> bool {
+        if !root.has-chat || !input.enabled || root.settings-open || root.usage-open || root.wf-open || Rules.open
+            || root.notes-open || root.switcher-open || root.adding-project || root.picking || root.editing
+            || root.phones-open || root.lightbox-open || root.confirming || root.confirming-token
+            || root.confirming-cache-clear || root.deleting-project != "" || root.removing-phone-fp != ""
+            || root.trusting-folder-id != "" {
+            return false;
+        }
+        return ChatSelect.type-in(text);
     }
 
     // Dragging a selection towards the top or bottom edge scrolls, faster further out.
@@ -3673,8 +3692,9 @@ export component MainWindow inherits Window {
                             if (e.modifiers.control || e.modifiers.meta) && !e.modifiers.alt {
                                 if e.text == "c" || e.text == "C" { return ChatSelect.copy() ? accept : reject; }
                                 if e.text == "a" || e.text == "A" { ChatSelect.select-all(); return accept; }
+                                if e.text != "v" && e.text != "V" { return reject; }
                             }
-                            reject
+                            root.type-from-chat(e.text) ? accept : reject
                         }
                     }
                     chat-list := ScrollView {
@@ -4173,7 +4193,7 @@ export component MainWindow inherits Window {
                                                 if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.alt
                                                     && (event.text == "v" || event.text == "V") && root.has-chat {
                                                     // Without an image the text field pastes text as usual.
-                                                    return root.paste-clipboard() ? accept : reject;
+                                                    return root.paste-clipboard(event.modifiers.shift) ? accept : reject;
                                                 }
                                                 if event.text == Key.Return && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
                                                     // Flera förslag: välj genom att skriva vidare eller klicka.
@@ -4285,7 +4305,7 @@ export component MainWindow inherits Window {
                                     spacing: Ui.xs;
                                     Tooltip {
                                         horizontal-stretch: 0;
-                                        hint: "Attach images (png, jpg, webp, gif). You can also paste or drop them.";
+                                        hint: "Attach images (png, jpg, webp, gif). You can also paste or drop them. Ctrl+Shift+V attaches a copied image that comes with text.";
                                         Button { ghost: true; icon: @image-url("icons/paperclip.svg"); accessible-label: "Attach image"; clicked => { root.pick-image(); } }
                                     }
                                     Tooltip {
@@ -5448,6 +5468,9 @@ export component MainWindow inherits Window {
                                         VerticalLayout { horizontal-stretch: 1; LineEdit { text <=> root.hotkey; } }
                                         Button { text: root.recording ? "Press keys…" : "Record"; clicked => { root.recording = !root.recording; } }
                                     }
+                                    Section { title: "In the message field"; }
+                                    Help { text: "Ctrl+V pastes text, or attaches the copied image if there is no text."; }
+                                    Help { text: "Ctrl+Shift+V attaches the copied image, also when text was copied with it."; }
                                 }
                                 if root.settings-tab == 7: VerticalLayout {
                                     spacing: Ui.sm;

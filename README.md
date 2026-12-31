@@ -204,7 +204,9 @@ dark/light theme.
   - **Notifications**, **Phone** (phone access and what the phone may do), **Sync & VMs**,
     **Shortcuts** and **System** (updates and the Rust build cache).
 - **Keyboard shortcuts:** Ctrl/Cmd+N *New chat*, Ctrl/Cmd+K *Switch chats*, Ctrl/Cmd+, *Settings*,
-  Enter sends, Shift+Enter new line. **Stop** kills the leader and all helper agents.
+  Enter sends, Shift+Enter new line. In the message field Ctrl/Cmd+V pastes text, or attaches the
+  copied image if there is no text, and Ctrl/Cmd+Shift+V attaches the copied image also when text
+  was copied with it. **Stop** kills the leader and all helper agents.
 - **The chat view:** the choices for a chat are in one row under the message field: attach
   images (paperclip; you can also paste with Ctrl/Cmd+V or drop image files on the window),
   voice input and the workflow on the left; mode, agent (with account), model and effort on the
@@ -320,6 +322,7 @@ dark/light theme.
   it continues. A long command has to finish first.
 - **Select and copy** (desktop): drag anywhere in the chat, up or down, through paragraphs, lists,
   tables, code blocks and several posts; the chat scrolls when the pointer is near its top or bottom.
+  Typing or pasting while the chat has the focus goes to the message field.
   Ctrl/Cmd+C copies the selection, with tables as markdown tables, and Ctrl/Cmd+A selects the whole
   chat, earlier posts that are not shown included. A selection within one table cell is that text;
   one that leaves the cell takes whole rows. Double click selects a word, triple click a line,

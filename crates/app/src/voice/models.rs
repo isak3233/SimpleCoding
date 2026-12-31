@@ -359,7 +359,7 @@ pub fn install(
             let _ = std::fs::remove_dir_all(&staging);
             unpack(&part, &staging)?;
             let nested = staging.join(spec.dir);
-            let found = if spec.is_ready(&nested) {
+            if spec.is_ready(&nested) {
                 nested
             } else if spec.is_ready(&staging) {
                 staging.clone()
@@ -367,9 +367,7 @@ pub fn install(
                 let _ = std::fs::remove_dir_all(&staging);
                 let _ = std::fs::remove_file(&part);
                 return Err(Stop::Failed("the archive is missing model files".into()));
-            };
-            let _ = std::fs::remove_file(&part);
-            found
+            }
         }
         Source::Files(files) => {
             let download = root.join(format!("{}.download", spec.dir));
@@ -395,10 +393,32 @@ pub fn install(
         }
     };
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&ready_dir, &dir).map_err(|e| fail("could not install the model", e))?;
+    retry_rename(&ready_dir, &dir, |from, to| std::fs::rename(from, to))
+        .map_err(|e| fail("could not install the model", e))?;
+    // Kept until here, so that a failed install does not cost another download.
+    if let Source::Archive(file) = &spec.source {
+        let _ = std::fs::remove_file(root.join(format!("{}.part", file.name)));
+    }
     let _ = std::fs::remove_dir_all(&staging);
     Ok(())
 }
+
+/// Windows denies a rename while antivirus still scans the new files, so it is tried again.
+fn retry_rename(
+    from: &Path,
+    to: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for attempt in 1..RENAME_ATTEMPTS {
+        match rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(_) => std::thread::sleep(Duration::from_millis(200 * u64::from(attempt))),
+        }
+    }
+    rename(from, to)
+}
+
+const RENAME_ATTEMPTS: u32 = 5;
 
 /// Streams the archive through bzip2 and tar, so it is never held in memory.
 fn unpack(archive: &Path, into: &Path) -> Result<(), Stop> {
@@ -591,6 +611,72 @@ mod tests {
             source: Source::Files(files),
             required: &["model.onnx"],
         }
+    }
+
+    #[test]
+    fn a_denied_rename_is_tried_again() {
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let (from, to) = (Path::new("from"), Path::new("to"));
+        let mut calls = 0;
+        let result = retry_rename(from, to, |_, _| {
+            calls += 1;
+            if calls < 3 { Err(denied()) } else { Ok(()) }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+        calls = 0;
+        assert!(
+            retry_rename(from, to, |_, _| {
+                calls += 1;
+                Err(denied())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, RENAME_ATTEMPTS);
+    }
+
+    /// `test-model/model.onnx`, holding "model", as a `.tar.bz2`.
+    const ARCHIVE: &[u8] = &[
+        0x42, 0x5a, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0x77, 0xc4, 0xcc, 0x99, 0x00,
+        0x00, 0x7a, 0xfd, 0x80, 0xc9, 0x80, 0x00, 0x02, 0x40, 0x03, 0xf7, 0x00, 0x00, 0x08, 0x66,
+        0x07, 0x9e, 0x40, 0x08, 0x08, 0x20, 0x00, 0x54, 0x32, 0xa6, 0x86, 0x9a, 0x0d, 0x30, 0x41,
+        0xa1, 0xea, 0x7a, 0x09, 0x25, 0x1e, 0xa0, 0xd3, 0x4d, 0x00, 0x00, 0x1f, 0x7b, 0x12, 0x64,
+        0x20, 0xd9, 0xd0, 0x84, 0x4b, 0xac, 0x2b, 0x31, 0x8c, 0x2a, 0x40, 0x86, 0x06, 0x3c, 0x81,
+        0x73, 0x89, 0xd8, 0x46, 0x8c, 0x22, 0x82, 0xfd, 0xae, 0xd7, 0x88, 0xb4, 0xe9, 0xf1, 0xa9,
+        0x67, 0x85, 0x6b, 0xdb, 0x51, 0x0f, 0xa8, 0xe5, 0x51, 0xfa, 0xba, 0x04, 0x90, 0x2c, 0x2e,
+        0xe4, 0x8a, 0x70, 0xa1, 0x20, 0xef, 0x89, 0x99, 0x32,
+    ];
+
+    #[test]
+    fn a_failed_install_keeps_the_downloaded_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = local_spec(&tmp.path().join("source"), ARCHIVE, None);
+        let Source::Files(files) = spec.source else {
+            unreachable!()
+        };
+        spec.source = Source::Archive(RemoteFile {
+            name: "model.tar.bz2",
+            ..files[0]
+        });
+        let root = tmp.path().join("models");
+        std::fs::create_dir_all(&root).unwrap();
+        // A file where the model's folder belongs makes the last rename fail.
+        std::fs::write(root.join("test-model"), "in the way").unwrap();
+        // Windows would replace the file, unless it is held open.
+        let mut held = OpenOptions::new();
+        held.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut held, 0);
+        let held = held.open(root.join("test-model")).unwrap();
+        let part = root.join("model.tar.bz2.part");
+        assert!(install(&spec, &root, &|| false, &mut |_| {}).is_err());
+        assert!(part.exists());
+
+        drop(held);
+        std::fs::remove_file(root.join("test-model")).unwrap();
+        install(&spec, &root, &|| false, &mut |_| {}).unwrap();
+        assert!(root.join("test-model/model.onnx").exists());
+        assert!(!part.exists());
     }
 
     #[test]

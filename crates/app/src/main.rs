@@ -656,9 +656,9 @@ fn wire(w: &MainWindow) {
     w.on_pick_image(|| {
         with_app(App::pick_image);
     });
-    w.on_paste_clipboard(|| {
+    w.on_paste_clipboard(|image_only| {
         let mut attached = false;
-        with_app(|app| attached = app.paste_clipboard());
+        with_app(|app| attached = app.paste_clipboard(image_only));
         attached
     });
     w.on_remove_image(|i| {
