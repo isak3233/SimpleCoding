@@ -1,0 +1,78 @@
+// Agent rules: the data behind the view, shared by the desktop dialog (RulesDialog in
+// app/ui/main.slint) and the phone page (page 11 in mobile/ui/mobile.slint). The lists and
+// texts are built in sc_core::rules::view.
+
+export struct RuleRow {
+    // "heading", "file" or "copy"
+    kind: string,
+    key: string,
+    title: string,
+    detail: string,
+    // Short badge: "Not created", "Can't edit" or ""
+    status: string,
+    exists: bool,
+    selected: bool,
+}
+
+export global Rules {
+    in-out property <bool> open;
+    in property <[RuleRow]> rows;
+    in property <[string]> places;
+    in-out property <int> place;
+    in property <[string]> projects;
+    in-out property <int> project;
+    in-out property <bool> show-all;
+
+    // Text about the whole list: loading, not connected, needs an update.
+    in property <string> status;
+    in property <bool> status-error;
+    in property <bool> busy;
+
+    // The selected file or copy. kind: "", "file" or "copy".
+    in property <string> kind;
+    in property <string> title;
+    in property <string> path;
+    in property <string> hint;
+    in property <string> warning;
+    in property <string> problem;
+    in property <bool> loaded;
+    in property <bool> exists;
+    in property <bool> can-open-folder;
+    // Phone only: the computer may not allow changes, and edit-note says why.
+    in property <bool> can-edit: true;
+    in property <string> edit-note;
+    // Said in the delete dialog.
+    in property <string> delete-note;
+
+    in property <bool> editing;
+    in-out property <string> draft;
+    in property <bool> creating;
+    in property <bool> dirty;
+    in property <string> size-label;
+    in property <string> message;
+    in property <bool> message-error;
+    // The file changed on disk while it was being edited.
+    in property <bool> changed;
+
+    in-out property <bool> confirm-delete;
+    in-out property <bool> confirm-discard;
+
+    callback show();
+    callback close();
+    callback refresh();
+    callback open-folder();
+    callback pick-place(int);
+    callback pick-project(int);
+    callback toggle-show-all();
+    callback select(string);
+    callback edit();
+    callback draft-edited(string);
+    callback save();
+    callback cancel();
+    callback overwrite();
+    callback reload();
+    callback request-delete();
+    callback delete();
+    callback discard(bool);
+    callback keep-editing();
+}

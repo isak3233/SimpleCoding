@@ -1,5 +1,6 @@
 //! Daemon-protokollet (WebSocket, JSON, en meddelanderad per ram). Se SPEC avsnitt 9.
 
+use crate::rules::{RuleOp, RuleReply};
 use crate::{AgentEvent, LimitWindow, Provider, RunMode, RunStatus, Task};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -15,6 +16,10 @@ pub struct ComputerCapabilities {
     pub allow_approvals: bool,
     /// May the phone create, edit, and delete global workflows on this computer?
     pub allow_workflows: bool,
+    /// Does it understand `ComputerRules`? Older desktops and daemons drop the field.
+    pub rules: bool,
+    /// May the phone create, edit, and delete agent rule files on this computer?
+    pub allow_rules: bool,
     /// Does it understand `ComputerDelete`? Older desktops ignore it silently.
     pub can_delete: bool,
     /// `ComputerSettings`, lägen i nya chattar och vilken modell en chat kör på.
@@ -32,6 +37,8 @@ impl Default for ComputerCapabilities {
             allow_yolo: false,
             allow_approvals: true,
             allow_workflows: false,
+            rules: false,
+            allow_rules: false,
             can_delete: false,
             can_configure: false,
             allow_chat_link: false,
@@ -520,6 +527,23 @@ pub enum ClientMsg {
         id: String,
         content: String,
     },
+    /// Regelfiler på VM:en. Svaret är `ServerMsg::Rules` med samma `id`.
+    Rules {
+        id: Uuid,
+        op: RuleOp,
+    },
+    /// Regelfiler på en ansluten dator, från telefonen.
+    ComputerRules {
+        computer_id: Uuid,
+        id: Uuid,
+        op: RuleOp,
+    },
+    /// Datorns svar på `ServerMsg::ComputerRules`.
+    ComputerRulesReply {
+        request_id: Uuid,
+        id: Uuid,
+        reply: RuleReply,
+    },
     CreateAgentChat {
         request_id: Uuid,
         creation: Box<VmChatCreation>,
@@ -834,6 +858,18 @@ pub enum ServerMsg {
     ComputerWorkflow {
         request_id: Uuid,
         op: WorkflowOp,
+    },
+    ComputerRules {
+        request_id: Uuid,
+        id: Uuid,
+        op: RuleOp,
+    },
+    Rules {
+        id: Uuid,
+        /// `None` = VM:en.
+        #[serde(default)]
+        computer_id: Option<Uuid>,
+        reply: RuleReply,
     },
     Workflows {
         #[serde(default)]
@@ -1714,6 +1750,62 @@ mod tests {
         let wire = serde_json::to_value(&server).unwrap();
         assert_eq!(wire["type"], "computer_archive");
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), server);
+    }
+
+    #[test]
+    fn rule_messages_roundtrip_and_stay_compatible() {
+        // En äldre dator annonserar inget, så telefonen får aldrig fråga eller skriva.
+        let old: ComputerCapabilities = serde_json::from_str("{}").unwrap();
+        assert!(!old.rules && !old.allow_rules);
+
+        let (id, computer_id) = (Uuid::new_v4(), Uuid::new_v4());
+        for (msg, tag) in [
+            (
+                ClientMsg::Rules {
+                    id,
+                    op: RuleOp::Globals,
+                },
+                "rules",
+            ),
+            (
+                ClientMsg::ComputerRules {
+                    computer_id,
+                    id,
+                    op: RuleOp::List { project: None },
+                },
+                "computer_rules",
+            ),
+            (
+                ClientMsg::ComputerRulesReply {
+                    request_id: id,
+                    id,
+                    reply: RuleReply::Done,
+                },
+                "computer_rules_reply",
+            ),
+        ] {
+            let json = serde_json::to_value(&msg).unwrap();
+            assert_eq!(json["type"], tag);
+            assert_eq!(serde_json::from_value::<ClientMsg>(json).unwrap(), msg);
+        }
+        let reply = ServerMsg::Rules {
+            id,
+            computer_id: None,
+            reply: RuleReply::error("no"),
+        };
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(serde_json::from_value::<ServerMsg>(json).unwrap(), reply);
+
+        // Bara filerna på listan kan nämnas: en sökväg går inte att tolka.
+        let read = |file: &str| {
+            serde_json::from_value::<ClientMsg>(serde_json::json!({
+                "type": "rules", "id": id, "op": {"op": "read", "file": file}
+            }))
+        };
+        assert!(read("claude_global").is_ok());
+        for path in ["../etc/passwd", "/etc/passwd", "CLAUDE.md"] {
+            assert!(read(path).is_err(), "{path}");
+        }
     }
 
     #[test]

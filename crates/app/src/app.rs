@@ -26,6 +26,7 @@ mod helper_report_tests;
 pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
+pub(crate) mod rules;
 #[cfg(test)]
 mod providers_tests;
 #[cfg(test)]
@@ -206,6 +207,8 @@ pub struct App {
     pub(crate) phones_gen: u64,
     /// Tillstånd för Workflows-dialogen och AI-skrivaren.
     pub(crate) wf: workflows::WorkflowUi,
+    /// Tillstånd för dialogen "Agent rules".
+    pub(crate) rules: rules::RulesUi,
     /// Senaste borttagningen av en chat; strax efter frågar vi inte igen.
     delete_guard: sc_core::DeleteGuard,
     /// Chattar med en färdig plan som inte har något eget godkännande (Antigravity).
@@ -352,6 +355,7 @@ impl App {
             account_slots: initial_slots,
             phones_gen: 0,
             wf: Default::default(),
+            rules: Default::default(),
             delete_guard: Default::default(),
             plan_done: HashSet::new(),
             shown_plan: String::new(),
@@ -2531,6 +2535,7 @@ impl App {
         w.set_phone_yolo(c.allow_phone_yolo);
         w.set_phone_approvals(c.allow_phone_approvals);
         w.set_phone_workflows(c.allow_phone_workflows);
+        w.set_phone_rules(c.allow_phone_rules);
         w.set_update_automatically(c.update_automatically);
         w.set_notify_enabled(!c.disable_notifications);
         w.set_notify_approval(!c.disable_approval_notifications);
@@ -2573,6 +2578,7 @@ impl App {
         c.allow_phone_yolo = w.get_phone_yolo();
         c.allow_phone_approvals = w.get_phone_approvals();
         c.allow_phone_workflows = w.get_phone_workflows();
+        c.allow_phone_rules = w.get_phone_rules();
         c.update_automatically = w.get_update_automatically();
         c.disable_notifications = !w.get_notify_enabled();
         c.disable_approval_notifications = !w.get_notify_approval();

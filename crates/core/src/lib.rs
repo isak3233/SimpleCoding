@@ -20,6 +20,7 @@ pub mod pairing;
 pub mod private;
 pub mod protocol;
 pub mod queue;
+pub mod rules;
 pub mod side;
 pub mod summary;
 pub mod tools;

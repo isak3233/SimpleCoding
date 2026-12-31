@@ -439,6 +439,7 @@ fn wire(w: &MainWindow) {
     w.on_open_workflows(|| {
         with_app(App::open_workflows);
     });
+    app::rules::bind(w);
     w.on_wf_close_request(|| {
         with_app(App::wf_close_request);
     });
