@@ -653,7 +653,9 @@ mod tests {
         );
 
         // Only files inside the repo, and never a pathspec pattern.
-        for bad in ["../secret", "/etc/passwd", "C:secret", ""] {
+        // `C:secret` is an ordinary file name outside Windows.
+        let drive = if cfg!(windows) { "C:secret" } else { ".." };
+        for bad in ["../secret", "/etc/passwd", drive, ""] {
             assert!(file_diff(&dir, bad, false).error.is_some(), "{bad}");
             assert!(repo_file(&dir, bad).is_err(), "{bad}");
         }

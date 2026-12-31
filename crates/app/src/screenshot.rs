@@ -4154,7 +4154,7 @@ fn desktop_hosts_helper_chats() -> Result<()> {
             &fake,
             r#"#!/bin/sh
 IFS= read -r prompt
-echo "$PWD $*" >> "$SIMPLECODING_DATA_DIR/calls"
+echo "$PWD $*" | tr '\n' ' ' >> "$SIMPLECODING_DATA_DIR/calls"; echo >> "$SIMPLECODING_DATA_DIR/calls"
 echo '{"type":"system","subtype":"init","session_id":"h1"}'
 case "$prompt" in
   *HOLD*)
