@@ -5852,6 +5852,7 @@ dependencies = [
  "fontdb",
  "getrandom 0.4.4",
  "global-hotkey",
+ "i-slint-core",
  "image",
  "notify-rust",
  "qrcode",

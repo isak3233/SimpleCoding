@@ -790,6 +790,65 @@ fn sidebar_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()
 }
 
 /// Användarens egna meddelanden bredvid de som en agent eller SimpleCoding har skickat.
+/// A selection dragged from a paragraph through a list, a table and a code
+/// block into the next message.
+fn selection_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    let project = Project::new("/demo/Selection", Target::Local);
+    app.store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Theme colors".into();
+    app.store.upsert_session(&chat)?;
+    let reply = "The colors are set in **one place**, so a new theme only has to override them.\n\n- `theme.css` holds every color\n- the settings page picks the theme\n\n| File | Colors |\n|---|--:|\n| theme.css | 14 |\n| settings.tsx | 3 |\n\n```css\n:root {\n    --page: #fff;\n    --ink: #111;\n}\n```";
+    for (i, (role, text)) in [
+        (Role::User, "Where do the colors live?"),
+        (Role::Assistant, reply),
+        (
+            Role::User,
+            "Add a dark theme there, and keep the light one as the default.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = Message::new(chat.id, role, "", text);
+        m.created_at += i as i64;
+        app.store.add_message(&m)?;
+    }
+    app.reload();
+    app.select_chat(chat.id);
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    for theme in ["light", "dark"] {
+        w.invoke_set_dark(theme == "dark");
+        app.clear_chat_selection();
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            w.window().take_snapshot()?;
+        }
+        let texts = crate::app::chat_select::shown_texts(w);
+        let find = |part: &str| {
+            texts
+                .iter()
+                .find(|t| t.text.contains(part))
+                .ok_or_else(|| anyhow::anyhow!("no text with {part:?}"))
+        };
+        let (from, to) = (find("The colors are")?, find("Add a dark theme")?);
+        app.chat_press(from.left + 96.0, from.top + 3.0, false);
+        app.chat_drag(to.left + 190.0, to.top + 6.0);
+        app.chat_release();
+        ensure!(
+            crate::app::chat_select::shown_texts(w)
+                .iter()
+                .filter(|t| t.selected)
+                .count()
+                > 6,
+            "the selection does not reach through the chat"
+        );
+        save(&format!("selection-{theme}.png"))?;
+    }
+    app.clear_chat_selection();
+    Ok(())
+}
+
 fn sender_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     use sc_core::Sender;
     let project = Project::new("/demo/Senders", Target::Local);
@@ -2768,6 +2827,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.select_chat(id);
 
     sender_views(&mut app, &w, &save)?;
+    selection_views(&mut app, &w, &save)?;
     chat_views(&mut app, &w, &save)?;
     git_views(&mut app, &w, &save)?;
     actions_views(&mut app, &w, &save)?;
@@ -4857,102 +4917,496 @@ fn desktop_opens_helpers_without_a_transcript() -> Result<()> {
 
 /// Drags across the lines of a message, then presses Ctrl+C.
 #[cfg(test)]
+/// A window wired to an installed app, with what is copied and opened kept.
+#[cfg(test)]
+struct Chat {
+    w: MainWindow,
+    copied: Rc<std::cell::RefCell<String>>,
+    opened: Rc<std::cell::RefCell<String>>,
+}
+
+#[cfg(test)]
+impl Chat {
+    fn open(store: Store, chat: Uuid, height: u32) -> Result<Chat> {
+        let w = MainWindow::new()?;
+        w.show()?;
+        w.window().set_size(PhysicalSize::new(1160, height));
+        let app = App::new(w.clone_strong(), store, Default::default());
+        crate::app::chat_select::wire(&w);
+        let copied = Rc::new(std::cell::RefCell::new(String::new()));
+        let seen = copied.clone();
+        w.global::<crate::ChatClipboard>()
+            .on_copy(move |text| *seen.borrow_mut() = text.into());
+        let opened = Rc::new(std::cell::RefCell::new(String::new()));
+        let seen = opened.clone();
+        w.global::<crate::ChatLinks>()
+            .on_open(move |url| *seen.borrow_mut() = url.into());
+        w.on_toggle_run(|start| {
+            crate::app::with_app(|a| a.toggle_run(start as usize));
+        });
+        w.on_toggle_item(|index| {
+            crate::app::with_app(|a| a.toggle_item(index as usize));
+        });
+        crate::app::install(app);
+        let out = Chat { w, copied, opened };
+        out.app(|a| a.select_chat(chat));
+        out.pump()?;
+        Ok(out)
+    }
+
+    fn app<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
+        crate::app::with_app(f).expect("the app is installed")
+    }
+
+    fn pump(&self) -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = self.w.window().take_snapshot()?;
+        }
+        Ok(())
+    }
+
+    fn texts(&self) -> Vec<crate::app::chat_select::Shown> {
+        crate::app::chat_select::shown_texts(&self.w)
+    }
+
+    /// The text element that contains `part`.
+    fn text(&self, part: &str) -> crate::app::chat_select::Shown {
+        self.texts()
+            .into_iter()
+            .find(|t| t.text.contains(part))
+            .unwrap_or_else(|| panic!("no text with {part:?}"))
+    }
+
+    /// The first and the last point of the text with `part`.
+    fn start(&self, part: &str) -> (f32, f32) {
+        let t = self.text(part);
+        (t.left + 1.0, t.top + 3.0)
+    }
+
+    fn end(&self, part: &str) -> (f32, f32) {
+        let t = self.text(part);
+        (t.left + t.width - 1.0, t.top + t.height - 3.0)
+    }
+
+    fn event(&self, event: slint::platform::WindowEvent) {
+        self.w.window().dispatch_event(event);
+    }
+
+    fn move_to(&self, (x, y): (f32, f32)) {
+        let position = slint::LogicalPosition::new(x, y);
+        self.event(slint::platform::WindowEvent::PointerMoved { position });
+    }
+
+    fn press(&self, (x, y): (f32, f32)) {
+        self.move_to((x, y));
+        self.event(slint::platform::WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(x, y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+    }
+
+    fn release(&self, (x, y): (f32, f32)) {
+        self.event(slint::platform::WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(x, y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+    }
+
+    fn click(&self, at: (f32, f32)) -> Result<()> {
+        // Far enough apart in time not to count as a double click.
+        std::thread::sleep(std::time::Duration::from_millis(520));
+        self.press(at);
+        self.release(at);
+        self.pump()
+    }
+
+    fn drag(&self, from: (f32, f32), to: (f32, f32)) -> Result<()> {
+        std::thread::sleep(std::time::Duration::from_millis(520));
+        self.press(from);
+        self.move_to(((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0));
+        self.move_to(to);
+        self.release(to);
+        self.pump()
+    }
+
+    /// Ctrl and a letter; what reaches the clipboard through the chat is returned.
+    fn ctrl(&self, letter: &str) -> String {
+        use slint::platform::{Key, WindowEvent};
+        self.copied.borrow_mut().clear();
+        let control: slint::SharedString = Key::Control.into();
+        let letter: slint::SharedString = letter.into();
+        self.event(WindowEvent::KeyPressed {
+            text: control.clone(),
+        });
+        self.event(WindowEvent::KeyPressed {
+            text: letter.clone(),
+        });
+        self.event(WindowEvent::KeyReleased { text: letter });
+        self.event(WindowEvent::KeyReleased { text: control });
+        self.copied.borrow().clone()
+    }
+}
+
+/// Runs the named test in its own process, which gets its own Slint platform.
+/// Returns whether this is that process.
+#[cfg(test)]
+fn in_own_process(name: &str) -> Result<bool> {
+    if std::env::var_os("SC_OWN_PROCESS").is_some() {
+        slint::platform::set_platform(Box::new(Headless))?;
+        return Ok(true);
+    }
+    let dir = tempfile::tempdir()?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", &format!("screenshot::{name}"), "--nocapture"])
+        .env("SC_OWN_PROCESS", "1")
+        .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
+        .env("SIMPLECODING_DATA_DIR", dir.path())
+        .current_dir(dir.path())
+        .status()?;
+    assert!(status.success());
+    Ok(false)
+}
+
+#[cfg(test)]
+const REPLY: &str = "Here is the **result**.\nOn two lines.\n\n- first point\n- second point\n\n| Name | Size |\n|---|--:|\n| alpha | 1 |\n| beta | 22 |\n\n```rs\nfn main() {\n    run();\n}\n```\n\nDone.";
+
+#[cfg(test)]
+const WHOLE: &str = "Compare the two\n\nHere is the result.\nOn two lines.\n\n• first point\n• second point\n\n| Name | Size |\n| --- | ---: |\n| alpha | 1 |\n| beta | 22 |\n\nfn main() {\n    run();\n}\n\nDone.\n\nSee the docs now.";
+
 #[test]
-fn chat_text_can_be_copied_across_line_breaks() -> Result<()> {
-    if std::env::var_os("SC_COPY_TEST").is_none() {
-        let dir = tempfile::tempdir()?;
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "screenshot::chat_text_can_be_copied_across_line_breaks",
-            ])
-            .env("SC_COPY_TEST", "1")
-            .env("SIMPLECODING_CONFIG", dir.path().join("config.toml"))
-            .env("SIMPLECODING_DATA_DIR", dir.path())
-            .current_dir(dir.path())
-            .status()?;
-        assert!(status.success());
+fn chat_selection_spans_blocks_and_messages() -> Result<()> {
+    if !in_own_process("chat_selection_spans_blocks_and_messages")? {
         return Ok(());
     }
-    use slint::platform::{Key, PointerEventButton, WindowEvent};
-    slint::platform::set_platform(Box::new(Headless))?;
     let store = Store::in_memory()?;
     let project = Project::new("/demo/copy", Target::Local);
     store.upsert_project(&project)?;
-    let chat = |body: &str| -> Result<Uuid> {
-        let chat = Session::new(&project, Provider::Claude);
-        store.upsert_session(&chat)?;
-        store.add_message(&Message::new(chat.id, Role::Assistant, "", body))?;
-        Ok(chat.id)
-    };
-    let text = chat(
-        "# Heading\n\nFirst line\nsecond line\n\n- one\n- two\n\n> quoted\n\n```rs\nlet a = 1;\n    let b = 2;\n```",
-    )?;
-    let table = chat(
-        "Alpha line\nBeta line\n\nGamma\n\n| Left | Right |\n|---|---|\n| 1 | 2 |\n\nAfter the table",
-    )?;
-    let w = MainWindow::new()?;
-    w.show()?;
-    w.window().set_size(PhysicalSize::new(1160, 720));
-    let mut app = App::new(w.clone_strong(), store, Default::default());
-    let mut open = |id: Uuid| -> Result<()> {
-        app.select_chat(id);
-        for _ in 0..4 {
-            slint::platform::update_timers_and_animations();
-            let _ = w.window().take_snapshot()?;
-        }
+    let chat = Session::new(&project, Provider::Claude);
+    store.upsert_session(&chat)?;
+    let add = |role, title: &str, body: &str, detail: &str| -> Result<()> {
+        let mut m = Message::new(chat.id, role, title, body);
+        m.detail = detail.into();
+        store.add_message(&m)?;
         Ok(())
     };
-    // The message is somewhere in the chat area: try each start until `first` is hit.
-    let drag_from = |first: &str| -> Option<String> {
-        let button = PointerEventButton::Left;
-        let bottom = slint::LogicalPosition::new(1000., 700.);
-        (0..220).find_map(|i| {
-            COPIED.with(|c| c.borrow_mut().clear());
-            let position = slint::LogicalPosition::new(334., 60. + i as f32 * 3.);
-            w.window()
-                .dispatch_event(WindowEvent::PointerPressed { position, button });
-            w.window()
-                .dispatch_event(WindowEvent::PointerMoved { position: bottom });
-            w.window().dispatch_event(WindowEvent::PointerReleased {
-                position: bottom,
-                button,
-            });
-            for text in [Key::Control.into(), slint::SharedString::from("c")] {
-                w.window().dispatch_event(WindowEvent::KeyPressed { text });
-            }
-            for text in [slint::SharedString::from("c"), Key::Control.into()] {
-                w.window().dispatch_event(WindowEvent::KeyReleased { text });
-            }
-            let copied = COPIED.with(|c| c.borrow().clone());
-            copied.contains(first).then_some(copied)
-        })
-    };
-    let check = |copied: Option<String>, parts: &[&str]| {
-        let copied = copied.expect("dragging over the message copied nothing");
-        for part in parts {
-            assert!(copied.contains(part), "missing {part:?} in {copied:?}");
-        }
-        println!("{copied}");
-    };
+    add(Role::User, "", "Compare the two", "")?;
+    add(Role::Assistant, "", REPLY, "")?;
+    add(
+        Role::Tool,
+        "Bash",
+        "```sh\ncargo test\n```",
+        "ok one\nok two",
+    )?;
+    add(
+        Role::Assistant,
+        "",
+        "See [the docs](https://example.com/docs) now.",
+        "",
+    )?;
+    let c = Chat::open(store, chat.id, 1100)?;
 
-    open(text)?;
-    check(
-        drag_from("Heading"),
-        &[
-            "First line\nsecond line",
-            "• one\n• two",
-            "quoted",
-            "let a = 1;\n    let b = 2;",
-        ],
+    // Down through paragraphs, a list, a table, code and two messages.
+    let from = c.start("Compare the two");
+    let to = c.end("See the docs");
+    c.drag(from, to)?;
+    assert_eq!(c.ctrl("c"), WHOLE);
+    assert!(c.texts().iter().all(|t| t.selected));
+    // And up again.
+    c.drag(to, from)?;
+    assert_eq!(c.ctrl("c"), WHOLE);
+
+    // A click without a drag clears.
+    c.click(from)?;
+    assert_eq!(c.ctrl("c"), "");
+    assert!(c.texts().iter().all(|t| !t.selected));
+
+    // Part of a paragraph, by character, and a part of one table cell.
+    let t = c.text("Compare the two");
+    c.drag(from, (t.left + 60.0, from.1))?;
+    let part = c.ctrl("c");
+    assert!(
+        part.len() > 2 && "Compare the two".starts_with(&part) && part.len() < 15,
+        "{part:?}"
+    );
+    let cell = c.text("alpha");
+    c.drag(
+        (cell.left + 1.0, cell.top + 3.0),
+        (cell.left + cell.width - 1.0, cell.top + 3.0),
+    )?;
+    assert_eq!(c.ctrl("c"), "alpha");
+    // Into another row: whole rows, with the header above them.
+    c.drag(c.start("alpha"), c.end("22"))?;
+    assert_eq!(
+        c.ctrl("c"),
+        "| Name | Size |\n| --- | ---: |\n| alpha | 1 |\n| beta | 22 |"
     );
 
-    open(table)?;
-    check(drag_from("Alpha"), &["Alpha line\nBeta line", "Gamma"]);
-    let messages = w.get_messages();
-    let blocks = messages.row_data(0).unwrap().blocks;
-    let kinds: Vec<_> = blocks.iter().map(|b| b.kind.to_string()).collect();
-    assert_eq!(kinds, ["text", "table", "text"]);
-    assert_eq!(blocks.row_data(1).unwrap().table_rows.row_count(), 2);
+    // Double click takes a word, triple click the line.
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    let t = c.text("first point");
+    let line = (t.left + 10.0, t.top + 3.0);
+    // No rendering in between: a slow one would end the run of clicks.
+    let press_and_release = || {
+        c.press(line);
+        c.release(line);
+    };
+    press_and_release();
+    press_and_release();
+    assert_eq!(c.ctrl("c"), "Here");
+    press_and_release();
+    assert_eq!(c.ctrl("c"), "Here is the result.");
+    c.pump()?;
+
+    // Ctrl+A takes the whole chat while the focus is there.
+    c.click(from)?;
+    assert_eq!(c.ctrl("a"), "");
+    assert_eq!(c.ctrl("c"), WHOLE);
+    assert!(c.texts().iter().all(|t| t.selected));
+
+    // Text that streams in keeps the selection and does not join it.
+    let id = chat.id;
+    c.app(|a| {
+        a.transcript(id).apply(&sc_core::AgentEvent::TextDelta {
+            text: "Streaming.".into(),
+        });
+        a.show_chat();
+    });
+    c.pump()?;
+    assert_eq!(c.ctrl("c"), WHOLE);
+    assert!(c.text("Compare the two").selected);
+    assert!(!c.text("Streaming.").selected);
+    c.app(|a| {
+        a.transcript(id).apply(&sc_core::AgentEvent::TextDelta {
+            text: " More of it.".into(),
+        });
+        a.show_chat();
+    });
+    c.pump()?;
+    assert_eq!(c.ctrl("c"), WHOLE);
+
+    // A link opens on a click, not when dragged over.
+    let t = c.text("See the docs");
+    let link = (t.left + 45.0, t.top + 6.0);
+    c.drag(link, (link.0 + 20.0, link.1))?;
+    assert_eq!(*c.opened.borrow(), "");
+    c.click(link)?;
+    assert_eq!(*c.opened.borrow(), "https://example.com/docs");
+
+    // The copy icon in a message's header still works.
+    let t = c.text("Compare the two");
+    c.copied.borrow_mut().clear();
+    c.click((t.left + t.width - 7.0, t.top - 11.0))?;
+    assert_eq!(*c.copied.borrow(), "Compare the two");
+
+    // A folded tool row adds nothing; unfolded, its output is selected too.
+    let top = c.end("Done.").1;
+    let expanded = |c: &Chat| c.w.get_messages().iter().any(|m| m.expanded);
+    let mut y = top;
+    while !expanded(&c) {
+        y += 6.0;
+        assert!(y < top + 160.0, "the tool row did not unfold");
+        c.click((t.left + 60.0, y))?;
+    }
+    let step = c.w.get_messages().iter().find(|m| m.expanded).unwrap();
+    let step = step.steps.row_data(0).unwrap();
+    c.app(|a| a.toggle_item(step.item_index as usize));
+    c.pump()?;
+    c.click(from)?;
+    c.ctrl("a");
+    let all = c.ctrl("c");
+    assert!(
+        all.contains("Done.\n\ncargo test\n\nok one\nok two\n\nSee the docs now."),
+        "{all:?}"
+    );
+
+    // In the message field Ctrl+A and Ctrl+C are the field's own.
+    c.w.invoke_set_input_text("typed".into());
+    c.w.invoke_focus_input();
+    c.pump()?;
+    COPIED.with(|c| c.borrow_mut().clear());
+    c.ctrl("a");
+    assert_eq!(c.ctrl("c"), "");
+    assert_eq!(COPIED.with(|c| c.borrow().clone()), "typed");
+
+    // A removed message takes a selection that ends in it.
+    c.drag(c.start("Compare the two"), c.end("Done."))?;
+    c.app(|a| {
+        a.transcript(id).items.remove(0);
+        a.show_chat();
+    });
+    c.pump()?;
+    assert_eq!(c.ctrl("c"), "");
+    assert!(c.texts().iter().all(|t| !t.selected));
     Ok(())
+}
+
+#[test]
+fn chat_selection_in_long_chats() -> Result<()> {
+    if !in_own_process("chat_selection_in_long_chats")? {
+        return Ok(());
+    }
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/long", Target::Local);
+    store.upsert_project(&project)?;
+    let chat = Session::new(&project, Provider::Claude);
+    store.upsert_session(&chat)?;
+    for i in 0..300 {
+        store.add_message(&Message::new(
+            chat.id,
+            Role::User,
+            "",
+            &format!("Question {i}."),
+        ))?;
+        store.add_message(&Message::new(
+            chat.id,
+            Role::Assistant,
+            "",
+            &format!("Reply {i}.\n\n- one\n- two"),
+        ))?;
+    }
+    let other = Session::new(&project, Provider::Claude);
+    store.upsert_session(&other)?;
+    store.add_message(&Message::new(other.id, Role::Assistant, "", "Elsewhere."))?;
+    let c = Chat::open(store, chat.id, 720)?;
+    let hidden = c.w.get_hidden_messages();
+    assert!(hidden > 0, "some messages are not shown");
+
+    // Ctrl+A covers the messages that are not shown.
+    let (top, bottom) = (c.w.invoke_chat_view_top(), c.w.invoke_chat_view_bottom());
+    c.click((300.0, bottom - 3.0))?;
+    c.ctrl("a");
+    let all = c.ctrl("c");
+    assert!(
+        all.starts_with("Question 0.\n\nReply 0.\n\n• one\n• two"),
+        "{:?}",
+        &all[..60]
+    );
+    assert!(all.ends_with("Reply 299.\n\n• one\n• two"));
+    assert_eq!(all.matches("Question ").count(), 300);
+
+    // Dragging to the top edge scrolls up and keeps selecting.
+    let start = c.end("Reply 299.");
+    let at_bottom = c.w.invoke_chat_scroll_pos();
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    c.press(start);
+    let edge = (start.0, top - 20.0);
+    c.move_to(edge);
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(17));
+        c.pump()?;
+    }
+    let scrolled = c.w.invoke_chat_scroll_pos() - at_bottom;
+    assert!(scrolled > 200.0, "scrolled {scrolled}");
+    // A reply that streams in during the drag does not pull the chat down.
+    let id = chat.id;
+    let before = c.w.invoke_chat_scroll_pos();
+    c.app(|a| {
+        a.transcript(id).apply(&sc_core::AgentEvent::TextDelta {
+            text: "Streamed during the drag.\n\nMore.".into(),
+        });
+        a.show_chat();
+    });
+    c.pump()?;
+    assert!(c.w.invoke_chat_scroll_pos() >= before, "pulled down");
+    c.release(edge);
+    c.pump()?;
+    let copied = c.ctrl("c");
+    assert!(copied.ends_with("Reply 299.\n\n• one\n• two"), "{copied:?}");
+    assert!(copied.matches("Question ").count() > 3, "{copied:?}");
+
+    // Down again, from the text now at the top.
+    let visible = c
+        .texts()
+        .into_iter()
+        .find(|t| t.top > top + 40.0 && t.text.starts_with("Question"))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    c.press((visible.left + 1.0, visible.top + 3.0));
+    c.move_to((visible.left + 90.0, bottom + 20.0));
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(17));
+        c.pump()?;
+    }
+    assert!(c.w.invoke_chat_scroll_pos() < before, "scrolls down too");
+    c.release((visible.left + 90.0, bottom + 20.0));
+    c.pump()?;
+    assert!(c.ctrl("c").starts_with(&visible.text));
+
+    // Moving the pointer changes highlights only, and is quick in a long chat.
+    let visible = c
+        .texts()
+        .into_iter()
+        .find(|t| t.top > top + 40.0 && t.text.starts_with("Question"))
+        .unwrap();
+    let changes = Rc::new(std::cell::Cell::new(0));
+    let tracker = Box::pin(
+        slint::private_unstable_api::re_exports::ModelChangeListenerContainer::<CountChanges>::new(
+            CountChanges(changes.clone()),
+        ),
+    );
+    c.w.get_messages()
+        .model_tracker()
+        .attach_peer(tracker.as_ref().model_peer());
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    c.press((visible.left + 1.0, visible.top + 3.0));
+    let started = std::time::Instant::now();
+    for i in 0..200 {
+        c.move_to((
+            visible.left + 20.0 + (i % 40) as f32,
+            top + 40.0 + (i * 2) as f32,
+        ));
+    }
+    let per_move = started.elapsed() / 200;
+    c.release((visible.left + 20.0, top + 440.0));
+    println!("{per_move:?} per pointer move");
+    assert!(
+        per_move < std::time::Duration::from_millis(20),
+        "{per_move:?}"
+    );
+    assert_eq!(changes.get(), 0, "a drag changed the chat's rows");
+
+    // The wheel scrolls over a text as before.
+    let before = c.w.invoke_chat_scroll_pos();
+    let text = c
+        .texts()
+        .into_iter()
+        .find(|t| t.top > top + 40.0 && t.text.starts_with("Question"))
+        .unwrap();
+    c.event(slint::platform::WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(text.left + 20.0, text.top + 5.0),
+        delta_x: 0.0,
+        delta_y: 80.0,
+    });
+    c.pump()?;
+    assert!(
+        c.w.invoke_chat_scroll_pos() > before,
+        "the wheel did not scroll"
+    );
+
+    // Another chat starts with nothing selected.
+    c.app(|a| a.select_chat(other.id));
+    c.pump()?;
+    assert!(!c.text("Elsewhere.").selected);
+    assert_eq!(c.ctrl("c"), "");
+    Ok(())
+}
+
+#[cfg(test)]
+struct CountChanges(Rc<std::cell::Cell<usize>>);
+
+#[cfg(test)]
+impl slint::private_unstable_api::re_exports::ModelChangeListener for CountChanges {
+    fn row_changed(self: std::pin::Pin<&Self>, _: usize) {
+        self.0.set(self.0.get() + 1);
+    }
+    fn row_added(self: std::pin::Pin<&Self>, _: usize, _: usize) {
+        self.0.set(self.0.get() + 1);
+    }
+    fn row_removed(self: std::pin::Pin<&Self>, _: usize, _: usize) {
+        self.0.set(self.0.get() + 1);
+    }
+    fn reset(self: std::pin::Pin<&Self>) {
+        self.0.set(self.0.get() + 1);
+    }
 }

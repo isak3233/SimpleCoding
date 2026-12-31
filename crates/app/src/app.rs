@@ -21,6 +21,7 @@ mod background;
 #[cfg(all(test, unix))]
 mod background_tests;
 mod build_cache;
+pub(crate) mod chat_select;
 #[cfg(test)]
 mod create_chat_tests;
 mod features;
@@ -148,6 +149,8 @@ pub struct App {
     chat_rows: Vec<sc_core::tools::Row>,
     chat_window_start: Option<usize>,
     chat_item_count: usize,
+    /// What is selected in the chat.
+    selection: chat_select::ChatSelection,
     search_hits: Option<Vec<Uuid>>,
     pub remote: crate::remote::Remotes,
     pub sync: crate::sync::State,
@@ -343,6 +346,7 @@ impl App {
             chat_rows: Vec::new(),
             chat_window_start: None,
             chat_item_count: 0,
+            selection: Default::default(),
             search_hits: None,
             remote: Default::default(),
             sync: Default::default(),
@@ -1051,6 +1055,7 @@ impl App {
 
     fn sync_chat(&mut self, reveal_earlier: bool) {
         self.show_toolbar();
+        self.drop_selection_of_other_chat();
         let Some(id) = self.current else {
             self.window.set_has_chat(false);
             self.window.set_running(false);
@@ -1227,6 +1232,7 @@ impl App {
         self.chat_rows = visible.to_vec();
         self.chat_window_start = (!grouped.is_empty()).then_some(new_start);
         self.window.set_hidden_messages(new_start as i32);
+        self.selection_changed_rows();
         self.show_extras();
         if reveal_earlier {
             // Scroll position is anchored by prepare_prepend(); do not jump.
@@ -1267,6 +1273,7 @@ impl App {
                 model.set_row_data(row_idx, row);
             }
             t.clean();
+            self.selection_changed_rows();
         }
     }
 

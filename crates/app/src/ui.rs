@@ -394,8 +394,10 @@ pub fn update_chat_item_in_place(
         || cur.open != next.open
         || cur.expanded != next.expanded
         || cur.source != next.source
+        || cur.key != next.key
         || !same_snippets
     {
+        cur.key = next.key.clone();
         cur.source = next.source.clone();
         if !same_snippets {
             cur.snippets = next.snippets.clone();
@@ -470,6 +472,7 @@ pub fn chat_item_for(
     let sender =
         (m.role == Role::User).then(|| sc_core::Sender::resolve(m.sender.as_ref(), &m.body));
     ChatItem {
+        key: m.id.to_string().into(),
         from: sender.as_ref().map_or_else(SharedString::new, |s| {
             s.heading(m.title == sc_core::queue::DURING_WORK).into()
         }),
@@ -492,6 +495,40 @@ pub fn chat_item_for(
     }
 }
 
+/// The input and the output of an expanded tool step.
+pub(crate) fn step_blocks(item: &Item) -> (Vec<MdBlock>, Vec<MdBlock>) {
+    if sc_core::approval::kind(&item.msg.title).is_none() {
+        // The input is shown as written, so one block each: a merged run of text
+        // would put its markup on screen.
+        let input = markdown::parse(&item.msg.body).into_iter().map(md_block);
+        return (input.collect(), tool_output(&item.msg.detail));
+    }
+    let body = if item.msg.body.is_empty() {
+        Vec::new()
+    } else {
+        vec![MdBlock {
+            kind: "code".into(),
+            text: item.msg.body.as_str().into(),
+            styled: StyledText::default(),
+            nowrap: false,
+            table_rows: empty_table_rows(),
+        }]
+    };
+    let who = sc_core::approval::answered(&item.msg.detail, item.msg.created_at / 1000);
+    let detail = if who.is_empty() {
+        Vec::new()
+    } else {
+        vec![MdBlock {
+            kind: "p".into(),
+            text: who.as_str().into(),
+            styled: StyledText::from_plain_text(&who),
+            nowrap: false,
+            table_rows: empty_table_rows(),
+        }]
+    };
+    (body, detail)
+}
+
 pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bool) -> ChatItem {
     let steps = if expanded {
         run.range
@@ -507,44 +544,12 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
                 let denied = approval == Some(sc_core::ApprovalKind::Denied);
                 let summary = sc_core::tools::one_line_summary(&item.msg.body);
                 let (step_blocks, step_detail) = if item.expanded {
-                    if approval.is_some() {
-                        let body = if item.msg.body.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![MdBlock {
-                                kind: "code".into(),
-                                text: item.msg.body.as_str().into(),
-                                styled: StyledText::default(),
-                                nowrap: false,
-                                table_rows: empty_table_rows(),
-                            }]
-                        };
-                        let who = sc_core::approval::answered(
-                            &item.msg.detail,
-                            item.msg.created_at / 1000,
-                        );
-                        let detail = if who.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![MdBlock {
-                                kind: "p".into(),
-                                text: who.as_str().into(),
-                                styled: StyledText::from_plain_text(&who),
-                                nowrap: false,
-                                table_rows: empty_table_rows(),
-                            }]
-                        };
-                        (body, detail)
-                    } else {
-                        (
-                            message_blocks(&item.msg.body),
-                            tool_output(&item.msg.detail),
-                        )
-                    }
+                    step_blocks(item)
                 } else {
                     (Vec::new(), Vec::new())
                 };
                 Some(ToolStep {
+                    key: item.msg.id.to_string().into(),
                     item_index: idx as i32,
                     name: name.into(),
                     summary: summary.into(),
@@ -561,6 +566,7 @@ pub fn tool_run_item(run: &sc_core::tools::ToolRun, items: &[Item], expanded: bo
         Vec::new()
     };
     ChatItem {
+        key: SharedString::new(),
         from: SharedString::new(),
         from_other: false,
         role: Role::Tool.id().into(),

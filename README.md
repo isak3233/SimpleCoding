@@ -318,8 +318,13 @@ dark/light theme.
   receives it during the work, Codex and Antigravity when the current turn is finished.
 - **Questions to the main agent during the work:** Claude reads them between two steps and should answer before
   it continues. A long command has to finish first.
-- **Copy text:** select across several lines, lists and code blocks in a post and press Ctrl/Cmd+C.
-  The icon at the top right copies the whole post and *Copy code* copies a code block.
+- **Select and copy** (desktop): drag anywhere in the chat, up or down, through paragraphs, lists,
+  tables, code blocks and several posts; the chat scrolls when the pointer is near its top or bottom.
+  Ctrl/Cmd+C copies the selection, with tables as markdown tables, and Ctrl/Cmd+A selects the whole
+  chat, earlier posts that are not shown included. A selection within one table cell is that text;
+  one that leaves the cell takes whole rows. Double click selects a word, triple click a line,
+  Shift+click extends. What is folded away is not copied. The icon at the top right copies the whole
+  post and *Copy code* copies a code block.
 - **Chats that talk to each other:** ask the agent to read or send to another chat, locally or on
   a VM, in both directions (`list_chats`, `read_chat`, `send_to_chat`), or to start a new chat in another
   project (`list_projects`, `create_chat`). A chat without **Full access** can never read or send to

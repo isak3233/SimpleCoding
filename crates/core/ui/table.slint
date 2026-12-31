@@ -80,6 +80,14 @@ export component TableView inherits VerticalLayout {
     in property <bool> pan-enabled: false;
     in property <bool> interactive-scrollbar: false;
     callback link-clicked(string);
+    // For an app that selects text across elements (the desktop chat): names the
+    // table in the cells' `accessible-id`, and reports the pointer over the table
+    // in window coordinates.
+    in property <string> select-key;
+    callback select-ready();
+    callback select-pointer(PointerEvent, length, length);
+    callback select-move(length, length);
+    callback select-link-at(length, length) -> bool;
 
     private property <int> cols: rows.length > 0 ? rows[0].cells.length : 0;
     private property <length> inner-width: max(0px, frame.width - 2px);
@@ -150,6 +158,9 @@ export component TableView inherits VerticalLayout {
                                         link-color: root.link;
                                         selectable: root.selectable;
                                         link-clicked(url) => { root.link-clicked(url); }
+                                        accessible-role: text;
+                                        accessible-label: cell.text;
+                                        accessible-id: root.select-key == "" ? "" : root.select-key + ":" + ri + ":" + ci;
                                         horizontal-alignment: cell.align == 1 ? TextHorizontalAlignment.center
                                             : cell.align == 2 ? TextHorizontalAlignment.right
                                             : TextHorizontalAlignment.left;
@@ -159,6 +170,23 @@ export component TableView inherits VerticalLayout {
                         }
                     }
                 }
+            }
+            if root.select-key != "": TouchArea {
+                property <bool> over-link;
+                x: 0px;
+                y: 0px;
+                width: root.table-width;
+                height: grid.preferred-height;
+                mouse-cursor: self.over-link ? MouseCursor.pointer : MouseCursor.text;
+                init => { root.select-ready(); }
+                pointer-event(e) => { root.select-pointer(e, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                moved => { root.select-move(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                function find-link() {
+                    self.over-link = self.has-hover && !self.pressed
+                        && root.select-link-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+                changed mouse-x => { self.find-link(); }
+                changed mouse-y => { self.find-link(); }
             }
         }
 

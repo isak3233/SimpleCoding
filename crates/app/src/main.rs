@@ -23,6 +23,7 @@ mod relay;
 mod remote;
 mod remote_control;
 mod screenshot;
+mod selection;
 mod settings;
 use sc_core::side;
 mod sync;
@@ -236,6 +237,7 @@ fn main() -> anyhow::Result<()> {
 fn wire(w: &MainWindow) {
     settings::wire(w);
     frame::wire(w);
+    app::chat_select::wire(w);
     w.global::<ChatClipboard>().on_copy(|text| {
         if let Err(error) = agents::copy_text(text.to_string()) {
             with_app(|a| a.status(format!("Could not copy: {error}")));

@@ -11,6 +11,8 @@ export { Rules, RuleRow }
 export struct MdBlock { kind: string, text: string, styled: styled-text, nowrap: bool, table-rows: [TableRow] }
 
 export struct ToolStep {
+    // The message's id, which the chat's selection finds its blocks by.
+    key: string,
     item-index: int,
     name: string,
     summary: string,
@@ -26,6 +28,8 @@ export struct PendingImage { name: string, preview: image }
 
 // role: user, assistant, tool, error, info
 export struct ChatItem {
+    // The message's id; empty for a tool row, whose steps have their own.
+    key: string,
     sent: string,
     role: string,
     title: string,
@@ -471,8 +475,57 @@ component Tooltip inherits TouchArea {
     }
 }
 
+// Selecting across the whole chat; the work is done in app/chat_select.rs. The
+// pointer is reported in window coordinates.
+export global ChatSelect {
+    callback press(length, length, bool);
+    callback drag(length, length);
+    callback release();
+    callback link-at(length, length) -> bool;
+    callback refresh();
+    callback select-all();
+    callback copy() -> bool;
+    in-out property <bool> dragging;
+    in-out property <bool> active;
+    // Rows have been made or changed since the highlights were set.
+    in-out property <bool> stale;
+    in-out property <length> x;
+    in-out property <length> y;
+    public function pointer(e: PointerEvent, x: length, y: length) {
+        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+            self.x = x;
+            self.y = y;
+            self.press(x, y, e.modifiers.shift);
+        } else if e.kind == PointerEventKind.cancel || (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+            self.release();
+        }
+    }
+    public function move(x: length, y: length) {
+        self.x = x;
+        self.y = y;
+        self.drag(x, y);
+    }
+}
+
+// Lies over a text of the chat, so that a press there can begin a selection.
+component SelectArea inherits TouchArea {
+    property <bool> over-link;
+    mouse-cursor: self.over-link ? MouseCursor.pointer : MouseCursor.text;
+    init => { ChatSelect.stale = true; }
+    pointer-event(e) => { ChatSelect.pointer(e, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+    moved => { ChatSelect.move(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+    function find-link() {
+        self.over-link = self.has-hover && !self.pressed
+            && ChatSelect.link-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+    }
+    changed mouse-x => { self.find-link(); }
+    changed mouse-y => { self.find-link(); }
+}
+
 component Block inherits Rectangle {
     in property <MdBlock> block;
+    // Set for blocks of the chat: where they are, as `sel:<message>:<block>`.
+    in property <string> select-key;
     in property <bool> literal;
     in property <float> zoom: 1;
     property <bool> is-table: !literal && block.kind == "table";
@@ -492,9 +545,12 @@ component Block inherits Rectangle {
             text: block.styled;
             default-color: block.kind == "quote" ? Ui.muted : Palette.foreground;
             default-font-size: Type.body * root.zoom;
-            selectable: true;
+            selectable: root.select-key == "";
             link-color: Ui.info;
             link-clicked(url) => { ChatLinks.open(url); }
+            accessible-role: text;
+            accessible-id: root.select-key;
+            if root.select-key != "": SelectArea {}
         }
         if !mono && block.kind == "h": Text {
             text: block.text;
@@ -512,10 +568,15 @@ component Block inherits Rectangle {
             font-size: Type.body * root.zoom;
             radius: Ui.radius;
             min-col-width: 110px * root.zoom;
-            selectable: true;
+            selectable: root.select-key == "";
             pan-enabled: false;
             interactive-scrollbar: true;
             link-clicked(url) => { ChatLinks.open(url); }
+            select-key: root.select-key;
+            select-ready => { ChatSelect.stale = true; }
+            select-pointer(e, x, y) => { ChatSelect.pointer(e, x, y); }
+            select-move(x, y) => { ChatSelect.move(x, y); }
+            select-link-at(x, y) => { return ChatSelect.link-at(x, y); }
         }
         if is-nowrap-code: VerticalLayout {
             spacing: 2px;
@@ -535,6 +596,8 @@ component Block inherits Rectangle {
                     wrap: no-wrap;
                     font-family: Mono.family;
                     font-size: Type.help * root.zoom;
+                    accessible-id: root.select-key;
+                    if root.select-key != "": SelectArea {}
                 }
             }
             HScrollBar {
@@ -553,6 +616,8 @@ component Block inherits Rectangle {
             wrap: word-wrap;
             font-family: Mono.family;
             font-size: Type.help * root.zoom;
+            accessible-id: root.select-key;
+            if root.select-key != "": SelectArea {}
         }
     }
 }
@@ -1122,8 +1187,17 @@ component Bubble inherits Rectangle {
                     padding-left: 22px;
                     padding-bottom: Ui.xs;
                     spacing: Ui.sm;
-                    for b in step.blocks: Block { block: b; literal: true; zoom: Zoom.factor; }
-                    for b in step.detail: Block { block: b; zoom: Zoom.factor; }
+                    for b[bi] in step.blocks: Block {
+                        block: b;
+                        literal: true;
+                        zoom: Zoom.factor;
+                        select-key: "sel:" + step.key + ":" + bi;
+                    }
+                    for b[bi] in step.detail: Block {
+                        block: b;
+                        zoom: Zoom.factor;
+                        select-key: "sel:" + step.key + ":" + (step.blocks.length + bi);
+                    }
                 }
             }
         }
@@ -1155,17 +1229,18 @@ component Bubble inherits Rectangle {
                     }
                 }
             }
-            for b in item.blocks: Block { block: b; zoom: Zoom.factor; }
+            for b[bi] in item.blocks: Block { block: b; zoom: Zoom.factor; select-key: "sel:" + item.key + ":" + bi; }
             if item.snippets.length > 0: CodeCopies { snippets: item.snippets; }
         }
         if item.role == "info" && item.title != "side": VerticalLayout {
-            for b in item.blocks: StyledText {
+            for b[bi] in item.blocks: StyledText {
                 text: b.styled;
                 default-font-size: Type.help * Zoom.factor;
                 default-color: Ui.muted;
                 link-color: Ui.info;
-                selectable: true;
-                link-clicked(url) => { ChatLinks.open(url); }
+                accessible-role: text;
+                accessible-id: "sel:" + item.key + ":" + bi;
+                SelectArea {}
             }
         }
         if item.role == "info" && item.title == "side": Rectangle {
@@ -1182,7 +1257,7 @@ component Bubble inherits Rectangle {
                     Text { text: "Side agent" + root.stamp; font-size: Type.help * Zoom.factor; font-weight: 600; color: Ui.muted; vertical-alignment: center; horizontal-stretch: 1; }
                     CopyButton { hint: "Copy message."; content: item.source; }
                 }
-                for b in item.blocks: Block { block: b; zoom: Zoom.factor; }
+                for b[bi] in item.blocks: Block { block: b; zoom: Zoom.factor; select-key: "sel:" + item.key + ":" + bi; }
                 if item.snippets.length > 0: CodeCopies { snippets: item.snippets; }
             }
         }
@@ -2565,7 +2640,8 @@ export component MainWindow inherits Window {
     private property <length> chat-prev-y: 0px;
     private property <length> chat-prev-bottom: 0px;
     private property <bool> chat-need-snap: false;
-    out property <bool> chat-following: root.chat-follow;
+    // Nothing moves under the pointer while a selection is dragged.
+    out property <bool> chat-following: root.chat-follow && !ChatSelect.dragging;
     out property <bool> show-scroll-down: root.has-chat
         && root.messages.length > 0
         && !root.chat-follow
@@ -2627,7 +2703,7 @@ export component MainWindow inherits Window {
     public function follow-if-pinned() {
         root.chat-prepend-pending = false;
         root.chat-suppress-scroll = false;
-        if root.chat-follow {
+        if root.chat-follow && !ChatSelect.dragging {
             root.snap-to-bottom();
             root.chat-need-snap = true;
         }
@@ -2654,12 +2730,45 @@ export component MainWindow inherits Window {
         return min(0px, chat-list.visible-height - chat-list.content-height);
     }
 
+    public pure function chat-view-top() -> length {
+        return chat-list.absolute-position.y;
+    }
+
+    public pure function chat-view-bottom() -> length {
+        return chat-list.absolute-position.y + chat-list.visible-height;
+    }
+
+    public function focus-chat() {
+        chat-keys.focus();
+    }
+
+    // Dragging a selection towards the top or bottom edge scrolls, faster further out.
+    property <length> select-speed: !ChatSelect.dragging ? 0px
+        : ChatSelect.y < root.chat-view-top() + 32px ? min(40px, 2px + (root.chat-view-top() + 32px - ChatSelect.y) / 4)
+        : ChatSelect.y > root.chat-view-bottom() - 32px ? -min(40px, 2px + (ChatSelect.y - root.chat-view-bottom() + 32px) / 4)
+        : 0px;
+    Timer {
+        interval: 16ms;
+        running: root.select-speed != 0px;
+        triggered => {
+            chat-list.content-y = clamp(chat-list.content-y + root.select-speed, root.chat-scroll-bottom(), 0px);
+        }
+    }
+    Timer {
+        interval: 0ms;
+        running: ChatSelect.stale && (ChatSelect.active || ChatSelect.dragging);
+        triggered => {
+            ChatSelect.stale = false;
+            ChatSelect.refresh();
+        }
+    }
+
     Timer {
         interval: 0ms;
         running: root.chat-need-snap;
         triggered => {
             root.chat-need-snap = false;
-            if root.chat-follow && !root.chat-suppress-scroll {
+            if root.chat-follow && !root.chat-suppress-scroll && !ChatSelect.dragging {
                 root.snap-to-bottom();
             }
         }
@@ -3554,6 +3663,20 @@ export component MainWindow inherits Window {
                     min-height: 0px;
                     max-height: self.visible ? 100000px : 0px;
                     vertical-stretch: 1;
+                    // The keys go here after a press in the chat.
+                    chat-keys := FocusScope {
+                        width: 0px;
+                        height: 0px;
+                        focus-on-click: false;
+                        focus-on-tab-navigation: false;
+                        key-pressed(e) => {
+                            if (e.modifiers.control || e.modifiers.meta) && !e.modifiers.alt {
+                                if e.text == "c" || e.text == "C" { return ChatSelect.copy() ? accept : reject; }
+                                if e.text == "a" || e.text == "A" { ChatSelect.select-all(); return accept; }
+                            }
+                            reject
+                        }
+                    }
                     chat-list := ScrollView {
                         width: parent.width;
                         height: parent.height;
@@ -3578,6 +3701,8 @@ export component MainWindow inherits Window {
                             root.chat-prev-bottom = bottom;
                         }
                         changed content-y => {
+                            // The text under a still pointer changed, by the wheel or by itself.
+                            if ChatSelect.dragging { ChatSelect.drag(ChatSelect.x, ChatSelect.y); }
                             let bottom = min(0px, self.visible-height - self.content-height);
                             let overflows = self.content-height > self.visible-height + 1px;
                             let y = self.content-y;
@@ -3611,7 +3736,7 @@ export component MainWindow inherits Window {
                                     root.chat-follow = true;
                                 }
                                 root.chat-suppress-scroll = false;
-                            } else if root.chat-follow {
+                            } else if root.chat-follow && !ChatSelect.dragging {
                                 root.snap-to-bottom();
                             } else {
                                 if self.content-y < bottom {
@@ -3623,7 +3748,7 @@ export component MainWindow inherits Window {
                         }
                         changed visible-height => {
                             let bottom = min(0px, self.visible-height - self.content-height);
-                            if root.chat-follow {
+                            if root.chat-follow && !ChatSelect.dragging {
                                 root.snap-to-bottom();
                                 root.chat-need-snap = true;
                             } else {
@@ -3644,6 +3769,9 @@ export component MainWindow inherits Window {
                                 root.zoom-wheel(e.delta-y);
                                 accept
                             }
+                            // Presses between and beside the texts begin selections too.
+                            pointer-event(e) => { ChatSelect.pointer(e, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                            moved => { ChatSelect.move(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                             chat-history := VerticalLayout {
                                 width: chat-list.visible-width;
                                 alignment: start;
