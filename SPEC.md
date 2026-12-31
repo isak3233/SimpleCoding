@@ -184,6 +184,18 @@ och hjälparnas); det används för chattar som raderats i äldre appar. `sessio
 `"deleted":[…]` (de 500 senaste), så att alla klienter tar bort den. Telefonen tar bort
 en chat på datorn med `computer_delete`.
 
+### Regelfiler
+
+```
+→ {"type":"rules","id":"…","op":{"op":"read","file":"claude_global"}}
+← {"type":"rules","id":"…","reply":{"reply":"text","file":"claude_global","text":{…}}}
+```
+
+Agenternas `CLAUDE.md`, `AGENTS.md` och `GEMINI.md`. Filen anges med en sort ur en fast lista,
+aldrig med en sökväg. Telefonen når en dators filer med `computer_rules`; att ändra dem
+kräver datorns inställning `allow_phone_rules`. Globala filer synkas mellan datorn och
+VM:arna. Se `docs/RULES.md`.
+
 ## 10. Data och sync
 
 SQLite lokalt är alltid sanningen offline. Tabeller nu: `sessions`, `messages`

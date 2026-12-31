@@ -17,6 +17,7 @@ mod push;
 #[cfg(any(test, target_os = "android"))]
 mod qr;
 mod render;
+mod rules;
 mod side;
 mod summary;
 mod sync;
@@ -619,6 +620,7 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
         SharedString::new()
     });
     w.set_plan_strip(!running && c.plan_ready());
+    w.set_can_continue(c.can_continue());
     let model = w.get_bubbles();
     let rows = model
         .as_any()
@@ -839,6 +841,7 @@ struct App {
     /// Meddelanden i utkorgen som skickas igen när chattens kö har kommit.
     resend: HashMap<Uuid, Vec<Uuid>>,
     wf: workflows::WorkflowState,
+    rules: rules::RulesState,
     /// Utkastet är den öppna chatten (även medan platsen byts).
     drafting: bool,
     /// Datorn som håller på att skapa utkastets chat.
@@ -902,6 +905,7 @@ impl App {
             delete_pending: Default::default(),
             resend: Default::default(),
             wf: Default::default(),
+            rules: Default::default(),
             drafting: false,
             creating: None,
             custom_model: false,
@@ -1877,6 +1881,7 @@ impl App {
             }
         }
         self.wf_poll(w);
+        self.rules_poll(w);
         if let Err(e) = self.push_poll(w) {
             w.set_problem(e.to_string().into());
         }
@@ -1944,6 +1949,7 @@ impl App {
                     if w.get_page() == 10 {
                         self.wf_request_list(w, self.wf.source, true);
                     }
+                    self.rules_online(w);
                     if self.computers.current.is_none()
                         && let Some(c) = &self.chat
                     {
@@ -1980,6 +1986,10 @@ impl App {
                     } else {
                         w.set_problem(reason.into());
                     }
+                    self.rules_offline(w);
+                }
+                Update::Data(ServerMsg::Rules { id, reply, .. }) => {
+                    self.rules_on_reply(w, id, reply);
                 }
                 Update::Data(ServerMsg::Task { task }) => redraw |= self.update_task(w, task),
                 Update::Data(ServerMsg::ComputerTask { computer_id, task })
@@ -2123,6 +2133,9 @@ impl App {
                     w.set_vm_automatic(status.automatic);
                     w.set_vm_update_supported(status.supported);
                 }
+                // Före de andra felen: listan över kända meddelanden kan matcha dem.
+                Update::Data(ServerMsg::Error { ref message })
+                    if self.rules_on_error(w, message) => {}
                 Update::Data(ServerMsg::Error { message })
                     if message.contains("unknown variant `vm_update`") =>
                 {
@@ -2574,6 +2587,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }
         }
     };
+    rules::bind(&w, access.clone());
     macro_rules! callback {
         ($name:ident, |$a:ident, $ui:ident $(, $arg:ident)*| $body:block) => {{
             let access = access.clone();
@@ -3076,6 +3090,9 @@ pub fn run(dir: PathBuf) -> Result<()> {
             }
         }
     });
+    callback!(on_continue_chat, |a, ui| {
+        a.continue_chat(ui)?;
+    });
     callback!(on_stop, |a, ui| {
         a.stop_chat(ui);
     });
@@ -3085,6 +3102,8 @@ pub fn run(dir: PathBuf) -> Result<()> {
         }
         if ui.get_page() == 10 {
             a.wf_back(ui);
+        } else if ui.get_page() == rules::PAGE {
+            a.rules_back(ui);
         } else if a.drafting && ui.get_page() == 8 {
             ui.set_problem("".into());
             ui.set_page(3);

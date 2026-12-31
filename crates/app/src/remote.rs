@@ -7,6 +7,7 @@
 mod import;
 pub(crate) mod notes_sync;
 pub(crate) mod outbox;
+pub(crate) mod rules_sync;
 pub(crate) mod workflow_sync;
 use crate::activity;
 use crate::app::{App, post};
@@ -64,6 +65,7 @@ pub struct Connection {
     /// Att agenttjänsten är för gammal har sagts.
     told_helpers: bool,
     wf: workflow_sync::State,
+    rules: rules_sync::State,
     notes: notes_sync::State,
     /// Senaste `ServerMsg::Sessions`-snapshot från denna VM (för bl.a. `list_chats`).
     can_create_chat: bool,
@@ -136,6 +138,18 @@ impl Remotes {
 
     pub fn is_connected(&self, name: &str) -> bool {
         self.connections.contains_key(name)
+    }
+
+    /// Anslutningen har brutits eller misslyckats och har inte kommit tillbaka.
+    pub fn is_unreachable(&self, name: &str) -> bool {
+        !self.is_connected(name) && self.reconnect.contains_key(name)
+    }
+
+    /// `false` om det inte finns någon anslutning att skicka på.
+    pub(crate) fn send(&self, name: &str, msg: ClientMsg) -> bool {
+        self.connections
+            .get(name)
+            .is_some_and(|c| c.tx.send(msg).is_ok())
     }
 
     /// Känner VM:ens agenttjänst till "Continue when usage resets"? Före första svaret
@@ -660,6 +674,7 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
             helper_waiting: Default::default(),
             told_helpers: false,
             wf: Default::default(),
+            rules: Default::default(),
             notes: Default::default(),
             can_create_chat: false,
             remote_sessions: Default::default(),
@@ -678,6 +693,8 @@ fn connected(app: &mut App, name: &str, tx: mpsc::Sender<ClientMsg>, tunnel: Tun
     prepare_resend(app, name);
     follow_current(app);
     workflow_sync::start(app, name);
+    rules_sync::start(app, name);
+    app.rules_connected(name);
     notes_sync::sync_vm(app, name);
     if let Some(s) = app.current_session()
         && matches!(&s.target, sc_core::Target::Remote { name: n } if n == name)
@@ -1348,6 +1365,22 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
             handle_phone_workflow(app, name, request_id, op);
             Ok(())
         }
+        ServerMsg::ComputerRules { request_id, id, op } => {
+            handle_phone_rules(app, name, request_id, id, op);
+            Ok(())
+        }
+        ServerMsg::Rules {
+            id,
+            computer_id: None,
+            reply,
+        } => {
+            if !rules_sync::reply(app, name, id, &reply) {
+                app.rules_reply(id, reply);
+            }
+            Ok(())
+        }
+        // Datorn frågar aldrig en annan dator.
+        ServerMsg::Rules { .. } => Ok(()),
         ServerMsg::ComputerClose { session_id } => {
             if let Some(c) = app.remote.connections.get_mut(name) {
                 c.relay.close(session_id);
@@ -1862,6 +1895,12 @@ fn handle(app: &mut App, name: &str, msg: ServerMsg) {
         | ServerMsg::Usage { .. }
         | ServerMsg::Workflows { .. }
         | ServerMsg::WorkflowText { .. } => Ok(()),
+        // Före de andra: felet räknar upp alla meddelanden daemonen känner till.
+        ServerMsg::Error { ref message } if message.contains("unknown variant `rules`") => {
+            rules_sync::unsupported(app, name);
+            app.rules_unsupported(name);
+            Ok(())
+        }
         // En äldre daemon: sluta rapportera på den här anslutningen.
         ServerMsg::Error { ref message }
             if message.contains("unknown variant `desktop_activity`") =>
@@ -2167,6 +2206,7 @@ pub fn refresh_relay(app: &mut App) {
                     caps.allow_yolo != app.config.allow_phone_yolo
                         || caps.allow_approvals != app.config.allow_phone_approvals
                         || caps.allow_workflows != app.config.allow_phone_workflows
+                        || caps.allow_rules != app.config.allow_phone_rules
                 })
         };
         if needs_caps {
@@ -2182,6 +2222,7 @@ pub fn refresh_relay(app: &mut App) {
                     app.config.allow_phone_workflows,
                     &app.config.enabled_providers(),
                 );
+                caps.allow_rules = app.config.allow_phone_rules;
                 for p in &mut caps.providers {
                     (p.default_model, p.default_effort) =
                         app.store.default_model(&sc_core::Target::Local, p.provider);
@@ -2425,6 +2466,29 @@ fn handle_phone_workflow(
         refresh_relay(app);
         workflow_sync::sync_all(app);
     }
+}
+
+fn handle_phone_rules(
+    app: &mut App,
+    name: &str,
+    request_id: Uuid,
+    id: Uuid,
+    op: sc_core::rules::RuleOp,
+) {
+    let Some(c) = app.remote.connections.get(name) else {
+        return;
+    };
+    let tx = c.tx.clone();
+    let reply = if app.config.disable_computer_relay || c.relay.capabilities.is_none() {
+        sc_core::rules::RuleReply::error("Phone access is disabled")
+    } else {
+        app.rules_for_phone(op)
+    };
+    let _ = tx.send(ClientMsg::ComputerRulesReply {
+        request_id,
+        id,
+        reply,
+    });
 }
 
 fn phone(app: &mut App, name: &str, request_id: Uuid, id: Uuid, action: Action) {

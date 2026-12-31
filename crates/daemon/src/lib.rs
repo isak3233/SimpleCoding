@@ -28,6 +28,7 @@ mod models;
 mod push;
 mod queue;
 mod relay;
+mod rules;
 mod update;
 mod usage;
 mod wakeups;
@@ -1730,6 +1731,10 @@ async fn connection(mut socket: WebSocket, daemon: Arc<Daemon>, client: &'static
                     }
                     ClientMsg::Workflow { op } => {
                         let Ok(reply) = tokio::task::spawn_blocking(move || workflows::request(op)).await else { break };
+                        if !send(&mut socket, &reply).await { break; }
+                    }
+                    ClientMsg::Rules { id, op } => {
+                        let Ok(reply) = tokio::task::spawn_blocking(move || rules::request(id, op)).await else { break };
                         if !send(&mut socket, &reply).await { break; }
                     }
                     ClientMsg::FolderTrust { path, set } => {

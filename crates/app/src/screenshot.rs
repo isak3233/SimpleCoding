@@ -105,6 +105,128 @@ fn app_store_task(app: &App, chat: Uuid) -> Uuid {
     app.store.tasks(chat).unwrap()[0].id
 }
 
+/// Dialogen "Agent rules", med alla filer i tillfälliga mappar.
+fn rules_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    use crate::app::rules::{Next, Selected};
+    use sc_core::rules::{Roots, RuleFile};
+    let both = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot()?;
+            }
+            save(&format!("rules-{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    let temp = tempfile::tempdir()?;
+    let roots = Roots::under(&temp.path().join("home"));
+    let folder = temp.path().join("website");
+    let write = |path: std::path::PathBuf, text: &str| -> Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
+        std::fs::write(path, text)?;
+        Ok(())
+    };
+    write(
+        folder.join("CLAUDE.md"),
+        "# Website\n\nRules for every agent working on the site.\n\n- Run `npm test` before you finish.\n- Keep UI text short and simple.\n\n## Layout\n\nPages live in `src/pages`, shared parts in `src/components`.\n",
+    )?;
+    write(folder.join("AGENTS.md"), "Follow CLAUDE.md.\n")?;
+    write(
+        roots.claude.join("CLAUDE.md"),
+        "# About me\n\nAnswer in Swedish.\n",
+    )?;
+    write(roots.codex.join("AGENTS.md"), "Prefer small commits.\n")?;
+    std::fs::create_dir_all(roots.accounts.join("claude").join("work"))?;
+    sc_core::rules::keep_copy(
+        &roots,
+        RuleFile::ClaudeGlobal,
+        "dev-vm",
+        "# About me\n\nAnswer in English.\n",
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    let project = Project::new(&folder.to_string_lossy(), Target::Local);
+    app.store.upsert_project(&project)?;
+    let mut chat = Session::new(&project, Provider::Claude);
+    chat.title = "Agent rules demo".into();
+    app.store.upsert_session(&chat)?;
+    app.reload();
+    app.select_chat(chat.id);
+    let targets = app.config.targets.clone();
+    app.config.targets =
+        sc_core::config::targets_from_text("dev-vm dev@example").map_err(anyhow::Error::msg)?;
+    app.config.accounts.push(sc_core::config::AgentAccount {
+        id: "work".into(),
+        provider: Provider::Claude,
+        label: "Work".into(),
+        target: None,
+    });
+    app.rules.roots_override = Some(roots);
+    let rules = w.global::<crate::Rules>();
+
+    app.rules_show();
+    let file = |file: RuleFile| Selected::File(file.into());
+    app.rules_go(Next::Select(file(RuleFile::ClaudeProject)));
+    ensure!(
+        rules.get_open() && rules.get_exists(),
+        "the project file should be shown"
+    );
+    both("read")?;
+
+    app.rules_edit();
+    let draft = format!("{}\n## Git\n\n- One commit per task.\n", app.rules.draft);
+    rules.set_draft(draft.as_str().into());
+    app.rules_draft_edited(&draft);
+    both("edit")?;
+
+    // Filen ändras på disk medan den redigeras.
+    std::fs::write(
+        folder.join("CLAUDE.md"),
+        "# Website\n\nChanged elsewhere.\n",
+    )?;
+    app.rules_save(false);
+    ensure!(rules.get_changed(), "the change on disk should be reported");
+    both("changed")?;
+    app.rules_cancel();
+
+    app.rules_go(Next::Select(file(RuleFile::GeminiProject)));
+    ensure!(!rules.get_exists(), "GEMINI.md should be missing");
+    both("missing")?;
+
+    app.rules_go(Next::Select(file(RuleFile::ClaudeProject)));
+    app.rules_request_delete();
+    both("delete")?;
+    rules.set_confirm_delete(false);
+
+    let copy = app.rules.copies.first().map(|c| c.name.clone());
+    ensure!(copy.is_some(), "the kept copy should be listed");
+    app.rules_go(Next::Select(Selected::Copy(copy.unwrap_or_default())));
+    rules.invoke_toggle_show_all();
+    app.rules_sync_ui();
+    both("copy-all")?;
+    // Knappen går genom `with_app`, som skärmbilderna inte har.
+    rules.set_show_all(false);
+
+    let size = w.window().size();
+    w.window().set_size(PhysicalSize::new(900, 640));
+    app.rules_go(Next::Select(file(RuleFile::ClaudeProject)));
+    app.rules_sync_ui();
+    both("small")?;
+    app.rules_edit();
+    both("small-edit")?;
+    app.rules_cancel();
+    w.window().set_size(size);
+
+    app.rules_go(Next::Close);
+    app.rules.roots_override = None;
+    app.config.targets = targets;
+    app.config.accounts.pop();
+    app.delete_project(project.id);
+    Ok(())
+}
+
 /// Läge, plan, exakta modellnamn, borttagning och textstorlek.
 fn mode_and_plan_views(
     app: &mut App,
@@ -261,6 +383,153 @@ fn frame_views(w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> 
     w.set_custom_frame(false);
     Ok(())
 }
+
+/// Leverantörerna i Settings (första starten, flera under en uppdatering) och Continue.
+/// `agent_busy` är satt medan listan byggs, så att inga riktiga CLI:er körs.
+fn provider_and_continue_views(
+    app: &mut App,
+    w: &MainWindow,
+    chat: Uuid,
+    save: &dyn Fn(&str) -> Result<()>,
+) -> Result<()> {
+    let themes = |name: &str| -> Result<()> {
+        for theme in ["light", "dark"] {
+            w.invoke_set_dark(theme == "dark");
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                w.window().take_snapshot()?;
+            }
+            save(&format!("{name}-{theme}.png"))?;
+        }
+        Ok(())
+    };
+    let config = app.config.clone();
+
+    app.config.awaiting_first_provider = true;
+    app.refresh_provider_lists();
+    app.open_settings();
+    ensure!(w.get_first_provider() && w.get_cli_rows().row_count() == 0);
+    themes("settings-first-start")?;
+    w.set_new_account_provider(1);
+    w.set_new_account_name("Work".into());
+    save("settings-first-start-typed.png")?;
+    w.set_new_account_provider(0);
+    w.set_new_account_name("".into());
+    w.set_settings_open(false);
+
+    app.config.awaiting_first_provider = false;
+    app.config
+        .default_names
+        .insert("claude".into(), "Private".into());
+    for (provider, name) in [(Provider::Claude, "Work"), (Provider::Codex, "Team")] {
+        app.config.accounts.push(sc_core::config::AgentAccount {
+            id: name.to_lowercase(),
+            provider,
+            label: name.into(),
+            target: None,
+        });
+    }
+    app.refresh_provider_lists();
+    w.set_agent_busy(true);
+    app.open_settings();
+    let rows = w.get_cli_rows();
+    ensure!(rows.row_count() == 5, "{} rows", rows.row_count());
+    for i in 0..rows.row_count() {
+        let mut row = rows.row_data(i).unwrap();
+        row.busy = false;
+        row.ok = i < 4 && i != 2;
+        row.logout = row.ok;
+        row.login = !row.ok;
+        row.detail = if row.ok {
+            "Installed v2.1.0"
+        } else {
+            "Not logged in"
+        }
+        .into();
+        rows.set_row_data(i, row);
+    }
+    crate::agents::sync_list(app, Some(Provider::Codex));
+    w.set_agent_message("Getting the latest Codex…".into());
+    ensure!(
+        w.get_cli_rows().row_count() == 5,
+        "the list shrank during the update"
+    );
+    themes("settings-updating")?;
+    w.window().set_size(PhysicalSize::new(960, 640));
+    themes("settings-updating-small")?;
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.set_settings_open(false);
+    w.set_agent_busy(false);
+    w.set_agent_message("".into());
+    w.set_cli_rows(Default::default());
+    app.cli_slots.clear();
+    app.config = config;
+    app.refresh_provider_lists();
+
+    // Continue: bara när fältet är tomt och chatten är ledig.
+    app.select_chat(chat);
+    ensure!(w.get_can_continue(), "an idle chat should offer Continue");
+    themes("continue")?;
+    w.window().set_size(PhysicalSize::new(960, 640));
+    themes("continue-narrow")?;
+    w.window().set_size(PhysicalSize::new(1160, 900));
+    w.invoke_set_dark(false);
+    let (continued, sent) = (
+        Rc::new(std::cell::Cell::new(0)),
+        Rc::new(std::cell::Cell::new(0)),
+    );
+    let seen = continued.clone();
+    w.on_continue_chat(move || seen.set(seen.get() + 1));
+    let seen = sent.clone();
+    w.on_send(move |_| seen.set(seen.get() + 1));
+    w.invoke_focus_input();
+    save("continue-focused.png")?;
+    let enter: slint::SharedString = slint::platform::Key::Return.into();
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: enter.clone(),
+        });
+    w.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: enter });
+    ensure!(
+        continued.get() == 0 && sent.get() == 0,
+        "Enter in an empty field must do nothing"
+    );
+    let click = || {
+        let position = slint::LogicalPosition::new(CONTINUE_AT.0, CONTINUE_AT.1);
+        let button = slint::platform::PointerEventButton::Left;
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+        w.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerExited);
+    };
+    click();
+    ensure!(
+        continued.get() == 1 && sent.get() == 0,
+        "Continue did not continue: {} {}",
+        continued.get(),
+        sent.get()
+    );
+    w.invoke_set_input_text("One more thing".into());
+    save("continue-typed.png")?;
+    click();
+    ensure!(
+        continued.get() == 1 && sent.get() == 1,
+        "typing should turn the button back into Send"
+    );
+    w.invoke_set_input_text("".into());
+    w.set_voice_recording(true);
+    save("continue-recording.png")?;
+    click();
+    ensure!(continued.get() == 1, "no Continue while recording");
+    w.set_voice_recording(false);
+    Ok(())
+}
+
+/// Mitten på knappen längst ner till höger i fönstret 1160 × 900.
+const CONTINUE_AT: (f32, f32) = (1090., 800.);
 
 /// Projekt på en VM med långt namn, och hjälpagenter under en chat.
 fn sidebar_views(app: &mut App, w: &MainWindow, save: &dyn Fn(&str) -> Result<()>) -> Result<()> {
@@ -593,6 +862,8 @@ pub fn run(dir: &Path) -> Result<()> {
     w.invoke_set_dark(true);
     save("dark.png")?;
     frame_views(&w, &save)?;
+    provider_and_continue_views(&mut app, &w, id, &save)?;
+    app.select_chat(id);
     // Exercise the long list at the minimum desktop window size.
     use slint::platform::{Key, PointerEventButton, WindowEvent};
     app.select_chat(other_id);
@@ -900,6 +1171,7 @@ pub fn run(dir: &Path) -> Result<()> {
     app.toggle_archived();
     app.select_chat(id);
     // Fyll listan i förväg så open_settings inte startar CLI-kontroller.
+    app.cli_slots = Provider::ALL.map(|p| (p, None)).to_vec();
     w.set_cli_rows(
         Provider::ALL
             .map(|p| CliRow {
@@ -915,6 +1187,11 @@ pub fn run(dir: &Path) -> Result<()> {
     );
     app.open_settings();
     save("settings.png")?;
+    // Hela listan på en gång, så att telefonens inställningar också syns.
+    let size = w.window().size();
+    w.window().set_size(PhysicalSize::new(1160, 2000));
+    save("settings-tall.png")?;
+    w.window().set_size(size);
     w.set_settings_bottom(true);
     save("settings-bottom.png")?;
     w.set_settings_bottom(false);
@@ -1748,6 +2025,9 @@ pub fn run(dir: &Path) -> Result<()> {
         app.delete_project(wf_project.id);
         app.select_chat(id);
     }
+
+    rules_views(&mut app, &w, &save)?;
+    app.select_chat(id);
 
     mode_and_plan_views(&mut app, &w, &save)?;
     app.select_chat(id);

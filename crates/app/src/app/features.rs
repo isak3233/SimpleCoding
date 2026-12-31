@@ -1019,6 +1019,7 @@ impl App {
                 .into(),
         );
         self.show_footer();
+        self.show_continue();
     }
 
     pub fn show_footer(&self) {

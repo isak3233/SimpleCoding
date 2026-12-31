@@ -8,7 +8,7 @@ Builds are slow, so verify as cheaply as possible. Instructions from the user or
 - When done, run the tests once, only for the crates or packages you changed (`cargo test -p <crate>`).
 - Build for release (`--release`) only to make a release or to measure performance.
 - Changes to documents or comments only need no build.
-- Do not run `cargo clean` or delete build output and caches as routine, only when the disk is nearly full.
+- Never run `cargo clean` or delete build output or caches unless the user asks for it. If the disk is nearly full, tell the user instead.
 - Never assume Rust output is in `./target`; ask `cargo metadata --format-version 1 --no-deps` (`target_directory`). Git worktrees may share it: \"Blocking waiting for file lock\" means another build is running, so wait, and another worktree may overwrite a binary, so use it right after building (or use `cargo run`).";
 
 /// Mindre debuginfo ger snabbare Rust-byggen och mindre target-mappar.

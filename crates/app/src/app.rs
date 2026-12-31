@@ -3,6 +3,7 @@
 use crate::chat::{self, Transcript};
 use crate::{MainWindow, ui};
 use sc_adapters::process::{RunHandle, RunOutput};
+use sc_core::composer::{CONTINUE_PROMPT, ContinueState};
 use sc_core::config::Config;
 use sc_core::protocol::RunSpec;
 use sc_core::{
@@ -28,6 +29,9 @@ mod helper_report_tests;
 pub(crate) mod helpers;
 #[cfg(all(test, unix))]
 mod phone_tests;
+pub(crate) mod rules;
+#[cfg(test)]
+mod providers_tests;
 #[cfg(test)]
 mod sidebar_tests;
 pub(crate) mod view;
@@ -199,12 +203,16 @@ pub struct App {
     pub(crate) actions: actions::ActionsUi,
     /// Rows currently displayed in Settings → Agents.
     pub(crate) cli_slots: Vec<(Provider, Option<String>)>,
+    /// VM-namnet som `cli_slots` och raderna i Settings gäller (`None` = den här datorn).
+    pub(crate) cli_target: Option<String>,
     /// Account choices currently displayed in the chat toolbar provider dropdown.
     pub(crate) account_slots: Vec<LeaderChoice>,
     /// Räknare för pågående förfrågningar i "Paired phones…".
     pub(crate) phones_gen: u64,
     /// Tillstånd för Workflows-dialogen och AI-skrivaren.
     pub(crate) wf: workflows::WorkflowUi,
+    /// Tillstånd för dialogen "Agent rules".
+    pub(crate) rules: rules::RulesUi,
     /// Senaste borttagningen av en chat; strax efter frågar vi inte igen.
     delete_guard: sc_core::DeleteGuard,
     /// Chattar med en färdig plan som inte har något eget godkännande (Antigravity).
@@ -243,6 +251,8 @@ pub struct App {
     voice_prefix: String,
     /// Generation counter to ignore stale callbacks from prior recordings.
     voice_gen: u64,
+    /// Inspelningen är stoppad men den sista texten har inte kommit än.
+    voice_finishing: bool,
 }
 
 fn target_choices(config: &Config) -> Vec<Target> {
@@ -277,12 +287,14 @@ impl App {
         ui::set_mono_font(&window);
         let chat_model = Rc::new(VecModel::default());
         window.set_messages(ModelRc::from(chat_model.clone()));
-        window.set_providers(ModelRc::new(VecModel::from(
+        let all_providers = ModelRc::new(VecModel::from(
             Provider::ALL
                 .iter()
                 .map(|p| SharedString::from(p.label()))
                 .collect::<Vec<_>>(),
-        )));
+        ));
+        window.set_providers(all_providers.clone());
+        window.set_all_provider_names(all_providers);
         let initial_slots = config
             .enabled_providers()
             .into_iter()
@@ -344,9 +356,11 @@ impl App {
             git: Default::default(),
             actions: Default::default(),
             cli_slots: Vec::new(),
+            cli_target: None,
             account_slots: initial_slots,
             phones_gen: 0,
             wf: Default::default(),
+            rules: Default::default(),
             delete_guard: Default::default(),
             plan_done: HashSet::new(),
             shown_plan: String::new(),
@@ -367,6 +381,7 @@ impl App {
             voice_rec: None,
             voice_prefix: String::new(),
             voice_gen: 0,
+            voice_finishing: false,
         };
         let _ = app.store.release_claimed_wakeups(wakeups::HOST);
         app.restore_zoom();
@@ -1018,6 +1033,7 @@ impl App {
             self.window.set_has_chat(false);
             self.window.set_running(false);
             self.window.set_waiting_helpers(0);
+            self.window.set_can_continue(false);
             self.window.set_chat_title("".into());
             self.show_creator();
             self.chat_model.set_vec(Vec::new());
@@ -1247,22 +1263,17 @@ impl App {
         let enabled_names: Vec<String> = enabled.iter().map(|p| p.label().to_string()).collect();
         self.window
             .set_enabled_provider_names(crate::settings::model(enabled_names));
-        let disabled: Vec<Provider> = Provider::ALL
+        let added: Vec<bool> = Provider::ALL
             .into_iter()
-            .filter(|p| !enabled.contains(p))
+            .map(|p| self.config.is_provider_added(p))
             .collect();
-        let disabled_names: Vec<String> = disabled.iter().map(|p| p.label().to_string()).collect();
-        let disabled_indices: Vec<i32> = disabled.iter().map(|p| p.index() as i32).collect();
         self.window
-            .set_disabled_provider_names(crate::settings::model(disabled_names));
+            .set_provider_added(ModelRc::new(VecModel::from(added)));
         self.window
-            .set_disabled_provider_indices(ModelRc::new(VecModel::from(disabled_indices)));
+            .set_first_provider(self.config.awaiting_first_provider);
         let def = default_leader(&self.config);
         let def_idx = enabled.iter().position(|p| *p == def).unwrap_or(0) as i32;
         self.window.set_default_leader_index(def_idx);
-        if (self.window.get_new_account_provider() as usize) >= enabled.len() {
-            self.window.set_new_account_provider(0);
-        }
         self.refresh_account_choices();
     }
 
@@ -1275,7 +1286,7 @@ impl App {
         let mut names = Vec::new();
         let mut slots = Vec::new();
         for &p in &enabled {
-            names.push(p.label().to_string());
+            names.push(self.config.default_label(p));
             slots.push(LeaderChoice::Active(p, None));
         }
         for acc in &self.config.accounts {
@@ -1606,12 +1617,14 @@ impl App {
             }
             crate::voice::VoiceEvent::Stopped(final_text) => {
                 self.voice_rec = None;
+                self.voice_finishing = false;
                 self.window.set_voice_recording(false);
                 if !final_text.trim().is_empty() {
                     let next = crate::voice::join_voice_text(&self.voice_prefix, &final_text);
                     self.window.invoke_set_input_text(next.into());
                     self.status("Voice input stopped. Edit or send when ready.");
                 }
+                self.show_continue();
             }
         }
     }
@@ -1621,12 +1634,16 @@ impl App {
             let voice_gen = self.voice_gen;
             self.window.set_voice_recording(false);
             self.status("Finishing transcription…");
+            self.voice_finishing = true;
+            self.show_continue();
             rec.request_stop();
             std::thread::spawn(move || {
                 rec.join();
                 post(move |a| {
                     if a.voice_gen == voice_gen {
+                        a.voice_finishing = false;
                         a.window.set_voice_recording(false);
+                        a.show_continue();
                     }
                 });
             });
@@ -1634,6 +1651,7 @@ impl App {
         }
         self.voice_prefix = self.window.invoke_input_text().to_string();
         self.voice_gen = self.voice_gen.wrapping_add(1);
+        self.voice_finishing = false;
         let voice_gen = self.voice_gen;
         self.window.set_voice_recording(true);
         self.status("Starting live voice input…");
@@ -1668,6 +1686,57 @@ impl App {
             self.send_text_with_attachments(id, text, attachments);
         }
     }
+    /// Vad som avgör om Send får bli Continue. Fältet, bilderna och mikrofonen ser UI:t själv.
+    pub(crate) fn continue_state(&self, id: Uuid) -> ContinueState {
+        let session = self.session(id);
+        let transcript = self.transcripts.get(&id);
+        ContinueState {
+            // Efter /compact finns bara sammanfattningen att fortsätta från.
+            has_history: transcript.is_some_and(|t| {
+                t.items.iter().any(|i| {
+                    matches!(i.msg.role, Role::User | Role::Assistant)
+                        || i.msg.title == chat::SUMMARY_TITLE
+                })
+            }),
+            working: self.runs.contains_key(&id)
+                || self.restart.contains_key(&id)
+                || self.waiting_helper_count(id) > 0
+                || session.is_none_or(|s| s.status == RunStatus::Running),
+            awaiting_answer: transcript.is_some_and(|t| t.approvals.card().is_some())
+                || self.flows.contains_key(&id)
+                || self.plan_done.contains(&id),
+            blocked: self.voice_finishing
+                || self.read_only_helpers.contains(&id)
+                || session.is_some_and(|s| match &s.target {
+                    Target::Local => false,
+                    // En VM som inte går att nå just nu. En som inte provats ansluts vid sändning.
+                    Target::Remote { name } => {
+                        self.config
+                            .target(name)
+                            .is_none_or(|t| t.token.is_none() && self.config.token.is_none())
+                            || self.remote.is_unreachable(name)
+                    }
+                }),
+        }
+    }
+
+    pub(crate) fn show_continue(&self) {
+        let offer = self
+            .current
+            .is_some_and(|id| self.continue_state(id).offers_continue());
+        self.window.set_can_continue(offer);
+    }
+
+    /// Continue-knappen: en kort uppmaning, skickad den vanliga vägen.
+    pub fn continue_chat(&mut self) {
+        let offered = self
+            .current
+            .is_some_and(|id| self.continue_state(id).offers_continue());
+        if offered && self.pending_images.is_empty() && self.window.invoke_input_text().is_empty() {
+            self.send(CONTINUE_PROMPT);
+        }
+    }
+
     pub(crate) fn send_text(&mut self, id: Uuid, text: String) {
         if self.runs.contains_key(&id) {
             self.queue(id, text);
@@ -2493,6 +2562,7 @@ impl App {
         w.set_phone_yolo(c.allow_phone_yolo);
         w.set_phone_approvals(c.allow_phone_approvals);
         w.set_phone_workflows(c.allow_phone_workflows);
+        w.set_phone_rules(c.allow_phone_rules);
         w.set_update_automatically(c.update_automatically);
         w.set_notify_enabled(!c.disable_notifications);
         w.set_notify_approval(!c.disable_approval_notifications);
@@ -2509,9 +2579,7 @@ impl App {
         crate::settings::refresh(self);
         self.window.set_settings_message("".into());
         self.window.set_settings_open(true);
-        if self.window.get_cli_rows().row_count() == 0 {
-            self.refresh_cli();
-        }
+        crate::agents::settings_opened(self);
         self.refresh_provider_lists();
     }
 
@@ -2537,6 +2605,7 @@ impl App {
         c.allow_phone_yolo = w.get_phone_yolo();
         c.allow_phone_approvals = w.get_phone_approvals();
         c.allow_phone_workflows = w.get_phone_workflows();
+        c.allow_phone_rules = w.get_phone_rules();
         c.update_automatically = w.get_update_automatically();
         c.disable_notifications = !w.get_notify_enabled();
         c.disable_approval_notifications = !w.get_notify_approval();

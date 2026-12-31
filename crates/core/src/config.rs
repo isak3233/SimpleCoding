@@ -14,6 +14,8 @@ pub struct Config {
     pub allow_phone_approvals: bool,
     /// Får telefonen skapa, redigera och ta bort globala workflows på den här datorn?
     pub allow_phone_workflows: bool,
+    /// Får telefonen skapa, redigera och ta bort agenternas regelfiler på den här datorn?
+    pub allow_phone_rules: bool,
     /// Delad hemlighet mellan app, daemon och server.
     pub token: Option<String>,
     /// Manuell synkserver när ingen VM är vald.
@@ -40,6 +42,13 @@ pub struct Config {
     /// Providers hidden/disabled by the user (can be re-enabled from the agent selector).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_providers: Vec<crate::Provider>,
+    /// Sätts bara vid den allra första starten: ingen leverantör är tillagd än, så Settings
+    /// visar bara formuläret för att lägga till en. Saknas fältet (uppgradering) är det falskt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_first_provider: bool,
+    /// Namn som användaren gett leverantörens vanliga inloggning, med `Provider::id` som nyckel.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub default_names: std::collections::BTreeMap<String, String>,
 }
 
 /// An additional subscription/login profile for a provider, stored in an isolated directory.
@@ -52,6 +61,21 @@ pub struct AgentAccount {
     /// `None` = Local computer, `Some(vm_name)` = configured VM target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+}
+
+/// Vad [`Config::add_subscription`] lade till.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Added {
+    /// Leverantörens vanliga inloggning, alltså den CLI:t redan har på datorn.
+    Default,
+    /// En extra prenumeration med egen mapp och detta id.
+    Extra(String),
+}
+
+/// Första starten någonsin: varken config-filen eller databasen finns. Måste avgöras innan
+/// databasen öppnas, för då skapas den. Saknas bara den ena har appen körts förut.
+pub fn is_first_start(config: Option<&Path>, database: &Path) -> bool {
+    config.is_some_and(|c| !c.exists()) && !database.exists()
 }
 
 /// Validates an account slug so it can safely be used as a single directory name.
@@ -243,6 +267,64 @@ impl Config {
         self.enabled_providers().contains(&p)
     }
 
+    /// Har användaren lagt till leverantören?
+    pub fn is_provider_added(&self, p: crate::Provider) -> bool {
+        !self.awaiting_first_provider && self.is_provider_enabled(p)
+    }
+
+    /// Leverantörens vanliga inloggning, med namnet om den fått ett.
+    pub fn default_label(&self, p: crate::Provider) -> String {
+        match self.default_names.get(p.id()) {
+            Some(name) => format!("{} · {name}", p.label()),
+            None => p.label().into(),
+        }
+    }
+
+    /// Lägger till en prenumeration. Första gången för en leverantör är det dess vanliga
+    /// inloggning (så en redan inloggad CLI fungerar direkt, namnet är valfritt). Därefter
+    /// blir det en extra inloggning, som måste ha ett namn.
+    ///
+    /// `in_use` är leverantörer som redan har chattar. De räknas som tillagda, så att de inte
+    /// försvinner när den första läggs till.
+    pub fn add_subscription(
+        &mut self,
+        p: crate::Provider,
+        name: &str,
+        target: Option<String>,
+        in_use: &[crate::Provider],
+    ) -> Result<Added, &'static str> {
+        let name = name.trim();
+        if !self.is_provider_added(p) {
+            if self.awaiting_first_provider {
+                self.disabled_providers = crate::Provider::ALL
+                    .into_iter()
+                    .filter(|x| *x != p && !in_use.contains(x))
+                    .collect();
+                self.default_leader = Some(p.id().into());
+                self.awaiting_first_provider = false;
+            } else {
+                self.disabled_providers.retain(|x| *x != p);
+            }
+            if name.is_empty() {
+                self.default_names.remove(p.id());
+            } else {
+                self.default_names.insert(p.id().into(), name.into());
+            }
+            return Ok(Added::Default);
+        }
+        if name.is_empty() {
+            return Err("Enter a name for the subscription (e.g. Work).");
+        }
+        let id = make_account_id(p, name, &self.accounts);
+        self.accounts.push(AgentAccount {
+            id: id.clone(),
+            provider: p,
+            label: name.into(),
+            target,
+        });
+        Ok(Added::Extra(id))
+    }
+
     pub fn enabled_providers(&self) -> Vec<crate::Provider> {
         let enabled: Vec<crate::Provider> = crate::Provider::ALL
             .into_iter()
@@ -272,6 +354,7 @@ ssh_host = "opc@vm"
         )
         .unwrap();
         assert!(!c.allow_phone_yolo && !c.allow_phone_approvals && !c.allow_phone_workflows);
+        assert!(!c.allow_phone_rules);
         // Notiser är på för en fil som saknar inställningarna.
         assert!(!c.update_automatically && !Config::default().update_automatically);
         assert!(!c.disable_notifications && !c.disable_approval_notifications);
@@ -337,6 +420,87 @@ ssh_host = "opc@vm"
             account_env(crate::Provider::Claude, &dir)[0].0,
             "CLAUDE_CONFIG_DIR"
         );
+    }
+
+    #[test]
+    fn first_start_only_without_config_and_database() {
+        let dir = std::env::temp_dir().join(format!("sc-first-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (config, db) = (dir.join("config.toml"), dir.join("simplecoding.db"));
+        assert!(is_first_start(Some(&config), &db));
+        // En uppgraderad installation har en databas även om den aldrig sparat en config.
+        std::fs::write(&db, "").unwrap();
+        assert!(!is_first_start(Some(&config), &db));
+        std::fs::write(&config, "").unwrap();
+        std::fs::remove_file(&db).unwrap();
+        assert!(!is_first_start(Some(&config), &db));
+        assert!(!is_first_start(None, &db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_config_keeps_its_providers() {
+        let c = parse("disabled_providers = [\"codex\"]").unwrap();
+        assert!(!c.awaiting_first_provider && c.default_names.is_empty());
+        assert!(c.is_provider_added(crate::Provider::Claude));
+        assert!(c.is_provider_added(crate::Provider::Antigravity));
+        assert!(!c.is_provider_added(crate::Provider::Codex));
+        assert!(parse("").unwrap().is_provider_added(crate::Provider::Codex));
+    }
+
+    #[test]
+    fn first_subscription_is_the_signed_in_default() {
+        use crate::Provider as P;
+        let mut c = Config {
+            awaiting_first_provider: true,
+            ..Default::default()
+        };
+        assert!(P::ALL.iter().all(|&p| !c.is_provider_added(p)));
+        // Namnet är valfritt och ingen extra mapp skapas.
+        assert_eq!(
+            c.add_subscription(P::Codex, " ", None, &[]),
+            Ok(Added::Default)
+        );
+        assert_eq!(c.enabled_providers(), vec![P::Codex]);
+        assert!(!c.awaiting_first_provider && c.accounts.is_empty());
+        assert_eq!(c.default_leader.as_deref(), Some("codex"));
+        assert_eq!(c.default_label(P::Codex), "Codex");
+        // Nästa leverantör läggs till, med namn.
+        assert_eq!(
+            c.add_subscription(P::Claude, "Work", None, &[]),
+            Ok(Added::Default)
+        );
+        assert_eq!(c.enabled_providers(), vec![P::Claude, P::Codex]);
+        assert_eq!(c.default_label(P::Claude), "Claude Code · Work");
+        // Samma leverantör igen ger en extra inloggning som måste ha ett namn.
+        assert!(c.add_subscription(P::Claude, "", None, &[]).is_err());
+        assert_eq!(
+            c.add_subscription(P::Claude, "Home", Some("vm".into()), &[]),
+            Ok(Added::Extra("home".into()))
+        );
+        assert_eq!(c.accounts.len(), 1);
+        assert_eq!(c.accounts[0].target.as_deref(), Some("vm"));
+        // En borttagen leverantör går att lägga till igen.
+        c.disabled_providers.push(P::Codex);
+        assert_eq!(
+            c.add_subscription(P::Codex, "", None, &[]),
+            Ok(Added::Default)
+        );
+        assert!(c.is_provider_added(P::Codex));
+        let parsed = parse(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(parsed, c);
+    }
+
+    #[test]
+    fn providers_with_chats_stay_when_the_first_is_added() {
+        use crate::Provider as P;
+        let mut c = Config {
+            awaiting_first_provider: true,
+            ..Default::default()
+        };
+        c.add_subscription(P::Codex, "", None, &[P::Claude])
+            .unwrap();
+        assert_eq!(c.enabled_providers(), vec![P::Claude, P::Codex]);
     }
 
     #[test]

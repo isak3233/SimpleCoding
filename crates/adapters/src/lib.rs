@@ -13,7 +13,7 @@ pub mod usage;
 pub mod usage_api;
 
 pub use project::{agy_customizations, git_root, has_agent_settings, has_claude_settings};
-pub use target_cleanup::shared_target_root;
+pub use target_cleanup::{Cleared, clear_shared_targets, shared_target_root};
 
 use sc_core::build_rules::{BUILD_ENV, BUILD_RULES};
 use sc_core::protocol::RunSpec;
@@ -657,9 +657,6 @@ fn prepare_inner(
     let (key, value) = BUILD_ENV;
     if builds && std::env::var_os(key).is_none() {
         spec.env.push((key.into(), value.into()));
-    }
-    if builds {
-        target_cleanup::start();
     }
     let piped = !stream && prompt_from_stdin(run.provider, &mut spec, &run.prompt);
     let mut cmd = if own_group {

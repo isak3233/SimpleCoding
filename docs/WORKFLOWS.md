@@ -78,17 +78,16 @@ Appen skickar alltid också en kort instruktion om frågeformatet (se `QUESTION_
 Utan att något ställs in per projekt får alla agenter, även hjälpagenterna:
 
 - Regler för billig verifiering (`crates/core/src/build_rules.rs`): `cargo check` under arbetet,
-  tester en gång för ändrade crates, `--release` bara vid behov och ingen rutinmässig
-  `cargo clean`. Instruktioner från dig eller projektet går före.
+  tester en gång för ändrade crates, `--release` bara vid behov och `cargo clean` bara när du
+  ber om det. Instruktioner från dig eller projektet går före.
 - `CARGO_PROFILE_DEV_DEBUG=0`, alltså mindre debuginfo. Sätter du variabeln själv gäller ditt
   värde. Den går före `[profile.dev] debug` i projektets `Cargo.toml`.
 - Delad target-mapp för hjälpagenternas worktrees, en per repo:
   `~/.cargo/worktree-target/<repo>-<nyckel>`. SimpleCoding skriver
   `worktrees/<nyckel>/.cargo/config.toml` i sin datamapp och rör inte en befintlig fil.
   Parallella byggen i samma repo väntar på varandra.
-- Har disken med target-mapparna under 10 GB ledigt när en tur startar tas mapparna i
-  `worktree-target` bort i bakgrunden, den som byggdes längst sedan först, tills det räcker.
-  Mappar där ett bygge pågår hoppas över. Projektens egna `target/` rörs inte.
+- Byggcachen rensas aldrig automatiskt, varken av SimpleCoding eller av agenterna. Det gör du
+  själv när du vill.
 
 Hjälpagenternas modell och effort väljs av ledaren: `delegate_to_*` tar `model` och `effort`.
 Ett workflow kan därför säga t.ex. "låt Codex med effort high skriva koden".
