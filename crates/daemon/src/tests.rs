@@ -1114,7 +1114,7 @@ mod queues {
                 ..
             })
         ));
-        assert_eq!(log.iter().filter(|e|matches!(e,ServerMsg::Event{event:AgentEvent::User{during_work:true,text},..} if text.contains("check search"))).count(),1);
+        assert_eq!(log.iter().filter(|e|matches!(e,ServerMsg::Event{event:AgentEvent::User{during_work:true,text,..},..} if text.contains("check search"))).count(),1);
         assert!(d.log.lock().unwrap().queue(id).unwrap().is_empty());
     }
     #[test]

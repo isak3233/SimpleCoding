@@ -2032,6 +2032,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
         history_items.push(sc_core::protocol::HistoryItem {
             role: sc_core::Role::User,
             label: "You".into(),
+            sender: None,
             text: format!("Delayed question {i}"),
             at: sc_core::now(),
             streaming: false,
@@ -2040,6 +2041,7 @@ fn mobile_chat_scrolling_and_tool_rows() -> Result<()> {
         history_items.push(sc_core::protocol::HistoryItem {
             role: sc_core::Role::Assistant,
             label: "Claude Code".into(),
+            sender: None,
             text: format!("Delayed answer {i}\n- detail 1\n- detail 2"),
             at: sc_core::now(),
             streaming: false,
