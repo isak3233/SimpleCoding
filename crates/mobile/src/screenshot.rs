@@ -256,7 +256,10 @@ fn sender_views(w: &Phone, save: &dyn Fn(i32, &str) -> Result<()>, from: &Chat) 
         ),
         (Sender::helpers([Provider::Codex]), report, false),
         (
-            Sender::chat(Provider::Claude, "A chat with a very long title that has to be cut off"),
+            Sender::chat(
+                Provider::Claude,
+                "A chat with a very long title that has to be cut off",
+            ),
             "Also mention the new settings page.",
             true,
         ),
