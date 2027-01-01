@@ -1,3 +1,17 @@
+# SimpleCoding v0.36.2: answer questions on the phone, working desktop menus, cleaner phone chat
+
+Last updated 2027-01-01.
+- **Questions (phone):** an agent's questions are a card above the message field: one at a time, several choices, an own answer, Back and "Use recommended". The raw block is never shown. The logic is shared in `sc_core::questions`.
+- **Menus (desktop):** the pickers under the message field and every row of the **⋯** menu work again (broken since v0.36.0). A handler inside a `PopupWindow` must make a single call to a function outside it, because nothing after `close()` runs.
+- **Chat view (phone):** camera, microphone and an arrow for Send are inside the message field on a row of their own; Roadmap, Fixes, Git branch, Side agent, Archive and Delete are in the panel under **⋮**.
+- **Roadmap and Fixes (phone):** the sheet is as tall as its list needs.
+- **Quota per account (phone):** stored per agent and account, and a message from the phone keeps the chat on its account. Needs the new version on both the phone and the VM.
+
+Known: an old phone with a new daemon still moves an account chat to the usual login, the phone's side agent runs on the usual login, and an extra account's quota shows once a turn has reported it.
+Verified: workspace tests on Windows (only the known Windows failures) and Linux, real clicks in headless windows, screenshots. Not verified: a real phone (keyboard, paste, voice).
+
+---
+
 # SimpleCoding v0.36.1: quota of extra accounts on a VM
 
 Last updated 2027-01-01.
