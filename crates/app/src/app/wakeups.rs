@@ -487,7 +487,7 @@ impl App {
         let guard = QuotaProbeGuard::new(&self.quota_probes);
         std::thread::spawn(move || {
             let reading = match &account {
-                Some(account) => crate::overview::read_account(provider, account),
+                Some(account) => sc_adapters::usage::read_account(provider, account),
                 None => sc_adapters::usage::probe_one(provider),
             };
             let windows = reading.result.ok().filter(|w| !w.is_empty());

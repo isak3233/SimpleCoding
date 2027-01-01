@@ -1,6 +1,7 @@
 //! Schemalagda väckningar (`resume_later`) och kvotsäkerhetsnätet i daemonen.
 
 use super::*;
+use sc_adapters::usage::{queryable, read_account};
 use sc_core::LimitWindow;
 use sc_core::wakeup::{
     MAX_START_ATTEMPTS, QUOTA_PROBE_LEASE_SECS, QuotaResumeOutcome, STALE_CLAIM_SECS, quota_notice,
@@ -86,6 +87,7 @@ impl Daemon {
     /// Läser kvotfönster för säkerhetsnätet UTAN några lås och utanför asynkrona trådar.
     pub(super) fn find_quota_windows(
         &self,
+        id: Uuid,
         job: &PendingQuotaSafety,
         now: i64,
     ) -> Vec<LimitWindow> {
@@ -93,6 +95,15 @@ impl Daemon {
         let known = relevant_windows(&job.turn_limits, provider, job.model.as_deref());
         if quota_resume_at(&known, now).is_some() {
             return known;
+        }
+        // Ett extra konto har en egen kvot; den vanliga inloggningens säger inget om den.
+        let account = self.log.lock().unwrap().account(id);
+        if let Some(account) = account {
+            return Some(account)
+                .filter(|a| queryable(provider, a))
+                .and_then(|a| read_account(provider, &a).result.ok())
+                .filter(|windows| !windows.is_empty())
+                .unwrap_or(known);
         }
         let reading = self.usage.probe_one(provider);
         if let Ok(windows) = reading.result
@@ -155,7 +166,7 @@ impl Daemon {
                 return;
             }
             // Hämta kvot helt utanför alla lås.
-            let windows = me.find_quota_windows(&job, sc_core::now());
+            let windows = me.find_quota_windows(id, &job, sc_core::now());
             let runs = me.runs.lock().unwrap();
             let stopping = me.stopping.load(Ordering::SeqCst) || me.updater.restarting();
             let deleted = me.log.lock().unwrap().is_deleted(id);

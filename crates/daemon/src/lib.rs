@@ -377,6 +377,11 @@ impl EventLog {
             _ => {}
         }
         let usage_provider = match msg {
+            // Ett extra kontos kvot får inte bli ihågkommen som den vanliga inloggningens.
+            ServerMsg::Event {
+                event: AgentEvent::Limits { .. },
+                ..
+            } if self.account(session).is_some() => None,
             ServerMsg::Event {
                 event: AgentEvent::Limits { .. } | AgentEvent::Usage { .. },
                 ..
@@ -397,6 +402,14 @@ impl EventLog {
                 usage_provider
             ],
         );
+    }
+
+    /// Det extra konto chatten kör på; `None` för den vanliga inloggningen.
+    fn account(&self, session: Uuid) -> Option<String> {
+        let spec = self.template(session).ok().flatten()?;
+        spec.account
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
     }
 
     /// Läser och cachar `(question_at, done_at)` efter senaste `User`-händelsen.

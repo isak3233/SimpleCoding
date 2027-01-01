@@ -3,11 +3,10 @@
 
 use crate::app::{App, post};
 use crate::{AgentQuotaRow, AgentRankRow, QuotaWindow, usage};
-use sc_adapters::{usage::Reading, usage_api};
+use sc_adapters::usage::{Reading, queryable, read_account};
 use sc_core::{LimitWindow, Provider as P, Target};
 use slint::{ModelRc, VecModel};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -373,39 +372,6 @@ fn apply(app: &mut App, slot: Slot, reading: Reading) {
     app.show_footer();
 }
 
-/// Whether there is any way to ask for an account's quota. Antigravity has no API to ask, and
-/// on macOS Claude keeps the login in the Keychain instead of the account's folder.
-fn can_query(provider: P, dir: &Path, macos: bool) -> bool {
-    match provider {
-        P::Claude => !macos || dir.join(".credentials.json").is_file(),
-        P::Codex => true,
-        P::Antigravity => false,
-    }
-}
-
-fn queryable(provider: P, account: &str) -> bool {
-    sc_core::config::account_dir(&sc_core::data_dir(), provider, account)
-        .is_some_and(|dir| can_query(provider, &dir, cfg!(target_os = "macos")))
-}
-
-/// Extra konton har bara leverantörens API att fråga, och bara på den här datorn.
-pub(crate) fn read_account(provider: P, account: &str) -> Reading {
-    let dir = sc_core::config::account_dir(&sc_core::data_dir(), provider, account);
-    let windows = dir.and_then(|dir| match provider {
-        P::Claude => usage_api::claude_in(Some(&dir)),
-        P::Codex => usage_api::codex_in(Some(&dir)),
-        P::Antigravity => None,
-    });
-    match windows {
-        Some(windows) => Reading {
-            provider,
-            at: sc_core::now(),
-            result: Ok(windows),
-        },
-        None => sc_adapters::usage::failed(provider, sc_core::now()),
-    }
-}
-
 /// Läser kvoten i bakgrunden för det som inte nyss har lästs, eller allt med `force`.
 pub fn probe(app: &mut App, force: bool) {
     let mut defaults: HashMap<String, Vec<P>> = HashMap::new();
@@ -554,17 +520,6 @@ mod tests {
                 until: Some(NOW + 3600)
             }
         );
-    }
-
-    #[test]
-    fn an_account_that_cannot_be_asked_is_not_tried() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!can_query(P::Antigravity, dir.path(), false));
-        assert!(can_query(P::Codex, dir.path(), true));
-        assert!(can_query(P::Claude, dir.path(), false));
-        assert!(!can_query(P::Claude, dir.path(), true));
-        std::fs::write(dir.path().join(".credentials.json"), "{}").unwrap();
-        assert!(can_query(P::Claude, dir.path(), true));
     }
 
     #[test]

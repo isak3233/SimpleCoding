@@ -3289,6 +3289,73 @@ mod helper_report_logic_tests {
     }
 
     #[test]
+    fn an_account_chat_never_uses_the_default_logins_quota() {
+        let d = Daemon::new(&tmp("quota-account"), None).unwrap();
+        let window = |used: f64, resets_at| sc_core::LimitWindow {
+            name: "5 hours".into(),
+            used_percent: used,
+            resets_at,
+        };
+        let now = sc_core::now();
+        let login = vec![window(100.0, Some(now + 3600))];
+        let read = login.clone();
+        let _ = d
+            .usage
+            .probe
+            .set(Arc::new(move |provider| sc_adapters::usage::Reading {
+                provider,
+                at: sc_core::now(),
+                result: Ok(read.clone()),
+            }));
+        let default = spec("default");
+        let mut extra = spec("account");
+        // No such folder, so there is nothing to read and nothing is sent anywhere.
+        extra.account = Some(format!("no-login-{}", Uuid::new_v4().simple()));
+        let job = PendingQuotaSafety {
+            provider: Provider::Claude,
+            auto_resume: false,
+            turn_limits: Vec::new(),
+            model: None,
+            attempts: 0,
+            next_at: 0,
+        };
+        for run in [&default, &extra] {
+            d.log.lock().unwrap().record_start(run).unwrap();
+        }
+
+        assert_eq!(d.find_quota_windows(default.session_id, &job, now), login);
+        // Read once, the default login's windows are also the cached ones.
+        assert!(d.find_quota_windows(extra.session_id, &job, now).is_empty());
+        let reported = PendingQuotaSafety {
+            turn_limits: vec![window(100.0, None)],
+            ..job.clone()
+        };
+        assert_eq!(
+            d.find_quota_windows(extra.session_id, &reported, now),
+            reported.turn_limits
+        );
+
+        // What an account chat reports is not remembered as the VM's quota.
+        let report = |id, windows| {
+            d.emit(id, Provider::Claude, |seq| ServerMsg::Event {
+                at: sc_core::now(),
+                session_id: id,
+                seq,
+                event: AgentEvent::Limits { windows },
+            });
+        };
+        let remembered = || {
+            let log = d.log.lock().unwrap();
+            log.remembered(Provider::Claude).unwrap().windows
+        };
+        report(extra.session_id, vec![window(42.0, None)]);
+        assert!(remembered().is_empty());
+        report(default.session_id, login.clone());
+        report(extra.session_id, vec![window(42.0, None)]);
+        assert_eq!(remembered(), login);
+    }
+
+    #[test]
     fn cancel_wakeup_only_clears_wakeup_and_quota_without_stopping_run_or_helpers() {
         let dir = tmp("cancel-wakeup-only");
         let d = Daemon::new(&dir, None).unwrap();
