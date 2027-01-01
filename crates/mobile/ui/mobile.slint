@@ -6,6 +6,19 @@ export { Mono }
 
 export struct UsageBar { name: string, percent: int, reset: string }
 export struct UsageCard { name: string, checked: string, bars: [UsageBar], totals: string, error: string }
+export struct QuestionOption { label: string, description: string, picked: bool }
+export struct QuestionView {
+    // The chat the questions belong to; empty when there is no card.
+    chat-id: string,
+    key: string,
+    header: string,
+    text: string,
+    index: int,
+    total: int,
+    multi: bool,
+    answered: bool,
+    options: [QuestionOption],
+}
 export struct Row {
     kind: string,
     id: string,
@@ -673,6 +686,147 @@ component Segments inherits Rectangle {
     }
 }
 
+// The agent's questions, one at a time. The first option is the recommended one.
+component QuestionCard inherits Rectangle {
+    in property <QuestionView> question;
+    in property <bool> can-send;
+    in property <length> limit;
+    in-out property <string> own;
+    callback pick(int);
+    callback next();
+    callback back();
+    callback recommended();
+    callback own-edited(string);
+    out property <bool> typing: !collapsed && own-focused;
+    // Where the own answer field is, for the screenshots.
+    out property <length> own-y;
+    private property <bool> own-focused;
+    private property <bool> collapsed;
+    private property <string> key: question.key;
+    changed key => { root.collapsed = false; }
+    private property <bool> last: question.index + 1 == question.total;
+    private property <bool> ready: own != "" || question.answered;
+    // Header, footer and the gaps between them.
+    private property <length> chrome: 44px + 48px + 44px + 34px;
+
+    vertical-stretch: 0;
+    background: Theme.card;
+    border-radius: 14px;
+    border-width: 1.5px;
+    border-color: Theme.accent.with-alpha(0.5);
+    height: body.preferred-height;
+
+    body := VerticalLayout {
+        // Its own position keeps the window's size out of the height's bindings.
+        y: 0px;
+        padding: 10px;
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            height: 44px;
+            Label {
+                text: root.question.header != "" ? root.question.header : "Question";
+                color: Theme.accent;
+                font-weight: 700;
+                min-width: 0px;
+                horizontal-stretch: 0;
+            }
+            Hint { text: (root.question.index + 1) + " of " + root.question.total; horizontal-stretch: 0; min-width: self.preferred-width; }
+            Hint {
+                text: root.collapsed ? root.question.text : "";
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 1;
+            }
+            IconButton {
+                width: 44px; height: 44px;
+                icon: root.collapsed ? @image-url("icons/chevron-right.svg") : @image-url("icons/chevron-down.svg");
+                label: root.collapsed ? "Expand questions" : "Collapse questions";
+                tapped => { root.collapsed = !root.collapsed; }
+            }
+        }
+        if !root.collapsed: Rectangle {
+            height: min(list.preferred-height, max(60px, root.limit - root.chrome));
+            scroll := Flickable {
+                // A new question starts at the top.
+                property <int> index: root.question.index;
+                changed index => { self.content-y = 0px; }
+                width: parent.width;
+                height: parent.height;
+                content-width: self.width;
+                content-height: list.preferred-height;
+                list := VerticalLayout {
+                    width: scroll.width;
+                    height: self.preferred-height;
+                    spacing: 6px;
+                    Text { text: root.question.text; color: Theme.ink; font-size: 16px; wrap: word-wrap; }
+                    if root.question.multi: Hint { text: "Choose one or more."; wrap: word-wrap; }
+                    for option[i] in root.question.options: Rectangle {
+                        min-height: max(48px, option-body.preferred-height);
+                        border-radius: 12px;
+                        border-width: option.picked ? 2px : 1px;
+                        border-color: option.picked || option-touch.pressed ? Theme.accent : Theme.border;
+                        background: option.picked || option-touch.pressed ? Theme.accent-soft : Theme.surface;
+                        accessible-role: button;
+                        accessible-label: option.label + (i == 0 ? ", Recommended" : "") + (option.picked ? ", Selected" : "")
+                            + (option.description != "" ? ", " + option.description : "");
+                        accessible-action-default => { root.pick(i); }
+                        option-body := HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text { text: option.label; color: Theme.ink; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                                if i == 0: Text { text: "Recommended"; color: Theme.success; font-size: 13px; font-weight: 700; }
+                                if option.description != "": Text { text: option.description; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                            }
+                            if option.picked: Image {
+                                width: 20px; height: 20px;
+                                y: (parent.height - self.height) / 2;
+                                source: @image-url("icons/check.svg");
+                                colorize: Theme.accent;
+                            }
+                        }
+                        option-touch := TouchArea { clicked => { root.pick(i); } }
+                    }
+                }
+            }
+        }
+        if !root.collapsed: LineEdit {
+            height: 48px;
+            init => { root.own-y = self.absolute-position.y; }
+            changed absolute-position => { root.own-y = self.absolute-position.y; }
+            text <=> root.own;
+            placeholder-text: "Own answer…";
+            edited(value) => { root.own-edited(value); }
+            accepted => { root.next(); }
+            changed has-focus => { root.own-focused = self.has-focus; }
+        }
+        if !root.collapsed: HorizontalLayout {
+            spacing: 6px;
+            if root.question.index > 0: Action { height: 44px; caption: "Back"; horizontal-stretch: 0; tapped => { root.back(); } }
+            Action {
+                height: 44px;
+                horizontal-stretch: 1;
+                caption: "Use recommended";
+                enabled: root.can-send;
+                tapped => { root.recommended(); }
+            }
+            Action {
+                height: 44px;
+                min-width: 76px;
+                horizontal-stretch: 0;
+                caption: root.last ? "Send" : "Next";
+                primary: true;
+                enabled: root.ready && (!root.last || root.can-send);
+                tapped => { root.next(); }
+            }
+        }
+    }
+}
+
 component Field inherits HorizontalLayout {
     in property <string> caption;
     spacing: 8px;
@@ -1327,6 +1481,34 @@ export component Phone inherits Window {
     callback toggle-tool-run(int);
     callback show-earlier();
     callback send();
+    in property <QuestionView> question;
+    in-out property <string> question-own;
+    callback question-pick(int);
+    callback question-next();
+    callback question-back();
+    callback question-recommended();
+    callback question-own-edited(string);
+    // The keyboard is up for an own answer: the composer makes room.
+    property <bool> question-typing;
+    out property <length> question-own-y;
+    property <bool> has-question: page == 3 && readonly == "" && !draft-open && !running
+        && question.chat-id != "" && question.chat-id == chat-id;
+    private property <bool> question-focus;
+    changed question-focus => { self.fit-question(); }
+    changed has-question => { self.fit-question(); }
+    // Followed in callbacks: the window's size must not be a binding of what is inside it.
+    private property <length> question-room;
+    function fit-question() {
+        self.question-typing = self.has-question && self.question-focus
+            && (self.virtual-keyboard-size.height > 0px || self.height < 560px);
+        // Typing hides the composer, so the card may take nearly all that is left.
+        self.question-room = self.question-typing
+            ? max(200px, self.height - self.virtual-keyboard-size.height - 120px)
+            : clamp((self.height - self.virtual-keyboard-size.height) * 0.52, 200px, 480px);
+    }
+    private property <length> keyboard: self.virtual-keyboard-size.height;
+    changed keyboard => { self.fit-question(); }
+    changed height => { self.fit-question(); }
     // Chattens läge tillåter att Send blir Continue när fältet är tomt.
     in property <bool> can-continue;
     callback continue-chat();
@@ -2400,6 +2582,20 @@ export component Phone inherits Window {
                 can-allow: root.approval-can-allow; can-always: root.approval-can-always;
                 answer(key, allow, always) => { root.answer-approval(key,allow,always); }
             }
+            if root.has-question: QuestionCard {
+                question: root.question;
+                own <=> root.question-own;
+                can-send: root.online && !root.sending;
+                limit: root.question-room;
+                changed own-y => { root.question-own-y = self.own-y; }
+                pick(i) => { root.question-pick(i); }
+                next => { root.question-next(); }
+                back => { root.question-back(); }
+                recommended => { root.question-recommended(); }
+                own-edited(text) => { root.question-own-edited(text); }
+                init => { root.question-focus = self.typing; root.fit-question(); }
+                changed typing => { root.question-focus = self.typing; }
+            }
             if root.page == 3 && root.readonly == "" && root.side-working: Rectangle {
                 height: 36px;
                 border-radius: 10px;
@@ -2495,7 +2691,7 @@ export component Phone inherits Window {
                     }
                 }
             }
-            if root.page == 3 && root.readonly == "" && root.queue-rows.length > 0: QueueStrip {
+            if root.page == 3 && root.readonly == "" && !root.question-typing && root.queue-rows.length > 0: QueueStrip {
                 rows: root.queue-rows;
                 ink: Theme.ink; accent: Theme.accent; muted: Theme.muted;
                 act(key, now) => { root.queue-action(key, now); }
@@ -2507,7 +2703,7 @@ export component Phone inherits Window {
                 enabled: root.online && !root.sending;
                 tapped => { root.carry-out-plan(); }
             }
-            if root.page == 3 && root.readonly == "" && root.cfg-line != "": Rectangle {
+            if root.page == 3 && root.readonly == "" && !root.question-typing && root.cfg-line != "": Rectangle {
                 height: 44px;
                 border-radius: 12px;
                 background: cfg-touch.pressed ? Theme.accent-soft : Theme.surface;
@@ -2540,7 +2736,7 @@ export component Phone inherits Window {
                 }
                 cfg-touch := TouchArea { enabled: !root.starting; clicked => { root.open-config(); } }
             }
-            if root.page == 3 && root.readonly == "" && root.pending-images.length > 0: HorizontalLayout {
+            if root.page == 3 && root.readonly == "" && !root.question-typing && root.pending-images.length > 0: HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 for img[i] in root.pending-images: Rectangle {
@@ -2578,7 +2774,7 @@ export component Phone inherits Window {
                     }
                 }
             }
-            if root.page == 3 && root.readonly == "": HorizontalLayout {
+            if root.page == 3 && root.readonly == "" && !root.question-typing: HorizontalLayout {
                 spacing: 6px;
                 height: 34px;
                 alignment: start;
@@ -2603,7 +2799,7 @@ export component Phone inherits Window {
                     tapped => { root.open-notes-tab(1); }
                 }
             }
-            if root.page == 3 && root.readonly == "": HorizontalLayout {
+            if root.page == 3 && root.readonly == "" && !root.question-typing: HorizontalLayout {
                 spacing: 8px; height: 76px;
                 if root.computer == "" && !root.draft-open && root.helper-title == "": IconButton {
                     width: 50px; height: 76px;

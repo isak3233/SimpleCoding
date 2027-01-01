@@ -21,6 +21,7 @@ pub mod notes;
 pub mod pairing;
 pub mod private;
 pub mod protocol;
+pub mod questions;
 pub mod queue;
 pub mod rules;
 pub mod sender;

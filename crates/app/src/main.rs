@@ -18,7 +18,7 @@ mod pair_phone;
 mod permissions;
 mod phones;
 mod presence;
-mod questions;
+use sc_core::questions;
 mod relay;
 mod remote;
 mod remote_control;

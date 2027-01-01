@@ -232,6 +232,121 @@ fn notes_views(w: &Phone, save: &dyn Fn(i32, &str) -> Result<()>) -> Result<()> 
     Ok(())
 }
 
+/// The card with an agent's questions: one choice, several, a long list and an own answer,
+/// also in the little room left above a keyboard.
+fn question_views(w: &Phone, dir: &Path) -> Result<()> {
+    let state = dir.join("state");
+    fs::create_dir_all(&state)?;
+    let save = |name: &str| -> Result<()> {
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        let pixels = w.window().take_snapshot()?;
+        image::save_buffer(
+            dir.join(name),
+            pixels.as_bytes(),
+            pixels.width(),
+            pixels.height(),
+            image::ColorType::Rgba8,
+        )?;
+        Ok(())
+    };
+    let questions = serde_json::json!([
+        {
+            "header": "Database",
+            "question": "Which database should the search index use?",
+            "options": [
+                { "label": "SQLite", "description": "One file next to the app, nothing to run." },
+                { "label": "Postgres", "description": "A server that several users can share." },
+            ],
+        },
+        {
+            "header": "Platforms",
+            "question": "Which platforms should the first release cover?",
+            "multi": true,
+            "options": ["Linux", "Windows", "macOS", "Android", "iOS", "Web"],
+        },
+    ]);
+    let reply = format!("I need two decisions before I start.\n\n```questions\n{questions}\n```");
+    for (width, height, size) in [(360, 720, "360"), (412, 915, "412")] {
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            w.window().set_size(slint::PhysicalSize::new(width, height));
+            let tag = format!("{size}-{theme}.png");
+            let mut a = App::new(
+                Settings::default(),
+                state.join("settings.json"),
+                tokio::runtime::Runtime::new()?,
+            );
+            w.set_online(true);
+            w.set_problem("".into());
+            w.set_toast_text("".into());
+            w.set_show_note(false);
+            let mut info = session("/home/alex/code/SimpleCoding", 0, "", false);
+            info.title = "Add search".into();
+            let mut chat = Chat::new(info.clone(), None, None);
+            for (seq, event) in [
+                E::User {
+                    sender: None,
+                    during_work: false,
+                    text: "Add search to the app.".into(),
+                },
+                E::Text {
+                    text: reply.clone(),
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                chat.apply(ServerMsg::Event {
+                    at: sc_core::now(),
+                    session_id: info.session_id,
+                    seq: seq as u64 + 1,
+                    event,
+                });
+            }
+            chat.apply(ServerMsg::Done {
+                at: sc_core::now(),
+                session_id: info.session_id,
+                seq: 3,
+                status: sc_core::RunStatus::Done,
+            });
+            a.open(w, chat);
+            a.show_questions(w);
+            save(&format!("questions-single-{tag}"))?;
+            a.question_pick(w, 0)?;
+            a.question_pick(w, 0)?;
+            a.question_pick(w, 2)?;
+            save(&format!("questions-multi-{tag}"))?;
+            w.set_question_own("Only Linux for now".into());
+            a.question_own("Only Linux for now");
+            save(&format!("questions-own-{tag}"))?;
+            // The keyboard takes the lower part of the screen; a tap in the field.
+            w.window()
+                .set_size(slint::PhysicalSize::new(width, height * 3 / 5));
+            save(&format!("questions-keyboard-{tag}"))?;
+            let position =
+                slint::LogicalPosition::new(width as f32 / 2., w.get_question_own_y() + 24.);
+            let button = slint::platform::PointerEventButton::Left;
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+            save(&format!("questions-typing-{tag}"))?;
+            a.list(w);
+        }
+    }
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    w.invoke_preview_dark();
+    let _ = fs::remove_dir_all(state);
+    Ok(())
+}
+
 fn features(w: &Phone, dir: &Path) -> Result<()> {
     let data = dir.join("state");
     fs::create_dir_all(&data)?;
@@ -630,7 +745,6 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         .into_iter()
         .enumerate()
         .map(|(i, provider)| sc_core::protocol::ProviderUsage {
-            account: None,
             provider,
             checked_at: sc_core::now() - 180,
             windows: ["5h", "Week"]
@@ -1204,6 +1318,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     features(&w, dir)?;
     rules_views(&w, dir)?;
     notes_views(&w, &|p, n| save(p, n))?;
+    question_views(&w, dir)?;
 
     // Compact tool rows & scrolled-up down-arrow button screenshots (light and dark).
     {

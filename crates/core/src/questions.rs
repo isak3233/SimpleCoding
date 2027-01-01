@@ -1,6 +1,6 @@
-//! Frågeflödet: agenten avslutar sitt svar med ett ```questions-block (se
-//! `workflow::QUESTION_PROTOCOL`). Appen visar frågorna en i taget med knappar och
-//! skickar svaren som nästa meddelande.
+//! The question flow: an agent ends its reply with a ```questions block (see
+//! `workflow_text::QUESTION_PROTOCOL`). The apps show the questions one at a time with buttons
+//! and send the answers as the next message.
 
 use serde_json::Value;
 
@@ -18,14 +18,14 @@ pub struct Question {
     pub multi: bool,
 }
 
-/// Ett pågående frågeflöde i en chat.
+/// An ongoing question flow in a chat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Flow {
     pub questions: Vec<Question>,
     pub index: usize,
-    /// Ett svar per fråga (tomt = inte besvarad än).
+    /// One answer per question (empty = not answered yet).
     pub answers: Vec<String>,
-    /// Valda alternativ för flervalsfrågan som visas.
+    /// Chosen options of the multi-select question on screen.
     pub picked: Vec<usize>,
 }
 
@@ -69,7 +69,7 @@ fn question(v: &Value) -> Option<Question> {
     })
 }
 
-/// Var frågeblocket börjar och slutar i texten (byte-index), om det finns.
+/// Where the question block starts and ends in the text (byte indexes), if there is one.
 fn block_range(text: &str) -> Option<(usize, usize, usize, usize)> {
     let start = text.rfind(FENCE)?;
     let body_start = start + FENCE.len();
@@ -78,7 +78,7 @@ fn block_range(text: &str) -> Option<(usize, usize, usize, usize)> {
     Some((start, body_start, body_end, body_end + 3))
 }
 
-/// Frågorna i ett svar. Tar också emot `{"questions": [...]}` (Claudes AskUserQuestion-format).
+/// The questions in a reply. Also takes `{"questions": [...]}` (Claude's AskUserQuestion format).
 pub fn parse(text: &str) -> Vec<Question> {
     let Some((_, from, to, _)) = block_range(text) else {
         return Vec::new();
@@ -95,7 +95,7 @@ pub fn parse(text: &str) -> Vec<Question> {
         .collect()
 }
 
-/// Texten utan frågeblocket (det visas som frågeflöde i stället).
+/// The text without the question block (it is shown as a question flow instead).
 pub fn strip(text: &str) -> String {
     match block_range(text) {
         Some((start, _, _, end)) if !parse(text).is_empty() => {
@@ -145,7 +145,7 @@ impl Flow {
         }
     }
 
-    /// Väljer ett alternativ. Returnerar `true` när alla frågor är besvarade.
+    /// Chooses an option. Returns `true` when every question is answered.
     pub fn pick(&mut self, option: usize) -> bool {
         let q = self.current().clone();
         if option >= q.options.len() {
@@ -163,7 +163,7 @@ impl Flow {
         self.advance()
     }
 
-    /// Eget svar, eller "Nästa" för en flervalsfråga.
+    /// An own answer, or "Next" for a multi-select question.
     pub fn next(&mut self, text: &str) -> bool {
         let q = self.current().clone();
         let text = text.trim();
@@ -193,7 +193,7 @@ impl Flow {
         }
     }
 
-    /// Första alternativet (det rekommenderade) på alla obesvarade frågor.
+    /// The first (recommended) option for every unanswered question.
     pub fn recommended(&mut self) {
         for (q, a) in self.questions.iter().zip(self.answers.iter_mut()) {
             if a.is_empty()
@@ -210,7 +210,7 @@ impl Flow {
         self.answers.iter().all(|a| !a.is_empty())
     }
 
-    /// Meddelandet som skickas tillbaka till agenten.
+    /// The message sent back to the agent.
     pub fn answer_text(&self) -> String {
         let mut s = String::from("My answers:\n");
         for (i, (q, a)) in self.questions.iter().zip(&self.answers).enumerate() {
