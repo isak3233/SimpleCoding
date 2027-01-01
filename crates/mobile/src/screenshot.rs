@@ -745,6 +745,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
         .into_iter()
         .enumerate()
         .map(|(i, provider)| sc_core::protocol::ProviderUsage {
+            account: None,
             provider,
             checked_at: sc_core::now() - 180,
             windows: ["5h", "Week"]
