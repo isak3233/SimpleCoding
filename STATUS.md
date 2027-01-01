@@ -1,3 +1,11 @@
+# SimpleCoding v0.36.1: quota of extra accounts on a VM
+
+Last updated 2027-01-01.
+- **VM:** "Continue when usage resets" reads the quota of the account the chat runs on, and an extra account's limits are no longer remembered as the default login's.
+- Known: the phone stores quota per provider, so an extra account's quota can show on other chats on the same VM until the next reading.
+
+---
+
 # SimpleCoding v0.36.0: cleaner chat, Settings tabs, agent quota, voice languages, selection across the chat
 
 Last updated 2027-01-01.
@@ -8,7 +16,7 @@ Last updated 2027-01-01.
 - **Selection (desktop):** drag and copy across blocks, tables and messages. Uses Slint's internal API, so `i-slint-core` is pinned to Slint's version and must be bumped with it.
 - **Detected helpers:** processes started by SimpleCoding's own MCP server are no longer shown as helpers.
 
-Verified: workspace tests on Windows (only the 5 known Windows failures) and Linux, the Android build, screenshots, a separate code review. Not verified: a real window, microphone, clipboard image or phone, and the macOS build. Known: on a VM, "Continue when usage resets" reads the default login's quota for chats on an extra account.
+Verified: workspace tests on Windows (only the 5 known Windows failures) and Linux, the Android build, screenshots, a separate code review. Not verified: a real window, microphone, clipboard image or phone, and running on a Mac.
 
 ---
 
