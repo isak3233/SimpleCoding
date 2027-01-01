@@ -5482,3 +5482,299 @@ impl slint::private_unstable_api::re_exports::ModelChangeListener for CountChang
         self.0.set(self.0.get() + 1);
     }
 }
+
+/// The middle of the element with this accessible label, in the window. With
+/// `popup`, looks in the popup that is open instead of in the window itself.
+#[cfg(test)]
+fn labelled(w: &MainWindow, label: &str, popup: bool) -> Option<(f32, f32)> {
+    use i_slint_core::accessibility::AccessibleStringProperty;
+    use i_slint_core::item_tree::{ItemRc, ItemTreeRc};
+    use i_slint_core::window::{PopupWindowLocation, WindowInner};
+
+    fn find(item: &ItemRc, label: &str, tree: &ItemTreeRc) -> Option<(f32, f32)> {
+        if item.is_accessible()
+            && item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_some_and(|l| l == label)
+        {
+            let area = item.geometry();
+            let at = item.map_to_item_tree(area.origin, tree);
+            if area.size.width > 0.0 && area.size.height > 0.0 {
+                return Some((at.x + area.size.width / 2.0, at.y + area.size.height / 2.0));
+            }
+        }
+        let mut child = item.first_child();
+        while let Some(next) = child {
+            if let Some(found) = find(&next, label, tree) {
+                return Some(found);
+            }
+            child = next.next_sibling();
+        }
+        None
+    }
+
+    let inner = WindowInner::from_pub(w.window());
+    if !popup {
+        let tree = inner.component();
+        return find(&ItemRc::new_root(tree.clone()), label, &tree);
+    }
+    let popups = inner.active_popups();
+    let open = popups.last()?;
+    let PopupWindowLocation::ChildWindow(at) = &open.location else {
+        return None;
+    };
+    let root = ItemRc::new_root(open.component.clone());
+    find(&root, label, &open.component).map(|(x, y)| (x + at.x, y + at.y))
+}
+
+#[cfg(test)]
+fn popup_open(w: &MainWindow) -> bool {
+    !i_slint_core::window::WindowInner::from_pub(w.window())
+        .active_popups()
+        .is_empty()
+}
+
+/// Gives the keyboard to the picker with this label, as Tab would. A click opens
+/// its list but leaves the focus where it was.
+#[cfg(test)]
+fn focus_picker(w: &MainWindow, label: &str) {
+    use i_slint_core::accessibility::AccessibleStringProperty;
+    use i_slint_core::input::FocusReason;
+    use i_slint_core::item_tree::ItemRc;
+    use i_slint_core::items::FocusScope;
+    use i_slint_core::window::WindowInner;
+
+    fn find(item: &ItemRc, label: Option<&str>) -> Option<ItemRc> {
+        // `None` once inside the picker: then its focus scope is what is sought.
+        if label.is_none() && item.downcast::<FocusScope>().is_some() {
+            return Some(item.clone());
+        }
+        let inside = label.is_some_and(|label| {
+            item.is_accessible()
+                && item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .is_some_and(|l| l == label)
+        });
+        let label = if inside { None } else { label };
+        let mut child = item.first_child();
+        while let Some(next) = child {
+            if let Some(found) = find(&next, label) {
+                return Some(found);
+            }
+            child = next.next_sibling();
+        }
+        None
+    }
+
+    let inner = WindowInner::from_pub(w.window());
+    let root = ItemRc::new_root(inner.component());
+    let scope = find(&root, Some(label)).unwrap_or_else(|| panic!("no picker {label:?}"));
+    inner.set_focus_item(&scope, true, FocusReason::TabNavigation);
+}
+
+/// Clicks the menus and pickers for real: a handler in a popup that calls
+/// `close()` first silently skips the rest, which no other test would notice.
+#[test]
+fn desktop_menus_and_pickers_click() -> Result<()> {
+    use slint::platform::{Key, WindowEvent};
+
+    if !in_own_process("desktop_menus_and_pickers_click")? {
+        return Ok(());
+    }
+    let store = Store::in_memory()?;
+    let project = Project::new("/demo/project", Target::Local);
+    store.upsert_project(&project)?;
+    let chat = Session::new(&project, Provider::Claude);
+    store.upsert_session(&chat)?;
+    let c = Chat::open(store, chat.id, 800)?;
+
+    let calls = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    macro_rules! record {
+        ($on:ident, $($arg:ident),*) => {{
+            let calls = calls.clone();
+            c.w.$on(move |$($arg),*| {
+                let parts = [stringify!($on).to_string() $(, $arg.to_string())*];
+                calls.borrow_mut().push(parts.join(" "));
+            });
+        }};
+    }
+    record!(on_pick_mode, i);
+    record!(on_pick_model, i);
+    record!(on_pick_effort, i);
+    record!(on_pick_workflow, i);
+    record!(on_leader_changed, i);
+    record!(on_switch_git_branch, name);
+    record!(on_yolo_toggled, on);
+    record!(on_remote_control_toggled, on);
+    record!(on_continue_toggled, on);
+    record!(on_reset_allowed_tools,);
+    record!(on_untrust_folder,);
+    record!(on_archive_chat, id, on);
+    record!(on_delete_chat, id);
+    {
+        let calls = calls.clone();
+        c.w.global::<crate::Rules>()
+            .on_show(move || calls.borrow_mut().push("rules".into()));
+    }
+    c.w.on_open_notes_tab(|tab| {
+        crate::app::with_app(|a| a.open_notes_tab(tab));
+    });
+
+    let names = |all: &[&str]| {
+        slint::ModelRc::new(slint::VecModel::from(
+            all.iter().map(|n| (*n).into()).collect::<Vec<_>>(),
+        ))
+    };
+    c.w.set_mode_names(names(&["Mode one", "Mode two", "Mode three"]));
+    c.w.set_model_names(names(&["Model one", "Model two", "Model three"]));
+    c.w.set_effort_names(names(&["Low", "Medium", "High"]));
+    c.w.set_workflow_names(names(&["No workflow", "Review", "Plan"]));
+    c.w.set_providers(names(&["Claude", "Codex", "Gemini"]));
+    c.w.set_git_is_repo(true);
+    c.w.set_git_branches(names(&["main", "next", "topic"]));
+    c.w.set_mode_index(0);
+    c.w.set_model_index(0);
+    c.w.set_effort_index(0);
+    c.w.set_workflow_index(0);
+    c.w.set_leader_index(0);
+    c.w.set_git_branch_index(0);
+    c.w.set_show_notes_buttons(true);
+    c.w.set_roadmap_open_count(0);
+    c.w.set_fixes_open_count(0);
+    c.w.set_allowed_tools("Bash".into());
+    c.w.set_folder_trusted_settings(true);
+    c.w.set_continue_supported(true);
+    c.pump()?;
+
+    let taken = || std::mem::take(&mut *calls.borrow_mut());
+    let at = |label: &str| {
+        labelled(&c.w, label, false).unwrap_or_else(|| panic!("no element {label:?}"))
+    };
+    let row = |label: &str| {
+        labelled(&c.w, label, true).unwrap_or_else(|| panic!("no popup row {label:?}"))
+    };
+    let key = |key: Key| -> Result<()> {
+        let text: slint::SharedString = key.into();
+        c.event(WindowEvent::KeyPressed { text: text.clone() });
+        c.event(WindowEvent::KeyReleased { text });
+        c.pump()
+    };
+    // Empty space in the sidebar, outside every popup.
+    let outside = (125.0, 450.0);
+
+    let pickers = [
+        ("Mode", "Mode three", "on_pick_mode"),
+        ("Model", "Model three", "on_pick_model"),
+        ("Effort", "High", "on_pick_effort"),
+        ("Workflow", "Plan", "on_pick_workflow"),
+        ("Agent", "Gemini", "on_leader_changed"),
+        ("Branch", "topic", "on_switch_git_branch"),
+    ];
+    for (picker, third, callback) in pickers {
+        let third_value = if picker == "Branch" { "topic" } else { "2" };
+        let second_value = if picker == "Branch" { "next" } else { "1" };
+        // The branch picker is in the GitHub panel.
+        c.w.set_diff_panel_open(picker == "Branch");
+        c.pump()?;
+        let button = at(picker);
+
+        // Escape and a click outside change nothing.
+        c.click(button)?;
+        assert!(popup_open(&c.w), "{picker} opens");
+        key(Key::Escape)?;
+        assert!(!popup_open(&c.w), "{picker} closes on Escape");
+        c.click(button)?;
+        c.click(outside)?;
+        assert!(!popup_open(&c.w), "{picker} closes on a click outside");
+        assert!(taken().is_empty(), "{picker} was changed");
+
+        // By mouse.
+        c.click(button)?;
+        c.click(row(third))?;
+        assert!(!popup_open(&c.w));
+        assert_eq!(taken(), [format!("{callback} {third_value}")]);
+
+        // By keyboard: one up from the chosen row, then Return, and Space.
+        c.click(button)?;
+        key(Key::UpArrow)?;
+        key(Key::Return)?;
+        assert!(!popup_open(&c.w));
+        assert_eq!(taken(), [format!("{callback} {second_value}")]);
+        focus_picker(&c.w, picker);
+        key(Key::Return)?;
+        assert!(popup_open(&c.w), "{picker} opens by keyboard");
+        key(Key::DownArrow)?;
+        key(Key::Space)?;
+        assert!(!popup_open(&c.w));
+        assert_eq!(taken(), [format!("{callback} {third_value}")]);
+    }
+
+    c.w.set_diff_panel_open(false);
+    c.pump()?;
+
+    let more = at("More options");
+    for (label, tab) in [("Roadmap", 0), ("Fixes", 1)] {
+        c.click(more)?;
+        c.click(row(label))?;
+        assert!(!popup_open(&c.w));
+        assert!(c.w.get_notes_open(), "{label} opens");
+        assert_eq!(c.w.get_notes_tab(), tab);
+        c.w.set_notes_open(false);
+        c.pump()?;
+    }
+
+    let id = chat.id;
+    let rows = [
+        ("Agent rules…", "rules".to_string()),
+        (
+            "Allow remote access",
+            "on_remote_control_toggled true".into(),
+        ),
+        (
+            "Continue when usage resets",
+            "on_continue_toggled true".into(),
+        ),
+        (
+            "Reset always allowed tools",
+            "on_reset_allowed_tools".into(),
+        ),
+        ("Stop trusting this folder", "on_untrust_folder".into()),
+        ("Archive chat", format!("on_archive_chat {id} true")),
+        ("Delete chat…", format!("on_delete_chat {id}")),
+    ];
+    c.w.set_remote_control(false);
+    c.w.set_continue_on_reset(false);
+    for (label, call) in rows {
+        c.click(more)?;
+        c.click(row(label))?;
+        assert!(!popup_open(&c.w), "{label} closes the menu");
+        assert_eq!(taken(), [call], "{label}");
+    }
+
+    // Full access: a folder that is not trusted is asked about first.
+    c.w.set_yolo(false);
+    c.click(more)?;
+    c.click(row("Full access (YOLO)"))?;
+    assert!(c.w.get_confirming());
+    assert!(taken().is_empty());
+    c.w.set_confirming(false);
+    c.pump()?;
+    // Turning it off needs no question.
+    c.w.set_yolo(true);
+    c.pump()?;
+    c.click(more)?;
+    c.click(row("Full access (YOLO)"))?;
+    assert_eq!(taken(), ["on_yolo_toggled false"]);
+    c.w.set_yolo(false);
+    c.pump()?;
+
+    c.click(more)?;
+    key(Key::Escape)?;
+    assert!(!popup_open(&c.w));
+    c.click(more)?;
+    c.click(outside)?;
+    assert!(!popup_open(&c.w));
+    assert!(taken().is_empty());
+    assert!(!c.w.get_notes_open());
+    Ok(())
+}

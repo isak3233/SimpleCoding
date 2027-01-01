@@ -1387,6 +1387,15 @@ component Picker inherits Rectangle {
         root.index = i;
         root.picked(i);
     }
+    // A handler inside a PopupWindow must make only one call out of it, to a
+    // function like this one: close() drops the popup's component, which then
+    // cannot reach its parent any more, so whatever the handler does after
+    // close() is silently skipped. Closing first, here, also means the action
+    // is free to rebuild or remove the row the popup belongs to.
+    function choose-from-list(i: int) {
+        popup.close();
+        root.choose(i);
+    }
 
     measure := Text { visible: false; text: root.value; }
     HorizontalLayout {
@@ -1447,7 +1456,7 @@ component Picker inherits Rectangle {
                         min(0px, root.visible-rows * root.row-height - (root.cursor + 1) * root.row-height));
                     return accept;
                 }
-                if e.text == Key.Return || e.text == " " { popup.close(); root.choose(root.cursor); return accept; }
+                if e.text == Key.Return || e.text == " " { root.choose-from-list(root.cursor); return accept; }
                 if e.text == Key.Escape { popup.close(); return accept; }
                 reject
             }
@@ -1468,7 +1477,7 @@ component Picker inherits Rectangle {
                             text: name;
                             selected: i == root.index;
                             current: i == root.cursor;
-                            clicked => { popup.close(); root.choose(i); }
+                            clicked => { root.choose-from-list(i); }
                         }
                     }
                 }
@@ -3275,6 +3284,24 @@ export component MainWindow inherits Window {
                         more-button := Rectangle {
                             width: Ui.control;
                             height: Ui.control;
+                            // The rows of the menu come here: a handler inside the
+                            // popup cannot do anything after close() (see Picker).
+                            function choose(action: string) {
+                                more-menu.close();
+                                if action == "roadmap" { root.open-notes-tab(0); }
+                                else if action == "fixes" { root.open-notes-tab(1); }
+                                else if action == "rules" { Rules.show(); }
+                                else if action == "access" {
+                                    if root.yolo || root.trusted { root.access(!root.yolo); }
+                                    else { root.confirming = true; }
+                                }
+                                else if action == "remote" { root.remote-control-toggled(!root.remote-control); }
+                                else if action == "continue" { root.continue-toggled(!root.continue-on-reset); }
+                                else if action == "reset-tools" { root.reset-allowed-tools(); }
+                                else if action == "untrust" { root.untrust-folder(); }
+                                else if action == "archive" { root.archive-chat(root.chat-id, !root.chat-archived); }
+                                else if action == "delete" { root.delete-chat(root.chat-id); }
+                            }
                             Tooltip {
                                 width: parent.width;
                                 height: parent.height;
@@ -3304,17 +3331,17 @@ export component MainWindow inherits Window {
                                             if root.helper-parent == "" && root.show-notes-buttons: MenuRow {
                                                 text: root.roadmap-open-count > 0 ? "Roadmap (" + root.roadmap-open-count + ")" : "Roadmap";
                                                 detail: "Open items in ROADMAP.md";
-                                                clicked => { more-menu.close(); root.open-notes-tab(0); }
+                                                clicked => { more-button.choose("roadmap"); }
                                             }
                                             if root.helper-parent == "" && root.show-notes-buttons: MenuRow {
                                                 text: root.fixes-open-count > 0 ? "Fixes (" + root.fixes-open-count + ")" : "Fixes";
                                                 detail: "Open items in FIXES.md";
-                                                clicked => { more-menu.close(); root.open-notes-tab(1); }
+                                                clicked => { more-button.choose("fixes"); }
                                             }
                                             if root.helper-parent == "": MenuRow {
                                                 text: "Agent rules…";
                                                 detail: "Edit CLAUDE.md, AGENTS.md and GEMINI.md";
-                                                clicked => { more-menu.close(); Rules.show(); }
+                                                clicked => { more-button.choose("rules"); }
                                             }
                                             if root.helper-parent == "": Rule {}
                                             MenuRow {
@@ -3324,11 +3351,7 @@ export component MainWindow inherits Window {
                                                 checked: root.yolo;
                                                 danger: true;
                                                 enabled: !root.running;
-                                                clicked => {
-                                                    more-menu.close();
-                                                    if root.yolo || root.trusted { root.access(!root.yolo); }
-                                                    else { root.confirming = true; }
-                                                }
+                                                clicked => { more-button.choose("access"); }
                                             }
                                             if root.helper-parent == "": MenuRow {
                                                 text: "Allow remote access";
@@ -3336,7 +3359,7 @@ export component MainWindow inherits Window {
                                                 switchable: true;
                                                 checked: root.remote-control;
                                                 enabled: !root.running;
-                                                clicked => { more-menu.close(); root.remote-control-toggled(!root.remote-control); }
+                                                clicked => { more-button.choose("remote"); }
                                             }
                                             if root.helper-parent == "": MenuRow {
                                                 text: "Continue when usage resets";
@@ -3344,26 +3367,26 @@ export component MainWindow inherits Window {
                                                 switchable: true;
                                                 checked: root.continue-on-reset;
                                                 enabled: root.continue-supported;
-                                                clicked => { more-menu.close(); root.continue-toggled(!root.continue-on-reset); }
+                                                clicked => { more-button.choose("continue"); }
                                             }
                                             if root.allowed-tools != "": MenuRow {
                                                 text: "Reset always allowed tools";
                                                 detail: "Always allowed: " + root.allowed-tools;
-                                                clicked => { more-menu.close(); root.reset-allowed-tools(); }
+                                                clicked => { more-button.choose("reset-tools"); }
                                             }
                                             if root.folder-trusted-settings: MenuRow {
                                                 text: "Stop trusting this folder";
-                                                clicked => { more-menu.close(); root.untrust-folder(); }
+                                                clicked => { more-button.choose("untrust"); }
                                             }
                                             if root.helper-parent == "": Rule {}
                                             if root.helper-parent == "": MenuRow {
                                                 text: root.chat-archived ? "Unarchive chat" : "Archive chat";
-                                                clicked => { more-menu.close(); root.archive-chat(root.chat-id, !root.chat-archived); }
+                                                clicked => { more-button.choose("archive"); }
                                             }
                                             if root.helper-parent == "": MenuRow {
                                                 text: "Delete chat…";
                                                 danger: true;
-                                                clicked => { more-menu.close(); root.delete-chat(root.chat-id); }
+                                                clicked => { more-button.choose("delete"); }
                                             }
                                         }
                                     }
