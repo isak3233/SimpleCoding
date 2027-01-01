@@ -16,6 +16,7 @@ mod outbox;
 mod push;
 #[cfg(any(test, target_os = "android"))]
 mod qr;
+mod questions;
 mod render;
 mod rules;
 mod side;
@@ -661,13 +662,24 @@ fn sync_chat(w: &Phone, c: &mut Chat, reveal_earlier: bool) {
     let build_bubble = |row: &sc_core::tools::Row| match row {
         sc_core::tools::Row::Single(i) => {
             let item = &c.items[*i];
+            // An agent's question block is a card above the field, never text.
+            let shown = if item.tool.is_none()
+                && (item.role == sc_core::Role::Assistant || item.label == "Side agent")
+            {
+                questions::shown(&item.text, c.streaming(*i))
+            } else {
+                questions::Shown::plain(&item.text)
+            };
             let mut b = render::bubble(
                 &item.label,
-                &item.text,
+                &shown.text,
                 item.error,
                 item.tool.is_some(),
                 item.at,
             );
+            if !shown.copyable {
+                b.body = SharedString::new();
+            }
             b.own = item.own;
             b.from_other = item.role == sc_core::Role::User && !item.own;
             if !item.images.is_empty() {
@@ -878,6 +890,10 @@ struct App {
     notes_busy: bool,
     notes_pending: Option<std::time::Instant>,
     git_switching: bool,
+    /// Question flows per chat, so choices survive a refresh and a switch of chats.
+    questions: HashMap<Uuid, questions::Asked>,
+    /// What the question card shows now.
+    question_shown: Option<questions::Card>,
 }
 impl App {
     fn new(settings: Settings, path: PathBuf, runtime: tokio::runtime::Runtime) -> Self {
@@ -934,6 +950,8 @@ impl App {
             notes_busy: false,
             notes_pending: None,
             git_switching: false,
+            questions: Default::default(),
+            question_shown: None,
         }
     }
     fn cache_path(&self) -> PathBuf {
@@ -1845,6 +1863,7 @@ impl App {
             } else if s.started.elapsed() >= Duration::from_secs(10) {
                 self.sending_state = None;
                 w.set_sending(false);
+                self.question_send_failed();
                 self.show_toast(
                     w,
                     "Send failed: no reply",
@@ -1972,7 +1991,9 @@ impl App {
                     self.disconnect_computers(w);
                     self.usage_pending = None;
                     usage::stop(w);
-                    self.sending_state = None;
+                    if self.sending_state.take().is_some() {
+                        self.question_send_failed();
+                    }
                     w.set_sending(false);
                     self.archive_pending = None;
                     // Nästa lista visar om de togs bort.
@@ -2437,7 +2458,9 @@ impl App {
                     }
                     w.set_starting(false);
                     self.creating = None;
-                    self.sending_state = None;
+                    if self.sending_state.take().is_some() {
+                        self.question_send_failed();
+                    }
                     w.set_sending(false);
                     // Datorn sa kanske nej till ett byte: hämta vad chatten har.
                     if let Some(computer_id) = self.settings_pending.take() {
@@ -2476,6 +2499,7 @@ impl App {
             show_chat(w, c);
             self.show_config(w);
         }
+        self.show_questions(w);
     }
 }
 
@@ -2663,6 +2687,7 @@ pub fn run(dir: PathBuf) -> Result<()> {
         a.archive_pending = None;
         a.delete_pending.clear();
         a.resend.clear();
+        a.questions.clear();
         a.wf = Default::default();
         a.drafting = false;
         a.creating = None;
@@ -3084,6 +3109,21 @@ pub fn run(dir: PathBuf) -> Result<()> {
                 ui.set_draft("".into());
             }
         }
+    });
+    callback!(on_question_pick, |a, ui, option| {
+        a.question_pick(ui, option.max(0) as usize)?;
+    });
+    callback!(on_question_next, |a, ui| {
+        a.question_next(ui)?;
+    });
+    callback!(on_question_back, |a, ui| {
+        a.question_back(ui);
+    });
+    callback!(on_question_recommended, |a, ui| {
+        a.question_recommended(ui)?;
+    });
+    callback!(on_question_own_edited, |a, _ui, text| {
+        a.question_own(&text);
     });
     callback!(on_continue_chat, |a, ui| {
         a.continue_chat(ui)?;

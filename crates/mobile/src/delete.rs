@@ -106,6 +106,7 @@ impl App {
         self.daemon_task_subs.remove(&id);
         self.computer_task_subs.remove(&id);
         self.resend.remove(&id);
+        self.questions.remove(&id);
         let s = &mut self.settings;
         s.sides.remove(&id);
         s.leaders.remove(&id);

@@ -132,10 +132,17 @@ impl Chat {
                     Some(h) => h.status == RunStatus::Running,
                     None => !self.info.archived && self.info.helper_running > 0,
                 },
-            awaiting_answer: self.approvals.card().is_some() || self.plan_ready(),
+            awaiting_answer: self.approvals.card().is_some()
+                || self.plan_ready()
+                || crate::questions::pending(self).is_some(),
             blocked: false,
         }
         .offers_continue()
+    }
+
+    /// Whether the item is the reply that is still coming in.
+    pub fn streaming(&self, item: usize) -> bool {
+        self.stream == Some(item)
     }
 
     pub fn toggle_run(&mut self, start: usize) {

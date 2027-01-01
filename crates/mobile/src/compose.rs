@@ -1120,6 +1120,8 @@ impl App {
         });
         w.set_sending(true);
         w.set_running(true);
+        // Any message answers the waiting questions.
+        self.question_sending(id);
         clear_waiting(w);
         w.set_plan_strip(false);
         w.invoke_stick_to_bottom();
