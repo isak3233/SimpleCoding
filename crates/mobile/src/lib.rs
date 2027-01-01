@@ -1,6 +1,8 @@
 #[cfg(target_os = "android")]
 mod camera;
 mod chat;
+#[cfg(test)]
+mod clicks;
 mod compose;
 mod computers;
 use computers::Computers;

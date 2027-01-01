@@ -41,6 +41,9 @@ slint = { workspace = true, features = ["renderer-software", "unstable-fontique-
 slint-build.workspace = true
 
 [dev-dependencies]
+# The click tests look inside open popups; see src/clicks.rs. The version
+# `slint` resolves to.
+i-slint-core = { version = "=1.19.1", default-features = false, features = ["std", "shared-parley"] }
 tempfile = "3"
 qrcode = { version = "0.14", default-features = false }
 ssh-key = { version = "0.7", features = ["ed25519"] }

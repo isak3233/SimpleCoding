@@ -5927,6 +5927,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "i-slint-core",
  "image",
  "jni 0.21.1",
  "ndk-context",

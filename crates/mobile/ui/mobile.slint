@@ -3447,12 +3447,12 @@ export component Phone inherits Window {
             Rectangle {
                 x: 12px + root.safe-area-insets.left;
                 width: parent.width - self.x - 12px - root.safe-area-insets.right;
-                height: min(notes-body.preferred-height + 216px, parent.height - 60px - root.safe-area-insets.top - root.safe-area-insets.bottom);
+                height: min(notes-layout.preferred-height, parent.height - 60px - root.safe-area-insets.top - root.safe-area-insets.bottom);
                 y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
                 background: Theme.card;
                 border-radius: 22px;
                 TouchArea {}
-                VerticalLayout {
+                notes-layout := VerticalLayout {
                     padding: 18px; spacing: 12px;
                     HorizontalLayout {
                         height: 44px;
@@ -3481,6 +3481,11 @@ export component Phone inherits Window {
                         toggled => { root.toggle-notes-show-all(root.notes-show-all); }
                     }
                     Flickable {
+                        // The sheet is as tall as what it shows; with little or
+                        // nothing in it the list still gets room, and a long one
+                        // shrinks to the screen and scrolls.
+                        preferred-height: max(120px, notes-body.preferred-height);
+                        min-height: 0px;
                         content-width: self.width;
                         content-height: notes-body.height;
                         notes-body := VerticalLayout {

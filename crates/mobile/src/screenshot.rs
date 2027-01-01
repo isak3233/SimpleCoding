@@ -184,6 +184,54 @@ fn rules_views(w: &Phone, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The "Project notes" sheet: empty, loading, a few items and more than fit.
+fn notes_views(w: &Phone, save: &dyn Fn(i32, &str) -> Result<()>) -> Result<()> {
+    let items = |count: usize| {
+        let items: Vec<NoteItem> = (0..count)
+            .map(|i| NoteItem {
+                line_index: i as i32,
+                checkable: i != 0,
+                checked: false,
+                text: match i {
+                    0 => "Next release".into(),
+                    1 => "Search in archived chats".into(),
+                    _ => format!("Item {i}: a longer text that wraps onto a second line").into(),
+                },
+            })
+            .collect();
+        ModelRc::from(items.as_slice())
+    };
+    w.set_notes_tab(0);
+    w.set_notes_status("".into());
+    w.set_notes_copy_text("".into());
+    w.set_notes_open(true);
+    for (name, count, busy) in [
+        ("empty", 0, false),
+        ("loading", 0, true),
+        ("few", 3, false),
+        ("many", 30, false),
+    ] {
+        w.set_notes_items(items(count));
+        w.set_notes_busy(busy);
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            // The layout settles before the picture is taken.
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                let _ = w.window().take_snapshot()?;
+            }
+            save(3, &format!("notes-{name}-{theme}.png"))?;
+        }
+    }
+    w.set_notes_open(false);
+    w.set_notes_busy(false);
+    Ok(())
+}
+
 fn features(w: &Phone, dir: &Path) -> Result<()> {
     let data = dir.join("state");
     fs::create_dir_all(&data)?;
@@ -1154,6 +1202,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     save(5, "folder-browser-light.png")?;
     features(&w, dir)?;
     rules_views(&w, dir)?;
+    notes_views(&w, &|p, n| save(p, n))?;
 
     // Compact tool rows & scrolled-up down-arrow button screenshots (light and dark).
     {
