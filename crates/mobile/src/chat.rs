@@ -256,7 +256,8 @@ impl Chat {
             continue_on_reset: None,
             images: Vec::new(),
             attachments,
-            account: None,
+            // Without it the chat would move to the usual login.
+            account: s.account.clone(),
         })
     }
     fn push(&mut self, role: Role, label: &str, text: String, error: bool, at: i64) {

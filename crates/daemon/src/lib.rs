@@ -295,6 +295,10 @@ impl EventLog {
                     .is_some_and(|t| t["continue_on_reset"] == true),
             ),
             wakeup_at: None,
+            account: field("account")
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(Into::into),
             effort: field("effort").map(Into::into),
             workflow: None,
             used_model: None,

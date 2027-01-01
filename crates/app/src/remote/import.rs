@@ -582,6 +582,7 @@ mod tests {
             used_effort: None,
             continue_on_reset: None,
             wakeup_at: None,
+            account: None,
         };
         discover(&store, "vm", &info, false).unwrap();
         for interrupted in [true, false] {
@@ -645,6 +646,7 @@ mod tests {
             used_effort: None,
             continue_on_reset: None,
             wakeup_at: None,
+            account: None,
         };
         // Archived chat on daemon that desktop never saw is not created/resurrected.
         let unseen = Uuid::new_v4();
@@ -741,6 +743,7 @@ mod tests {
             used_effort: None,
             continue_on_reset: None,
             wakeup_at: None,
+            account: None,
         };
 
         // Initial discovery creates the VM session locally.

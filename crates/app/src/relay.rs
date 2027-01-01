@@ -380,6 +380,7 @@ pub fn sessions(all: &[Session], owned: &HashSet<Uuid>) -> Vec<SessionInfo> {
             used_effort: None,
             continue_on_reset: s.parent.is_none().then_some(s.continue_on_reset),
             wakeup_at: None,
+            account: s.account.clone(),
             archived: s.archived,
             archived_at: None,
             helper_total: 0,

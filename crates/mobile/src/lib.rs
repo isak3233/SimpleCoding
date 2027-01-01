@@ -201,6 +201,7 @@ fn session(folder: &str, agent: i32, model: &str, yolo: bool) -> SessionInfo {
         used_effort: None,
         continue_on_reset: None,
         wakeup_at: None,
+        account: None,
     }
 }
 /// The last part of a path, from this computer or from a Windows one.
@@ -837,7 +838,8 @@ struct App {
     creation_sent: Option<std::time::Instant>,
     usage_pending: Option<std::time::Instant>,
     vm_models: sc_core::models::Catalog,
-    quotas: HashMap<Provider, String>,
+    /// The VM's latest quota, per agent and extra account (`None` = usual login).
+    quotas: HashMap<(Provider, Option<String>), String>,
     browsing: Option<std::time::Instant>,
     dir_path: String,
     dir_entries: Vec<sc_core::protocol::DirEntry>,
@@ -1390,7 +1392,10 @@ impl App {
             c.side_replies(side);
             w.set_side_working(side.working);
         }
-        c.set_quota(self.quotas.get(&c.info.provider));
+        // The VM's readings say nothing about a computer's logins.
+        if self.computers.current.is_none() {
+            c.set_quota(self.quotas.get(&(c.info.provider, c.info.account.clone())));
+        }
         w.set_chat_archived(c.info.archived);
         w.set_chat_can_archive(c.helper.is_none());
         w.set_sending(false);
@@ -1538,7 +1543,8 @@ impl App {
                 w.set_readonly("".into());
             }
             if live_limits {
-                self.quotas.insert(c.info.provider, c.quota.clone());
+                let key = (c.info.provider, c.info.account.clone());
+                self.quotas.insert(key, c.quota.clone());
             }
             if let Some(side) = self.settings.sides.get(&c.info.session_id) {
                 c.side_replies(side);
@@ -2074,6 +2080,9 @@ impl App {
                     {
                         if let Some(s) = sessions.iter().find(|s| s.session_id == c.info.session_id)
                         {
+                            if c.info.account != s.account {
+                                c.quota.clear();
+                            }
                             c.info = s.clone();
                             w.set_chat_archived(c.info.archived);
                             changed = true;
@@ -2311,6 +2320,11 @@ impl App {
                     {
                         if let Some(s) = sessions.iter().find(|s| s.session_id == c.info.session_id)
                         {
+                            // The other account's quota no longer applies.
+                            if c.info.account != s.account {
+                                c.quota.clear();
+                                c.set_quota(self.quotas.get(&(s.provider, s.account.clone())));
+                            }
                             c.info = s.clone();
                             if let Some(pending) = self.settings.pending.get(&s.session_id) {
                                 pending.apply(&mut c.info);
@@ -2397,13 +2411,14 @@ impl App {
                                 p.tokens_7d.input
                             );
                         }
-                        self.quotas.insert(p.provider, usage::short(&p.windows));
+                        let key = (p.provider, p.account.clone());
+                        self.quotas.insert(key, usage::short(&p.windows));
                     }
                     usage::show(w, &providers, &pending);
                     if self.computers.current.is_none()
                         && let Some(c) = &mut self.chat
                     {
-                        c.set_quota(self.quotas.get(&c.info.provider));
+                        c.set_quota(self.quotas.get(&(c.info.provider, c.info.account.clone())));
                         changed = true;
                     }
                 }

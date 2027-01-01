@@ -19,6 +19,8 @@ impl EventLog {
             checked_at: 0,
             tokens_7d: Default::default(),
             error: None,
+            // Only the usual login is read and remembered here.
+            account: None,
         };
         // The partial index only contains usage and limits, including side runs
         // which deliberately have no entry in the chat list.

@@ -95,3 +95,111 @@ pub fn show(w: &Phone, providers: &[ProviderUsage], pending: &[Provider]) {
         .collect::<Vec<_>>();
     w.set_usage_cards(ModelRc::new(VecModel::from(cards)));
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{App, Settings, chat::Chat, network, session};
+    use sc_core::protocol::{ClientMsg, ServerMsg, SessionInfo};
+    use sc_core::{AgentEvent, LimitWindow, Provider, protocol::ProviderUsage};
+
+    fn window(used: f64) -> Vec<LimitWindow> {
+        vec![LimitWindow {
+            name: "5 hours".into(),
+            used_percent: used,
+            resets_at: None,
+        }]
+    }
+
+    fn chat(account: Option<&str>) -> SessionInfo {
+        let mut s = session("/repo", 0, "", false);
+        s.account = account.map(Into::into);
+        s
+    }
+
+    #[test]
+    fn quota_stays_with_its_account() {
+        slint::platform::set_platform(Box::new(crate::screenshot::Headless)).unwrap();
+        let w = crate::Phone::new().unwrap();
+        w.set_online(true);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (link, mut rx) = network::Link::test(&runtime);
+        let (tx, updates) = std::sync::mpsc::channel();
+        let mut a = App::new(Settings::default(), dir.path().join("s.json"), runtime);
+        a.link = Some(link);
+        a.link.as_mut().unwrap().updates = updates;
+
+        let usual = chat(None);
+        let work = chat(Some("work"));
+        let other = chat(Some("other"));
+        a.daemon = vec![usual.clone(), work.clone(), other.clone()];
+        let receive = |a: &mut App, msg| {
+            tx.send(network::Update::Data(msg)).unwrap();
+            a.poll(&w);
+        };
+        let limits = |info: &SessionInfo, used| ServerMsg::Event {
+            at: 0,
+            session_id: info.session_id,
+            seq: 1,
+            event: AgentEvent::Limits {
+                windows: window(used),
+            },
+        };
+        let open = |a: &mut App, info: &SessionInfo| {
+            a.open(&w, Chat::new(info.clone(), None, None));
+            a.chat.as_ref().unwrap().quota.clone()
+        };
+
+        // The VM's reading is the usual login's, not an extra account's.
+        receive(
+            &mut a,
+            ServerMsg::Usage {
+                providers: vec![ProviderUsage {
+                    provider: Provider::Claude,
+                    windows: window(10.),
+                    checked_at: 1,
+                    tokens_7d: Default::default(),
+                    error: None,
+                    account: None,
+                }],
+                pending: vec![],
+            },
+        );
+        assert_eq!(open(&mut a, &work), "");
+        receive(&mut a, limits(&work, 80.));
+        assert_eq!(a.chat.as_ref().unwrap().quota, "5h 80%");
+        assert_eq!(open(&mut a, &usual), "5h 10%");
+        assert_eq!(open(&mut a, &other), "");
+        assert_eq!(open(&mut a, &work), "5h 80%");
+
+        // The chat is moved to another account while it is open.
+        let mut moved = work.clone();
+        moved.account = Some("other".into());
+        receive(
+            &mut a,
+            ServerMsg::Sessions {
+                can_create_chat: false,
+                deleted: vec![],
+                sessions: vec![usual.clone(), moved.clone(), other],
+            },
+        );
+        assert_eq!(a.chat.as_ref().unwrap().quota, "");
+
+        // A message keeps the chat on its account.
+        while rx.try_recv().is_ok() {}
+        a.chat.as_mut().unwrap().info.running = false;
+        w.set_running(false);
+        a.send_text(&w, "Go on".into()).unwrap();
+        let sent = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|m| match m {
+                ClientMsg::Start { run } => Some(run),
+                _ => None,
+            })
+            .expect("start");
+        assert_eq!(sent.account.as_deref(), Some("other"));
+
+        // A computer's chat does not borrow the VM's quota.
+        a.computers.current = Some(uuid::Uuid::new_v4());
+        assert_eq!(open(&mut a, &usual), "");
+    }
+}

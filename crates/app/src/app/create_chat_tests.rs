@@ -643,6 +643,7 @@ fn vm_too_old_and_vm_create_chat_sidebar_import() {
                 used_effort: None,
                 continue_on_reset: Some(false),
                 wakeup_at: None,
+                account: None,
                 archived: false,
                 archived_at: None,
                 helper_total: 0,

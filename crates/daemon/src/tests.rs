@@ -3326,6 +3326,14 @@ mod helper_report_logic_tests {
         assert_eq!(d.find_quota_windows(default.session_id, &job, now), login);
         // Read once, the default login's windows are also the cached ones.
         assert!(d.find_quota_windows(extra.session_id, &job, now).is_empty());
+        // The phone is told which account each chat runs on.
+        let listed = d.log.lock().unwrap().sessions(&Default::default()).unwrap();
+        let account = |id| {
+            let found = listed.iter().find(|s| s.session_id == id).unwrap();
+            found.account.clone()
+        };
+        assert_eq!(account(default.session_id), None);
+        assert_eq!(account(extra.session_id), extra.account);
         let reported = PendingQuotaSafety {
             turn_limits: vec![window(100.0, None)],
             ..job.clone()
@@ -4923,6 +4931,7 @@ mod chat_link_tests {
             created_by: None,
             continue_on_reset: None,
             wakeup_at: None,
+            account: None,
             needs_approval: false,
             session_id: Uuid::new_v4(),
             workdir: "/Users/dev/my-app".into(),

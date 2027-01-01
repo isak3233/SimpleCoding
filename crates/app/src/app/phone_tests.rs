@@ -155,6 +155,7 @@ fn vm_queue_outbox_and_deletes() {
         created_by: None,
         continue_on_reset: None,
         wakeup_at: None,
+        account: None,
         needs_approval: false,
         session_id,
         workdir: "/srv/repo".into(),

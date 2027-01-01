@@ -1138,6 +1138,10 @@ pub struct ProviderUsage {
     pub tokens_7d: TokenTotals,
     #[serde(default)]
     pub error: Option<String>,
+    /// The extra account (`RunSpec::account`) the quota belongs to; `None` is the
+    /// usual login, which is also all an older daemon reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1213,6 +1217,11 @@ pub struct SessionInfo {
     /// Unix-sekunder då en väntande väckning startar chatten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wakeup_at: Option<i64>,
+    /// The extra account (`RunSpec::account`) the chat runs on, so that its quota
+    /// is not mixed up with another login's. `None` = the usual login, or a
+    /// sender too old to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl SessionInfo {
@@ -1478,6 +1487,26 @@ mod tests {
     }
 
     #[test]
+    fn accounts_are_optional_in_both_directions() {
+        // An older daemon says nothing about accounts.
+        let info: SessionInfo = serde_json::from_str(
+            r#"{"session_id":"00000000-0000-0000-0000-000000000000","workdir":"/repo","provider":"claude"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.account, None);
+        let usage: ProviderUsage = serde_json::from_str(r#"{"provider":"claude"}"#).unwrap();
+        assert_eq!(usage.account, None);
+        // The usual login is sent as before, and an extra account is kept.
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json.get("account").is_none());
+        let mut extra = info;
+        extra.account = Some("work".into());
+        let json = serde_json::to_value(&extra).unwrap();
+        assert_eq!(json["account"], "work");
+        assert_eq!(serde_json::from_value::<SessionInfo>(json).unwrap(), extra);
+    }
+
+    #[test]
     fn sessions_roundtrip() {
         let request = ClientMsg::Sessions;
         assert_eq!(
@@ -1492,6 +1521,7 @@ mod tests {
                     created_by: None,
                     continue_on_reset: None,
                     wakeup_at: None,
+                    account: None,
                     needs_approval: false,
                     session_id: id,
                     workdir: "/repo".into(),

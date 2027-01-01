@@ -339,6 +339,7 @@ fn leader_done_keeps_helpers_running_and_stop_restart_and_vm_rules() {
                 used_effort: None,
                 continue_on_reset: None,
                 wakeup_at: None,
+                account: None,
                 needs_approval: false,
                 archived: false,
                 archived_at: None,
