@@ -347,6 +347,238 @@ fn question_views(w: &Phone, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn settle_frame(w: &Phone) -> Result<()> {
+    slint::platform::update_timers_and_animations();
+    let _ = w.window().take_snapshot()?;
+    Ok(())
+}
+
+/// The message box and the chat panel in every state, narrow and normal.
+fn chat_views(w: &Phone, dir: &Path) -> Result<()> {
+    let state = dir.join("state");
+    fs::create_dir_all(&state)?;
+    let save = |name: &str| -> Result<()> {
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            let _ = w.window().take_snapshot()?;
+        }
+        let pixels = w.window().take_snapshot()?;
+        image::save_buffer(
+            dir.join(name),
+            pixels.as_bytes(),
+            pixels.width(),
+            pixels.height(),
+            image::ColorType::Rgba8,
+        )?;
+        Ok(())
+    };
+    let thumb = |shade: u8| {
+        let mut pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(56, 56);
+        for (i, pixel) in pixels.make_mut_slice().iter_mut().enumerate() {
+            let (x, y) = ((i % 56) as u8, (i / 56) as u8);
+            *pixel = slint::Rgb8Pixel::new(shade, 80 + x * 2, 80 + y * 2);
+        }
+        PendingImage {
+            name: "photo.png".into(),
+            preview: slint::Image::from_rgb8(pixels),
+        }
+    };
+    let questions = serde_json::json!([{
+        "header": "Database",
+        "question": "Which database should the search index use?",
+        "options": [
+            { "label": "SQLite", "description": "One file next to the app, nothing to run." },
+            { "label": "Postgres", "description": "A server that several users can share." },
+        ],
+    }]);
+    for (width, height, size) in [(360, 720, "360"), (412, 915, "412")] {
+        for theme in ["dark", "light"] {
+            if theme == "dark" {
+                w.invoke_preview_dark();
+            } else {
+                w.invoke_preview_light();
+            }
+            w.window().set_size(slint::PhysicalSize::new(width, height));
+            let save = |name: &str| save(&format!("box-{name}-{size}-{theme}.png"));
+            let mut a = App::new(
+                Settings::default(),
+                state.join("settings.json"),
+                tokio::runtime::Runtime::new()?,
+            );
+            w.set_online(true);
+            w.set_problem("".into());
+            w.set_toast_text("".into());
+            w.set_show_note(false);
+            w.set_running(false);
+            w.set_can_continue(false);
+            let mut info = session("/home/alex/code/SimpleCoding", 0, "", false);
+            info.title = "Review the new search flow and tidy up the keyboard".into();
+            let mut chat = Chat::new(info.clone(), None, None);
+            for (seq, event) in [
+                E::User {
+                    sender: None,
+                    during_work: false,
+                    text: "Review the search panel.".into(),
+                },
+                E::Text {
+                    text: "The panel keeps the selection now. I also added **arrow keys** \
+                           and a test for an empty search."
+                        .into(),
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                chat.apply(ServerMsg::Event {
+                    at: sc_core::now(),
+                    session_id: info.session_id,
+                    seq: seq as u64 + 1,
+                    event,
+                });
+            }
+            a.open(w, chat);
+            w.set_show_notes_buttons(true);
+            w.set_roadmap_open_count(12);
+            w.set_fixes_open_count(3);
+            w.set_git_is_repo(true);
+            w.set_git_branch("feature/search-keyboard".into());
+            w.set_chat_can_delete(true);
+            w.set_cfg_line("Opus 5.6 · High · Auto".into());
+            w.set_cfg_full(false);
+            save("empty")?;
+            w.set_draft("Also handle the Escape key".into());
+            save("one-line")?;
+            w.set_draft(
+                "Also handle the Escape key: clear the field first, and close the panel on \
+                 the second press.\n\n"
+                    .repeat(5)
+                    .into(),
+            );
+            w.set_cfg_full(true);
+            save("long")?;
+            w.set_cfg_full(false);
+            // Typed at the keyboard: focused, and scrolled to the cursor.
+            w.set_draft("".into());
+            settle_frame(w)?;
+            let position = slint::LogicalPosition::new(width as f32 / 2., height as f32 - 80.);
+            let button = slint::platform::PointerEventButton::Left;
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+            for line in 1..=9 {
+                for text in [format!("{line}"), ". A typed line".into(), "\n".into()] {
+                    for key in text.chars() {
+                        let text = slint::SharedString::from(key);
+                        if key == '\n' && line == 9 {
+                            continue;
+                        }
+                        // A line break is Shift+Enter; Enter alone sends.
+                        let shift = slint::SharedString::from(slint::platform::Key::Shift);
+                        if key == '\n' {
+                            w.window()
+                                .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                                    text: shift.clone(),
+                                });
+                        }
+                        w.window()
+                            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text });
+                        if key == '\n' {
+                            w.window()
+                                .dispatch_event(slint::platform::WindowEvent::KeyReleased {
+                                    text: shift,
+                                });
+                        }
+                        settle_frame(w)?;
+                    }
+                }
+            }
+            save("typed")?;
+            w.set_draft("".into());
+            w.set_running(true);
+            save("running")?;
+            w.set_side_working(true);
+            w.set_voice_recording(true);
+            w.set_draft("And test it on a small screen".into());
+            save("queue-voice-side")?;
+            w.set_side_working(false);
+            w.set_voice_recording(false);
+            w.set_draft("".into());
+            w.set_running(false);
+            w.set_can_continue(true);
+            save("continue")?;
+            w.set_can_continue(false);
+            w.set_sending(true);
+            w.set_draft("Sending this one".into());
+            save("sending")?;
+            w.set_sending(false);
+            w.set_draft("What is wrong in these?".into());
+            w.set_pending_images(ModelRc::new(VecModel::from(vec![thumb(40), thumb(170)])));
+            save("images")?;
+            w.set_pending_images(ModelRc::default());
+            w.set_draft("".into());
+            w.set_online(false);
+            save("offline")?;
+            w.set_online(true);
+            w.set_side_working(true);
+            w.set_sheet_chat_id(info.session_id.to_string().into());
+            w.set_sheet_title(info.title.as_str().into());
+            w.set_sheet_archived(false);
+            w.set_sheet_can_delete(true);
+            w.set_sheet_open(true);
+            save("panel")?;
+            w.set_sheet_open(false);
+            w.set_side_working(false);
+
+            let mut chat = Chat::new(info.clone(), None, None);
+            for (seq, event) in [
+                E::User {
+                    sender: None,
+                    during_work: false,
+                    text: "Add search to the app.".into(),
+                },
+                E::Text {
+                    text: format!("One question first.\n\n```questions\n{questions}\n```"),
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                chat.apply(ServerMsg::Event {
+                    at: sc_core::now(),
+                    session_id: info.session_id,
+                    seq: seq as u64 + 1,
+                    event,
+                });
+            }
+            chat.apply(ServerMsg::Done {
+                at: sc_core::now(),
+                session_id: info.session_id,
+                seq: 3,
+                status: sc_core::RunStatus::Done,
+            });
+            a.open(w, chat);
+            a.show_questions(w);
+            w.set_cfg_line("Opus 5.6 · High · Auto".into());
+            save("question")?;
+
+            a.list(w);
+            a.daemon = vec![info.clone()];
+            a.render(w);
+            w.set_sheet_chat_id(info.session_id.to_string().into());
+            w.set_sheet_title(info.title.as_str().into());
+            w.set_sheet_can_delete(true);
+            w.set_sheet_open(true);
+            save("list-panel")?;
+            w.set_sheet_open(false);
+        }
+    }
+    w.window().set_size(slint::PhysicalSize::new(412, 915));
+    w.invoke_preview_dark();
+    let _ = fs::remove_dir_all(state);
+    Ok(())
+}
+
 fn features(w: &Phone, dir: &Path) -> Result<()> {
     let data = dir.join("state");
     fs::create_dir_all(&data)?;
@@ -619,8 +851,8 @@ fn sender_views(w: &Phone, save: &dyn Fn(i32, &str) -> Result<()>, from: &Chat) 
     Ok(())
 }
 
-/// Mitten på knappen till höger om textfältet i fönstret 412 × 915.
-const CONTINUE_AT: (f32, f32) = (351., 860.);
+/// Mitten på den runda knappen nere till höger i textfältet, i fönstret 412 × 915.
+const CONTINUE_AT: (f32, f32) = (366., 871.);
 
 pub fn screenshots(dir: &Path) -> Result<()> {
     slint::platform::set_platform(Box::new(Headless))?;
@@ -1320,6 +1552,7 @@ pub fn screenshots(dir: &Path) -> Result<()> {
     rules_views(&w, dir)?;
     notes_views(&w, &|p, n| save(p, n))?;
     question_views(&w, dir)?;
+    chat_views(&w, dir)?;
 
     // Compact tool rows & scrolled-up down-arrow button screenshots (light and dark).
     {

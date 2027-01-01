@@ -201,6 +201,202 @@ component IconButton inherits Rectangle {
     touch := TouchArea { enabled: root.interactive; clicked => { root.tapped(); } }
 }
 
+// A round, frameless button in the message box.
+component ComposerButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback tapped();
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { tapped(); } }
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    background: danger ? Theme.danger-soft : touch.pressed && enabled ? Theme.accent-soft : transparent;
+    opacity: enabled ? 1 : 0.4;
+    Image {
+        width: 22px;
+        height: 22px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: root.danger ? Theme.danger : Theme.muted;
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.tapped(); } }
+}
+
+// Send, Queue, Stop, Continue or Sending: always the same round button.
+component SendButton inherits Rectangle {
+    in property <string> caption;
+    in property <bool> enabled;
+    in property <bool> busy;
+    private property <bool> stop: caption == "Stop";
+    private property <bool> lit: enabled || busy;
+    private property <color> tint: !lit ? Theme.muted : stop ? Theme.danger : Theme.bg;
+    callback tapped();
+    accessible-role: button;
+    accessible-label: caption;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { tapped(); } }
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    background: !lit ? Theme.surface
+        : stop ? (touch.pressed ? Theme.danger.with-alpha(0.3) : Theme.danger-soft)
+        : (touch.pressed && enabled ? Theme.accent-pressed : Theme.accent);
+    border-width: !lit ? 1px : stop ? 1.5px : 0px;
+    border-color: !lit ? Theme.border : Theme.danger;
+    if root.busy: Spinner {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        size: 22px;
+        tint: root.tint;
+    }
+    if !root.busy && root.stop: Rectangle {
+        width: 14px;
+        height: 14px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 3px;
+        background: root.tint;
+    }
+    if !root.busy && !root.stop: Image {
+        property <bool> play: root.caption == "Continue";
+        width: self.play ? 20px : 22px;
+        height: self.width;
+        // The triangle looks centred a little to the right of its box.
+        x: (parent.width - self.width) / 2 + (self.play ? 1px : 0px);
+        y: (parent.height - self.height) / 2;
+        source: self.play ? @image-url("icons/play.svg") : @image-url("icons/up.svg");
+        colorize: root.tint;
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.tapped(); } }
+}
+
+// The text of the message box, without a frame of its own. It grows up to
+// `max-lines` and then scrolls, with the cursor kept in view.
+component MessageInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <bool> autofocus;
+    in property <length> room;
+    out property <bool> has-focus: input.has-focus;
+    private property <length> line: one-line.preferred-height;
+    private property <length> full: input.preferred-height;
+    // Six lines, fewer when the screen above the keyboard is very low.
+    private property <length> limit: max(2 * line, min(6 * line, floor(room / line) * line));
+    public function grab-focus() { input.focus(); }
+    function scroll-to(y: length) {
+        flick.content-y = clamp(y, min(0px, root.height - root.full), 0px);
+    }
+    changed height => { self.scroll-to(flick.content-y); }
+    changed full => { self.scroll-to(flick.content-y); }
+    accessible-role: text-input;
+    accessible-label: "Message";
+    accessible-value: text;
+    accessible-placeholder-text: placeholder;
+    accessible-action-set-value(v) => { input.text = v; }
+    vertical-stretch: 0;
+    height: clamp(full, line, limit);
+    clip: true;
+    one-line := Text { visible: false; text: "X"; }
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: "Cut"; enabled: input.has-selection; activated => { input.cut(); } }
+            MenuItem { title: "Copy"; enabled: input.has-selection; activated => { input.copy(); } }
+            MenuItem { title: "Paste"; activated => { input.paste(); } }
+            MenuItem { title: "Select All"; enabled: root.text != ""; activated => { input.select-all(); } }
+        }
+        flick := Flickable {
+            content-width: self.width;
+            content-height: max(self.height, root.full);
+            input := TextInput {
+                width: flick.width;
+                height: flick.content-height;
+                color: Theme.ink;
+                single-line: false;
+                wrap: word-wrap;
+                page-height: flick.height;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Theme.ink;
+                accessible-role: none;
+                // En ny chat öppnas med tangentbordet framme.
+                init => { if root.autofocus { self.focus(); } }
+                cursor-position-changed(at) => {
+                    if at.y + flick.content-y < 0px {
+                        root.scroll-to(-at.y);
+                    } else if at.y + root.line + flick.content-y > root.height {
+                        root.scroll-to(root.height - at.y - root.line);
+                    }
+                }
+            }
+        }
+    }
+    if input.text == "" && input.preedit-text == "": Text {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        text: root.placeholder;
+        color: Theme.muted;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// One row of a chat's panel.
+component SheetRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <string> detail;
+    in property <bool> working;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback tapped();
+    accessible-role: button;
+    accessible-label: label;
+    accessible-description: detail;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { tapped(); } }
+    height: 52px;
+    border-radius: 14px;
+    background: touch.pressed && enabled ? (danger ? Theme.danger-soft : Theme.accent-soft) : transparent;
+    opacity: enabled ? 1 : 0.4;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 14px;
+        Image {
+            width: 22px;
+            height: 22px;
+            y: (parent.height - self.height) / 2;
+            source: root.icon;
+            colorize: root.danger ? Theme.danger : Theme.muted;
+        }
+        Label {
+            text: root.label;
+            color: root.danger ? Theme.danger : Theme.ink;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        if root.working: Spinner {
+            y: (parent.height - self.height) / 2;
+            size: 16px;
+        }
+        if root.detail != "": Hint {
+            text: root.detail;
+            min-width: 0px;
+            max-width: 180px;
+            horizontal-stretch: 0;
+            horizontal-alignment: right;
+            accessible-role: none;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.tapped(); } }
+}
+
 component ChatRowItem inherits Rectangle {
     in property <Row> item;
     in property <bool> dimmed;
@@ -1312,6 +1508,11 @@ export component Phone inherits Window {
     in-out property <bool> branch-sheet-open;
     callback open-branch-sheet();
     callback switch-git-branch(string);
+    // The rows of a chat's panel, and with them the menu button.
+    private property <bool> menu-notes: readonly == "" && show-notes-buttons;
+    private property <bool> menu-branch: !draft-open && helper-title == "" && git-is-repo;
+    private property <bool> menu-side: readonly == "" && computer == "" && !draft-open && helper-title == "";
+    private property <bool> menu-archive: chat-can-archive || chat-can-delete;
 
     in-out property <bool> lightbox-open;
     in-out property <image> lightbox-image;
@@ -1498,7 +1699,10 @@ export component Phone inherits Window {
     changed has-question => { self.fit-question(); }
     // Followed in callbacks: the window's size must not be a binding of what is inside it.
     private property <length> question-room;
+    // How tall the message may grow, followed the same way.
+    private property <length> message-room: 250px;
     function fit-question() {
+        self.message-room = (self.height - self.virtual-keyboard-size.height) * 0.3;
         self.question-typing = self.has-question && self.question-focus
             && (self.virtual-keyboard-size.height > 0px || self.height < 560px);
         // Typing hides the composer, so the card may take nearly all that is left.
@@ -1610,13 +1814,13 @@ export component Phone inherits Window {
                         color: parent.chat-waiting ? Theme.waiting : root.online ? Theme.accent : Theme.muted;
                     }
                 }
-                if root.page == 3 && (root.chat-can-archive || root.chat-can-delete): IconButton {
+                if root.page == 3 && (root.menu-archive || root.menu-notes || root.menu-branch || root.menu-side): IconButton {
                     width: 48px; height: 48px;
                     icon: @image-url("icons/ellipsis.svg");
                     label: "Chat menu";
                     tapped => {
                         root.sheet-chat-id = root.chat-id;
-                        root.sheet-title = root.chat-title;
+                        root.sheet-title = root.helper-title != "" ? root.helper-title : root.chat-title != "" ? root.chat-title : root.project;
                         root.sheet-archived = root.chat-archived;
                         root.sheet-can-delete = root.chat-can-delete;
                         root.sheet-open = true;
@@ -1654,46 +1858,6 @@ export component Phone inherits Window {
                 }
                 if root.creator-id != "": TouchArea {
                     clicked => { root.open-chat(root.creator-id); }
-                }
-            }
-            if root.page == 3 && !root.draft-open && root.helper-title == "" && root.git-is-repo: HorizontalLayout {
-                alignment: start;
-                height: 28px;
-                Rectangle {
-                    height: 28px;
-                    border-radius: 14px;
-                    background: br-touch.pressed ? Theme.accent-soft : Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        spacing: 6px;
-                        Image {
-                            width: 14px;
-                            height: 14px;
-                            y: (parent.height - self.height) / 2;
-                            source: @image-url("icons/git-branch.svg");
-                            colorize: Theme.accent;
-                        }
-                        Label {
-                            text: root.git-branch != "" ? root.git-branch : "branch";
-                            font-size: 12px;
-                            font-weight: 600;
-                            color: Theme.ink;
-                        }
-                        Image {
-                            width: 12px;
-                            height: 12px;
-                            y: (parent.height - self.height) / 2;
-                            source: @image-url("icons/chevron-down.svg");
-                            colorize: Theme.muted;
-                        }
-                    }
-                    br-touch := TouchArea {
-                        enabled: root.online;
-                        clicked => { root.open-branch-sheet(); }
-                    }
                 }
             }
             if root.page == 3 && root.usage-line != "": Hint {
@@ -2597,9 +2761,13 @@ export component Phone inherits Window {
                 changed typing => { root.question-focus = self.typing; }
             }
             if root.page == 3 && root.readonly == "" && root.side-working: Rectangle {
-                height: 36px;
-                border-radius: 10px;
+                height: 44px;
+                border-radius: 12px;
                 background: Theme.accent-soft;
+                accessible-role: button;
+                accessible-label: "Side agent working";
+                accessible-action-default => { root.show-note = true; }
+                TouchArea { clicked => { root.show-note = true; } }
                 HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; spacing: 8px;
                     Spinner {
@@ -2607,7 +2775,13 @@ export component Phone inherits Window {
                         size: 16px;
                         tint: Theme.accent;
                     }
-                    Hint { text: "Side agent working…"; color: Theme.accent; font-weight: 600; }
+                    Hint { text: "Side agent working…"; color: Theme.accent; font-weight: 600; horizontal-stretch: 1; accessible-role: none; }
+                    if !root.show-note: Image {
+                        width: 16px; height: 16px;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("icons/chevron-right.svg");
+                        colorize: Theme.accent;
+                    }
                 }
             }
             if root.page == 3 && root.readonly == "" && root.show-note: note-card := Rectangle {
@@ -2703,164 +2877,165 @@ export component Phone inherits Window {
                 enabled: root.online && !root.sending;
                 tapped => { root.carry-out-plan(); }
             }
-            if root.page == 3 && root.readonly == "" && !root.question-typing && root.cfg-line != "": Rectangle {
-                height: 44px;
-                border-radius: 12px;
-                background: cfg-touch.pressed ? Theme.accent-soft : Theme.surface;
-                border-width: root.cfg-full ? 1.5px : 1px;
-                border-color: root.cfg-full ? Theme.danger : Theme.border;
-                accessible-role: button;
-                accessible-label: "Chat settings: " + root.cfg-line + (root.cfg-full ? ", Full access" : "");
-                accessible-action-default => { root.open-config(); }
-                HorizontalLayout {
-                    padding-left: 12px; padding-right: 12px; spacing: 8px;
-                    Label {
-                        text: root.cfg-line;
-                        font-size: 14px;
-                        font-weight: 600;
-                        horizontal-stretch: 1;
-                    }
-                    if root.cfg-full: Label {
-                        text: "Full access";
-                        font-size: 13px;
-                        font-weight: 700;
-                        color: Theme.danger;
-                        horizontal-stretch: 0;
-                    }
-                    Image {
-                        width: 16px; height: 16px;
-                        y: (parent.height - self.height) / 2;
-                        source: @image-url("icons/chevron-down.svg");
-                        colorize: Theme.muted;
-                    }
-                }
-                cfg-touch := TouchArea { enabled: !root.starting; clicked => { root.open-config(); } }
-            }
-            if root.page == 3 && root.readonly == "" && !root.question-typing && root.pending-images.length > 0: HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-                for img[i] in root.pending-images: Rectangle {
-                    width: 56px;
-                    height: 56px;
-                    border-radius: 10px;
-                    background: Theme.accent-soft;
-                    border-width: 1px;
-                    border-color: Theme.accent.with-alpha(0.4);
-                    clip: true;
-                    Image {
-                        source: img.preview;
-                        width: 100%;
-                        height: 100%;
-                        image-fit: cover;
-                    }
-                    Rectangle {
-                        x: parent.width - 20px;
-                        y: 2px;
-                        width: 18px;
-                        height: 18px;
-                        border-radius: 9px;
-                        background: #00000099;
+            if root.page == 3 && root.readonly == "" && !root.question-typing: VerticalLayout {
+                vertical-stretch: 0;
+                spacing: 2px;
+                if root.cfg-line != "": Rectangle {
+                    height: 44px;
+                    border-radius: 12px;
+                    background: cfg-touch.pressed ? Theme.accent-soft : transparent;
+                    accessible-role: button;
+                    accessible-label: "Chat settings: " + root.cfg-line + (root.cfg-full ? ", Full access" : "");
+                    accessible-action-default => { root.open-config(); }
+                    HorizontalLayout {
+                        padding-left: 17px; padding-right: 12px; spacing: 6px;
+                        alignment: start;
+                        Hint {
+                            text: root.cfg-line;
+                            font-size: 13px;
+                            font-weight: 600;
+                            min-width: 0px;
+                        }
                         Image {
-                            x: 3px;
-                            y: 3px;
-                            width: 12px;
-                            height: 12px;
-                            source: @image-url("icons/x.svg");
-                            colorize: white;
+                            width: 14px; height: 14px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("icons/chevron-down.svg");
+                            colorize: Theme.muted;
                         }
-                        TouchArea {
-                            clicked => { root.remove-image(i); }
+                        if root.cfg-full: Rectangle {
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 12px;
+                            background: Theme.danger-soft;
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px;
+                                Label {
+                                    text: "Full access";
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: Theme.danger;
+                                }
+                            }
+                        }
+                    }
+                    cfg-touch := TouchArea { enabled: !root.starting; clicked => { root.open-config(); } }
+                }
+                Rectangle {
+                    border-radius: 26px;
+                    background: Theme.card;
+                    border-width: message.has-focus ? 2px : 1px;
+                    border-color: message.has-focus ? Theme.accent : Theme.border;
+                    // A tap beside the text is a tap in the field.
+                    TouchArea { clicked => { message.grab-focus(); } }
+                    VerticalLayout {
+                        padding: 6px;
+                        padding-top: 14px;
+                        spacing: 6px;
+                        if root.pending-images.length > 0: Flickable {
+                            height: 56px;
+                            content-width: max(self.width, thumbs.preferred-width);
+                            thumbs := HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                alignment: start;
+                                for img[i] in root.pending-images: Rectangle {
+                                    width: 56px;
+                                    height: 56px;
+                                    border-radius: 12px;
+                                    background: Theme.accent-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.accent.with-alpha(0.4);
+                                    clip: true;
+                                    Image {
+                                        source: img.preview;
+                                        width: 100%;
+                                        height: 100%;
+                                        image-fit: cover;
+                                    }
+                                    Rectangle {
+                                        x: parent.width - self.width - 3px;
+                                        y: 3px;
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 10px;
+                                        background: #000000aa;
+                                        Image {
+                                            x: 4px;
+                                            y: 4px;
+                                            width: 12px;
+                                            height: 12px;
+                                            source: @image-url("icons/x.svg");
+                                            colorize: white;
+                                        }
+                                    }
+                                    TouchArea {
+                                        x: parent.width - self.width;
+                                        y: 0px;
+                                        width: 32px;
+                                        height: 32px;
+                                        clicked => { root.remove-image(i); }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 11px;
+                            FocusScope {
+                                horizontal-stretch: 1;
+                                vertical-stretch: 0;
+                                height: message.height;
+                                capture-key-pressed(e) => {
+                                    if e.text == Key.Return && !e.modifiers.shift { root.send(); return accept; }
+                                    return reject;
+                                }
+                                message := MessageInput {
+                                    width: parent.width;
+                                    text <=> root.draft;
+                                    placeholder: root.running ? "Queue a message…" : "Message…";
+                                    autofocus: root.draft-open;
+                                    room: root.message-room;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 44px;
+                            spacing: 4px;
+                            ComposerButton {
+                                icon: @image-url("icons/camera.svg");
+                                label: "Attach image";
+                                enabled: root.online;
+                                tapped => { root.pick-image(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            ComposerButton {
+                                icon: root.voice-recording ? @image-url("icons/square.svg") : @image-url("icons/mic.svg");
+                                danger: root.voice-recording;
+                                label: root.voice-recording ? "Stop voice input" : "Voice input";
+                                enabled: root.online;
+                                tapped => { root.start-voice(); }
+                            }
+                            SendButton {
+                                property <bool> busy-send: root.sending || root.starting;
+                                property <bool> can-stop: root.running || root.waiting-helpers > 0;
+                                property <bool> has-content: root.draft != "" || root.pending-images.length > 0;
+                                // Tomt fält och inget att vänta på eller svara på: fortsätt där agenten var.
+                                property <bool> continuing: root.can-continue && root.online && !self.has-content && !self.can-stop && !self.busy-send
+                                    && !root.draft-open && !root.voice-recording && !root.plan-strip && root.approval.key == "";
+                                caption: self.busy-send ? "Sending…" : (self.can-stop && !self.has-content) ? "Stop" : root.running ? "Queue" : self.continuing ? "Continue" : "Send";
+                                busy: self.busy-send;
+                                enabled: !self.busy-send && root.online && (self.can-stop || self.has-content || self.continuing);
+                                tapped => {
+                                    if self.can-stop && !self.has-content { root.stop(); }
+                                    else if self.continuing { root.continue-chat(); }
+                                    else { root.send(); }
+                                }
+                            }
                         }
                     }
                 }
             }
-            if root.page == 3 && root.readonly == "" && !root.question-typing: HorizontalLayout {
-                spacing: 6px;
-                height: 34px;
-                alignment: start;
-                IconButton {
-                    width: 38px;
-                    height: 34px;
-                    border-radius: 10px;
-                    icon-size: 18px;
-                    icon: @image-url("icons/image.svg");
-                    label: "Attach image";
-                    enabled: root.online;
-                    tapped => { root.pick-image(); }
-                }
-                if root.show-notes-buttons: Action {
-                    width: 112px; height: 34px;
-                    caption: root.roadmap-open-count > 0 ? "Roadmap (" + root.roadmap-open-count + ")" : "Roadmap";
-                    tapped => { root.open-notes-tab(0); }
-                }
-                if root.show-notes-buttons: Action {
-                    width: 96px; height: 34px;
-                    caption: root.fixes-open-count > 0 ? "Fixes (" + root.fixes-open-count + ")" : "Fixes";
-                    tapped => { root.open-notes-tab(1); }
-                }
-            }
-            if root.page == 3 && root.readonly == "" && !root.question-typing: HorizontalLayout {
-                spacing: 8px; height: 76px;
-                if root.computer == "" && !root.draft-open && root.helper-title == "": IconButton {
-                    width: 50px; height: 76px;
-                    icon: @image-url("icons/message-circle.svg");
-                    active: root.show-note || root.side-working;
-                    label: "Side agent";
-                    tapped => { root.show-note = !root.show-note; }
-                }
-                FocusScope {
-                    horizontal-stretch: 1;
-                    height: 76px;
-                    capture-key-pressed(e) => {
-                        if e.text == Key.Return && !e.modifiers.shift { root.send(); return accept; }
-                        return reject;
-                    }
-                    TextEdit {
-                        width: parent.width;
-                        height: parent.height;
-                        text <=> root.draft;
-                        placeholder-text: root.running ? "Queue a message…" : "Message…";
-                        wrap: word-wrap;
-                        // En ny chat öppnas med tangentbordet framme.
-                        init => { if root.draft-open { self.focus(); } }
-                    }
-                    IconButton {
-                        width: 32px;
-                        height: 32px;
-                        border-radius: 10px;
-                        icon-size: 16px;
-                        x: parent.width - self.width - 6px;
-                        y: parent.height - self.height - 6px;
-                        icon: root.voice-recording ? @image-url("icons/square.svg") : @image-url("icons/mic.svg");
-                        danger: root.voice-recording;
-                        label: root.voice-recording ? "Stop voice input" : "Voice input";
-                        enabled: root.online;
-                        tapped => { root.start-voice(); }
-                    }
-                }
-                Action {
-                    property <bool> busy-send: root.sending || root.starting;
-                    property <bool> can-stop: root.running || root.waiting-helpers > 0;
-                    property <bool> has-content: root.draft != "" || root.pending-images.length > 0;
-                    // Tomt fält och inget att vänta på eller svara på: fortsätt där agenten var.
-                    property <bool> continuing: root.can-continue && root.online && !self.has-content && !self.can-stop && !self.busy-send
-                        && !root.draft-open && !root.voice-recording && !root.plan-strip && root.approval.key == "";
-                    // Samma bredd för Send och Continue, så att textfältet inte hoppar.
-                    width: self.busy-send ? 118px : 98px; height: 76px;
-                    caption: self.busy-send ? "Sending…" : (self.can-stop && !self.has-content) ? "Stop" : root.running ? "Queue" : self.continuing ? "Continue" : "Send";
-                    primary: self.busy-send || !self.can-stop || self.has-content;
-                    danger: !self.busy-send && self.can-stop && !self.has-content;
-                    busy: self.busy-send;
-                    enabled: !self.busy-send && root.online && (self.can-stop || self.has-content || self.continuing);
-                    tapped => {
-                        if self.can-stop && !self.has-content { root.stop(); }
-                        else if self.continuing { root.continue-chat(); }
-                        else { root.send(); }
-                    }
-                }
-            }
-
-            // Page 4: Settings
             if root.page == 4: Flickable {
                 content-height: max(self.height, settings-column.preferred-height);
                 settings-column := VerticalLayout {
@@ -3950,48 +4125,106 @@ export component Phone inherits Window {
             other => { Rules.discard(false); }
             cancelled => { Rules.keep-editing(); }
         }
-        if root.sheet-open && (root.page == 1 || root.page == 3): Rectangle {
-            background: #0008;
-            TouchArea { clicked => { root.sheet-open = false; } }
+        if root.sheet-open && (root.page == 1 || root.page == 3): Scrim {
+            dismissed => { root.sheet-open = false; }
+            private property <length> bottom: max(root.virtual-keyboard-size.height, root.safe-area-insets.bottom);
             Rectangle {
-                x: 12px + root.safe-area-insets.left;
-                width: parent.width - self.x - 12px - root.safe-area-insets.right;
-                height: sheet-body.preferred-height + 32px;
-                y: parent.height - self.height - 12px - root.safe-area-insets.bottom;
+                x: 8px + root.safe-area-insets.left;
+                width: parent.width - self.x - 8px - root.safe-area-insets.right;
+                height: min(sheet-body.preferred-height, parent.height - 24px - root.safe-area-insets.top - parent.bottom);
+                y: parent.height - self.height - 8px - parent.bottom;
                 background: Theme.surface;
                 border-radius: 22px;
                 border-width: 1px;
                 border-color: Theme.border;
+                clip: true;
                 TouchArea {}
                 sheet-body := VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
-                    Label {
-                        text: root.sheet-title;
-                        font-size: 18px;
-                        font-weight: 700;
-                    }
-                    Action {
-                        caption: root.sheet-archived ? "Unarchive" : "Archive";
-                        primary: true;
-                        enabled: root.online;
-                        tapped => {
-                            root.sheet-open = false;
-                            if root.page == 3 { root.archive-current(); } else { root.archive-chat(root.sheet-chat-id, !root.sheet-archived); }
+                    padding: 8px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        height: 48px;
+                        padding-left: 12px;
+                        spacing: 8px;
+                        Label {
+                            text: root.sheet-title;
+                            font-size: 18px;
+                            font-weight: 700;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                        }
+                        IconButton {
+                            width: 48px; height: 48px; icon-size: 18px;
+                            icon: @image-url("icons/x.svg");
+                            label: "Close";
+                            tapped => { root.sheet-open = false; }
                         }
                     }
-                    if root.sheet-can-delete: Action {
-                        caption: "Delete";
-                        danger: true;
-                        enabled: root.online;
-                        tapped => {
-                            root.sheet-open = false;
-                            root.request-delete(root.sheet-chat-id);
+                    Flickable {
+                        preferred-height: sheet-rows.preferred-height;
+                        min-height: 0px;
+                        content-width: self.width;
+                        content-height: sheet-rows.preferred-height;
+                        sheet-rows := VerticalLayout {
+                            y: 0px;
+                            width: parent.width;
+                            height: self.preferred-height;
+                            if root.page == 3 && root.menu-notes: SheetRow {
+                                icon: @image-url("icons/map.svg");
+                                label: "Roadmap";
+                                detail: root.roadmap-open-count > 0 ? root.roadmap-open-count + " open" : "";
+                                tapped => { root.sheet-open = false; root.open-notes-tab(0); }
+                            }
+                            if root.page == 3 && root.menu-notes: SheetRow {
+                                icon: @image-url("icons/wrench.svg");
+                                label: "Fixes";
+                                detail: root.fixes-open-count > 0 ? root.fixes-open-count + " open" : "";
+                                tapped => { root.sheet-open = false; root.open-notes-tab(1); }
+                            }
+                            if root.page == 3 && root.menu-branch: SheetRow {
+                                icon: @image-url("icons/git-branch.svg");
+                                label: "Git branch";
+                                detail: root.git-branch;
+                                enabled: root.online;
+                                tapped => { root.sheet-open = false; root.open-branch-sheet(); }
+                            }
+                            if root.page == 3 && root.menu-side: SheetRow {
+                                icon: @image-url("icons/message-circle.svg");
+                                label: "Side agent";
+                                detail: root.side-working ? "Working" : root.show-note ? "Open" : "";
+                                working: root.side-working;
+                                tapped => { root.sheet-open = false; root.show-note = !root.show-note; }
+                            }
+                            if root.page == 3 && root.menu-archive && (root.menu-notes || root.menu-branch || root.menu-side): Rectangle {
+                                height: 13px;
+                                Rectangle {
+                                    x: 12px;
+                                    y: 6px;
+                                    width: parent.width - 24px;
+                                    height: 1px;
+                                    background: Theme.border;
+                                }
+                            }
+                            if root.page == 1 || root.menu-archive: SheetRow {
+                                icon: root.sheet-archived ? @image-url("icons/archive-restore.svg") : @image-url("icons/archive.svg");
+                                label: root.sheet-archived ? "Unarchive" : "Archive";
+                                enabled: root.online;
+                                tapped => {
+                                    root.sheet-open = false;
+                                    if root.page == 3 { root.archive-current(); } else { root.archive-chat(root.sheet-chat-id, !root.sheet-archived); }
+                                }
+                            }
+                            if root.sheet-can-delete: SheetRow {
+                                icon: @image-url("icons/trash-2.svg");
+                                label: "Delete";
+                                danger: true;
+                                enabled: root.online;
+                                tapped => {
+                                    root.sheet-open = false;
+                                    root.request-delete(root.sheet-chat-id);
+                                }
+                            }
                         }
-                    }
-                    Action {
-                        caption: "Cancel";
-                        tapped => { root.sheet-open = false; }
                     }
                 }
             }
